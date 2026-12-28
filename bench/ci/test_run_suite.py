@@ -9,6 +9,7 @@ import importlib.util
 import io
 import json
 import os
+import platform
 import shutil
 import stat
 import subprocess
@@ -22,6 +23,18 @@ from unittest import mock
 
 
 CI_DIR = Path(__file__).resolve().parent
+# Direct module selection from the repository root bypasses discovery's search path.
+if str(CI_DIR) not in sys.path:
+    sys.path.insert(0, str(CI_DIR))
+
+import binaries
+import compare
+import host
+import inventory
+import nvme
+import parsers
+import runner
+
 RUN_SUITE_PATH = CI_DIR / "run-suite.py"
 SETUP_METAL_PATH = CI_DIR / "setup-metal.sh"
 
@@ -134,7 +147,7 @@ def rec(
     else:
         resolved_metric = metric
 
-    spec = run_suite.METRIC_SPECS.get(resolved_metric)
+    spec = inventory.METRIC_SPECS.get(resolved_metric)
     resolved_unit = unit if unit is not None else (spec.unit if spec else "ns")
     resolved_higher = (
         higher_is_better
@@ -184,7 +197,7 @@ def make_results_payload(
         "timestamp_utc": "2026-01-01T00:00:00+00:00",
         "commit": commit,
         "rustc_version": "rustc 1.100.1",
-        "workload_schema_version": run_suite.WORKLOAD_SCHEMA_VERSION,
+        "workload_schema_version": inventory.WORKLOAD_SCHEMA_VERSION,
         "hostname": "test-host",
         "os": "Linux",
         "kernel": "6.8.0",
@@ -203,14 +216,14 @@ def make_results_payload(
 def make_full_v2_records(
     *, suite: str = "all", smoke: bool = False, include_competitors: bool = False
 ) -> list[dict[str, Any]]:
-    selected = set(run_suite.VALID_SUITES) if suite == "all" else {suite}
+    selected = set(inventory.VALID_SUITES) if suite == "all" else {suite}
     records: list[dict[str, Any]] = []
     if "micro" in selected:
-        for bench_ids in run_suite.EXPECTED_MICRO_IDS_BY_BENCH.values():
+        for bench_ids in inventory.EXPECTED_MICRO_IDS_BY_BENCH.values():
             for rec_id in sorted(bench_ids):
                 records.append(rec(rec_id, 200.0, details={"median_ns": 190.0, "mean_ns": 200.0}))
     if "workloads" in selected:
-        for rec_id in sorted(run_suite.EXPECTED_WORKLOAD_IDS):
+        for rec_id in sorted(inventory.EXPECTED_WORKLOAD_IDS):
             val = 5.0 if rec_id.endswith("gb_per_s") else 3_200_000.0
             records.append(rec(rec_id, val))
         for wl_case in (
@@ -232,7 +245,7 @@ def make_full_v2_records(
             else {"64m-files": (65536, 64), "1m-files": (16384, 1), "64m-churn": (65536, 64)}
         )
         for rec_id in sorted(
-            run_suite.expected_nvme_ids(smoke=smoke, include_competitors=include_competitors)
+            inventory.expected_nvme_ids(smoke=smoke, include_competitors=include_competitors)
         ):
             val = 0.025 if rec_id.endswith("cpu_s_per_gb") else (65_000.0 if rec_id.endswith("p50_ns") else 10.0)
             details: dict[str, Any] | None = None
@@ -348,7 +361,7 @@ def run_cli_compare(
         if fail_on_regression:
             argv.append("--fail-on-regression")
         args = run_suite.build_parser().parse_args(argv)
-        rc = run_suite.cmd_compare(args)
+        rc = compare.cmd_compare(args)
         return (
             rc,
             json.loads(out_json.read_text(encoding="utf-8")),
@@ -367,18 +380,18 @@ print("cache_paths")
 print("├─ distinct_try_read_memory_hit")
 print("╰─ known_files_lookup_64k")
 """)
-            version = run_suite.detect_target_schema_version(target, previous)
+            version = binaries.detect_target_schema_version(target, previous)
         self.assertEqual(version, 3)
         base = make_results_payload("old", previous, suite="micro", workload_schema_version=version)
         head = make_results_payload("new", current, suite="micro")
-        summary, _ = run_suite.compare_payloads(base, head)
+        summary, _ = compare.compare_payloads(base, head)
         self.assertEqual(summary["new"], 2)
         with self.assertRaisesRegex(ValueError, "full_pool_try_read_memory_hit"):
-            run_suite.compare_payloads(head, base)
+            compare.compare_payloads(head, base)
 
     def test_schema_four_baseline_and_current_gates(self) -> None:
         current = make_full_v2_records()
-        added = run_suite.SCHEMA_V5_ADDED_IDS
+        added = inventory.SCHEMA_V5_ADDED_IDS
         previous = [r for r in current if r["id"] not in added | {"workloads/clock_hot_scan/p99_ns"}]
         with tempfile.TemporaryDirectory() as tmp:
             target = Path(tmp)
@@ -386,19 +399,19 @@ print("╰─ known_files_lookup_64k")
 print("├─ full_pool_try_read_memory_hit")
 print("╰─ known_files_lookup_64k")
 """)
-            self.assertEqual(run_suite.detect_target_schema_version(target, previous), 4)
+            self.assertEqual(binaries.detect_target_schema_version(target, previous), 4)
         base = make_results_payload("old", previous, suite="all", workload_schema_version=4)
         head = make_results_payload("new", current, suite="all")
-        summary, _ = run_suite.compare_payloads(base, head)
+        summary, _ = compare.compare_payloads(base, head)
         self.assertEqual(summary["new"], 8)
         self.assertEqual(summary["missing"], 0)
         with self.assertRaisesRegex(ValueError, "clock_hot_scan"):
-            run_suite.compare_payloads(head, base)
+            compare.compare_payloads(head, base)
         slower = [
             dict(r, value=r["value"] * (0.5 if r["higher_is_better"] else 2))
             if r["id"] in added else r for r in current
         ]
-        summary, _ = run_suite.compare_payloads(head, make_results_payload("slow", slower, suite="all"))
+        summary, _ = compare.compare_payloads(head, make_results_payload("slow", slower, suite="all"))
         self.assertEqual(summary["regressions"], 7)
 
     def test_clock_scan_rejects_source_fetches(self) -> None:
@@ -406,17 +419,17 @@ print("╰─ known_files_lookup_64k")
             path = Path(tmp) / "tier.json"
             row = wl_row("clock_hot_scan", source_gets=0, fetched_bytes=0)
             path.write_text(json.dumps([row]))
-            records = run_suite.parse_tier_workload_json(path)
+            records = parsers.parse_tier_workload_json(path)
             self.assertEqual(records[0]["id"], "workloads/clock_hot_scan/gb_per_s")
             for key in ("source_gets", "fetched_bytes"):
                 path.write_text(json.dumps([{**row, key: 1}]))
                 with self.assertRaisesRegex(ValueError, "zero source"):
-                    run_suite.parse_tier_workload_json(path)
+                    parsers.parse_tier_workload_json(path)
 
     def test_independent_expected_sets_match_current_schema(self) -> None:
-        self.assertEqual(run_suite.WORKLOAD_SCHEMA_VERSION, 5)
+        self.assertEqual(inventory.WORKLOAD_SCHEMA_VERSION, 5)
         self.assertEqual(
-            run_suite.EXPECTED_MICRO_IDS_BY_BENCH["cache_paths"],
+            inventory.EXPECTED_MICRO_IDS_BY_BENCH["cache_paths"],
             FE898A0_CACHE_PATHS_IDS
             | {
                 "micro/cache_paths/distinct_try_read_memory_hit/4096/t=1",
@@ -433,7 +446,7 @@ print("╰─ known_files_lookup_64k")
             },
         )
         self.assertEqual(
-            run_suite.EXPECTED_MICRO_IDS_BY_BENCH["shared_reads"],
+            inventory.EXPECTED_MICRO_IDS_BY_BENCH["shared_reads"],
             FE898A0_SHARED_READS_IDS
             | {
                 "micro/shared_reads/client_reads_warm_disk/4096",
@@ -451,8 +464,8 @@ print("╰─ known_files_lookup_64k")
             f"workloads/compaction_path_churn/{m}"
             for m in ("gb_per_s", "durable_gb_per_s", "p99_ns", "shutdown_ms")
         }
-        self.assertEqual(run_suite.RETIRED_BENCHMARK_IDS, expected_retired)
-        self.assertTrue(run_suite.RETIRED_BENCHMARK_IDS.isdisjoint(run_suite.EXPECTED_WORKLOAD_IDS))
+        self.assertEqual(inventory.RETIRED_BENCHMARK_IDS, expected_retired)
+        self.assertTrue(inventory.RETIRED_BENCHMARK_IDS.isdisjoint(inventory.EXPECTED_WORKLOAD_IDS))
 
 
 class TestParseDivanOutput(unittest.TestCase):
@@ -473,7 +486,7 @@ cache_paths                       fastest       │ slowest       │ median    
       ├─ t=1                      190 ns        │ 240 ns        │ 202 ns        │ 206 ns        │ 8       │ 8192
       ╰─ t=16                     400 ns        │ 2.5 µs        │ 900 ns        │ 1.25 µs       │ 128     │ 131072
 """
-        by_id = {r["id"]: r for r in run_suite.parse_divan_output("cache_paths", sample)}
+        by_id = {r["id"]: r for r in parsers.parse_divan_output("cache_paths", sample)}
         self.assertEqual(by_id["micro/cache_paths/warm_ram_4k"]["value"], 150.25)
         self.assertEqual(by_id["micro/cache_paths/cold_lookup/hit_us"]["value"], 1500.0)
         self.assertEqual(by_id["micro/cache_paths/cold_lookup/miss_ms"]["value"], 2_500_000.0)
@@ -499,12 +512,12 @@ cache_paths                       fastest       │ slowest       │ median    
         )
 
     def test_full_pool_and_fixed_thread_client_metrics(self) -> None:
-        full = run_suite.parse_divan_output("cache_paths", """╰─ full_pool_try_read_memory_hit │ │ │ │ │
+        full = parsers.parse_divan_output("cache_paths", """╰─ full_pool_try_read_memory_hit │ │ │ │ │
    ╰─ 4096 │ │ │ │ │
       ├─ t=1  10 ns │ 60 ns │ 20 ns │ 30 ns │ 2 │ 4
       ╰─ t=16  10 ns │ 60 ns │ 20 ns │ 30 ns │ 2 │ 4
 """)
-        shared = run_suite.parse_divan_output("shared_reads", """├─ client_reads_hot_contended │ │ │ │ │
+        shared = parsers.parse_divan_output("shared_reads", """├─ client_reads_hot_contended │ │ │ │ │
 │  ╰─ 4096  10 ns │ 60 ns │ 20 ns │ 30 ns │ 2 │ 4
 ╰─ client_reads_hot │ │ │ │ │
    ╰─ 4096  10 ns │ 60 ns │ 20 ns │ 30 ns │ 2 │ 4
@@ -531,7 +544,7 @@ cache_paths                       fastest       │ slowest       │ median    
             ),
         ):
             with self.assertRaises(ValueError, msg=f"must reject: {bad_row!r}"):
-                run_suite.parse_divan_output("cache_paths", header + bad_row)
+                parsers.parse_divan_output("cache_paths", header + bad_row)
 
 
 class TestCsvAndJsonParsers(unittest.TestCase):
@@ -545,7 +558,7 @@ class TestCsvAndJsonParsers(unittest.TestCase):
                 "64m-files,2,8192,64,3,262144,3.100,12.750,0\n",
                 encoding="utf-8",
             )
-            records = run_suite.parse_disk_restart_csv(p, "64m-files", blocks=8192, file_blocks=64, restarts=2)
+            records = parsers.parse_disk_restart_csv(p, "64m-files", blocks=8192, file_blocks=64, restarts=2)
             by_id = {r["id"]: r for r in records}
             self.assertEqual(by_id["nvme/disk_restart/64m-files/build_ms"]["value"], 12.75)
             self.assertEqual(by_id["nvme/disk_restart/64m-files/log_replay_ms"]["value"], 85.25)
@@ -558,20 +571,20 @@ class TestCsvAndJsonParsers(unittest.TestCase):
                 encoding="utf-8",
             )
             with self.assertRaisesRegex(RuntimeError, "unexpected refetches"):
-                run_suite.parse_disk_restart_csv(p, "64m-files", blocks=8192, file_blocks=64, restarts=2)
+                parsers.parse_disk_restart_csv(p, "64m-files", blocks=8192, file_blocks=64, restarts=2)
             p.write_text(p.read_text().splitlines()[0] + "\n64m-files,1,8192,64,1,4096,1.0,2.0,0\n")
             with self.assertRaisesRegex(RuntimeError, "expected 2 restarts"):
-                run_suite.parse_disk_restart_csv(p, "64m-files", blocks=8192, file_blocks=64, restarts=2)
+                parsers.parse_disk_restart_csv(p, "64m-files", blocks=8192, file_blocks=64, restarts=2)
 
     def test_cold_reads_checks_every_pass_against_the_request(self) -> None:
-        case = run_suite.ColdReadCase("t4", "t4-striped", 8, 4, 2)
+        case = inventory.ColdReadCase("t4", "t4-striped", 8, 4, 2)
         header = "cache,pass,blocks,in_flight,read_bytes,seconds,gb_per_s,source_gets,misses,wrong,p50_us,p99_us,max_us\n"
         first = "t4,0,8,4,1048576,1,3,0,0,0,1,2,3\n"
         last = "T4,1,8,4,1048576,1,4,0,0,0,1,2,3\n"
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "cold.csv"
             path.write_text(header + first + last)
-            self.assertEqual(run_suite.parse_cold_reads_csv(path, case)[0]["value"], 4)
+            self.assertEqual(parsers.parse_cold_reads_csv(path, case)[0]["value"], 4)
             for rows, error in (
                 (first, "passes"), (first + last + last, "passes"),
                 (last + first, "pass="), (first + first, "pass="),
@@ -583,7 +596,7 @@ class TestCsvAndJsonParsers(unittest.TestCase):
             ):
                 with self.subTest(rows=rows), self.assertRaisesRegex(RuntimeError, error):
                     path.write_text(header + rows)
-                    run_suite.parse_cold_reads_csv(path, case)
+                    parsers.parse_cold_reads_csv(path, case)
 
     def test_disk_restart_checks_geometry_and_numbered_rows(self) -> None:
         header = "restart,blocks,file_blocks,cache_files,log_bytes,drop_ms,build_ms,gets_after_build\n"
@@ -598,16 +611,16 @@ class TestCsvAndJsonParsers(unittest.TestCase):
             ):
                 with self.subTest(rows=rows), self.assertRaisesRegex(RuntimeError, error):
                     path.write_text(header + rows)
-                    run_suite.parse_disk_restart_csv(path, "case", blocks=8, file_blocks=4, restarts=2)
+                    parsers.parse_disk_restart_csv(path, "case", blocks=8, file_blocks=4, restarts=2)
 
     def test_csv_headers_require_integrity_columns(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "bad.csv"
             path.write_text("pass,blocks\n1,8\n")
             with self.assertRaisesRegex(RuntimeError, "source_gets"):
-                run_suite.parse_cold_reads_csv(path, run_suite.ColdReadCase("t4", "t4", 8, 4, 1))
+                parsers.parse_cold_reads_csv(path, inventory.ColdReadCase("t4", "t4", 8, 4, 1))
             with self.assertRaisesRegex(RuntimeError, "gets_after_build"):
-                run_suite.parse_disk_restart_csv(path, "64m-files", blocks=8192, file_blocks=64, restarts=2)
+                parsers.parse_disk_restart_csv(path, "64m-files", blocks=8192, file_blocks=64, restarts=2)
 
     def test_cold_reads_csv_parses_cpu_s_per_gb_legacy_proc_fallback_and_qd1_latency(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -620,8 +633,8 @@ class TestCsvAndJsonParsers(unittest.TestCase):
                 "t4,T4,0,16384,128,1.0,17.18,0,0,0,8000.0,15000.0,22000.0,1048576,8000000,8200000,0.429497\n",
                 encoding="utf-8",
             )
-            case = run_suite.ColdReadCase("t4", "t4", 16384, 128, 1)
-            tp_by_id = {r["id"]: r for r in run_suite.parse_cold_reads_csv(modern, case)}
+            case = inventory.ColdReadCase("t4", "t4", 16384, 128, 1)
+            tp_by_id = {r["id"]: r for r in parsers.parse_cold_reads_csv(modern, case)}
             self.assertEqual(
                 set(tp_by_id),
                 {
@@ -635,7 +648,7 @@ class TestCsvAndJsonParsers(unittest.TestCase):
                 tp_by_id["nvme/cold_reads/t4/cpu_s_per_gb"]["value"], 0.025, places=4
             )
             self.assertFalse(
-                run_suite.is_informational_record(tp_by_id["nvme/cold_reads/t4/cpu_s_per_gb"])
+                inventory.is_informational_record(tp_by_id["nvme/cold_reads/t4/cpu_s_per_gb"])
             )
 
             # 2. Legacy fe898a0/v0.3.2 CSV with user_cpu_ms + system_cpu_ms (no cpu_seconds column)
@@ -647,8 +660,8 @@ class TestCsvAndJsonParsers(unittest.TestCase):
                 "t4-striped,T4,0,16384,128,0.358,47.96,0,0,0,2100.0,3787.0,5100.0,120,224\n",
                 encoding="utf-8",
             )
-            case = run_suite.ColdReadCase("t4", "t4-striped", 16384, 128, 1)
-            leg_by_id = {r["id"]: r for r in run_suite.parse_cold_reads_csv(legacy, case)}
+            case = inventory.ColdReadCase("t4", "t4-striped", 16384, 128, 1)
+            leg_by_id = {r["id"]: r for r in parsers.parse_cold_reads_csv(legacy, case)}
             self.assertNotIn("nvme/cold_reads/t4-striped/cpu_s_per_gb", leg_by_id)
 
             # 3. QD=1 warm-disk latency CSV (`t4-qd1-4k`).
@@ -659,8 +672,8 @@ class TestCsvAndJsonParsers(unittest.TestCase):
                 "t4-qd1-4k,T4,0,512,1,0.033,0.063,0,0,0,62.4,115.0,210.0,4096,62400,64800,0.0041\n",
                 encoding="utf-8",
             )
-            case = run_suite.ColdReadCase("t4", "t4-qd1-4k", 512, 1, 1, read_bytes=4096, latency_primary=True)
-            qd1_by_id = {r["id"]: r for r in run_suite.parse_cold_reads_csv(qd1, case)}
+            case = inventory.ColdReadCase("t4", "t4-qd1-4k", 512, 1, 1, read_bytes=4096, latency_primary=True)
+            qd1_by_id = {r["id"]: r for r in parsers.parse_cold_reads_csv(qd1, case)}
             self.assertEqual(
                 set(qd1_by_id),
                 {"nvme/cold_reads/t4-qd1-4k/p50_ns", "nvme/cold_reads/t4-qd1-4k/p99_us",
@@ -668,13 +681,13 @@ class TestCsvAndJsonParsers(unittest.TestCase):
             )
             cpu = qd1_by_id["nvme/cold_reads/t4-qd1-4k/cpu_s_per_gb"]
             self.assertAlmostEqual(cpu["value"], 0.0041e9 / (512 * 4096), places=6)
-            self.assertTrue(run_suite.is_informational_record(cpu))
+            self.assertTrue(inventory.is_informational_record(cpu))
             self.assertEqual(qd1_by_id["nvme/cold_reads/t4-qd1-4k/p50_ns"]["value"], 62400.0)
             self.assertEqual(
                 qd1_by_id["nvme/cold_reads/t4-qd1-4k/p50_ns"]["details"]["mean_ns"], 64800.0
             )
             self.assertFalse(
-                run_suite.is_informational_record(qd1_by_id["nvme/cold_reads/t4-qd1-4k/p50_ns"])
+                inventory.is_informational_record(qd1_by_id["nvme/cold_reads/t4-qd1-4k/p50_ns"])
             )
 
             # 4. Integrity failures (`misses`, `wrong`, `source_gets` on T4) fail closed.
@@ -686,16 +699,16 @@ class TestCsvAndJsonParsers(unittest.TestCase):
                     encoding="utf-8",
                 )
                 with self.assertRaises(RuntimeError):
-                    run_suite.parse_cold_reads_csv(bad, run_suite.ColdReadCase("t4", "t4", 8, 4, 1))
+                    parsers.parse_cold_reads_csv(bad, inventory.ColdReadCase("t4", "t4", 8, 4, 1))
 
     def test_compaction_requires_measured_disk_replay(self) -> None:
         row = wl_row("compaction_lazy_path_churn", durable_gb_per_s=1.5, shutdown_ms=1.0, resident_paths=16)
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "wl.json"
             path.write_text(json.dumps([row]), encoding="utf-8")
-            records = run_suite.parse_tier_workload_json(path)
-            self.assertEqual(run_suite.SCHEMA_V3_ADDED_IDS, {
-                r["id"] for r in records if not run_suite.is_informational_record(r)
+            records = parsers.parse_tier_workload_json(path)
+            self.assertEqual(inventory.SCHEMA_V3_ADDED_IDS, {
+                r["id"] for r in records if not inventory.is_informational_record(r)
             })
             for invalid in (
                 {"resident_paths": 0}, {"resident_paths": 129}, {"durable_gb_per_s": None},
@@ -704,7 +717,7 @@ class TestCsvAndJsonParsers(unittest.TestCase):
             ):
                 with self.subTest(invalid=invalid), self.assertRaises(ValueError):
                     path.write_text(json.dumps([row | invalid]), encoding="utf-8")
-                    run_suite.parse_tier_workload_json(path)
+                    parsers.parse_tier_workload_json(path)
 
     def test_tier_workload_json_parses_durability_straggler_p99_and_validates_fields(self) -> None:
         payload = [
@@ -728,30 +741,30 @@ class TestCsvAndJsonParsers(unittest.TestCase):
             tmp_path = Path(tmp)
             p = tmp_path / "wl.json"
             p.write_text(json.dumps(payload), encoding="utf-8")
-            by_id = {r["id"]: r for r in run_suite.parse_tier_workload_json(p)}
+            by_id = {r["id"]: r for r in parsers.parse_tier_workload_json(p)}
             self.assertEqual(by_id["workloads/compaction_path_churn/durable_gb_per_s"]["value"], 1.436)
             self.assertEqual(by_id["workloads/compaction_path_churn/shutdown_ms"]["value"], 3.456789)
             self.assertFalse(
-                run_suite.is_informational_record(by_id["workloads/net_straggler_raced/p99_ns"])
+                inventory.is_informational_record(by_id["workloads/net_straggler_raced/p99_ns"])
             )
             self.assertTrue(
-                run_suite.is_informational_record(by_id["workloads/compaction_path_churn/p99_ns"])
+                inventory.is_informational_record(by_id["workloads/compaction_path_churn/p99_ns"])
             )
 
             empty = tmp_path / "empty.json"
             empty.write_text("[]", encoding="utf-8")
             with self.assertRaisesRegex(RuntimeError, "produced no rows"):
-                run_suite.parse_tier_workload_json(empty)
+                parsers.parse_tier_workload_json(empty)
 
             for bad_p99 in (None, 0, -5, float("nan"), float("inf")):
                 p.write_text(json.dumps([dict(payload[1], p99_ns=bad_p99)]), encoding="utf-8")
                 with self.assertRaises(ValueError):
-                    run_suite.parse_tier_workload_json(p)
+                    parsers.parse_tier_workload_json(p)
 
             for field in ("p99_ns", "gb_per_s", "durable_gb_per_s", "cpu_seconds", "shutdown_ms"):
                 p.write_text(json.dumps([dict(payload[0], **{field: float("nan")})]), encoding="utf-8")
                 with self.assertRaises(ValueError):
-                    run_suite.parse_tier_workload_json(p)
+                    parsers.parse_tier_workload_json(p)
 
             for counter_field in ("source_gets", "fetched_bytes", "asked_bytes", "ops", "resident_paths"):
                 for bad_val in (-1, 1.5, True, "bad", float("inf")):
@@ -760,7 +773,7 @@ class TestCsvAndJsonParsers(unittest.TestCase):
                         encoding="utf-8",
                     )
                     with self.assertRaises(ValueError):
-                        run_suite.parse_tier_workload_json(p)
+                        parsers.parse_tier_workload_json(p)
 
 
 class TestCmdCompareAndMergeQueueTransitions(unittest.TestCase):
@@ -783,7 +796,7 @@ class TestCmdCompareAndMergeQueueTransitions(unittest.TestCase):
             for size in (64, 4096, 1048576):
                 hits.add(f"micro/cache_paths/{prefix}try_read_memory_hit/{size}")
 
-        self.assertTrue(run_suite.SINGLE_BLOCK_WARM_RAM_6PCT_IDS.isdisjoint(run_suite.SINGLE_BLOCK_TRY_READ_8PCT_IDS))
+        self.assertTrue(inventory.SINGLE_BLOCK_WARM_RAM_6PCT_IDS.isdisjoint(inventory.SINGLE_BLOCK_TRY_READ_8PCT_IDS))
         records = make_full_v2_records()
         _, summary, _ = run_cli_compare(records, records)
         self.assertEqual((summary["gated_compared"], summary["informational"]), (86, 16))
@@ -830,9 +843,9 @@ class TestCmdCompareAndMergeQueueTransitions(unittest.TestCase):
                 self.assertEqual(summary["comparisons"][0]["status"], status)
 
     def test_thresholds_noise_floors_and_cpu_s_per_gb_gating(self) -> None:
-        self.assertEqual(run_suite.DEFAULT_MIN_ABS_DELTA_NS, 5.0)
-        self.assertEqual(run_suite.DEFAULT_MIN_ABS_DELTA_MS, 0.25)
-        self.assertEqual(run_suite.DEFAULT_MIN_ABS_DELTA_S_PER_GB, 0.003)
+        self.assertEqual(inventory.DEFAULT_MIN_ABS_DELTA_NS, 5.0)
+        self.assertEqual(inventory.DEFAULT_MIN_ABS_DELTA_MS, 0.25)
+        self.assertEqual(inventory.DEFAULT_MIN_ABS_DELTA_S_PER_GB, 0.003)
 
         base = [
             rec("micro/cache_paths/try_read_memory_miss", 28.32),
@@ -911,7 +924,7 @@ class TestCmdCompareAndMergeQueueTransitions(unittest.TestCase):
             temp_dirs_retained=True,
         )
 
-        summary, md = run_suite.compare_payloads(fe898a0_base, v2_head)
+        summary, md = compare.compare_payloads(fe898a0_base, v2_head)
         self.assertEqual(summary["regressions"], 0)
         self.assertEqual(summary["missing"], 0)
         self.assertEqual(summary["retired"], 16)
@@ -944,8 +957,8 @@ class TestCmdCompareAndMergeQueueTransitions(unittest.TestCase):
             allow_missing=True,
             temp_dirs_retained=True,
         )
-        self.assertEqual(run_suite.detect_target_schema_version(Path("/nonexistent"), v040_records), 2)
-        v040_summary, _ = run_suite.compare_payloads(v040_anchor, v2_head)
+        self.assertEqual(binaries.detect_target_schema_version(Path("/nonexistent"), v040_records), 2)
+        v040_summary, _ = compare.compare_payloads(v040_anchor, v2_head)
         self.assertEqual(v040_summary["regressions"], 0)
         self.assertEqual(v040_summary["missing"], 0)
         self.assertEqual(v040_summary["retired"], 4)
@@ -962,7 +975,7 @@ class TestCmdCompareAndMergeQueueTransitions(unittest.TestCase):
             temp_dirs_retained=True,
         )
         with self.assertRaisesRegex(ValueError, "missing expected benchmark record"):
-            run_suite.compare_payloads(broken_v040_anchor, v2_head)
+            compare.compare_payloads(broken_v040_anchor, v2_head)
 
         # CLI compare with --fail-on-regression returns 0 on Merge Queue transition!
         with tempfile.TemporaryDirectory() as tmp:
@@ -984,7 +997,7 @@ class TestCmdCompareAndMergeQueueTransitions(unittest.TestCase):
                     "--fail-on-regression",
                 ]
             )
-            self.assertEqual(run_suite.cmd_compare(args), 0)
+            self.assertEqual(compare.cmd_compare(args), 0)
 
         # Dropping ANY non-retired benchmark from head (either old or newly added v2) MUST fail!
         for must_have_id in (
@@ -1007,7 +1020,7 @@ class TestCmdCompareAndMergeQueueTransitions(unittest.TestCase):
                 temp_dirs_retained=True,
             )
             with self.assertRaisesRegex(ValueError, "missing expected benchmark record"):
-                run_suite.compare_payloads(fe898a0_base, broken_head)
+                compare.compare_payloads(fe898a0_base, broken_head)
 
         # Even with `allow_missing=True` on base, omitting a non-exempt record from a v1 base OR
         # omitting any record from a v2 base (without `skipped_missing_targets`) MUST fail closed!
@@ -1022,7 +1035,7 @@ class TestCmdCompareAndMergeQueueTransitions(unittest.TestCase):
         )
         del broken_fe898a0_base["system"]["workload_schema_version"]
         with self.assertRaisesRegex(ValueError, "missing expected benchmark record"):
-            run_suite.compare_payloads(broken_fe898a0_base, v2_head)
+            compare.compare_payloads(broken_fe898a0_base, v2_head)
 
         broken_v2_base = make_results_payload(
             "0400000001",
@@ -1034,7 +1047,7 @@ class TestCmdCompareAndMergeQueueTransitions(unittest.TestCase):
             temp_dirs_retained=True,
         )
         with self.assertRaisesRegex(ValueError, "missing expected benchmark record"):
-            run_suite.compare_payloads(broken_v2_base, v2_head)
+            compare.compare_payloads(broken_v2_base, v2_head)
 
         # Unapproved deletion on an un-suited payload still increments `missing` and fails `--fail-on-regression`.
         rc_unapproved, summary_unapproved, _ = run_cli_compare(
@@ -1062,7 +1075,7 @@ class TestCmdCompareAndMergeQueueTransitions(unittest.TestCase):
             baseline_path = CI_DIR.parent / "baselines" / name
             self.assertTrue(baseline_path.is_file(), f"missing baseline {baseline_path}")
             base_payload = json.loads(baseline_path.read_text(encoding="utf-8"))
-            summary, _ = run_suite.compare_payloads(base_payload, v2_comp_head)
+            summary, _ = compare.compare_payloads(base_payload, v2_comp_head)
             self.assertEqual(summary["missing"], 0, msg=name)
             self.assertEqual(summary["retired"], expected_retired, msg=name)
             self.assertEqual(summary["rescaled"], expected_rescaled, msg=name)
@@ -1100,7 +1113,7 @@ class TestCmdCompareAndMergeQueueTransitions(unittest.TestCase):
                 include_competitors=True,
                 allow_missing=False,
             )
-            summary, md = run_suite.compare_payloads(base_payload, head_payload)
+            summary, md = compare.compare_payloads(base_payload, head_payload)
             self.assertEqual(summary["regressions"], 0, msg=name)
             self.assertEqual(summary["missing"], 0, msg=name)
             self.assertEqual(summary["rescaled"], expected_rescaled, msg=name)
@@ -1132,7 +1145,7 @@ class TestCmdCompareAndMergeQueueTransitions(unittest.TestCase):
                 include_competitors=True,
                 allow_missing=False,
             )
-            reg_summary, _ = run_suite.compare_payloads(base_payload, reg_head)
+            reg_summary, _ = compare.compare_payloads(base_payload, reg_head)
             self.assertEqual(reg_summary["regressions"], 1, msg=name)
 
         # (b) Matching `(blocks, file_blocks)` `disk_restart` rows remain strictly gated and fail
@@ -1326,7 +1339,7 @@ class TestCmdCompareAndMergeQueueTransitions(unittest.TestCase):
         head_p = make_results_payload("hhhhhhhhhh", [rec(warm_6pct, 112.0)], nvme_backed=True)
         bad_paired = make_results_payload("bbbbbbbbbb", [rec(warm_6pct, 112.0)], nvme_backed=False)
         with self.assertRaisesRegex(ValueError, "nvme_backed"):
-            run_suite.compare_payloads(anchor_p, head_p, paired_base_payload=bad_paired)
+            compare.compare_payloads(anchor_p, head_p, paired_base_payload=bad_paired)
 
 
 class TestSuiteRunnerAndHostPrep(unittest.TestCase):
@@ -1425,10 +1438,10 @@ out.write_text(
 
             with (
                 mock.patch.dict(os.environ, {"RECORD_COLD_DIRS": str(rec_file)}),
-                mock.patch.object(run_suite, "wrap_command", side_effect=record_wrap),
-                mock.patch.object(run_suite, "prepare_host_memory", return_value=[]) as prep_mock,
+                mock.patch.object(host, "wrap_command", side_effect=record_wrap),
+                mock.patch.object(runner, "prepare_host_memory", return_value=[]) as prep_mock,
             ):
-                self.assertEqual(run_suite.cmd_run(args), 0)
+                self.assertEqual(runner.cmd_run(args), 0)
             prep_mock.assert_called_once()
             cold_wraps = [cpus for exe, cpus in seen_wraps if exe == "cold_reads"]
             self.assertEqual(
@@ -1440,8 +1453,8 @@ out.write_text(
                 restart_wraps,
                 ["2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17"] * 3,
             )
-            self.assertEqual(run_suite.workload_tokio_workers("16-93"), 16)
-            self.assertEqual(run_suite.workload_tokio_workers("2-7"), 6)
+            self.assertEqual(host.workload_tokio_workers("16-93"), 16)
+            self.assertEqual(host.workload_tokio_workers("2-7"), 6)
 
             history = json.loads(rec_file.read_text(encoding="utf-8"))
             self.assertEqual(set(history), {"t4", "t4-striped", "t4-qd1-4k", "t4-qd1-1m"})
@@ -1470,7 +1483,7 @@ out.write_text(
 
             # Simulate running `--allow-missing` against v0.3.2 anchor binaries (no tier_workload,
             # no cache_paths, single --dir cold_reads without --read-bytes, disk_restart without --churn).
-            run_suite.binary_help_text.cache_clear()
+            binaries.binary_help_text.cache_clear()
             out_v032 = tmp_path / "out-v032"
             v032_args = run_suite.build_parser().parse_args(
                 [
@@ -1498,9 +1511,9 @@ out.write_text(
                         "FAKE_RESTART_HELP": "Usage: disk_restart --dir <DIR> --out <OUT>",
                     },
                 ),
-                mock.patch.object(run_suite, "wrap_command", side_effect=lambda c, _: list(c)),
+                mock.patch.object(host, "wrap_command", side_effect=lambda c, _: list(c)),
             ):
-                self.assertEqual(run_suite.cmd_run(v032_args), 0)
+                self.assertEqual(runner.cmd_run(v032_args), 0)
             v032_ids = {
                 r["id"]
                 for r in json.loads((out_v032 / "results.json").read_text(encoding="utf-8"))["results"]
@@ -1512,12 +1525,12 @@ out.write_text(
             base = json.loads((out_v032 / "results.json").read_text())
             base["system"]["suite"] = "nvme"
             head = json.loads((out_dir / "results.json").read_text())
-            summary, report = run_suite.compare_payloads(base, head)
+            summary, report = compare.compare_payloads(base, head)
             self.assertGreater(summary["skipped"], 0)
             self.assertEqual(summary["new"], 0)
             for flag in ("repeatable --dir", "--read-bytes", "--churn"):
                 self.assertIn(f"baseline CLI lacks `{flag}`", report)
-            run_suite.binary_help_text.cache_clear()
+            binaries.binary_help_text.cache_clear()
 
     def test_keep_temp_dirs_retention_rollback_and_three_way_anchor_headroom(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1531,11 +1544,11 @@ out.write_text(
             # 2-way paired run needs 550 GiB; 3-way (base + head + separate anchor) needs 765 GiB.
             usage_600 = mock.Mock(total=1000 << 30, used=400 << 30, free=600 << 30)
             usage_800 = mock.Mock(total=1000 << 30, used=200 << 30, free=800 << 30)
-            with mock.patch.object(run_suite.shutil, "disk_usage", return_value=usage_600):
-                self.assertTrue(run_suite.can_retain_paired_runs([nvme0], runs=2))
-                self.assertFalse(run_suite.can_retain_paired_runs([nvme0], runs=3))
-            with mock.patch.object(run_suite.shutil, "disk_usage", return_value=usage_800):
-                self.assertTrue(run_suite.can_retain_paired_runs([nvme0], runs=3))
+            with mock.patch.object(shutil, "disk_usage", return_value=usage_600):
+                self.assertTrue(nvme.can_retain_paired_runs([nvme0], runs=2))
+                self.assertFalse(nvme.can_retain_paired_runs([nvme0], runs=3))
+            with mock.patch.object(shutil, "disk_usage", return_value=usage_800):
+                self.assertTrue(nvme.can_retain_paired_runs([nvme0], runs=3))
 
             args = run_suite.build_parser().parse_args(
                 [
@@ -1553,8 +1566,8 @@ out.write_text(
                     "--keep-page-cache",
                 ]
             )
-            with mock.patch.object(run_suite.shutil, "disk_usage", return_value=usage_800):
-                self.assertEqual(run_suite.cmd_run(args), 0)
+            with mock.patch.object(shutil, "disk_usage", return_value=usage_800):
+                self.assertEqual(runner.cmd_run(args), 0)
             smoke_by_id = {
                 r["id"]: r
                 for r in json.loads((out_dir / "results.json").read_text(encoding="utf-8"))["results"]
@@ -1570,16 +1583,16 @@ out.write_text(
             # Mid-run headroom drop aborts and cleans up all retained directories.
             low = mock.Mock(total=200 << 30, used=160 << 30, free=40 << 30)
             with mock.patch.object(
-                run_suite.shutil, "disk_usage", side_effect=[usage_800, usage_800, low]
+                shutil, "disk_usage", side_effect=[usage_800, usage_800, low]
             ):
                 with self.assertRaisesRegex(RuntimeError, "100 GiB"):
-                    run_suite.cmd_run(args)
+                    runner.cmd_run(args)
             self.assertEqual(list(nvme0.iterdir()), [])
 
     def test_prepare_host_memory_precondition_cpu_slicing_prlimit_and_build(self) -> None:
-        self.assertEqual(run_suite.slice_cpu_list("2-95", 8), "2,3,4,5,6,7,8,9")
-        self.assertEqual(run_suite.slice_cpu_list("0-15:2", 4), "0,2,4,6")
-        self.assertEqual(run_suite.slice_cpu_list("0-1000000000", 3), "0,1,2")
+        self.assertEqual(host.slice_cpu_list("2-95", 8), "2,3,4,5,6,7,8,9")
+        self.assertEqual(host.slice_cpu_list("0-15:2", 4), "0,2,4,6")
+        self.assertEqual(host.slice_cpu_list("0-1000000000", 3), "0,1,2")
 
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
@@ -1588,30 +1601,30 @@ out.write_text(
             for name in ("drop_caches", "compact_memory"):
                 (vm_dir / name).write_text("", encoding="utf-8")
             with (
-                mock.patch.object(run_suite.platform, "system", return_value="Linux"),
-                mock.patch.object(run_suite.os, "geteuid", return_value=0, create=True),
-                mock.patch.object(run_suite.os, "sync", create=True) as sync_mock,
+                mock.patch.object(platform, "system", return_value="Linux"),
+                mock.patch.object(os, "geteuid", return_value=0, create=True),
+                mock.patch.object(os, "sync", create=True) as sync_mock,
             ):
                 self.assertEqual(
-                    run_suite.prepare_host_memory(vm_dir), ["drop_caches", "compact_memory"]
+                    host.prepare_host_memory(vm_dir), ["drop_caches", "compact_memory"]
                 )
                 sync_mock.assert_called_once()
 
             # Preconditioning writes non-zero files and honors --require-preconditioned on low disk.
             d0 = tmp_path / "p0"
-            created = run_suite.precondition_nvme_dirs([d0], total_mib=1, min_free_after_gib=0)
+            created = nvme.precondition_nvme_dirs([d0], total_mib=1, min_free_after_gib=0)
             self.assertEqual(len(created), 1)
             self.assertEqual((d0 / "precondition.bin").stat().st_size, 1 << 20)
             low_usage = shutil._ntuple_diskusage(total=2 << 30, used=1 << 30, free=512 << 20)
-            with mock.patch.object(run_suite.shutil, "disk_usage", return_value=low_usage):
+            with mock.patch.object(shutil, "disk_usage", return_value=low_usage):
                 self.assertEqual(
-                    run_suite.precondition_nvme_dirs(
+                    nvme.precondition_nvme_dirs(
                         [d0], total_mib=1, min_free_after_gib=2, require_preconditioned=False
                     ),
                     [],
                 )
                 with self.assertRaisesRegex(RuntimeError, "required but failed"):
-                    run_suite.precondition_nvme_dirs(
+                    nvme.precondition_nvme_dirs(
                         [d0], total_mib=1, min_free_after_gib=2, require_preconditioned=True
                     )
 
@@ -1642,8 +1655,8 @@ out.write_text(
             build_args = run_suite.build_parser().parse_args(
                 ["build", "--repo-root", str(repo), "--out-dir", str(out_bins), "--include-competitors"]
             )
-            with mock.patch.object(run_suite, "_run_cargo_build_json", side_effect=fake_cargo):
-                self.assertEqual(run_suite.cmd_build(build_args), 0)
+            with mock.patch.object(binaries, "_run_cargo_build_json", side_effect=fake_cargo):
+                self.assertEqual(binaries.cmd_build(build_args), 0)
             self.assertEqual(seen_build_args[0][:2], ["--features", "query-bench"])
             self.assertEqual(
                 {p.name for p in out_bins.iterdir()},
@@ -1660,9 +1673,9 @@ out.write_text(
 
             with mock.patch.dict(os.environ, {"RUSTFLAGS": "-C target-cpu=native"}, clear=False):
                 os.environ.pop("CARGO_ENCODED_RUSTFLAGS", None)
-                with mock.patch.object(run_suite.subprocess, "run", side_effect=fake_subproc_run):
-                    run_suite._run_cargo_build_json(repo, ["--bins"])
-                    run_suite._run_cargo_build_json(repo, ["--benches"])
+                with mock.patch.object(subprocess, "run", side_effect=fake_subproc_run):
+                    binaries._run_cargo_build_json(repo, ["--bins"])
+                    binaries._run_cargo_build_json(repo, ["--benches"])
             self.assertIn("--release", seen_cmds[0])
             self.assertNotIn("--config", seen_cmds[0])
             self.assertIsNone(seen_envs[0])
@@ -1740,7 +1753,7 @@ for idx, item in enumerate(ids):
 """
             write_executable(micro_bins / "bench-cache_paths", fake_split_cache)
             write_executable(micro_bins / "bench-shared_reads", fake_split_shared)
-            run_suite.binary_list_text.cache_clear()
+            binaries.binary_list_text.cache_clear()
             seen_cache_invocations: list[list[str]] = []
 
             def spy_wrap(c: list[str], _cpus: str | None) -> list[str]:
@@ -1765,12 +1778,12 @@ for idx, item in enumerate(ids):
                     "0500000000",
                 ]
             )
-            with mock.patch.object(run_suite, "wrap_command", side_effect=spy_wrap):
-                self.assertEqual(run_suite.cmd_run(micro_args), 0)
+            with mock.patch.object(host, "wrap_command", side_effect=spy_wrap):
+                self.assertEqual(runner.cmd_run(micro_args), 0)
             self.assertEqual(len(seen_cache_invocations), 2)
             self.assertEqual(seen_cache_invocations[0][-2:], ["--skip", "known_files_"])
             self.assertEqual(seen_cache_invocations[1][-1:], ["known_files_"])
-            run_suite.binary_list_text.cache_clear()
+            binaries.binary_list_text.cache_clear()
 
 
 class TestSetupMetalAndWorkflows(unittest.TestCase):
@@ -1965,7 +1978,7 @@ for idx, n in enumerate(names):
             nvme0.mkdir()
             write_executable(bins / "bench-cache_paths", fake_cache_paths)
             write_executable(bins / "bench-shared_reads", fake_shared_reads)
-            run_suite.binary_list_text.cache_clear()
+            binaries.binary_list_text.cache_clear()
 
             base_args = run_suite.build_parser().parse_args(
                 [
@@ -1984,8 +1997,8 @@ for idx, n in enumerate(names):
                     "fe898a0e92",
                 ]
             )
-            with mock.patch.object(run_suite, "wrap_command", side_effect=lambda c, _: list(c)):
-                self.assertEqual(run_suite.cmd_run(base_args), 0)
+            with mock.patch.object(host, "wrap_command", side_effect=lambda c, _: list(c)):
+                self.assertEqual(runner.cmd_run(base_args), 0)
             base_payload = json.loads((out_base / "results.json").read_text(encoding="utf-8"))
             self.assertEqual(base_payload["system"]["workload_schema_version"], 1)
 
@@ -2005,10 +2018,10 @@ for idx, n in enumerate(names):
                     "0400000000",
                 ]
             )
-            with mock.patch.object(run_suite, "wrap_command", side_effect=lambda c, _: list(c)):
+            with mock.patch.object(host, "wrap_command", side_effect=lambda c, _: list(c)):
                 with self.assertRaisesRegex(ValueError, "missing expected benchmark record"):
-                    run_suite.cmd_run(head_args)
-            run_suite.binary_list_text.cache_clear()
+                    runner.cmd_run(head_args)
+            binaries.binary_list_text.cache_clear()
 
     def test_storage_profile_observability_and_workflows_jq_filters(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -2043,7 +2056,7 @@ for idx, n in enumerate(names):
                 encoding="utf-8",
             )
 
-            probed = run_suite.probe_linux_storage_metadata(
+            probed = host.probe_linux_storage_metadata(
                 [str(ephemeral_dir)], sys_block_dir=sys_block, proc_mounts_path=procfs / "mounts"
             )
             self.assertEqual(
@@ -2056,7 +2069,7 @@ for idx, n in enumerate(names):
                 },
             )
             self.assertEqual(
-                run_suite.probe_linux_storage_metadata(
+                host.probe_linux_storage_metadata(
                     [str(ephemeral_dir)],
                     sys_block_dir=root / "nonexistent-sys",
                     proc_mounts_path=root / "nonexistent-mounts",
@@ -2094,7 +2107,7 @@ for idx, n in enumerate(names):
                 },
                 clear=False,
             ):
-                sys_info = run_suite.collect_system_info([str(ephemeral_dir)], True, "0-15", "deadbeef")
+                sys_info = host.collect_system_info([str(ephemeral_dir)], True, "0-15", "deadbeef")
             self.assertEqual(sys_info["nvme_firmware"], "FW42")
             self.assertEqual(sys_info["nvme_write_cache"], "write_through")
             self.assertEqual(sys_info["md_chunk_size"], 65536)
