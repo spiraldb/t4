@@ -12,15 +12,42 @@ fn block(id: u64) -> BlockKey {
 
 #[test]
 fn aligned_stacks_reach_every_stripe() {
-    for stride in [0x206000, 4 << 20, 8 << 20] {
+    for stride in [
+        512 << 10,
+        1 << 20,
+        2 << 20,
+        0x201000,
+        0x202000,
+        0x204000,
+        0x206000,
+        4 << 20,
+        0x401000,
+        8 << 20,
+        0x801000,
+        64 << 20,
+    ] {
         let mut seen = [false; CallerPins::STRIPE_COUNT];
         for i in 0..256 {
             let sp = i * stride;
             let stripe = CallerPins::stripe_for_stack(sp);
-            assert_eq!(stripe, CallerPins::stripe_for_stack(sp + 4096));
+            if (sp >> 19) == ((sp + 4096) >> 19) {
+                assert_eq!(stripe, CallerPins::stripe_for_stack(sp + 4096));
+            }
             seen[stripe] = true;
         }
         assert!(seen.into_iter().all(|used| used), "stride {stride:#x}");
+
+        for base_regions in [64usize, 97, 512, 4096] {
+            let base = (base_regions << 19) + 32 * stride;
+            let mut window = [false; CallerPins::STRIPE_COUNT];
+            for i in 0..16 {
+                let stripe = CallerPins::stripe_for_stack(base - i * stride);
+                assert!(
+                    !std::mem::replace(&mut window[stripe], true),
+                    "16-thread window collided on stripe {stripe} at stride {stride:#x}"
+                );
+            }
+        }
     }
 }
 

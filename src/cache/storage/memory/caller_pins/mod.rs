@@ -260,8 +260,9 @@ pub(super) struct CallerPins {
 impl CallerPins {
     #[cfg(all(loom, test))]
     pub(super) const STRIPE_COUNT: usize = 2;
+    // Prime Mersenne count <= 32 so every power-of-two stack stride >= 512 KiB is coprime.
     #[cfg(not(all(loom, test)))]
-    pub(super) const STRIPE_COUNT: usize = 32;
+    pub(super) const STRIPE_COUNT: usize = 31;
     pub(super) const UNSTRIPED_SLICE: u8 = u8::MAX;
 
     pub(super) fn new(chunk_count: u32) -> Self {
@@ -313,10 +314,8 @@ impl CallerPins {
     #[cfg(not(all(loom, test)))]
     #[inline]
     fn stripe_for_stack(sp: usize) -> usize {
-        // Hash 512 KiB regions so aligned stacks use all parities and small frames share a stripe.
-        let region = (sp >> 19) as u64;
-        let hash = (region ^ (region >> 5)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-        (hash >> (u64::BITS - Self::STRIPE_COUNT.ilog2())) as usize
+        // 512 KiB regions keep small frames on one stripe; mod 31 avoids 2^k stride collisions.
+        (sp >> 19) % Self::STRIPE_COUNT
     }
 
     #[cfg(test)]
