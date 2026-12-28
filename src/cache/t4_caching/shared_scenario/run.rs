@@ -56,8 +56,7 @@ struct Slot {
 }
 
 struct HeldSlice {
-    slot: usize,
-    built: usize,
+    region: Option<(usize, usize)>,
     bytes: Bytes,
     expected: Bytes,
 }
@@ -132,6 +131,7 @@ struct Spawned {
 }
 
 struct ShutdownBarrier {
+    built: usize,
     target_generation: Option<u64>,
     owner: Option<(usize, usize)>,
     pending: [usize; Model::FILES],
@@ -142,6 +142,7 @@ struct ActionStart {
     slot: usize,
     current: [usize; Model::FILES],
     floor: usize,
+    size_pending: [usize; Model::FILES],
     connected: bool,
     can_send: bool,
     had_unconfirmed: bool,
@@ -261,8 +262,10 @@ impl<'s> ScenarioRun<'s> {
         | SharedOperation::Spawn { process, .. } = *operation
         {
             let slot = self.slot(process);
+            let built = self.process(slot).map(|proc| proc.built);
             for task in &mut self.spawned {
                 if task.start.slot == slot
+                    && Some(task.start.built) == built
                     && let Some(barrier) = &mut task.start.barrier
                 {
                     barrier.overlapped = true;
@@ -276,6 +279,25 @@ impl<'s> ScenarioRun<'s> {
         if !self.held && self.spawned.is_empty() {
             self.check_quiet(step, operation);
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn floor(&self, file: usize) -> usize {
+        self.model.floor(file)
+    }
+
+    #[cfg(test)]
+    pub(super) fn last_slice(&mut self) -> &mut Bytes {
+        &mut self.slices.last_mut().unwrap().bytes
+    }
+
+    #[cfg(test)]
+    pub(super) fn join_with_size(&mut self, size: u64) {
+        let spawned = self.spawned.pop().unwrap();
+        let Outcome::Size(file, _) = spawned.thread.join().unwrap() else {
+            panic!("expected a size request")
+        };
+        self.complete(spawned.start, Outcome::Size(file, Some(size)));
     }
 
     #[cfg(test)]
@@ -332,7 +354,7 @@ impl<'s> ScenarioRun<'s> {
         for slot in 0..self.slots.len() {
             self.sync(slot);
         }
-        self.slices.clear();
+        self.check_held();
         self.check_quiet(step, &SharedOperation::Join);
         // Shuttle fails the schedule if a thread is left blocked once these drop.
         for slot in &mut self.slots {
@@ -412,13 +434,15 @@ impl<'s> ScenarioRun<'s> {
         self.slots[self.slot(process)].process.as_ref()
     }
 
+    fn check_held(&mut self) {
+        for slice in self.slices.drain(..) {
+            assert_eq!(slice.bytes, slice.expected, "retained bytes changed");
+        }
+    }
+
     fn carry_out(&mut self, step: usize, operation: &SharedOperation) {
         match *operation {
-            SharedOperation::CheckHeld => {
-                for slice in self.slices.drain(..) {
-                    assert_eq!(slice.bytes, slice.expected);
-                }
-            }
+            SharedOperation::CheckHeld => self.check_held(),
             SharedOperation::CancelMetadata { process, file } => {
                 self.cancel_metadata(self.slot(process), file % Model::FILES);
             }
@@ -441,10 +465,23 @@ impl<'s> ScenarioRun<'s> {
                     && let Answer::Bytes { bytes, .. } = &answer
                     && !bytes.is_empty()
                 {
+                    // An oversized answer or an already free region proves a detached copy,
+                    // even in the fuzz build without access to the region address range.
+                    let fits = self
+                        .settings
+                        .region_bytes()
+                        .is_none_or(|limit| bytes.len() as u64 <= limit);
+                    let region = self
+                        .process(slot)
+                        .unwrap()
+                        .cache
+                        .cache_store()
+                        .owner_connection()
+                        .filter(|owner| fits && !owner.region_all_free())
+                        .map(|_| (slot, built));
                     let bytes = bytes.slice(bytes.len() / 3..);
                     self.slices.push(HeldSlice {
-                        slot,
-                        built,
+                        region,
                         expected: Bytes::copy_from_slice(&bytes),
                         bytes,
                     });
@@ -570,7 +607,7 @@ impl<'s> ScenarioRun<'s> {
                     self.note_owner_retirement();
                 }
                 if let Some(result) = ready {
-                    self.finish_shutdown(slot, barrier, result);
+                    self.finish_shutdown(slot, barrier, result, None);
                 } else {
                     let proc = self.slots[slot].process.as_mut().unwrap();
                     proc.shutdown |= cache.cache_store().shared_role().unwrap().client_closed();
@@ -714,8 +751,9 @@ impl<'s> ScenarioRun<'s> {
                 self.disruptions.push(step);
                 self.given_up_chunks = 0;
                 if let SharedOperation::MoveFiles { files } = operation {
-                    self.model.abandon();
-                    self.files = Self::cache_files(files);
+                    let next = Self::cache_files(files);
+                    self.model.move_files(&self.files, &next);
+                    self.files = next;
                 } else {
                     for _ in 0..Self::SETTLE_ROUNDS {
                         if !self.file_system.has_open_files() {
@@ -729,6 +767,7 @@ impl<'s> ScenarioRun<'s> {
                     );
                     // DiskLog rejects the old boot. A cold cache cannot serve retired bytes.
                     // Keep confirmed floors. The old processes took pending floors with them.
+                    self.model.reboot();
                     self.file_system.rotate_boot_id();
                 }
                 for slot in 0..self.slots.len() {
@@ -932,7 +971,7 @@ impl<'s> ScenarioRun<'s> {
         }
     }
 
-    fn unsettled(&self) -> Option<String> {
+    pub(super) fn unsettled(&self) -> Option<String> {
         let live = || {
             (self.slots.iter().enumerate())
                 .filter_map(|(slot, held)| Some((slot, held.process.as_ref()?)))
@@ -981,13 +1020,14 @@ impl<'s> ScenarioRun<'s> {
             if !process.unsynced && process.unconfirmed() != 0 {
                 return Some(format!("process {slot} still has unconfirmed retirements"));
             }
-            let region_free = owner.region_all_free();
-            if !region_free
-                && !self
-                    .slices
-                    .iter()
-                    .any(|s| s.slot == slot && s.built == process.built)
-            {
+            let holds_span = self.slices.iter().any(|slice| {
+                #[cfg(test)]
+                if !owner.region_holds(&slice.bytes) {
+                    return false;
+                }
+                slice.region == Some((slot, process.built))
+            });
+            if !holds_span && !owner.region_all_free() {
                 return Some(format!("process {slot} has spans lent or held"));
             }
             clients += 1;
@@ -1112,6 +1152,7 @@ impl ScenarioRun<'_> {
             self.local_owner()
         };
         ShutdownBarrier {
+            built: proc.built,
             target_generation: role.unconfirmed_generation(),
             owner,
             pending: proc.pending,
@@ -1127,8 +1168,10 @@ impl ScenarioRun<'_> {
         slot: usize,
         barrier: ShutdownBarrier,
         result: crate::Result<()>,
+        closed_client: Option<T4Caching>,
     ) {
         let ShutdownBarrier {
+            built,
             target_generation,
             owner,
             pending,
@@ -1149,30 +1192,47 @@ impl ScenarioRun<'_> {
         {
             self.note_owner_retirement();
         }
-        let proc = self.slots[slot].process.as_mut().unwrap();
-        proc.check_shutdown(result, &self.file_system);
-        // Test liveness at the barrier. A second shutdown can finish before Join.
+        let proc = self.slots[slot]
+            .process
+            .as_mut()
+            .filter(|proc| proc.built == built);
+        let cache = match &proc {
+            Some(proc) => {
+                proc.check_shutdown(result, &self.file_system);
+                &proc.cache
+            }
+            None if same_owner => {
+                result.expect("a dropped client must finish shutdown");
+                closed_client
+                    .as_ref()
+                    .expect("shutdown must close the original client")
+            }
+            None => return,
+        };
         if same_owner {
+            let store = cache.cache_store();
+            let role = store.shared_role().unwrap();
             // Join can follow a new forget on the same handle. Shutdown covers only
             // the retirements that preceded its barrier.
             if let Some(target) = target_generation {
                 assert!(
-                    proc.cache
-                        .cache_store()
-                        .shared_role()
-                        .unwrap()
-                        .confirmed_through(target),
+                    role.confirmed_through(target),
                     "shutdown of slot {slot} missed retirement generation {target}"
                 );
             }
+            if !overlapped {
+                assert_eq!(role.unconfirmed_retirements(), 0, "shutdown of slot {slot}");
+            }
             self.model.retire(pending);
+        }
+        let Some(proc) = proc else { return };
+        if same_owner {
             for (floor, confirmed) in proc.pending.iter_mut().zip(pending) {
                 if *floor <= confirmed {
                     *floor = 0;
                 }
             }
             if !overlapped {
-                assert_eq!(proc.unconfirmed(), 0, "shutdown of slot {slot}");
                 proc.unsynced = false;
             }
         }
@@ -1281,6 +1341,8 @@ impl ScenarioRun<'_> {
         let mut listed = None;
         let mut applied = None;
         let mut floor = 0;
+        let connected = proc.connected();
+        let mut size_pending = [0; Model::FILES];
         let mut witnessed = 0;
         match &action {
             SpawnAction::Write { file, size } => {
@@ -1298,7 +1360,12 @@ impl ScenarioRun<'_> {
                 floor = self.model.floor(file);
                 listed = self.remote.listed(file, current[file], floor, *stale);
             }
-            SpawnAction::KnownSize { file } => floor = self.model.floor(file % Model::FILES),
+            SpawnAction::KnownSize { file } => {
+                floor = self.model.floor(file % Model::FILES);
+                if !is_owner && can_send && connected {
+                    size_pending = proc.pending;
+                }
+            }
             _ => {}
         }
         let start = ActionStart {
@@ -1309,7 +1376,8 @@ impl ScenarioRun<'_> {
             witnessed,
             current,
             floor,
-            connected: proc.connected(),
+            size_pending,
+            connected,
             can_send,
             had_unconfirmed,
             before_observations,
@@ -1356,6 +1424,7 @@ impl ScenarioRun<'_> {
             witnessed,
             current,
             floor,
+            size_pending,
             connected,
             barrier,
             ..
@@ -1366,14 +1435,20 @@ impl ScenarioRun<'_> {
             return;
         }
         if let Outcome::Size(file, Some(size)) = outcome {
-            self.model.check_size(file, floor, size);
+            // The owner processes earlier forgets before the size request. A later
+            // mutation can precede Join but cannot constrain this answer.
+            if started > self.last_kill {
+                self.model.retire(size_pending);
+            }
+            self.model
+                .check_size(file, floor.max(size_pending[file]), size);
         }
-        if self.process(slot).is_none_or(|proc| proc.built != built) {
+        if let Outcome::Shutdown(result, client) = outcome {
+            self.finish_shutdown(slot, barrier.unwrap(), result, client);
+            self.disruptions.push(started);
             return;
         }
-        if let Outcome::Shutdown(result) = outcome {
-            self.finish_shutdown(slot, barrier.unwrap(), result);
-            self.disruptions.push(started);
+        if self.process(slot).is_none_or(|proc| proc.built != built) {
             return;
         }
         let proc = self.slots[slot].process.as_mut().unwrap();
@@ -1428,7 +1503,7 @@ impl ScenarioRun<'_> {
                 proc.witnessed[file] = proc.witnessed[file].max(started);
                 retired[file] = started;
             }
-            Outcome::Shutdown(_) => unreachable!(),
+            Outcome::Shutdown(..) => unreachable!(),
         }
         if started > self.last_kill && (proc.connected() || (proc.shutdown && connected)) {
             self.model.retire(retired);
@@ -1642,7 +1717,7 @@ fn overlapping_shutdown_requires_the_earlier_retirement_receipt() {
         // Coalesce a second forget on the same path. The count alone cannot distinguish them.
         run.apply(3, &forget);
         let rejected = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            run.finish_shutdown(1, missing, Ok(()));
+            run.finish_shutdown(1, missing, Ok(()), None);
         }));
         assert!(
             rejected.is_err(),
@@ -1655,7 +1730,7 @@ fn overlapping_shutdown_requires_the_earlier_retirement_receipt() {
         let result = block_on(run.process(1).unwrap().cache.shutdown());
         run.apply(4, &forget);
         assert_ne!(run.process(1).unwrap().unconfirmed(), 0);
-        run.finish_shutdown(1, barrier, result);
+        run.finish_shutdown(1, barrier, result, None);
         assert_eq!(run.model.floor(0), 1);
         run.finish(5);
     });

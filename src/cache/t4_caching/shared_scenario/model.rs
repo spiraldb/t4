@@ -3,6 +3,7 @@
 //! decision 11); a path's absence is never remembered, so only a read that ran while the file was
 //! gone may fail.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::ops::Range;
 
@@ -140,6 +141,7 @@ impl fmt::Debug for Answer {
 pub(super) struct Model {
     files: [Vec<Written>; Model::FILES],
     retired_before: [usize; Model::FILES],
+    other_logs: BTreeMap<Vec<usize>, [usize; Model::FILES]>,
     next_id: u64,
 }
 
@@ -183,6 +185,21 @@ impl Model {
 
     pub(super) fn abandon(&mut self) {
         self.retired_before.fill(0);
+    }
+
+    pub(super) fn move_files(&mut self, old: &[usize], next: &[usize]) {
+        if old == next {
+            return;
+        }
+        self.other_logs.insert(old.to_vec(), self.retired_before);
+        self.retired_before = self.other_logs.remove(next).unwrap_or_default();
+        // A new claim on even one disk file invalidates its previous log.
+        self.other_logs
+            .retain(|files, _| files.iter().all(|file| !next.contains(file)));
+    }
+
+    pub(super) fn reboot(&mut self) {
+        self.other_logs.clear();
     }
 
     pub(super) fn floor(&self, file: usize) -> usize {

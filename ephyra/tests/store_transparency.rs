@@ -356,7 +356,10 @@ struct CancelWriteProgress {
 /// InMemory allocates a fresh numeric ETag for each commit, including copies and renames.
 /// Only GET and HEAD expose that sequence as a version. All LIST variants omit it.
 #[derive(Debug, Default)]
-struct VersionedMemory(InMemory);
+struct VersionedMemory {
+    inner: InMemory,
+    timestamp_override: Mutex<Option<ObjectMeta>>,
+}
 
 impl VersionedMemory {
     fn version(tag: Option<&str>) -> String {
@@ -372,7 +375,7 @@ impl VersionedMemory {
 
 impl fmt::Display for VersionedMemory {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.fmt(f)
+        self.inner.fmt(f)
     }
 }
 
@@ -384,7 +387,7 @@ impl ObjectStore for VersionedMemory {
         data: PutPayload,
         options: PutOptions,
     ) -> object_store::Result<PutResult> {
-        self.0
+        self.inner
             .put_opts(path, data, options)
             .await
             .map(Self::committed)
@@ -396,13 +399,33 @@ impl ObjectStore for VersionedMemory {
         options: PutMultipartOptions,
     ) -> object_store::Result<Box<dyn MultipartUpload>> {
         Ok(Box::new(VersionedUpload {
-            inner: self.0.put_multipart_opts(path, options).await?,
+            inner: self.inner.put_multipart_opts(path, options).await?,
             cancel_write: None,
         }))
     }
 
     async fn get_opts(&self, path: &Path, options: GetOptions) -> object_store::Result<GetResult> {
-        let mut result = self.0.get_opts(path, options).await?;
+        let timestamp = self.timestamp_override.lock().unwrap().clone();
+        let mut result = if let Some(meta) = timestamp.filter(|meta| meta.location == *path) {
+            // Evaluate date conditions against the scripted clock before a range can fail.
+            options.check_preconditions(&meta)?;
+            let mut result = self
+                .inner
+                .get_opts(
+                    path,
+                    GetOptions {
+                        if_modified_since: None,
+                        if_unmodified_since: None,
+                        ..options
+                    },
+                )
+                .await?;
+            assert_eq!(result.meta.e_tag, meta.e_tag);
+            result.meta.last_modified = meta.last_modified;
+            result
+        } else {
+            self.inner.get_opts(path, options).await?
+        };
         result.meta.version = Some(Self::version(result.meta.e_tag.as_deref()));
         Ok(result)
     }
@@ -412,23 +435,23 @@ impl ObjectStore for VersionedMemory {
         path: &Path,
         ranges: &[Range<u64>],
     ) -> object_store::Result<Vec<Bytes>> {
-        self.0.get_ranges(path, ranges).await
+        self.inner.get_ranges(path, ranges).await
     }
 
     fn delete_stream(
         &self,
         paths: BoxStream<'static, object_store::Result<Path>>,
     ) -> BoxStream<'static, object_store::Result<Path>> {
-        self.0.delete_stream(paths)
+        self.inner.delete_stream(paths)
     }
 
     // InMemory never sets version. The default list_with_offset filters this stream.
     fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
-        self.0.list(prefix)
+        self.inner.list(prefix)
     }
 
     async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<ListResult> {
-        self.0.list_with_delimiter(prefix).await
+        self.inner.list_with_delimiter(prefix).await
     }
 
     async fn copy_opts(
@@ -437,7 +460,7 @@ impl ObjectStore for VersionedMemory {
         to: &Path,
         options: CopyOptions,
     ) -> object_store::Result<()> {
-        self.0.copy_opts(from, to, options).await
+        self.inner.copy_opts(from, to, options).await
     }
 }
 
@@ -552,7 +575,7 @@ impl ObjectStore for RecordedStore {
         options: PutMultipartOptions,
     ) -> object_store::Result<Box<dyn MultipartUpload>> {
         Ok(Box::new(VersionedUpload {
-            inner: self.memory.0.put_multipart_opts(path, options).await?,
+            inner: self.memory.inner.put_multipart_opts(path, options).await?,
             cancel_write: self
                 .cancel_mode
                 .load(Ordering::Acquire)
@@ -1979,4 +2002,57 @@ fn retired_versions_stay_retired_across_graceful_and_drop_restarts_and_cancellat
         });
         cached.assert_at_rest();
     }
+}
+
+#[test]
+fn timestamp_only_not_modified_requires_a_fresh_observation_after_external_overwrite() {
+    block_on(async {
+        let mut cached = CachedStore::new(CacheShape {
+            memory_blocks: 2,
+            disk_blocks: None,
+            disk_write_through: false,
+            write_through_limit: None,
+            max_tracked_paths: None,
+        });
+        let name = ObjectName::First;
+        let path = name.path();
+        for rollback in [Duration::ZERO, Duration::from_secs(1)] {
+            cached
+                .compare_get(name, ReadRange::Whole, false, None, None)
+                .await;
+            let old = cached.stored(name).await.unwrap();
+            assert_eq!(cached.provenance.e_tag(name), old.e_tag.as_deref());
+            let bytes = Bytes::from(vec![42 + rollback.as_secs() as u8; old.size as usize]);
+            let attributes = CachedStore::attributes(rollback.as_secs() + 1);
+            cached
+                .store
+                .memory
+                .put_opts(&path, bytes.clone().into(), attributes.clone().into())
+                .await
+                .unwrap();
+            let mut new = cached.store.memory.inner.head(&path).await.unwrap();
+            assert_ne!(new.e_tag, old.e_tag);
+            new.last_modified = old.last_modified - rollback;
+            *cached.store.memory.timestamp_override.lock().unwrap() = Some(new);
+            let current = cached.stored(name).await.unwrap();
+
+            let options = GetOptions::new().with_if_modified_since(Some(old.last_modified));
+            assert!(matches!(
+                cached.cache().get_opts(&path, options).await,
+                Err(Error::NotModified { .. })
+            ));
+            cached.apply_recorded_gets().await;
+            assert_eq!(cached.provenance.get(name), ObjectProvenance::Absent);
+
+            let got = cached.cache().get(&path).await.unwrap();
+            assert_eq!(got.meta, current);
+            assert_eq!(got.attributes, attributes);
+            assert_eq!(got.bytes().await.unwrap(), bytes);
+            cached.apply_recorded_gets().await;
+            assert_eq!(
+                cached.provenance.get(name),
+                ObjectProvenance::Verified(current.e_tag.unwrap())
+            );
+        }
+    });
 }

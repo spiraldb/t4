@@ -592,58 +592,90 @@ fn stale_head_and_delimiter_list_do_not_resurrect_after_put() {
 }
 
 #[test]
-fn large_get_streams_pinned_windows_and_stops_on_overwrite() {
+fn large_get_fetches_only_the_next_window_until_eof_drop_or_overwrite() {
     crate::io::test_schedule::TestSchedule::once(|| {
-        let (_dir, store, inner) = t4_caching();
+        const WINDOW: u64 = 32 * MIB;
         let path = Path::from("windows");
-        let window = 32 * MIB;
-        let size = 2 * window + 17;
-        let data = file_bytes(size, 7);
         let attributes = object_store::Attributes::from_iter([(
             object_store::Attribute::ContentType,
             "text/plain",
         )]);
-        for overwrite in [false, true] {
+        // Distinct bytes identify each window without a per-byte generator.
+        let mut data = vec![7; (2 * WINDOW + 1) as usize];
+        data[WINDOW as usize..].fill(8);
+        data[2 * WINDOW as usize] = 9;
+        let data = Bytes::from(data);
+        for (size, overwrite) in [
+            (WINDOW - 1, false),
+            (WINDOW, false),
+            (WINDOW + 1, false),
+            (2 * WINDOW + 1, false),
+            (2 * WINDOW + 1, true),
+        ] {
+            let inner = Arc::new(CountingStore::default());
+            // One GET per contiguous run exposes each window directly.
+            let store = T4Caching::builder(inner.clone())
+                .with_memory_capacity(WINDOW + MIB)
+                .with_read_policy(ScriptedReads::new(|read| {
+                    ReadPlan::new(read.remote_runs().map(PlannedGet::once).collect())
+                }))
+                .build()
+                .unwrap();
             let options = PutOptions {
                 attributes: attributes.clone(),
                 ..Default::default()
             };
-            block_on(store.put_opts(&path, data.clone().into(), options)).unwrap();
+            let bytes = data.slice(..size as usize);
+            block_on(inner.put_opts(&path, bytes.clone().into(), options)).unwrap();
+            // LIST supplies an ETag but omits the attributes.
             let meta = block_on(store.list(None).try_next()).unwrap().unwrap();
-            inner.take_asked();
-            let result = if overwrite {
-                let request = GetOptions::new().with_if_match(meta.e_tag.clone());
-                block_on(store.get_opts(&path, request)).unwrap()
-            } else {
-                block_on(store.get(&path)).unwrap()
+            let options = GetOptions {
+                if_match: overwrite.then(|| meta.e_tag.clone().unwrap()),
+                ..Default::default()
             };
-            assert_eq!(inner.take_asked(), [Asked::Head]);
+            let result = block_on(store.get_opts(&path, options)).unwrap();
             assert_eq!(result.range, 0..size);
             assert_eq!(result.attributes, attributes);
             assert_eq!(result.meta, meta);
+            if size <= WINDOW {
+                // The eager GET supplies the attributes along with the body.
+                assert_eq!(inner.take_asked(), [bounded(0..size)]);
+                assert_eq!(block_on(result.bytes()).unwrap(), bytes);
+                continue;
+            }
+            assert_eq!(inner.take_asked(), [Asked::Head]);
             let mut body = result.into_stream();
-            assert_eq!(
-                block_on(body.try_next()).unwrap().unwrap(),
-                data.slice(..window as usize)
-            );
+            let first = bytes.slice(..WINDOW as usize);
+            assert_eq!(block_on(body.try_next()).unwrap().unwrap(), first);
+            assert_eq!(inner.take_asked(), [bounded(0..WINDOW)]);
             if overwrite {
-                put(inner.as_ref(), &path, &file_bytes(size, 9));
+                put(inner.as_ref(), &path, &Bytes::from_static(b"changed"));
                 assert!(matches!(
                     block_on(body.try_next()),
                     Err(object_store::Error::Precondition { .. })
                 ));
+                assert_eq!(inner.take_asked(), [bounded(WINDOW..2 * WINDOW)]);
                 assert!(block_on(body.next()).is_none());
-            } else {
-                assert_eq!(
-                    block_on(body.try_next()).unwrap().unwrap(),
-                    data.slice(window as usize..2 * window as usize)
-                );
-                assert_eq!(
-                    block_on(body.try_next()).unwrap().unwrap(),
-                    data.slice(2 * window as usize..)
-                );
-                assert!(block_on(body.next()).is_none());
+                continue;
             }
+            if size > 2 * WINDOW {
+                drop(body);
+                assert_eq!(get_range(&store, &path, 0..WINDOW), first);
+                assert!(inner.take_asked().is_empty());
+                body = block_on(store.get(&path)).unwrap().into_stream();
+                assert_eq!(block_on(body.try_next()).unwrap().unwrap(), first);
+                assert!(inner.take_asked().is_empty());
+            }
+            for start in (WINDOW..size).step_by(WINDOW as usize) {
+                let end = (start + WINDOW).min(size);
+                assert_eq!(
+                    block_on(body.try_next()).unwrap().unwrap(),
+                    bytes.slice(start as usize..end as usize)
+                );
+                assert_eq!(inner.take_asked(), [bounded(start..end)]);
+            }
+            assert!(block_on(body.next()).is_none());
+            assert!(inner.take_asked().is_empty());
         }
     });
 }

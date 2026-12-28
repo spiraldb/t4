@@ -68,14 +68,20 @@ impl FileState {
         self.observed_by_cache = false;
     }
 
-    fn retire_local_on(&mut self, log_slot: u64) {
-        self.forget_cached();
-        if !self.known_versions.is_empty() {
-            self.locally_retired_by_slot
-                .entry(log_slot)
-                .or_default()
-                .extend(self.known_versions.iter().cloned());
+    fn retire_local_on(&mut self, log_slot: u64, rejected_tag: Option<&str>) {
+        if let Some(tag) = rejected_tag {
+            self.stale.retain(|old| old.e_tag() != Some(tag));
+        } else {
+            self.forget_cached();
         }
+        let retired = self
+            .known_versions
+            .iter()
+            .filter(|(tag, _)| rejected_tag.is_none_or(|rejected| tag == rejected));
+        self.locally_retired_by_slot
+            .entry(log_slot)
+            .or_default()
+            .extend(retired.cloned());
     }
 
     pub fn stale_etags(&self) -> impl Iterator<Item = &str> + '_ {
@@ -194,7 +200,7 @@ impl ReferenceStore {
     pub fn write_through(&mut self, file: FileName, content: Option<ObjectContent>) {
         let log_slot = self.active_log_slot;
         let state = &mut self.files[file.index()];
-        state.retire_local_on(log_slot);
+        state.retire_local_on(log_slot, None);
         state.current = content;
         state.current_etag = None;
     }
@@ -246,19 +252,23 @@ impl ReferenceStore {
 
     /// A failed single-tag If-Match rules out only the requested tag.
     pub fn observe_precondition(&mut self, file: FileName, tag: &str) {
-        self.files[file.index()]
-            .stale
-            .retain(|old| old.e_tag() != Some(tag));
+        self.files[file.index()].retire_local_on(self.active_log_slot, Some(tag));
     }
 
-    /// Records that a path-based operation witnessed `NotFound` when `file` is absent from the
-    /// backing store, retiring superseded stale versions for subsequent path-based reads while
-    /// keeping previously opened pinned handles checkable.
+    /// A pinned GET can expose a rejected tag or a missing path on a cache miss.
+    pub fn observe_pinned_error<B>(&mut self, file: FileName, tag: &str, outcome: &ReadOutcome<B>) {
+        match outcome {
+            ReadOutcome::Precondition => self.observe_precondition(file, tag),
+            ReadOutcome::NotFound => self.observe_not_found(file),
+            _ => {}
+        }
+    }
+
+    /// A missing path retires all local blocks. The version history still identifies caller bytes.
     pub fn observe_not_found(&mut self, file: FileName) {
         let state = &mut self.files[file.index()];
         if state.current.is_none() {
-            state.stale.clear();
-            state.observed_by_cache = false;
+            state.retire_local_on(self.active_log_slot, None);
         }
     }
 
@@ -313,6 +323,7 @@ impl ReferenceStore {
         if let Some(content) = source {
             self.write_through(to, Some(content));
         } else {
+            self.observe_not_found(from);
             self.forget_local(to);
         }
         succeeded == expected_ok
@@ -322,16 +333,11 @@ impl ReferenceStore {
     ///
     /// Models copy-then-delete semantics where `T4Caching` forgets both `from` and `to`.
     pub fn apply_rename(&mut self, from: FileName, to: FileName, succeeded: bool) -> bool {
-        let source = self.file(from).current();
-        let expected_ok = source.is_some();
-        if let Some(content) = source {
-            self.write_through(to, Some(content));
+        let matches = self.apply_copy(from, to, succeeded);
+        if self.file(from).current().is_some() {
             self.write_through(from, None);
-        } else {
-            self.forget_local(to);
-            self.forget_local(from);
         }
-        succeeded == expected_ok
+        matches
     }
 
     /// A same-boot restart drops observations while preserving retirements on the active log slot.

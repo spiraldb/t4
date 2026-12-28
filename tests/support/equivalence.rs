@@ -80,7 +80,7 @@ struct PathReadResult {
     observed_size: Option<u64>,
 }
 
-/// Only a marked PUT suspends. The cache holds its write reservation across this yield.
+/// A marked PUT and each multipart step suspend once before the store can commit.
 /// The fuzz crate lacks async-trait, so these methods use the trait's boxed signatures.
 #[derive(Debug, Default)]
 struct RaceStore(InMemory);
@@ -94,6 +94,45 @@ impl std::fmt::Display for RaceStore {
     }
 }
 
+impl RaceStore {
+    async fn pause() {
+        let mut pending = true;
+        std::future::poll_fn(move |cx| {
+            if std::mem::take(&mut pending) {
+                cx.waker().wake_by_ref();
+                Poll::Pending
+            } else {
+                Poll::Ready(())
+            }
+        })
+        .await;
+    }
+}
+
+#[derive(Debug)]
+struct RaceUpload(Box<dyn MultipartUpload>);
+
+impl MultipartUpload for RaceUpload {
+    fn put_part(&mut self, payload: PutPayload) -> object_store::UploadPart {
+        let part = self.0.put_part(payload);
+        Box::pin(async move {
+            RaceStore::pause().await;
+            part.await
+        })
+    }
+
+    fn complete<'s: 'f, 'f>(&'s mut self) -> BoxFuture<'f, object_store::Result<PutResult>> {
+        Box::pin(async move {
+            RaceStore::pause().await;
+            self.0.complete().await
+        })
+    }
+
+    fn abort<'s: 'f, 'f>(&'s mut self) -> BoxFuture<'f, object_store::Result<()>> {
+        self.0.abort()
+    }
+}
+
 impl ObjectStore for RaceStore {
     fn put_opts<'s: 'f, 'p: 'f, 'f>(
         &'s self,
@@ -103,24 +142,15 @@ impl ObjectStore for RaceStore {
     ) -> BoxFuture<'f, object_store::Result<PutResult>> {
         Box::pin(async move {
             let after = opts.extensions.get::<YieldAfterCommit>().map(|flag| flag.0);
-            let mut pending = true;
-            let pause = std::future::poll_fn(move |cx| {
-                if std::mem::take(&mut pending) {
-                    cx.waker().wake_by_ref();
-                    Poll::Pending
-                } else {
-                    Poll::Ready(())
-                }
-            });
             let put = self.0.put_opts(path, payload, opts);
             match after {
                 Some(false) => {
-                    pause.await;
+                    Self::pause().await;
                     put.await
                 }
                 Some(true) => {
                     let result = put.await;
-                    pause.await;
+                    Self::pause().await;
                     result
                 }
                 None => put.await,
@@ -133,7 +163,10 @@ impl ObjectStore for RaceStore {
         path: &'p Path,
         opts: PutMultipartOptions,
     ) -> BoxFuture<'f, object_store::Result<Box<dyn MultipartUpload>>> {
-        self.0.put_multipart_opts(path, opts)
+        Box::pin(async move {
+            let upload = self.0.put_multipart_opts(path, opts).await?;
+            Ok(Box::new(RaceUpload(upload)) as Box<dyn MultipartUpload>)
+        })
     }
 
     fn get_opts<'s: 'f, 'p: 'f, 'f>(
@@ -272,7 +305,13 @@ pub struct EquivalenceHarness<I: CacheInspector> {
 
 impl<I: CacheInspector> EquivalenceHarness<I> {
     pub fn new(scenario: &Scenario) -> Self {
-        let mut harness = Self {
+        let mut harness = Self::unbuilt(scenario);
+        harness.build().expect("T4Caching builds");
+        harness
+    }
+
+    fn unbuilt(scenario: &Scenario) -> Self {
+        Self {
             #[cfg(unix)]
             dir: (!scenario.config().is_memory_only())
                 .then(|| tempfile::tempdir().expect("tempdir")),
@@ -283,9 +322,7 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
             pickable: None,
             pinned: Vec::new(),
             _inspector: PhantomData,
-        };
-        harness.build().expect("T4Caching builds");
-        harness
+        }
     }
 
     fn build(&mut self) -> t4::Result<()> {
@@ -388,6 +425,83 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
             self.verify_rotated_log_rejected_at_teardown(last_restart)
                 .await;
         }
+    }
+
+    /// Replay local mutations and reads over one live owner and its socket client.
+    #[cfg(all(test, unix))]
+    pub(super) async fn run_shared(scenario: &Scenario, operations: &[Op]) {
+        let mut harness = Self::unbuilt(scenario);
+        let dir = harness.dir.as_ref().unwrap().path();
+        let build = || {
+            T4Caching::builder(harness.store.clone())
+                .with_memory_capacity(16 * BLOCK_SIZE)
+                .with_disk_file(dir.join("cache"), 4 * BLOCK_SIZE)
+                .with_log_file(dir.join("cache.log"))
+                .with_direct_io(false)
+                .with_multiprocess_sharing()
+                .with_write_through()
+                .build()
+                .unwrap()
+        };
+        let roles = [build(), build()];
+        for (step, op) in operations.iter().enumerate() {
+            let writer = step % 2;
+            harness.cache = Some(roles[writer].clone());
+            let file = match *op {
+                Op::Put { file, .. } | Op::PutMultipart { file, .. } | Op::Delete { file } => file,
+                Op::Get(_) | Op::Head { .. } | Op::ConditionalGet { .. } | Op::GetRanges { .. } => {
+                    harness.apply(step, op).await;
+                    continue;
+                }
+                _ => continue,
+            };
+            harness.apply(step, op).await;
+            harness.check_model().await;
+            let path = StoreAdapter::path(file);
+            let content = harness.model.file(file).current();
+            let size = content.map(ObjectContent::size);
+            // Only the owner admits writes. A client retires the old version on both sides.
+            for cache in &roles {
+                assert_eq!(
+                    cache.known_size(&path).await,
+                    if writer == 0 { size } else { None }
+                );
+            }
+            for (role, cache) in roles.iter().enumerate() {
+                harness.cache = Some(cache.clone());
+                // The two KnownFiles tables are independent. A conditional HEAD observes the store.
+                harness
+                    .conditional(file, &ByteRange::Full, true, false, true)
+                    .await;
+                harness
+                    .conditional(file, &ByteRange::Full, false, true, true)
+                    .await;
+                harness
+                    .conditional(file, &ByteRange::Full, false, true, false)
+                    .await;
+                harness
+                    .conditional(file, &ByteRange::Full, false, false, false)
+                    .await;
+                let Some(version) = content else {
+                    assert!(matches!(
+                        cache.open(&path).await,
+                        Err(object_store::Error::NotFound { .. })
+                    ));
+                    continue;
+                };
+                let handle = cache.open(&path).await.unwrap();
+                assert_eq!(handle.meta(), &harness.store.head(&path).await.unwrap());
+                if let Some(size) = size.filter(|size| *size > 0) {
+                    let range = 0..size.min(PAGE_SIZE);
+                    let bytes = handle.read(range.clone(), None).await.unwrap();
+                    assert_eq!(bytes, version.bytes(range.clone()));
+                    assert_eq!(handle.try_read_memory(range), (role == 0).then_some(bytes));
+                    assert_eq!(cache.known_size(&path).await, Some(size));
+                }
+            }
+        }
+        roles[1].shutdown().await.unwrap();
+        roles[0].shutdown().await.unwrap();
     }
 
     /// Each block a build after a kill now would serve from disk is the block's own.
@@ -758,6 +872,92 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
         }
     }
 
+    async fn multipart(
+        &self,
+        path: &Path,
+        content: ObjectContent,
+    ) -> object_store::Result<PutResult> {
+        let bytes = Bytes::from(content.whole_bytes());
+        let half = bytes.len() / 2;
+        let mut upload = self.cache().put_multipart(path).await?;
+        upload.put_part(bytes.slice(..half).into()).await?;
+        upload.put_part(bytes.slice(half..).into()).await?;
+        upload.complete().await
+    }
+
+    fn poll_budget<F: Future>(future: F, polls: u8) -> Option<F::Output> {
+        let mut future = pin!(future);
+        let mut cx = Context::from_waker(Waker::noop());
+        for _ in 0..polls {
+            if let Poll::Ready(answer) = future.as_mut().poll(&mut cx) {
+                return Some(answer);
+            }
+        }
+        None
+    }
+
+    // A cloned PutPayload shares its array. Only staging clones the first Bytes.
+    // A payload at both limits tests release of every byte and piece.
+    fn check_staging_released(&self, limit: u64) {
+        let mut pieces = vec![Bytes::new(); 16_384];
+        pieces[..(limit / PAGE_SIZE) as usize].fill(Bytes::from_static(&[0; PAGE_SIZE as usize]));
+        pieces[0] = Bytes::from(vec![0; PAGE_SIZE as usize]);
+        let payload = PutPayload::from_iter(pieces);
+        let first = &payload.as_ref()[0];
+        assert!(first.is_unique());
+        {
+            let path = Path::from("budget-probe");
+            let mut opts = PutOptions::default();
+            opts.extensions.insert(YieldAfterCommit(false));
+            let mut put = pin!(self.cache().put_opts(&path, payload.clone(), opts));
+            assert!(
+                put.as_mut()
+                    .poll(&mut Context::from_waker(Waker::noop()))
+                    .is_pending()
+            );
+            assert!(!first.is_unique(), "staging budget still in use");
+        }
+        assert!(first.is_unique());
+    }
+
+    async fn cancel_write(
+        &mut self,
+        file: FileName,
+        content: ObjectContent,
+        multipart: bool,
+        polls: u8,
+    ) {
+        let path = StoreAdapter::path(file);
+        let before = self.store.head(&path).await;
+        let completed = if multipart {
+            Self::poll_budget(self.multipart(&path, content), polls)
+        } else {
+            let mut opts = PutOptions::default();
+            opts.extensions.insert(YieldAfterCommit(false));
+            Self::poll_budget(
+                self.cache()
+                    .put_opts(&path, StoreAdapter::payload(content), opts),
+                polls,
+            )
+        };
+        assert!(completed.is_none(), "write completed before cancellation");
+        if let Some(limit) = self.config.write_through_limit() {
+            self.check_staging_released(limit);
+        }
+        match (before, self.store.head(&path).await) {
+            (Ok(old), Ok(now)) => assert_eq!(old, now),
+            (
+                Err(object_store::Error::NotFound { .. }),
+                Err(object_store::Error::NotFound { .. }),
+            ) => {}
+            pair => panic!("canceled write changed the store: {pair:?}"),
+        }
+        let read = ReadRequest::new(file, ByteRange::Full);
+        let answer = StoreAdapter::read(&read, self.cache()).await;
+        self.check_answer(&read, &answer);
+        self.retire_after_read(&read, &answer);
+    }
+
     async fn apply(&mut self, step: usize, operation: &Op) {
         match *operation {
             Op::Put { file, size } => {
@@ -770,17 +970,19 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
             }
             Op::PutMultipart { file, size } => {
                 let content = self.model.next_content(size);
-                let bytes = Bytes::from(content.whole_bytes());
-                let half = bytes.len() / 2;
-                let mut upload = self
-                    .cache()
-                    .put_multipart(&StoreAdapter::path(file))
+                self.multipart(&StoreAdapter::path(file), content)
                     .await
                     .unwrap();
-                upload.put_part(bytes.slice(..half).into()).await.unwrap();
-                upload.put_part(bytes.slice(half..).into()).await.unwrap();
-                upload.complete().await.unwrap();
                 self.model.write_through(file, Some(content));
+            }
+            Op::GiveUpWrite {
+                file,
+                size,
+                multipart,
+                polls,
+            } => {
+                let content = self.model.next_content(size);
+                self.cancel_write(file, content, multipart, polls).await;
             }
             Op::PutBehind { file, size } => {
                 let content = self.model.next_content(size);
@@ -828,7 +1030,6 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
                                 continue;
                             }
                             assert!(matches!(expected, object_store::Error::NotFound { .. }));
-                            self.model.observe_not_found(from);
                             break false;
                         }
                         pair => panic!("store and cache disagree on {operation:?}: {pair:?}"),
@@ -948,6 +1149,7 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
                         &ByteRange::Bounded(span),
                         &outcome
                     ));
+                    self.model.observe_pinned_error(file, &tag, &outcome);
                 } else {
                     assert!(hit.is_none());
                     assert!(outcome.matches(state.current(), &ByteRange::Bounded(span)));
@@ -1000,18 +1202,7 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
                 self.retire_after_read(read, &result);
             }
             Op::GiveUp { ref read, polls } => {
-                let completed = {
-                    let mut answer = pin!(StoreAdapter::read(read, self.cache()));
-                    let mut cx = Context::from_waker(Waker::noop());
-                    let mut ready = None;
-                    for _ in 0..polls {
-                        if let Poll::Ready(result) = answer.as_mut().poll(&mut cx) {
-                            ready = Some(result);
-                            break;
-                        }
-                    }
-                    ready
-                };
+                let completed = Self::poll_budget(StoreAdapter::read(read, self.cache()), polls);
                 if let Some(result) = completed {
                     self.check_answer(read, &result);
                     self.retire_after_read(read, &result);
@@ -1242,6 +1433,8 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
                 pinned.file,
                 pinned.e_tag
             );
+            self.model
+                .observe_pinned_error(pinned.file, &pinned.e_tag, &outcome);
             if let ReadOutcome::Bytes { bytes, .. } = &outcome {
                 PageAlignment::assert_offset(bytes, probe_range.start, "FileHandle::read");
                 if self.model.file(pinned.file).current_etag() == Some(pinned.e_tag.as_str()) {

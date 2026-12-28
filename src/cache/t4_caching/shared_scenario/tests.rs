@@ -1531,3 +1531,158 @@ fn handoff_retries_listener_and_cancels_shutdown_during_handshake() {
     );
     crate::io::test_schedule::TestSchedule::once(move || scenario.play());
 }
+
+impl<'s> ScenarioRun<'s> {
+    fn with_old_version(settings: &'s SharedSettings) -> Self {
+        let mut run = Self::start(settings);
+        run.apply(
+            1,
+            &WriteBehind {
+                file: 0,
+                size: Some(64),
+            },
+        );
+        run
+    }
+
+    fn with_held_span(settings: &'s SharedSettings) -> Self {
+        let mut run = Self::with_old_version(settings);
+        run.apply(
+            2,
+            &Read {
+                process: 0,
+                read: whole(0),
+            },
+        );
+        run.apply(
+            3,
+            &Hold {
+                process: 1,
+                read: whole(0),
+            },
+        );
+        run
+    }
+}
+
+const CLIENT_FORGET: SharedOperation = ForgetUnsynced {
+    process: 1,
+    file: 0,
+    all: false,
+};
+const NEW_VERSION: SharedOperation = WriteBehind {
+    file: 0,
+    size: Some(128),
+};
+
+#[test]
+fn known_size_rejects_an_answer_before_the_clients_queued_forget() {
+    crate::io::test_schedule::TestSchedule::once_panics(
+        "known size 64 of file 0 predates floor 2",
+        || {
+            let settings = SharedSettings::new(2);
+            let mut run = ScenarioRun::with_old_version(&settings);
+            run.apply(2, &NEW_VERSION);
+            run.apply(3, &CLIENT_FORGET);
+            assert_eq!(run.floor(0), 0);
+            let action = SpawnAction::KnownSize { file: 0 };
+            run.apply(4, &Spawn { process: 1, action });
+            run.join_with_size(64);
+        },
+    );
+}
+
+#[test]
+fn shutdown_confirms_the_original_clients_forget_even_after_slot_reuse() {
+    for reuse in [false, true] {
+        crate::io::test_schedule::TestSchedule::once(move || {
+            let settings = SharedSettings::new(2);
+            let mut run = ScenarioRun::with_old_version(&settings);
+            run.apply(2, &CLIENT_FORGET);
+            let action = SpawnAction::Shutdown;
+            run.apply(3, &Spawn { process: 1, action });
+            run.apply(4, &Drop { process: 1 });
+            if reuse {
+                run.apply(5, &Restart { process: 1 });
+                run.apply(6, &NEW_VERSION);
+                run.apply(7, &CLIENT_FORGET);
+            }
+            run.apply(8, &Join);
+            assert_eq!(run.floor(0), 1);
+            if reuse {
+                run.apply(
+                    9,
+                    &KnownSize {
+                        process: 1,
+                        file: 0,
+                    },
+                );
+                assert_eq!(run.floor(0), 6);
+            }
+            run.finish(10);
+        });
+    }
+}
+
+#[test]
+fn a_reopen_of_the_same_files_preserves_confirmed_retirements() {
+    crate::io::test_schedule::TestSchedule::once(|| {
+        let settings = SharedSettings::new(2).on_disk();
+        let mut run = ScenarioRun::with_old_version(&settings);
+        run.apply(
+            2,
+            &Read {
+                process: 1,
+                read: whole(0),
+            },
+        );
+        run.apply(
+            3,
+            &Write {
+                process: 0,
+                file: 0,
+                size: Some(128),
+            },
+        );
+        assert_eq!(run.floor(0), 3);
+        for (step, files, floor) in [
+            (4, vec![0], 3),
+            (5, vec![1], 0),
+            (6, vec![0], 3),
+            (7, vec![0, 1], 0),
+            (8, vec![0], 0),
+        ] {
+            run.apply(step, &MoveFiles { files });
+            assert_eq!(run.floor(0), floor);
+            assert_eq!(run.known_size(1, 0), None);
+        }
+        run.finish(9);
+    });
+}
+
+#[test]
+fn finish_checks_retained_bytes_after_the_last_action() {
+    crate::io::test_schedule::TestSchedule::once_panics("retained bytes changed", || {
+        let settings = SharedSettings::new(2);
+        let mut run = ScenarioRun::with_held_span(&settings);
+        run.last_slice().truncate(1);
+        run.finish(4);
+    });
+}
+
+#[test]
+fn a_detached_slice_cannot_excuse_an_unrelated_region_span() {
+    crate::io::test_schedule::TestSchedule::once(|| {
+        let settings = SharedSettings::new(2).with_region_bytes(16 * crate::PAGE_SIZE_U64);
+        let mut run = ScenarioRun::with_held_span(&settings);
+        assert_eq!(run.unsettled(), None);
+        let detached = bytes::Bytes::copy_from_slice(run.last_slice());
+        let leaked = std::mem::replace(run.last_slice(), detached);
+        assert_eq!(
+            run.unsettled().as_deref(),
+            Some("process 1 has spans lent or held")
+        );
+        drop(leaked);
+        run.finish(4);
+    });
+}
