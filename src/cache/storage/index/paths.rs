@@ -184,6 +184,9 @@ impl RetiredVersions {
 #[derive(Debug)]
 pub(in crate::cache) struct VersionHint(AtomicU64);
 
+#[cfg(not(any(all(loom, test), all(feature = "shuttle", any(test, t4_simulated)))))]
+const _: () = assert!(size_of::<VersionHint>() == 8);
+
 impl Clone for VersionHint {
     fn clone(&self) -> Self {
         Self(AtomicU64::new(self.0.load(Ordering::Relaxed)))
@@ -253,7 +256,8 @@ impl VersionHint {
 /// the path map publishes it.
 type LiveVersionIds = BBTreeMap<u64, Arc<FileEntry>>;
 
-const _: () = assert!(std::mem::size_of::<Arc<FileEntry>>() == 8);
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(size_of::<Arc<FileEntry>>() == 8);
 
 impl SlotIndex<Arc<FileEntry>> for LiveVersionIds {
     fn on_insert(&self, entry: &Arc<FileEntry>) {
@@ -283,6 +287,9 @@ pub(in crate::cache::storage) struct FileEntry {
     // Shuttle atomics can yield under the tree latch. This bit only guides eviction.
     referenced: AtomicBool,
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(size_of::<FileEntry>() == 40);
 
 impl FileEntry {
     fn new(id: FileVersionId, path: &[u8], e_tag: &str, size: u64) -> Arc<Self> {

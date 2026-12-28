@@ -74,6 +74,8 @@ const BLOCK_SIZE: usize = BLOCK_SIZE_U64 as usize;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ChunkId(u32);
 
+const _: () = assert!(size_of::<ChunkId>() == 4);
+
 #[cfg(verus_only)]
 verus! {
 impl View for ChunkId {
@@ -125,6 +127,8 @@ impl CachePath {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct FileVersionId(u64);
 
+const _: () = assert!(size_of::<FileVersionId>() == 8);
+
 #[cfg_attr(verus_only, verus_verify)]
 impl FileVersionId {
     #[cfg(verus_only)]
@@ -173,6 +177,8 @@ impl FileVersionId {
 #[cfg_attr(verus_only, verus_verify)]
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct BlockKey(u64);
+
+const _: () = assert!(size_of::<BlockKey>() == 8);
 
 #[cfg(verus_only)]
 verus! {

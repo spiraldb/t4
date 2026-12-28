@@ -161,6 +161,9 @@ impl TokenOwners {
 #[repr(align(128))]
 struct StripeWordBlock([AtomicU32; Self::WORDS]);
 
+#[cfg(not(any(all(loom, test), all(feature = "shuttle", any(test, t4_simulated)))))]
+const _: () = assert!(size_of::<StripeWordBlock>() == 128 && align_of::<StripeWordBlock>() == 128);
+
 impl StripeWordBlock {
     #[cfg(all(loom, test))]
     const WORDS: usize = 2;
@@ -186,6 +189,8 @@ struct ReaderStripe {
     chunks: Box<[StripeWordBlock]>,
 }
 
+const _: () = assert!(size_of::<ReaderStripe>() == 128 && align_of::<ReaderStripe>() == 128);
+
 impl ReaderStripe {
     fn new(chunk_count: u32) -> Self {
         let blocks = (chunk_count as usize).div_ceil(StripeWordBlock::WORDS);
@@ -210,6 +215,9 @@ struct ChunkCtrl {
     token_owners: AtomicU32,
     warmed: AtomicBool,
 }
+
+#[cfg(not(any(all(loom, test), all(feature = "shuttle", any(test, t4_simulated)))))]
+const _: () = assert!(size_of::<ChunkCtrl>() == 128 && align_of::<ChunkCtrl>() == 128);
 
 impl ChunkCtrl {
     const UNSTRIPED: u32 = 0;
