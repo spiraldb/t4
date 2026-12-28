@@ -50,7 +50,7 @@ pub trait PlacementPolicy: Send + Sync {
         false
     }
 
-    #[cfg(any(test, feature = "__fuzz"))]
+    #[cfg(any(test, feature = "__fuzz", feature = "simulation"))]
     #[doc(hidden)]
     fn occupied_chunks_at_rest(&self, _tier: Tier) -> Option<Vec<ChunkId>> {
         None
@@ -176,7 +176,11 @@ pub enum Tier {
     Disk,
 }
 
-#[cfg(any(all(test, feature = "shuttle"), feature = "__fuzz"))]
+#[cfg(any(
+    all(test, feature = "shuttle"),
+    feature = "__fuzz",
+    feature = "simulation"
+))]
 impl Tier {
     pub(in crate::cache) const fn name(self) -> &'static str {
         match self {

@@ -13,7 +13,11 @@ use windows_sys::Win32::System::Memory::{
     MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
 };
 
-#[cfg(any(all(test, feature = "shuttle"), feature = "__fuzz"))]
+#[cfg(any(
+    all(test, feature = "shuttle"),
+    feature = "__fuzz",
+    feature = "simulation"
+))]
 use super::chunks::ChunkAtRestError;
 use super::chunks::{ChunkLease, ChunkPin, ChunkTable, ChunkTier, OwnedChunkHold};
 use crate::PAGE_SIZE;
@@ -84,7 +88,11 @@ impl MemoryPool {
         self.inner.caller_pins.pinned_chunks()
     }
 
-    #[cfg(any(all(test, feature = "shuttle"), feature = "__fuzz"))]
+    #[cfg(any(
+        all(test, feature = "shuttle"),
+        feature = "__fuzz",
+        feature = "simulation"
+    ))]
     pub(in crate::cache::storage) fn blocks_at_rest(
         &self,
     ) -> std::result::Result<Vec<Option<BlockKey>>, ChunkAtRestError> {
@@ -109,12 +117,12 @@ impl MemoryPool {
         block: BlockKey,
     ) -> Option<MemoryChunkReader<'_>> {
         let inner = &self.inner;
-        let stripe = CallerPins::current_stripe();
+        let stripe = inner.caller_pins.current_stripe();
         let acquired = inner.caller_pins.try_acquire_striped_on(
             stripe,
             chunk,
             block,
-            |c| inner.table.has_published_flag(c),
+            |c, key| inner.table.has_published_block(c, key),
             |c| inner.release_striped_chunk(c),
         );
         if let Some(stripe) = acquired {
@@ -135,7 +143,7 @@ impl MemoryPool {
         chunk: ChunkId,
         block: BlockKey,
     ) -> Option<MemoryChunkReader<'_>> {
-        self.read_from_table_on_stripe(chunk, block, CallerPins::current_stripe() as u8)
+        self.read_from_table_on_stripe(chunk, block, self.inner.caller_pins.current_stripe() as u8)
     }
 
     fn read_from_table_on_stripe(
@@ -282,7 +290,7 @@ pub(in crate::cache) struct MemoryChunkReader<'pool> {
 impl<'pool> MemoryChunkReader<'pool> {
     #[inline]
     fn from_table(inner: &'pool Arc<PoolInner>, pin: ChunkPin<'pool>) -> Self {
-        Self::from_table_on_stripe(inner, pin, CallerPins::current_stripe() as u8)
+        Self::from_table_on_stripe(inner, pin, inner.caller_pins.current_stripe() as u8)
     }
 
     #[inline]
@@ -438,7 +446,7 @@ impl PinnedMemorySlice {
             pin.chunk(),
             pin.block(),
             stripe,
-            |c| inner.table.has_published_flag(c),
+            |c, key| inner.table.has_published_block(c, key),
             |_| {
                 // Publish the pool share before any stripe can accept readers.
                 let _ = Arc::into_raw(Arc::clone(inner));
@@ -767,11 +775,11 @@ mod tests {
         stripe: usize,
     ) -> Option<Bytes> {
         let inner = &pool.inner;
-        let stripe = inner.caller_pins.acquire_after_probe(
+        let stripe = inner.caller_pins.acquire_enabled_for_test(
             stripe,
             chunk,
             block,
-            |c| inner.table.has_published_flag(c),
+            |c, key| inner.table.has_published_block(c, key),
             |c| inner.release_striped_chunk(c),
         )?;
         let reader = MemoryChunkReader {
@@ -792,6 +800,8 @@ mod tests {
             enable_stripe(&pool, chunk, block, 0);
             enable_stripe(&pool, chunk, block, 1);
             let inner = Arc::downgrade(&pool.inner);
+            let stale = BlockKey::new(FileVersionId::new(8), 0);
+            assert!(read_after_probe(&pool, chunk, stale, 0).is_none());
             let first = read_after_probe(&pool, chunk, block, 0).unwrap();
             let second = read_after_probe(&pool, chunk, block, 1).unwrap();
             drop(initial);

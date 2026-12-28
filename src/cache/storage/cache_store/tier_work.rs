@@ -4,7 +4,7 @@ use std::ops::Range;
 use std::time::Duration;
 
 use futures_util::FutureExt;
-use futures_util::future::{BoxFuture, join, join_all};
+use futures_util::future::{BoxFuture, join_all, try_join};
 
 use crate::cache::BlockKey;
 use crate::cache::io_report::IoReport;
@@ -306,8 +306,8 @@ impl<'c> TierWork<'c> {
         let ended =
             self.in_flight
                 .wait_batch(waits, self.in_flight_wait_timeout, wait_timer, self.clock);
-        let (pages_read, waited) = join(page_reads, ended).await;
-        pages_read?;
+        // A disk error cancels the remote wait after all local reads finish.
+        let ((), waited) = try_join(page_reads, ended.map(Ok)).await?;
         let mut retry = Vec::new();
         let waited_placement = waited.into_iter().try_for_each(|(block, end)| {
             let held = match end {

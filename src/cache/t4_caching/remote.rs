@@ -86,7 +86,11 @@ impl RemoteCache {
         self.inner.shutdown().await
     }
 
-    #[cfg(any(all(test, feature = "shuttle"), feature = "__fuzz"))]
+    #[cfg(any(
+        all(test, feature = "shuttle"),
+        feature = "__fuzz",
+        feature = "simulation"
+    ))]
     #[doc(hidden)]
     pub fn check_at_rest(
         &self,

@@ -22,6 +22,7 @@ pub enum IoCompletionOrder {
 pub struct SimIoStats {
     chunk_reads: u64,
     chunk_writes: u64,
+    failed_chunk_writes: u64,
     log_appends: u64,
     bytes_read: u64,
     bytes_written: u64,
@@ -34,6 +35,11 @@ impl SimIoStats {
 
     pub fn chunk_writes(self) -> u64 {
         self.chunk_writes
+    }
+
+    /// Counts write errors and zero-byte completions. Positive short writes can resume.
+    pub fn failed_chunk_writes(self) -> u64 {
+        self.failed_chunk_writes
     }
 
     pub fn log_appends(self) -> u64 {
@@ -110,6 +116,7 @@ impl FaultQueue {
 
     pub(crate) fn record_chunk_write(&mut self, bytes: usize) {
         self.stats.chunk_writes += 1;
+        self.stats.failed_chunk_writes += u64::from(bytes == 0);
         self.stats.bytes_written += bytes as u64;
     }
 

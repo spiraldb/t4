@@ -104,7 +104,7 @@ impl PlacementPolicy for ClockPolicy {
         self.disk.is_some()
     }
 
-    #[cfg(any(test, feature = "__fuzz"))]
+    #[cfg(any(test, feature = "__fuzz", feature = "simulation"))]
     fn occupied_chunks_at_rest(&self, tier: Tier) -> Option<Vec<ChunkId>> {
         match tier {
             Tier::Memory => Some(self.memory.occupied_chunks_at_rest()),
@@ -317,7 +317,7 @@ impl Clock {
         (word, 1 << (index % Self::WORD_BITS))
     }
 
-    #[cfg(any(test, feature = "__fuzz"))]
+    #[cfg(any(test, feature = "__fuzz", feature = "simulation"))]
     fn occupied_chunks_at_rest(&self) -> Vec<ChunkId> {
         let mut chunks = Vec::new();
         for (word_index, word) in self.words.iter().enumerate() {

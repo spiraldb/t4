@@ -296,7 +296,7 @@ impl<V: Clone> BoundedPathMap<V, (), BBTreeMap<u64, V>> {
         self.index.read(&id, |_, value| value.clone())
     }
 
-    #[cfg(any(test, feature = "__fuzz"))]
+    #[cfg(any(test, feature = "__fuzz", feature = "simulation"))]
     pub(in crate::cache) fn id_entries(&self) -> Vec<(u64, V)> {
         let mut out = Vec::new();
         self.index.scan::<u64, ()>(.., |id, entry| {
@@ -480,7 +480,7 @@ impl<V, G: SlotObservation, I: SlotIndex<V>> BoundedPathMap<V, G, I> {
 
     /// Scans all currently present values using `BBTreeMap::scan`'s shared leaf latches.
     /// Callers must not perform Shuttle synchronization or blocking operations inside `f`.
-    #[cfg(any(test, feature = "__fuzz"))]
+    #[cfg(any(test, feature = "__fuzz", feature = "simulation"))]
     pub(in crate::cache) fn for_each_value(&self, mut f: impl FnMut(&V)) {
         self.entries.scan::<Box<[u8]>, ()>(.., |_, slot| {
             f(&slot.value);
