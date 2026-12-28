@@ -38,6 +38,11 @@ import workflow_policy
 
 RUN_SUITE_PATH = CI_DIR / "run-suite.py"
 SETUP_METAL_PATH = CI_DIR / "setup-metal.sh"
+# A full checkout must fail if the baseline directory disappears.
+requires_baselines = unittest.skipUnless(
+    (CI_DIR.parent / "baselines").is_dir() or (CI_DIR.parent.parent / "Cargo.toml").is_file(),
+    "requires benchmark baselines",
+)
 
 # Exact v1 (fe898a0) expected ID sets preserved independently from run-suite.py so accidental
 # deletions or unreviewed retirements cannot slip past self-referential test fixtures.
@@ -1072,6 +1077,7 @@ class TestCmdCompareAndMergeQueueTransitions(unittest.TestCase):
         self.assertEqual(rc_unapproved, 1)
         self.assertEqual(summary_unapproved["missing"], 1)
 
+    @requires_baselines
     def test_checked_in_v0_3_2_and_ababf10_baselines_compare_cleanly_against_v2_head(self) -> None:
         v2_comp_head = make_results_payload(
             "0400000000",
@@ -1095,11 +1101,8 @@ class TestCmdCompareAndMergeQueueTransitions(unittest.TestCase):
             self.assertEqual(summary["rescaled"], expected_rescaled, msg=name)
             self.assertGreater(summary["gated_compared"], 0, msg=name)
 
-    def test_rescaled_disk_restart_geometry_against_saved_baselines_and_matching_gates(self) -> None:
-        # (a) Synthetic post-scaling full-suite payload built from the actual checked-in baselines
-        # with 4x-8x scaled `disk_restart` block counts and durations: `disk_restart` rows are
-        # marked `rescaled` (`regressions == 0`), while all compatible micro/workloads/cold_reads
-        # metrics remain strictly gated.
+    @requires_baselines
+    def test_rescaled_disk_restart_geometry_against_saved_baselines(self) -> None:
         template_records = make_full_v2_records(suite="all", include_competitors=True)
         for name, expected_rescaled in (
             ("c781563-v0.3.2.json", 2),
@@ -1162,8 +1165,7 @@ class TestCmdCompareAndMergeQueueTransitions(unittest.TestCase):
             reg_summary, _ = compare.compare_payloads(base_payload, reg_head)
             self.assertEqual(reg_summary["regressions"], 1, msg=name)
 
-        # (b) Matching `(blocks, file_blocks)` `disk_restart` rows remain strictly gated and fail
-        # on >= 10% (>= 0.25 ms floor) regression; differing `file_blocks` marks `rescaled`.
+    def test_disk_restart_gates_for_equal_and_rescaled_geometry(self) -> None:
         same_geom = {"blocks": 32768, "file_blocks": 64}
         rc_same, sum_same, _ = run_cli_compare(
             [rec("nvme/disk_restart/64m-files/build_ms", 12.0, details=same_geom)],
@@ -1175,8 +1177,7 @@ class TestCmdCompareAndMergeQueueTransitions(unittest.TestCase):
         self.assertEqual(sum_same["rescaled"], 0)
         self.assertEqual(sum_same["comparisons"][0]["status"], "regression")
 
-        # (c) A payload with ONLY rescaled `disk_restart` rows and 0 other gated comparisons
-        # fails `--fail-on-regression` closed because `gated_compared == 0`.
+        # A run with only rescaled rows lacks a gated comparison.
         rc_only_rescaled, sum_only_rescaled, md_only_rescaled = run_cli_compare(
             [rec("nvme/disk_restart/64m-files/build_ms", 4.47, details={"blocks": 8192, "file_blocks": 64})],
             [rec("nvme/disk_restart/64m-files/build_ms", 16.2, details={"blocks": 32768, "file_blocks": 64})],
@@ -1382,10 +1383,8 @@ class TestCmdCompareAndMergeQueueTransitions(unittest.TestCase):
                 malformed.append(rec(rid, 12, details=geometry | {key: bad}))
         for row in malformed:
             with self.subTest(row=row):
-                rc, result, _ = run_cli_compare([anchor], [head], monotonic_base_records=[row], fail_on_regression=True)
-                self.assertEqual(rc, 1)
-                self.assertEqual(result["comparisons"][0]["status"], "regression")
-                self.assertIsNone(result["comparisons"][0]["paired_delta_pct"])
+                with self.assertRaisesRegex(ValueError, "disk_restart"):
+                    run_cli_compare([anchor], [head], monotonic_base_records=[row])
                 with self.assertRaisesRegex(ValueError, "disk_restart"):
                     run_cli_compare([row], [head])
                 with self.assertRaisesRegex(ValueError, "disk_restart"):
@@ -2334,6 +2333,7 @@ class TestWorkflowPolicy(unittest.TestCase):
             self.assertEqual(release("HEAD~3"), "v1.0.0-rc1")
             self.assertEqual(release("HEAD~5"), "")
 
+    @unittest.skipUnless((CI_DIR.parent.parent / ".github/workflows/benchmarks.yml").is_file(), "requires repo workflow files")
     def test_workflows_share_policy_and_retain_all_phases(self) -> None:
         workflows = CI_DIR.parent.parent / ".github/workflows"
         main = (workflows / "benchmarks.yml").read_text()

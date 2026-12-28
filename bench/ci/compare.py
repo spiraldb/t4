@@ -124,6 +124,8 @@ def _validate_results_payload(payload: Any, label: str) -> tuple[dict[str, Any],
             raise ValueError(f"{label} result record {rec_id!r} missing non-empty 'name' or 'unit'")
         if not isinstance(higher, bool):
             raise ValueError(f"{label} result record {rec_id!r} must have boolean 'higher_is_better', got {higher!r}")
+        if not _valid_restart_geometry(rec):
+            raise ValueError(f"{label} record {rec_id!r} has invalid disk_restart geometry")
         if rec_id in seen_ids:
             raise ValueError(f"{label} payload has duplicate record id {rec_id!r}")
         seen_ids.add(rec_id)
@@ -152,10 +154,6 @@ def compare_payloads(
     base_system, base_results = _validate_results_payload(base_data, "base")
     head_system, head_results = _validate_results_payload(head_data, "head")
 
-    for rec in (*base_results, *head_results):
-        if not _valid_restart_geometry(rec):
-            raise ValueError(f"Invalid disk_restart geometry for {rec['id']}")
-
     validate_suite_completeness(head_system, head_results, label="head", suite_override=expected_suite, ignore_allow_missing=True)
     validate_suite_completeness(base_system, base_results, label="base", suite_override=expected_suite)
 
@@ -166,8 +164,7 @@ def compare_payloads(
         paired_base_system, paired_base_results = _validate_results_payload(paired_base_payload, "paired_base")
         validate_suite_completeness(paired_base_system, paired_base_results, label="paired_base", suite_override=expected_suite)
         systems["paired_base"] = paired_base_system
-        # An invalid paired row cannot excuse an otherwise comparable anchor regression.
-        paired_base_map = {rec["id"]: rec for rec in paired_base_results if _valid_restart_geometry(rec)}
+        paired_base_map = {rec["id"]: rec for rec in paired_base_results}
 
     for key in ("suite", "smoke", "include_competitors", "nvme_backed", "taskset_applied", "temp_dirs_retained"):
         reported = {label: system[key] for label, system in systems.items() if key in system}
@@ -203,7 +200,6 @@ def compare_payloads(
         seen_head_ids.add(rec_id)
         base_rec = base_map.get(rec_id)
         if base_rec is None:
-            head_val = require_positive_float(head_rec.get("value"), f"head {rec_id}")
             skipped = rec_id.rsplit("/", 1)[0] in skipped_flags
             if skipped:
                 informational = True
@@ -218,7 +214,7 @@ def compare_payloads(
                 "gated": not informational,
                 "threshold_pct": None if informational else gate,
                 "base": None,
-                "head": head_val,
+                "head": float(head_rec["value"]),
                 "delta_pct": None,
                 "status": "skipped" if skipped else "new",
             }
@@ -256,8 +252,6 @@ def compare_payloads(
         base = Decimal(str(base_val))
         delta = Decimal(str(head_val)) - base
         delta_pct = delta * 100 / base
-        if not math.isfinite(delta_pct):
-            raise ValueError(f"non-finite delta_pct for {rec_id}: base={base_val}, head={head_val}")
         abs_delta = abs(delta)
         higher = bool(head_rec["higher_is_better"])
 
@@ -267,10 +261,6 @@ def compare_payloads(
             paired_dec = Decimal(str(paired_val))
             paired_delta_dec = Decimal(str(head_val)) - paired_dec
             paired_pct = paired_delta_dec * 100 / paired_dec
-            if not math.isfinite(paired_pct):
-                raise ValueError(
-                    f"non-finite paired_delta_pct for {rec_id}: paired_base={paired_val}, head={head_val}"
-                )
             paired_delta_pct_rounded = float(round(paired_pct, 2))
 
         if informational:
@@ -334,7 +324,6 @@ def compare_payloads(
         rec_id = base_rec["id"]
         if rec_id in seen_head_ids:
             continue
-        base_val = require_positive_float(base_rec.get("value"), f"base {rec_id}")
         informational = is_informational_record(base_rec)
         if rec_id in RETIRED_BENCHMARK_IDS:
             retired_benches += 1
@@ -350,7 +339,7 @@ def compare_payloads(
             "higher_is_better": bool(base_rec["higher_is_better"]),
             "gated": not informational,
             "threshold_pct": None if informational else regression_threshold_pct(rec_id, threshold),
-            "base": base_val,
+            "base": float(base_rec["value"]),
             "head": None,
             "delta_pct": None,
             "status": status,
