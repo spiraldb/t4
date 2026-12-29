@@ -406,10 +406,13 @@ table.
       metadata and retires every version: a timestamp cutoff can also match an
       older replacement.
 
-    Without a strong ETag, `get_ranges` requests each span with the version
-    from its snapshot if the store supplied one. A failed span removes only
-    that snapshot. If a condition fails or the pinned version disappears,
-    the adapter requests current metadata before it retries the entire read.
+    Without a strong ETag, `get_ranges` pins each span to the snapshot version
+    if the store supplied one. A `NotFound` response to an unversioned request
+    retires all versions of the path. Any other span failure removes only the
+    original snapshot if it is still current.
+
+    If a condition fails or the pinned version disappears, the adapter
+    requests current metadata before it retries the entire read.
     A caller that names a historical version in `get_opts` leaves current
     metadata and blocks intact.
 

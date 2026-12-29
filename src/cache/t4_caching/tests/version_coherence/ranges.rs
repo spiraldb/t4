@@ -173,6 +173,7 @@ fn range_reads_refresh_on_growth_and_crossing_eof_while_pinned_clamps() {
         GetRanges(u64, u64),
         OptsBounded(u64, u64),
         OptsOffset(u64),
+        OptsSuffix(u64),
     }
 
     TestSchedule::once(|| {
@@ -186,13 +187,21 @@ fn range_reads_refresh_on_growth_and_crossing_eof_while_pinned_clamps() {
             Api::OptsBounded(50, 200),
             Api::OptsBounded(400, 500),
             Api::OptsOffset(200),
+            Api::OptsSuffix(0),
+            Api::OptsSuffix(200),
         ]
         .into_iter()
         .enumerate()
         {
             let path = Path::from(format!("grow-{i}"));
-            put(inner.as_ref(), &path, &v1);
-            assert_eq!(get_range(&store, &path, 0..100), v1);
+            if matches!(api, Api::OptsSuffix(0)) {
+                // A zero suffix tests the empty object independently of n > size.
+                put(inner.as_ref(), &path, &Bytes::new());
+                assert_eq!(head(&store, &path).size, 0);
+            } else {
+                put(inner.as_ref(), &path, &v1);
+                assert_eq!(get_range(&store, &path, 0..100), v1);
+            }
             put(inner.as_ref(), &path, &v2);
             match api {
                 Api::GetRange(s, e) => assert_eq!(
@@ -230,6 +239,17 @@ fn range_reads_refresh_on_growth_and_crossing_eof_while_pinned_clamps() {
                     })
                     .unwrap();
                     assert_eq!(got, v2.slice(o as usize..500));
+                }
+                Api::OptsSuffix(n) => {
+                    inner.take_asked();
+                    let opts = GetOptions::new().with_range(Some(GetRange::Suffix(n)));
+                    let answer = block_on(store.get_opts(&path, opts)).unwrap();
+                    assert_eq!(answer.range, 500 - n..500);
+                    assert_eq!(
+                        block_on(answer.bytes()).unwrap(),
+                        v2.slice((500 - n) as usize..)
+                    );
+                    assert_eq!(inner.take_asked().first(), Some(&Asked::Head));
                 }
             }
             assert_eq!(head(&store, &path).size, 500);
@@ -459,17 +479,28 @@ fn purged_untagged_version_refreshes_after_header_or_body_not_found() {
 }
 
 impl CountingStore {
-    fn serve_untagged_v1(&self) {
-        self.on_get(|mem, loc, mut opts| {
+    fn serve_untagged(&self, version: Option<&'static str>) {
+        self.on_get(move |mem, loc, mut opts| {
             Box::pin(async move {
                 if !opts.head {
-                    assert_eq!(opts.version.take().as_deref(), Some("v1"));
+                    assert_eq!(opts.version.take().as_deref(), version);
                 }
                 let mut answer = mem.get_opts(loc, opts).await?;
                 answer.meta.e_tag = None;
-                answer.meta.version = Some("v1".into());
+                answer.meta.version = version.map(str::to_owned);
                 Ok(answer)
             })
+        });
+    }
+
+    fn fail_body_after(&self, gate: &Arc<ManualGate>, error: object_store::Error) {
+        let wait = Arc::clone(gate);
+        self.next_body(move |_| {
+            stream::once(async move {
+                wait.wait().await;
+                Err(error)
+            })
+            .boxed()
         });
     }
 }
@@ -481,7 +512,7 @@ fn failed_untagged_spans_evict_the_snapshot_even_on_the_last_attempt() {
             let (_dir, store, inner) = t4_caching();
             let path = Path::from(fault);
             put(inner.as_ref(), &path, &file_bytes(64, 1));
-            inner.serve_untagged_v1();
+            inner.serve_untagged(Some("v1"));
             let reset = || object_store::Error::Generic {
                 store: "test",
                 source: "reset".into(),
@@ -527,20 +558,13 @@ fn delayed_untagged_span_failure_keeps_newer_metadata_and_blocks() {
             let (_dir, store, inner) = t4_caching();
             let path = Path::from("delayed");
             put(inner.as_ref(), &path, &file_bytes(64, 1));
-            inner.serve_untagged_v1();
+            inner.serve_untagged(Some("v1"));
             assert_eq!(head(&store, &path).version.as_deref(), Some("v1"));
             let gate = Arc::new(ManualGate::default());
-            let wait = Arc::clone(&gate);
             if body {
-                let error = precondition(&path, "late body");
-                inner.next_body(move |_| {
-                    stream::once(async move {
-                        wait.wait().await;
-                        Err(error)
-                    })
-                    .boxed()
-                });
+                inner.fail_body_after(&gate, precondition(&path, "late body"));
             } else {
+                let wait = Arc::clone(&gate);
                 inner.on_get(move |_, loc, opts| {
                     let wait = Arc::clone(&wait);
                     Box::pin(async move {
@@ -564,6 +588,47 @@ fn delayed_untagged_span_failure_keeps_newer_metadata_and_blocks() {
             assert!(cached && Arc::ptr_eq(&current, &after));
             let handle = block_on(store.open(&path)).unwrap();
             assert_eq!(handle.try_read_memory(0..64), Some(v2));
+            assert_eq!(inner.take_asked(), [Asked::Head]);
+        }
+    });
+}
+
+#[test]
+fn unversioned_span_not_found_retires_newer_metadata_and_blocks_after_delete() {
+    TestSchedule::once(|| {
+        for body in [false, true] {
+            let (_dir, store, inner) = t4_caching();
+            let path = Path::from("deleted");
+            put(inner.as_ref(), &path, &file_bytes(64, 1));
+            inner.serve_untagged(None);
+            assert_eq!(head(&store, &path).version, None);
+            let gate = Arc::new(ManualGate::default());
+            if body {
+                let error = object_store::Error::NotFound {
+                    path: path.to_string(),
+                    source: "deleted".into(),
+                };
+                inner.fail_body_after(&gate, error);
+            } else {
+                inner.answer_gets_late(true);
+            }
+            let mut read = pin!(store.get_ranges(&path, &[0..8, 8..16]));
+            assert!(read.as_mut().now_or_never().is_none());
+            inner.answer_gets_late(false);
+            inner.clear_on_get();
+            let v2 = file_bytes(64, 2);
+            put(&store, &path, &v2);
+            assert_eq!(get_range(&store, &path, 0..64), v2);
+            let handle = block_on(store.open(&path)).unwrap();
+            assert_eq!(handle.try_read_memory(0..64), Some(v2));
+            block_on(inner.delete(&path)).unwrap();
+            inner.take_asked();
+
+            gate.open();
+            assert_not_found(block_on(read));
+            assert_eq!(block_on(store.known_size(&path)), None);
+            assert_eq!(handle.try_read_memory(0..64), None);
+            assert_not_found(block_on(store.head(&path)));
             assert_eq!(inner.take_asked(), [Asked::Head]);
         }
     });

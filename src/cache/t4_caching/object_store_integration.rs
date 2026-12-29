@@ -458,8 +458,16 @@ impl T4Caching {
             Ok(bytes)
         }
         .await;
-        if result.is_err() && self.backend.known.forget_if_current(file) {
-            self.backend.known.sync_forgets().await;
+        if let Err(error) = &result {
+            let known = &self.backend.known;
+            if file.meta().version.is_none()
+                && matches!(error, object_store::Error::NotFound { .. })
+            {
+                known.forget_path(location);
+            } else if !known.forget_if_current(file) {
+                return result;
+            }
+            known.sync_forgets().await;
         }
         result
     }
