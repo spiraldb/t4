@@ -465,6 +465,8 @@ async fn main() -> Result<(), Error> {
         (args.blocks * Blocks::SIZE) as f64 / 1e9 / fill.as_secs_f64().max(f64::MIN_POSITIVE)
     );
     let cache = Arc::into_inner(reads.cache).expect("no read holds the cache between passes");
+    // Count a miss on the one-byte probe after reopen against pass zero.
+    let mut gets_before = source.counts().gets();
     reads.cache = Arc::new(cache.settled().await?);
 
     let probe = HostProbe::new(&args.dir)?;
@@ -486,7 +488,7 @@ async fn main() -> Result<(), Error> {
             PageCache::drop_all()?;
         }
         let order = ReadOrder::shuffled(args.blocks, args.seed.wrapping_add(pass));
-        let (gets_before, counters_before) = (source.counts().gets(), probe.sample());
+        let counters_before = probe.sample();
         let requests_before = drive_requests.sample();
         let mut report = reads.pass(pass, &order).await?;
         report.requests = drive_requests
@@ -497,7 +499,9 @@ async fn main() -> Result<(), Error> {
             .sample()
             .zip(counters_before)
             .map(|(after, before)| after.since(&before));
-        report.source_gets = source.counts().gets() - gets_before;
+        let gets_after = source.counts().gets();
+        report.source_gets = gets_after - gets_before;
+        gets_before = gets_after;
         eprintln!("{variant} {}", report.summary());
         writeln!(
             out,
