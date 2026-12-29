@@ -546,8 +546,7 @@ fn warm_head_confirms_a_cancelled_probes_retirement() {
         assert_eq!(client.unconfirmed_client_retirements(), 0);
         assert_precondition(block_on(sibling.open_listed(old).read(0..64, None)));
 
-        // Level-0 `open_listed(v2).read()` promotes `Listed` -> `Verified` via `ObjectRead::get`
-        // without calling `sync_forgets`; a subsequent warm `head` must still confirm retirement.
+        // The GET that promotes the listed hint must confirm its own retirement.
         assert_eq!(get_range(&owner, &path, 0..64), file_bytes(64, 2));
         let v2_bytes = file_bytes(64, 3);
         put(inner.as_ref(), &path, &v2_bytes);
@@ -556,7 +555,7 @@ fn warm_head_confirms_a_cancelled_probes_retirement() {
             block_on(client.open_listed(v2_meta.clone()).read(0..64, None)).unwrap(),
             v2_bytes
         );
-        assert_eq!(client.unconfirmed_client_retirements(), 1);
+        assert_eq!(client.unconfirmed_client_retirements(), 0);
         inner.take_asked();
         assert_eq!(head(&client, &path), v2_meta);
         assert!(inner.take_asked().is_empty());

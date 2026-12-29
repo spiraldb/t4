@@ -106,18 +106,24 @@ impl CacheStore {
         &self,
         path: &[u8],
         scope: crate::cache::storage::PathRetirement<'_>,
-    ) {
+    ) -> u64 {
         match self {
-            Self::InProcess(store) => store.local_cache().forget_path(path, scope),
+            Self::InProcess(store) => {
+                store.local_cache().forget_path(path, scope);
+                0
+            }
             #[cfg(unix)]
             Self::Shared(store) => store.forget_path(path, scope),
         }
     }
 
     #[cfg(feature = "object-store")]
-    pub(super) fn forget_all_paths(&self) {
+    pub(super) fn forget_all_paths(&self) -> u64 {
         match self {
-            Self::InProcess(store) => store.local_cache().forget_all_paths(),
+            Self::InProcess(store) => {
+                store.local_cache().forget_all_paths();
+                0
+            }
             #[cfg(unix)]
             Self::Shared(store) => store.forget_all_paths(),
         }
@@ -162,11 +168,12 @@ impl CacheStore {
     }
 
     #[cfg(feature = "object-store")]
-    pub(super) fn has_unconfirmed_retirements(&self) -> bool {
+    #[inline]
+    pub(super) fn confirmed_generation(&self) -> u64 {
         match self {
-            Self::InProcess(_) => false,
+            Self::InProcess(_) => 0,
             #[cfg(unix)]
-            Self::Shared(store) => store.has_unconfirmed_retirements(),
+            Self::Shared(store) => store.confirmed_generation(),
         }
     }
 

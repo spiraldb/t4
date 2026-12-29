@@ -5,12 +5,18 @@ use std::sync::{OnceLock, PoisonError};
 use std::task::{Poll, Waker};
 use std::time::Duration;
 
+#[cfg(feature = "object-store")]
+use futures_util::future::BoxFuture;
+
 use super::{InProcessCacheStore, StoreRound, TierSettings};
 use crate::cache::policy::{ReadIntent, ReadPolicy};
 use crate::cache::storage::ObjectCache;
 use crate::io::error::{Error, Result};
 #[cfg(feature = "object-store")]
-use crate::io::sync::Arc;
+use crate::io::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
 use crate::io::sync::{Mutex, RwLock, thread};
 
 mod client;
@@ -41,7 +47,22 @@ enum Probe {
     #[cfg(feature = "object-store")]
     Size,
     #[cfg(feature = "object-store")]
-    Barrier,
+    Barrier(u64),
+}
+
+impl Probe {
+    fn barrier_generation(self) -> Option<u64> {
+        match self {
+            #[cfg(feature = "object-store")]
+            Self::Barrier(generation) => Some(generation),
+            _ => None,
+        }
+    }
+}
+
+enum ProbeWait {
+    Final(HandoffWait),
+    Joined { done: HandoffWait, barriers: u64 },
 }
 
 /// Broadcasts handoff/disconnect completion to Shuttle-aware waiters without ever cloning,
@@ -126,8 +147,20 @@ impl HandoffWait {
 #[derive(Default)]
 struct HandoffState {
     active: Option<HandoffWait>,
+    // Count barrier starts so a late waiter can recognize an already finished retry.
+    barriers: u64,
+    closed_generation: u64,
     next_try: Duration,
     closed: bool,
+}
+
+impl HandoffState {
+    fn retry_at(&self, generation: Option<u64>) -> Duration {
+        match generation {
+            Some(target) if !self.closed || target > self.closed_generation => Duration::ZERO,
+            _ => self.next_try,
+        }
+    }
 }
 
 pub(in crate::cache) struct CacheRole {
@@ -144,6 +177,9 @@ pub(in crate::cache) struct CacheRole {
     /// of `local_store()` under `retirements` never misses a concurrent takeover.
     #[cfg(feature = "object-store")]
     retirements: Arc<Mutex<ClientRetirements>>,
+    /// Read the outbox watermark without its mutex on cache hits.
+    #[cfg(feature = "object-store")]
+    confirmed_generation: Arc<AtomicU64>,
 }
 
 struct OwnedCache {
@@ -172,7 +208,9 @@ impl SharedCacheStore {
         #[cfg(all(feature = "shuttle", any(test, t4_simulated)))] transport: protocol::Transport,
     ) -> Result<Self> {
         #[cfg(feature = "object-store")]
-        let retirement_capacity = tiers.client_retirement_capacity();
+        let retirements = ClientRetirements::new(tiers.client_retirement_capacity());
+        #[cfg(feature = "object-store")]
+        let confirmed_generation = retirements.lock().unwrap().confirmed_generation();
         let store = CacheRole {
             #[cfg(all(feature = "shuttle", any(test, t4_simulated)))]
             transport,
@@ -180,7 +218,9 @@ impl SharedCacheStore {
             owned: OnceLock::new(),
             client: RwLock::new(None),
             #[cfg(feature = "object-store")]
-            retirements: ClientRetirements::new(retirement_capacity),
+            retirements,
+            #[cfg(feature = "object-store")]
+            confirmed_generation,
             state: Mutex::default(),
             hand_off: Mutex::new(HandOff {
                 tiers,
@@ -231,32 +271,34 @@ impl CacheRole {
     }
 
     async fn server(self: &std::sync::Arc<Self>, probe: Probe) -> Server<'_> {
-        match self.live() {
-            Server::NoOwner => {
-                // An attempt started before `sync_forgets` may have probed before a successor
-                // listened; wait it out and run one fresh barrier probe if no owner resulted.
-                #[cfg(feature = "object-store")]
-                if probe == Probe::Barrier
-                    && let Some(in_flight) = self.active_handoff()
-                {
-                    in_flight.wait().await;
-                    if let server @ (Server::Owned(_) | Server::Owner(_)) = self.live() {
-                        return server;
-                    }
-                }
-                if let Some(done) = self.probe(probe) {
-                    done.wait().await;
-                }
-                self.live()
+        let mut joined_at = None;
+        loop {
+            match self.live() {
+                Server::NoOwner => {}
+                server => return server,
             }
-            server => server,
+            match self.probe(probe, joined_at) {
+                Some(ProbeWait::Joined { done, barriers }) => {
+                    done.wait().await;
+                    // A second non-barrier attempt suffices unless shutdown closed the
+                    // client in the meantime. A closed client only starts barriers.
+                    if joined_at.is_some() && !self.is_closed() {
+                        break;
+                    }
+                    #[cfg(feature = "object-store")]
+                    if !self.has_unconfirmed_retirements() {
+                        break;
+                    }
+                    joined_at = Some(barriers);
+                }
+                Some(ProbeWait::Final(done)) => {
+                    done.wait().await;
+                    break;
+                }
+                None => break,
+            }
         }
-    }
-
-    #[cfg(feature = "object-store")]
-    fn active_handoff(&self) -> Option<HandoffWait> {
-        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        (!state.closed).then(|| state.active.clone()).flatten()
+        self.live()
     }
 
     fn local_store(&self) -> Option<&InProcessCacheStore> {
@@ -280,7 +322,11 @@ impl CacheRole {
 
     // Only the worker touches the tier settings. Pollers share its completion and never
     // hold the state lock across replay, a socket handshake, or a thread join.
-    fn probe(self: &std::sync::Arc<Self>, probe: Probe) -> Option<HandoffWait> {
+    fn probe(
+        self: &std::sync::Arc<Self>,
+        probe: Probe,
+        joined_at: Option<u64>,
+    ) -> Option<ProbeWait> {
         struct FinishHandoff {
             role: std::sync::Arc<CacheRole>,
             started: Duration,
@@ -311,20 +357,37 @@ impl CacheRole {
             }
         }
 
+        let generation = probe.barrier_generation();
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if state.closed || !matches!(self.live(), Server::NoOwner) {
+        if (state.closed && generation.is_none()) || !matches!(self.live(), Server::NoOwner) {
             return None;
+        }
+        // A barrier that started after the first join covers this caller. Share it
+        // even if the worker finished before this caller resumed.
+        if joined_at.is_some_and(|previous| previous != state.barriers) {
+            return state.active.clone().map(ProbeWait::Final);
         }
         if let Some(active) = &state.active {
-            return (probe != Probe::Read).then(|| active.clone());
+            return (probe != Probe::Read).then(|| {
+                if generation.is_some() {
+                    ProbeWait::Joined {
+                        done: active.clone(),
+                        barriers: state.barriers,
+                    }
+                } else {
+                    ProbeWait::Final(active.clone())
+                }
+            });
         }
         let now = self.clock.now();
-        #[cfg(feature = "object-store")]
-        let force = probe == Probe::Barrier;
-        #[cfg(not(feature = "object-store"))]
-        let force = false;
-        if !force && now < state.next_try {
+        if now < state.retry_at(generation) {
             return None;
+        }
+        if let Some(target) = generation {
+            state.barriers += 1;
+            if state.closed {
+                state.closed_generation = state.closed_generation.max(target);
+            }
         }
         let role = std::sync::Arc::clone(self);
         let (signal, done) = HandoffSignal::pair();
@@ -355,6 +418,10 @@ impl CacheRole {
                 finish.outcome = crate::io::sync::catch_foreign_unwind(|| {
                     let mut hand_off = role.hand_off();
                     if role.is_closed() {
+                        #[cfg(feature = "object-store")]
+                        if generation.is_some() && role.has_unconfirmed_retirements() {
+                            return role.deliver_once(&mut hand_off);
+                        }
                         return Ok(false);
                     }
                     if role.try_open_local(&mut hand_off.tiers)? {
@@ -369,7 +436,7 @@ impl CacheRole {
             return None;
         }
         state.active = Some(done);
-        Some(ready)
+        Some(ProbeWait::Final(ready))
     }
 
     async fn shutdown(&self) -> Result<()> {
@@ -470,13 +537,36 @@ impl CacheRole {
         }
     }
 
-    fn try_connect_owner(&self, hand_off: &mut HandOff) -> Result<bool> {
-        if self.is_closed() {
-            return Ok(false);
+    // The handoff worker owns the socket through its reply and disconnect. It never
+    // publishes a session or tries to acquire the file lock for a closed client.
+    #[cfg(feature = "object-store")]
+    fn deliver_once(&self, hand_off: &mut HandOff) -> Result<bool> {
+        struct WakeWorker(thread::Thread);
+
+        impl std::task::Wake for WakeWorker {
+            fn wake(self: std::sync::Arc<Self>) {
+                self.0.unpark();
+            }
         }
+
+        let Some(owner) = self.connect_owner(hand_off)? else {
+            return Ok(false);
+        };
+        let waker = Waker::from(std::sync::Arc::new(WakeWorker(thread::current())));
+        let mut cx = std::task::Context::from_waker(&waker);
+        let mut barrier = std::pin::pin!(owner.sync_barrier());
+        loop {
+            match barrier.as_mut().poll(&mut cx) {
+                Poll::Ready(result) => return result.map(|()| true),
+                Poll::Pending => thread::park(),
+            }
+        }
+    }
+
+    fn connect_owner(&self, hand_off: &mut HandOff) -> Result<Option<OwnerConnection>> {
         hand_off.connections += 1;
         let (file_system, first_file) = hand_off.tiers.owner_socket_target();
-        let Some(owner) = OwnerConnection::connect(
+        OwnerConnection::connect(
             file_system,
             first_file,
             #[cfg(feature = "object-store")]
@@ -484,8 +574,14 @@ impl CacheRole {
             hand_off.connections,
             #[cfg(all(feature = "shuttle", any(test, t4_simulated)))]
             &self.transport,
-        )?
-        else {
+        )
+    }
+
+    fn try_connect_owner(&self, hand_off: &mut HandOff) -> Result<bool> {
+        if self.is_closed() {
+            return Ok(false);
+        }
+        let Some(owner) = self.connect_owner(hand_off)? else {
             return Ok(false);
         };
         let owner = std::sync::Arc::new(owner);
@@ -507,11 +603,7 @@ impl CacheRole {
 
     #[cfg(feature = "object-store")]
     fn has_unconfirmed_retirements(&self) -> bool {
-        !self
-            .retirements
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .is_empty()
+        self.unconfirmed_generation().is_some()
     }
 
     #[cfg(feature = "object-store")]
@@ -519,13 +611,13 @@ impl CacheRole {
         &self,
         local_op: impl FnOnce(&InProcessCacheStore),
         record_op: impl FnOnce(&mut ClientRetirements) -> Option<protocol::ClientFrame>,
-    ) {
+    ) -> u64 {
         if let Some(store) = self.local_store() {
             local_op(store);
-            return;
+            return 0;
         }
         // Bind `owner` outside `ret` so `Arc<OwnerConnection>` never drops under `retirements`.
-        let mut live_owner = None;
+        let live_owner;
         let mut ret = self
             .retirements
             .lock()
@@ -533,22 +625,22 @@ impl CacheRole {
         if let Some(store) = self.local_store() {
             drop(ret);
             local_op(store);
-            return;
+            return 0;
         }
-        if let Some(frame) = record_op(&mut ret) {
-            live_owner = self
-                .client
-                .read()
-                .unwrap_or_else(PoisonError::into_inner)
-                .as_ref()
-                .filter(|owner| !owner.owner_gone())
-                .cloned();
-            if let Some(owner) = &live_owner {
-                owner.try_flush_retirement(&mut ret, &frame);
-            }
+        let Some(frame) = record_op(&mut ret) else {
+            return 0;
+        };
+        live_owner = self
+            .client
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .filter(|owner| !owner.owner_gone())
+            .cloned();
+        if let Some(owner) = &live_owner {
+            owner.try_flush_retirement(&mut ret, &frame);
         }
-        drop(ret);
-        drop(live_owner);
+        ret.generation
     }
 }
 
@@ -570,7 +662,7 @@ struct ClientRetirements {
     // Latest queued retirement, even when the outbox coalesces paths.
     generation: u64,
     flushed: Option<RetirementReceipt>,
-    confirmed: Option<RetirementReceipt>,
+    confirmed_generation: Arc<AtomicU64>,
 }
 
 #[cfg(feature = "object-store")]
@@ -580,17 +672,12 @@ impl ClientRetirements {
         self.paths.len() + usize::from(self.overflowed_at_gen.is_some())
     }
 
-    #[cfg(all(feature = "shuttle", any(test, t4_simulated)))]
-    fn unconfirmed_generation(&self) -> Option<u64> {
-        (!self.is_empty()).then_some(self.generation)
+    fn confirmed_generation(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.confirmed_generation)
     }
 
-    #[cfg(all(feature = "shuttle", any(test, t4_simulated)))]
-    fn confirmed_through(&self, generation: u64) -> bool {
-        self.is_empty()
-            || self
-                .confirmed
-                .is_some_and(|receipt| receipt.generation >= generation)
+    fn unconfirmed_generation(&self) -> Option<u64> {
+        (!self.is_empty()).then_some(self.generation)
     }
 
     /// Coalesced byte budget for one reconnect/outbox flush (`1` slot in `FrameSender`, 1/4 of
@@ -604,7 +691,7 @@ impl ClientRetirements {
             paths: HashMap::new(),
             generation: 0,
             flushed: None,
-            confirmed: None,
+            confirmed_generation: Arc::default(),
         }))
     }
 
@@ -719,10 +806,13 @@ impl ClientRetirements {
         let covers = |last: RetirementReceipt| {
             last.connection == receipt.connection && receipt.generation <= last.generation
         };
-        if self.confirmed.is_some_and(covers) || !self.flushed.is_some_and(covers) {
+        if !self.flushed.is_some_and(covers)
+            || receipt.generation <= self.confirmed_generation.load(Ordering::Relaxed)
+        {
             return;
         }
-        self.confirmed = Some(receipt);
+        self.confirmed_generation
+            .store(receipt.generation, Ordering::Release);
         if receipt.generation >= self.generation {
             self.clear();
         } else if self.overflowed_at_gen.is_none() {
@@ -742,11 +832,12 @@ impl ClientRetirements {
     }
 
     fn confirm_local(&mut self) {
-        self.clear();
-        self.flushed = Some(RetirementReceipt {
+        let receipt = RetirementReceipt {
             connection: u64::MAX,
             generation: self.generation,
-        });
+        };
+        self.flushed = Some(receipt);
+        self.confirm(receipt);
     }
 }
 
@@ -791,46 +882,55 @@ impl SharedCacheStore {
         &self,
         path: &[u8],
         scope: crate::cache::storage::PathRetirement<'_>,
-    ) {
+    ) -> u64 {
         self.role.record_retirement(
             |store| store.local_cache().forget_path(path, scope),
             |ret| ret.record_path(path, scope),
-        );
+        )
     }
 
     #[cfg(feature = "object-store")]
-    pub(super) fn forget_all_paths(&self) {
+    pub(super) fn forget_all_paths(&self) -> u64 {
         self.role.record_retirement(
             |store| store.local_cache().forget_all_paths(),
             ClientRetirements::record_all,
-        );
+        )
     }
 
     #[cfg(feature = "object-store")]
-    pub(super) fn has_unconfirmed_retirements(&self) -> bool {
-        self.role.local_store().is_none() && self.role.has_unconfirmed_retirements()
+    #[inline]
+    pub(super) fn confirmed_generation(&self) -> u64 {
+        self.role.confirmed_generation.load(Ordering::Acquire)
     }
 
     #[cfg(feature = "object-store")]
     pub(super) async fn sync_forgets(&self) {
-        if self.role.local_store().is_some() || !self.role.has_unconfirmed_retirements() {
-            return;
+        if self.role.local_store().is_none() && self.role.has_unconfirmed_retirements() {
+            self.sync_pending_forgets().await;
         }
-        // Try an existing connection first; force at most one fresh barrier probe per call.
-        if let Server::Owner(owner) = self.role.live() {
-            if owner.sync_barrier().await.is_ok() {
-                return;
+    }
+
+    #[cfg(feature = "object-store")]
+    #[cold]
+    fn sync_pending_forgets(&self) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
+            // Try an existing connection first; force at most one fresh barrier probe per call.
+            if let Server::Owner(owner) = self.role.live() {
+                if owner.sync_barrier().await.is_ok() {
+                    return;
+                }
+                owner.disconnect();
             }
-            owner.disconnect();
-        }
-        if self.role.local_store().is_some() || !self.role.has_unconfirmed_retirements() {
-            return;
-        }
-        if let Server::Owner(owner) = self.role.server(Probe::Barrier).await
-            && owner.sync_barrier().await.is_err()
-        {
-            owner.disconnect();
-        }
+            let Some(target) = self.role.unconfirmed_generation() else {
+                return;
+            };
+            if let Server::Owner(owner) = self.role.server(Probe::Barrier(target)).await
+                && self.confirmed_generation() < target
+                && owner.sync_barrier().await.is_err()
+            {
+                owner.disconnect();
+            }
+        })
     }
 
     pub(super) async fn shutdown(&self) -> Result<()> {
@@ -863,22 +963,25 @@ impl CacheRole {
         self.is_closed() && self.local_store().is_none()
     }
 
-    #[cfg(all(any(test, t4_simulated), feature = "shuttle", feature = "object-store"))]
+    #[cfg(all(
+        feature = "shuttle",
+        feature = "object-store",
+        any(test, all(feature = "__fuzz", t4_simulated))
+    ))]
+    pub(in crate::cache) fn closed_retry_delay(&self, generation: u64) -> Duration {
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state
+            .retry_at(Some(generation))
+            .saturating_sub(self.clock.now())
+    }
+
+    #[cfg(feature = "object-store")]
     pub(in crate::cache) fn unconfirmed_generation(&self) -> Option<u64> {
         let ret = self
             .retirements
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         ret.unconfirmed_generation()
-    }
-
-    #[cfg(all(any(test, t4_simulated), feature = "shuttle", feature = "object-store"))]
-    pub(in crate::cache) fn confirmed_through(&self, generation: u64) -> bool {
-        let ret = self
-            .retirements
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        ret.confirmed_through(generation)
     }
 
     #[cfg(all(feature = "shuttle", feature = "object-store", any(test, t4_simulated)))]
@@ -950,6 +1053,7 @@ mod retirement_unit_tests {
         crate::io::test_schedule::TestSchedule::once(|| {
             let retirements = ClientRetirements::new(1);
             let mut pending = retirements.lock().unwrap();
+            let confirmed_generation = pending.confirmed_generation();
             pending.record_path(b"a", PathRetirement::All).unwrap();
             let first = pending.flush_pending_to(1, |_| {}).unwrap();
             pending.record_path(b"b", PathRetirement::All).unwrap();
@@ -959,11 +1063,20 @@ mod retirement_unit_tests {
             for receipt in [first, overflow] {
                 pending.confirm(receipt);
                 assert_eq!(
+                    confirmed_generation.load(Ordering::Acquire),
+                    receipt.generation
+                );
+                assert_eq!(
                     pending.replay_since(0),
                     protocol::ClientFrame::ForgetAllPaths.encode()
                 );
             }
             pending.confirm(latest);
+            pending.confirm(first);
+            assert_eq!(
+                confirmed_generation.load(Ordering::Acquire),
+                latest.generation
+            );
             assert!(pending.is_empty());
         });
     }

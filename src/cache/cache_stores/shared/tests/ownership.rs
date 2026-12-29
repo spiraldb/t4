@@ -333,8 +333,8 @@ fn shutdown_waits_for_active_handoff_then_closes() {
         block_on(store.sync_forgets());
         assert_eq!(
             store.unconfirmed_retirements(),
-            1,
-            "a closed client never reconnects"
+            0,
+            "a closed client delivers retirements without a persistent session"
         );
         assert!(store.owner_connection().is_none());
         assert!(store.local_cache().is_none());
@@ -387,4 +387,117 @@ fn a_stalled_handshake_does_not_block_a_read_or_a_barrier_poll() {
         block_on(barrier);
         assert_eq!(store.unconfirmed_retirements(), 1);
     });
+}
+
+#[cfg(feature = "shuttle")]
+#[test]
+fn a_late_handoff_waiter_reuses_the_first_barrier_receipt() {
+    use std::task::{Context, Waker};
+
+    crate::io::test_schedule::TestSchedule::once(|| {
+        let dir = TestDirectory::new();
+        let inner = Arc::new(InMemory::new());
+        let owner = shared(&inner, &dir).build().unwrap();
+        let client = shared(&inner, &dir).build().unwrap();
+        drop(owner);
+        wait_until(|| owner_gone(&client));
+        let _successor = shared(&inner, &dir).build().unwrap();
+        let store = client.cache_store();
+        store.forget_all_paths();
+        dir.transport.hold_handshakes();
+        let mut first = std::pin::pin!(store.sync_forgets());
+        let mut late = std::pin::pin!(store.sync_forgets());
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(first.as_mut().poll(&mut cx).is_pending());
+        assert!(late.as_mut().poll(&mut cx).is_pending());
+        dir.transport.release_handshakes();
+        block_on(first);
+        assert_eq!(store.unconfirmed_retirements(), 0);
+        let connection = store.owner_connection().unwrap();
+        let sent = connection.socket_bytes().0;
+        block_on(late);
+        assert_eq!(connection.socket_bytes().0, sent);
+    });
+}
+
+#[cfg(feature = "shuttle")]
+#[test]
+fn concurrent_barriers_share_one_retry_after_a_failed_handshake() {
+    use std::task::{Context, Waker};
+
+    for closed in [false, true] {
+        crate::io::test_schedule::TestSchedule::once(move || {
+            let dir = TestDirectory::new();
+            let inner = Arc::new(InMemory::new());
+            let owner = shared(&inner, &dir).build().unwrap();
+            let client = shared(&inner, &dir).build().unwrap();
+            if closed {
+                block_on(client.shutdown()).unwrap();
+            }
+            drop(owner);
+            if !closed {
+                wait_until(|| owner_gone(&client));
+            }
+            let holder = T4Caching::builder(inner.clone())
+                .with_memory_capacity(MIB)
+                .with_disk_file(dir.path().join("cache"), 8 * MIB)
+                .with_test_file_system(dir.file_system.clone())
+                .build()
+                .unwrap();
+            let file = dir
+                .file_system
+                .open_existing(&dir.path().join("cache"), true)
+                .unwrap();
+            let address = OwnerAddress::of(file.identity().unwrap(), &dir.transport).unwrap();
+            let listener = address.listen().unwrap();
+            let store = client.cache_store();
+            let role = store.shared_role().unwrap();
+            let attempts = || role.hand_off().connections;
+            let before = attempts();
+            store.forget_all_paths();
+            let mut callers = (0..6)
+                .map(|_| Box::pin(store.sync_forgets()))
+                .collect::<Vec<_>>();
+            for caller in &mut callers {
+                assert!(
+                    caller
+                        .as_mut()
+                        .poll(&mut Context::from_waker(Waker::noop()))
+                        .is_pending()
+                );
+            }
+            let (socket, _) = listener.accept().unwrap();
+            Hello::receive(&socket).unwrap();
+            address.remove();
+            drop(socket);
+            drop(listener);
+            // Late waiters must share the retry even after its worker exits.
+            for caller in callers {
+                block_on(caller);
+            }
+            assert!(
+                (1..=2).contains(&(attempts() - before)),
+                "probes: {}",
+                attempts() - before
+            );
+            assert_eq!(store.unconfirmed_retirements(), 1);
+            if closed {
+                let failed = attempts();
+                block_on(store.sync_forgets());
+                assert_eq!(attempts(), failed);
+                store.forget_all_paths();
+                block_on(store.sync_forgets());
+                assert_eq!(attempts(), failed + 1);
+                drop(holder);
+                let successor = shared(&inner, &dir).build().unwrap();
+                dir.transport.advance_clock(Hello::WAIT);
+                block_on(store.sync_forgets());
+                assert_eq!(attempts(), failed + 2);
+                assert_eq!(store.unconfirmed_retirements(), 0);
+                assert!(role.client_closed());
+                assert!(store.owner_connection().is_none());
+                drop(successor);
+            }
+        });
+    }
 }
