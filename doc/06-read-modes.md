@@ -83,6 +83,10 @@ PVLDB 16(11), 2023) establish five constraints:
    `ObjectCache::start_read` returns a `PartialRead` and `TierWork`, and the
    front end awaits `TierWork` alongside GETs.
 
+   Each `TierWork` runs up to 16 promotions at once.
+   It places each completed block into the read and releases the temporary pin.
+   If memory has no space, it submits a page read immediately.
+
    `InFlight` (`src/cache/storage/in_flight/mod.rs`) ensures each absent block is
    fetched once:
    - **Single-flight claiming:** A read claims every remote block it will
@@ -92,9 +96,10 @@ PVLDB 16(11), 2023) establish five constraints:
    - **Racing in-flight blocks:** A racing read may join an existing claim
      when its planned `race` count exceeds the requests already in flight.
      The first completed fetch caches the block and discards the other copies.
-   - **Failure recovery:** If a fetch fails, cancels, or cannot allocate a
-     chunk, waiting readers receive `FetchEnd::Abandoned` and retry those
-     blocks themselves.
+   - **Failure recovery.** If all producers fail or cancel, readers receive
+     `FetchEnd::Abandoned` and retry the block.
+     If no tier can accept the block, the producer passes the bytes to the readers.
+     The same rule applies if eviction closes the chunk before the producer checks the index entry.
    - **`Admit::Discard`:** Discarded blocks still claim an `InFlight` slot so
      concurrent readers share one remote GET. Rather than allocate a temporary
      1 MiB heap buffer upfront, `Landing::Passing` retains zero-copy `Bytes`
@@ -193,7 +198,8 @@ PVLDB 16(11), 2023) establish five constraints:
    `PlannedGet::with_late_race(after)` starts at dispatch. The first poll
    can consume part or all of the delay. At the deadline, the late request
    asks only for bytes that the first request still owes. The first request
-   to deliver those bytes wins.
+   to deliver those bytes wins. Each request measures time to first byte
+   from its own dispatch. A late winner excludes the delay before dispatch.
 
    `RaceStragglers` adds a deadline to each normal or `Latency` GET from
    `FetchRuns`. Bulk GETs supply samples but never race. For each planned

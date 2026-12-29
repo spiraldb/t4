@@ -76,11 +76,16 @@ impl LandedBlock {
         }
     }
 
-    /// Its fetch ends: on disk, or wherever the index holds it, if anywhere.
-    pub(in crate::cache) fn ended(self, location: Option<Location>) {
+    pub(super) fn finish_at_published(self, location: Option<Location>) {
         if let Some(claim) = self.claim {
             claim.ended(location);
         }
+    }
+
+    /// A stopped queue only knows the index entry. An unchecked RAM location
+    /// can hide the bytes that `FetchState::ready_end` already holds.
+    pub(super) fn ended(self, location: Option<Location>) {
+        self.finish_at_published(location.filter(|at| matches!(at, Location::Disk(_))));
     }
 }
 

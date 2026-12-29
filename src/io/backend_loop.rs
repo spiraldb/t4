@@ -1,9 +1,11 @@
 use std::collections::hash_map::{Entry, OccupiedEntry};
 use std::collections::{HashMap, VecDeque};
+use std::mem::ManuallyDrop;
 use std::task::Waker;
 
 use crate::io::aligned_buf::AlignedBuf;
 use crate::io::error::{Error, Result};
+use crate::io::file_system::UnlockOnDrop;
 use crate::io::sync::Arc;
 use crate::io::sync::mpsc;
 use crate::io::waker_relay::WakerRelay;
@@ -52,6 +54,8 @@ pub(crate) struct DeferredCompletion(DeferredCompletionKind);
 
 enum DeferredCompletionKind {
     Inflight(InflightRequest),
+    // The kernel can still use the pages even if this batch never reaches flush_completions.
+    Unreaped(ManuallyDrop<InflightRequest>, Error),
     RequestError(WorkerRequest, Error),
 }
 
@@ -60,6 +64,7 @@ impl DeferredCompletion {
     fn submission_seq(&self) -> u64 {
         match &self.0 {
             DeferredCompletionKind::Inflight(inflight) => inflight.submission_seq,
+            DeferredCompletionKind::Unreaped(inflight, _) => inflight.submission_seq,
             DeferredCompletionKind::RequestError(request, _) => request.submission_seq(),
         }
     }
@@ -74,6 +79,9 @@ impl DeferredCompletion {
     fn complete(self, read_wakers: Option<&mut Vec<Waker>>) {
         match self.0 {
             DeferredCompletionKind::Inflight(request) => request.complete(read_wakers),
+            DeferredCompletionKind::Unreaped(request, err) => {
+                ManuallyDrop::into_inner(request).fail_unreaped(err);
+            }
             DeferredCompletionKind::RequestError(request, err) => request.fail(err, read_wakers),
         }
     }
@@ -253,8 +261,8 @@ impl SubmissionEntry {
     }
 }
 
-// SAFETY: `BackendLoop` keeps the backing `AlignedBuf` / `OutputMemory` pages exclusively valid
-// for the transfer's direction and drains every submitted operation before dropping its buffer.
+// SAFETY: `BackendLoop` owns the pages for each transfer. It retains them until the
+// operation completes, or until process exit if the driver cannot prove completion.
 unsafe impl Send for SubmissionEntry {}
 
 pub(crate) trait IoDriver {
@@ -267,12 +275,14 @@ pub(crate) trait IoDriver {
     fn push_with_seq(&mut self, entry: SubmissionEntry, _submission_seq: u64) -> Result<()> {
         self.push(entry)
     }
+    /// Submit without a wait. Under pressure, the worker can retry the untaken suffix after a flush.
     fn submit(&mut self) -> Result<()>;
     /// The worker can wait for a completion if a new request also wakes it.
     fn submit_or_wait(&mut self, _request_rx: &mpsc::Receiver<WorkerRequest>) -> Result<()> {
         self.submit()
     }
-    /// Pushed entries the kernel hasn't taken: after a failed `submit` they never run.
+    /// On a failed submit, the untaken entries form a suffix of the batch in push order.
+    /// A completion wait must never submit this suffix.
     fn unsubmitted(&mut self) -> usize;
     fn pop_completion(&mut self) -> Option<CompletionEvent>;
     /// Returning early is fine: the loop checks requests and completions, then waits again.
@@ -350,10 +360,14 @@ impl ReadGate {
 pub(crate) struct BackendLoop<D: IoDriver> {
     receiver: mpsc::Receiver<WorkerRequest>,
     receiver_disconnected: bool,
+    failed: bool,
     driver: D,
+    unlock: Option<Arc<UnlockOnDrop>>,
     queue_depth: usize,
     pending_request: Option<WorkerRequest>,
     pending_resubmits: VecDeque<(RequestId, usize)>,
+    // In SQ order, including resubmissions. A failed submit can leave any suffix untaken.
+    batch_requests: Vec<RequestId>,
     inflight_requests: HashMap<RequestId, InflightRequest>,
     deferred: Vec<DeferredCompletion>,
     ready_read_wakers: Vec<Waker>,
@@ -368,10 +382,13 @@ impl<D: IoDriver> BackendLoop<D> {
         Self {
             receiver: rx,
             receiver_disconnected: false,
+            failed: false,
             driver,
+            unlock: None,
             queue_depth,
             pending_request: None,
             pending_resubmits: VecDeque::new(),
+            batch_requests: Vec::new(),
             inflight_requests: HashMap::new(),
             deferred: Vec::new(),
             ready_read_wakers: Vec::new(),
@@ -396,6 +413,11 @@ impl<D: IoDriver> BackendLoop<D> {
     #[cfg(any(unix, test, all(feature = "shuttle", t4_simulated)))]
     pub(crate) fn set_read_waker(&mut self, relay: Arc<WakerRelay>) {
         self.read_waker = Some(relay);
+    }
+
+    #[cfg(any(unix, all(feature = "shuttle", any(test, t4_simulated))))]
+    pub(super) fn set_unlock(&mut self, unlock: Arc<UnlockOnDrop>) {
+        self.unlock = Some(unlock);
     }
 
     const fn encode_user_data(request_id: RequestId, op_index: usize) -> u64 {
@@ -452,19 +474,16 @@ impl<D: IoDriver> BackendLoop<D> {
             self.poll_completions(true);
             self.flush_completions();
 
-            let submit_res = self.submit_requests();
-            self.flush_completions();
-            if let Err(err) = submit_res {
+            if let Err(err) = self.submit_and_flush() {
                 self.fail_all(err);
                 self.flush_completions();
                 return;
             }
-            if self.receiver_disconnected && self.pending_request.is_none() {
-                self.finish_in_flight();
-                return;
-            }
 
             if self.inflight_requests.is_empty() && self.pending_request.is_none() {
+                if self.receiver_disconnected {
+                    return;
+                }
                 match self.receiver.recv() {
                     Ok(request) => self.pending_request = Some(request),
                     Err(_) => {
@@ -507,6 +526,9 @@ impl<D: IoDriver> BackendLoop<D> {
 
     #[cfg(feature = "simulation")]
     pub(crate) fn intake_submissions(&mut self, deferred: &mut Vec<DeferredCompletion>) -> usize {
+        if self.failed {
+            return 0;
+        }
         let popped = match self.submit_requests() {
             Ok(popped) => popped,
             Err(err) => {
@@ -524,38 +546,21 @@ impl<D: IoDriver> BackendLoop<D> {
         deferred.append(&mut self.deferred);
     }
 
-    /// The loop returns only after this, so no buffer the kernel still fills is freed, no caller
-    /// waits forever, and no file closes under an operation.
     #[cfg(any(unix, test, all(feature = "shuttle", t4_simulated)))]
-    fn finish_in_flight(&mut self) {
-        while !self.inflight_requests.is_empty() {
-            if let Err(err) = self.driver.wait_for_progress(None) {
-                self.fail_wait(err);
-                return;
-            }
-            self.poll_completions(true);
-            self.flush_completions();
-            let resubmit_res = self.submit_resubmits();
-            self.flush_completions();
-            if let Err(err) = resubmit_res {
-                self.fail_all(err);
-                self.flush_completions();
-                return;
-            }
-        }
-    }
-
-    #[cfg(any(unix, test, all(feature = "shuttle", t4_simulated)))]
-    fn submit_resubmits(&mut self) -> Result<()> {
-        if self.push_pending_resubmits() {
-            self.driver.submit()?;
+    fn submit_and_flush(&mut self) -> Result<()> {
+        self.submit_requests()?;
+        self.flush_completions();
+        // Only a successful submit can retry under pressure. A fatal drain must
+        // leave the unsubmitted suffix untouched.
+        if !self.batch_requests.is_empty() && self.driver.unsubmitted() != 0 {
+            self.driver.submit_or_wait(&self.receiver)?;
         }
         Ok(())
     }
 
-    /// Pushes queued partial-transfer tails back to the driver while submission slots remain.
-    fn push_pending_resubmits(&mut self) -> bool {
-        let mut submitted_any = false;
+    /// Each batch starts with partial transfers that await resubmission.
+    fn start_batch(&mut self) {
+        self.batch_requests.clear();
         while let Some(&(request_id, op_index)) = self.pending_resubmits.front() {
             let Entry::Occupied(mut slot) = self.inflight_requests.entry(request_id) else {
                 self.pending_resubmits.pop_front();
@@ -578,7 +583,7 @@ impl<D: IoDriver> BackendLoop<D> {
                 .submission_entry(op_index, user_data)
                 .expect("resubmit op missing from inflight request");
             match self.driver.push(entry) {
-                Ok(()) => submitted_any = true,
+                Ok(()) => self.batch_requests.push(request_id),
                 Err(err) => {
                     if let Some(done) = InflightRequest::finish_op(slot, Some(err)) {
                         self.defer_inflight(done);
@@ -586,11 +591,10 @@ impl<D: IoDriver> BackendLoop<D> {
                 }
             }
         }
-        submitted_any
     }
 
     fn submit_requests(&mut self) -> Result<usize> {
-        let mut submitted_any = self.push_pending_resubmits();
+        self.start_batch();
         let mut popped_ops = 0usize;
 
         while self.pending_resubmits.is_empty() {
@@ -628,12 +632,10 @@ impl<D: IoDriver> BackendLoop<D> {
                 self.pending_request = Some(request);
                 break;
             }
-            if self.submit_request(request) {
-                submitted_any = true;
-            }
+            self.submit_request(request);
         }
 
-        if submitted_any {
+        if !self.batch_requests.is_empty() {
             if self.deferred.is_empty()
                 && self.pending_request.is_none()
                 && self.pending_resubmits.is_empty()
@@ -648,7 +650,7 @@ impl<D: IoDriver> BackendLoop<D> {
         Ok(popped_ops)
     }
 
-    fn submit_request(&mut self, request: WorkerRequest) -> bool {
+    fn submit_request(&mut self, request: WorkerRequest) {
         let slot = loop {
             self.next_request_id = self.next_request_id.wrapping_add(1);
             if let Entry::Vacant(slot) = self.inflight_requests.entry(self.next_request_id) {
@@ -706,7 +708,7 @@ impl<D: IoDriver> BackendLoop<D> {
                 if index == 0 {
                     let failed = slot.remove();
                     self.defer_inflight_error(failed, err);
-                    return false;
+                    return;
                 }
                 // Only the prefix that reached the driver can produce completions.
                 let request = slot.get_mut();
@@ -714,8 +716,8 @@ impl<D: IoDriver> BackendLoop<D> {
                 request.error = Some(err);
                 break;
             }
+            self.batch_requests.push(request_id);
         }
-        true
     }
 
     fn poll_completions(&mut self, allow_resubmit: bool) {
@@ -812,34 +814,41 @@ impl<D: IoDriver> BackendLoop<D> {
         self.flush_completions();
     }
 
-    /// Waits for the operations the kernel took first: they still use their buffers. Only the
-    /// untaken ones, which nothing will fill, fail at once.
+    /// The final drain collects any available completions before the channel snapshot.
     fn fail_all(&mut self, err: Error) {
         let msg = format!("io worker failed: {err}");
-        self.drain_submitted_deferred();
-        self.fail_remaining(&msg);
+        let drain_error = self.drain_submitted_deferred();
+        self.fail_remaining_with(drain_error, || Error::worker_failed(&msg));
     }
 
-    fn fail_remaining(&mut self, msg: &str) {
-        self.fail_remaining_with(|| Error::worker_failed(msg));
-    }
-
-    fn fail_remaining_with(&mut self, make_err: impl Fn() -> Error) {
+    fn fail_remaining_with(&mut self, drain_error: Option<Error>, make_err: impl Fn() -> Error) {
+        self.failed = true;
+        // Snapshot the channel before flush_completions can invoke a caller that retries.
+        let queued: Vec<_> = std::iter::from_fn(|| self.receiver.try_recv().ok()).collect();
         self.pending_resubmits.clear();
         let mut inflight: Vec<_> = self.inflight_requests.drain().collect();
         // Oldest first, even when request IDs wrap or a short transfer awaits resubmission.
         inflight.sort_unstable_by_key(|(id, _)| {
             std::cmp::Reverse(self.next_request_id.wrapping_sub(*id))
         });
-        let pending = self.pending_request.take();
-        let mut queued = Vec::new();
-        while let Ok(request) = self.receiver.try_recv() {
-            queued.push(request);
-        }
         for (_, request) in inflight {
-            self.defer_inflight_error(request, make_err());
+            if let Some(err) = &drain_error
+                && request.remaining != 0
+            {
+                if matches!(request.kind, InflightRequestKind::Write { .. }) {
+                    // Without a CQE, the kernel can still write. Keep the flock until process exit.
+                    std::mem::forget(self.unlock.take());
+                }
+                self.deferred
+                    .push(DeferredCompletion(DeferredCompletionKind::Unreaped(
+                        ManuallyDrop::new(request),
+                        Error::worker_failed(err.to_string()),
+                    )));
+            } else {
+                self.defer_inflight_error(request, make_err());
+            }
         }
-        if let Some(request) = pending {
+        if let Some(request) = self.pending_request.take() {
             self.defer_request_error(request, make_err());
         }
         for request in queued {
@@ -847,16 +856,10 @@ impl<D: IoDriver> BackendLoop<D> {
         }
     }
 
-    /// Waits for every kernel-taken operation so `inflight_requests` never drops `AlignedBuf` /
-    /// `OutputMemory` pages while kernel DMA still accesses them.
-    fn drain_submitted(&mut self) {
-        self.drain_submitted_deferred();
-        self.flush_completions();
-    }
-
-    fn drain_submitted_deferred(&mut self) {
+    /// On a fatal drain error, each request counts only operations that can still use its pages.
+    fn drain_submitted_deferred(&mut self) -> Option<Error> {
         if self.inflight_requests.is_empty() {
-            return;
+            return None;
         }
         // Reap ready completions first. Otherwise, a driver can execute an unsubmitted
         // entry in `wait_for_progress` when only ready completions remain.
@@ -865,19 +868,22 @@ impl<D: IoDriver> BackendLoop<D> {
         while self.driver_operations_in_flight() > untaken {
             let wait = self.driver.wait_for_progress(None);
             self.poll_completions(false);
-            if let Err(err) = wait {
-                // A broken ring can deny even the final completion-only drain.
-                // Without a CQE the kernel can still access these pages after
-                // close. Retain the buffers and fail their callers.
-                if self.driver_operations_in_flight() > untaken {
-                    for (_, request) in self.inflight_requests.drain() {
-                        request.fail_unreaped(Error::worker_failed(err.to_string()));
+            if let Err(err) = wait
+                && self.driver_operations_in_flight() > untaken
+            {
+                // Neither the unsubmitted SQ suffix nor a partial transfer that awaits
+                // resubmission can still access its buffer. Other operations lack a CQE.
+                let queued = self.batch_requests.iter().rev().take(untaken);
+                let tails = self.pending_resubmits.iter().map(|(id, _)| id);
+                for id in queued.chain(tails) {
+                    if let Some(request) = self.inflight_requests.get_mut(id) {
+                        request.remaining -= 1;
                     }
-                    self.pending_resubmits.clear();
                 }
-                break;
+                return Some(err);
             }
         }
+        None
     }
 
     /// Operations currently owned by `self.driver` (taken by the kernel or queued unsubmitted).
@@ -909,7 +915,7 @@ impl<D: AbortableDriver> BackendLoop<D> {
         let msg = format!("io worker aborted: {err}");
         // A resubmitted tail has a new driver sequence. Use the original request sequence.
         self.driver.discard_all();
-        self.fail_remaining(&msg);
+        self.fail_remaining_with(None, || Error::worker_failed(&msg));
         self.deferred
             .sort_by_key(DeferredCompletion::submission_seq);
         deferred.append(&mut self.deferred);
@@ -918,13 +924,11 @@ impl<D: AbortableDriver> BackendLoop<D> {
 
 impl<D: IoDriver> Drop for BackendLoop<D> {
     fn drop(&mut self) {
-        // Drain kernel-taken DMA operations first; when `read_waker` is configured, fail any
-        // remaining unsubmitted or queued requests through `flush_completions` to the read relay.
-        self.drain_submitted();
-        if self.read_waker.is_some() {
-            self.fail_remaining_with(Error::worker_disconnected);
-            self.flush_completions();
+        if !self.failed {
+            let drain_error = self.drain_submitted_deferred();
+            self.fail_remaining_with(drain_error, Error::worker_disconnected);
         }
+        self.flush_completions();
         #[cfg(all(feature = "shuttle", any(test, t4_simulated)))]
         {
             let queued: Vec<_> = std::iter::from_fn(|| self.receiver.try_recv().ok()).collect();
@@ -957,7 +961,6 @@ mod scripted_tests {
         completed: VecDeque<CompletionEvent>,
         #[cfg(feature = "shuttle")]
         fail_wait: bool,
-        #[cfg(feature = "shuttle")]
         fail_next_submit: bool,
         #[cfg(feature = "shuttle")]
         failed: bool,
@@ -1014,9 +1017,11 @@ mod scripted_tests {
 
         fn submit(&mut self) -> Result<()> {
             self.0.with(|kernel| {
-                #[cfg(feature = "shuttle")]
                 if std::mem::take(&mut kernel.fail_next_submit) {
-                    kernel.failed = true;
+                    #[cfg(feature = "shuttle")]
+                    {
+                        kernel.failed = true;
+                    }
                     return Err(Error::Io(std::io::Error::other("the submit fails")));
                 }
                 let queued = std::mem::take(&mut kernel.queued);
@@ -1066,6 +1071,34 @@ mod scripted_tests {
 
     #[cfg(feature = "simulation")]
     #[test]
+    fn failed_intake_never_submits_a_late_request() {
+        TestSchedule::once(|| {
+            let script = Script::default();
+            let (tx, rx) = mpsc::channel();
+            let mut backend = BackendLoop::new(1, rx, ScriptedDriver(script.clone()));
+            let mut deferred = Vec::new();
+            script.with(|kernel| kernel.fail_next_submit = true);
+            let mut first = FileReadTask::zeroed_page(&tx, 0);
+            assert_eq!(backend.intake_submissions(&mut deferred), 0);
+            DeferredCompletion::complete_all(std::mem::take(&mut deferred));
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(matches!(
+                Pin::new(&mut first).poll(&mut cx),
+                Poll::Ready(Err(_))
+            ));
+            let mut late = FileReadTask::zeroed_page(&tx, 4096);
+            assert_eq!(backend.intake_submissions(&mut deferred), 0);
+            assert!(script.with(|kernel| kernel.taken.is_empty()));
+            drop(backend);
+            assert!(matches!(
+                Pin::new(&mut late).poll(&mut cx),
+                Poll::Ready(Err(_))
+            ));
+        });
+    }
+
+    #[cfg(feature = "simulation")]
+    #[test]
     fn abort_orders_short_reads_by_original_request_even_after_resubmission() {
         TestSchedule::once(|| {
             for resubmit in [false, true] {
@@ -1084,7 +1117,7 @@ mod scripted_tests {
                         unreachable!()
                     };
                     *submission_seq = seq;
-                    assert!(backend.submit_request(request));
+                    backend.submit_request(request);
                 }
                 backend.driver.submit().unwrap();
                 script.with(|kernel| {
@@ -1097,7 +1130,7 @@ mod scripted_tests {
                 backend.poll_completions(true);
                 assert_eq!(backend.pending_resubmits.len(), 1);
                 if resubmit {
-                    backend.submit_resubmits().unwrap();
+                    backend.submit_requests().unwrap();
                 }
                 let mut done = Vec::new();
                 backend.abort_all(Error::worker_disconnected(), &mut done);
@@ -1491,7 +1524,7 @@ mod tests {
             assert_eq!(block_on(r0).unwrap().1, 4096);
             assert_eq!(block_on(r1).unwrap().1, 4096);
 
-            // Disconnect `tx` while `r2` still needs a partial-tail resubmit (`finish_in_flight`).
+            // Disconnect `tx` before `r2` needs a resubmission.
             driver.wait_until(|s| s.completed.is_empty() && s.taken.len() == 1);
             drop(tx);
             driver.with(|s| {

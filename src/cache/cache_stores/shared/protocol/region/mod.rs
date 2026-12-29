@@ -618,6 +618,18 @@ impl Drop for BorrowedOwnerSpan<'_> {
 impl OwnerRegion {
     const MOST_BYTES: u64 = 16 << 30;
 
+    #[cfg(test)]
+    pub(in crate::cache::cache_stores::shared) fn test_page() -> Arc<Self> {
+        #[cfg(not(feature = "shuttle"))]
+        let mapping = SharedMapping::heap_zeroed(crate::PAGE_SIZE).unwrap();
+        #[cfg(feature = "shuttle")]
+        let mapping = SharedMapping::allocate(crate::PAGE_SIZE).unwrap();
+        Arc::new(Self {
+            mapping: Arc::new(mapping),
+            active: Mutex::default(),
+        })
+    }
+
     #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
     pub(in crate::cache::cache_stores::shared) fn accept(memory: OwnedFd) -> Result<Self> {
         let bytes = Self::verified_size(&memory)?;

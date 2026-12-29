@@ -210,10 +210,10 @@ impl<T> CacheBuilder<T> {
     /// Sets the size trigger for online log compaction, in bytes of appended records. Defaults to
     /// [`Self::DEFAULT_MAX_LOG_BYTES`] (64 MiB), and must be greater than 0.
     ///
-    /// Compaction runs between disk-writer batches and rebases the log through `<log>.tmp`. Any
-    /// of three triggers starts it: appended records reach `max_bytes.max(base_bytes)`, flushed
-    /// versions reach the flushed-version threshold, or logged unique paths exceed the
-    /// tracked-path limit.
+    /// The disk writer compacts the log through `<log>.tmp` between batches.
+    /// Appended records trigger compaction at `max_bytes.max(base_bytes)`.
+    /// The limits for registered versions and distinct paths can trigger compaction sooner.
+    /// If rotation fails repeatedly, the writer can pause new registrations until a retry succeeds.
     ///
     /// If [`Self::with_max_tracked_paths`] is small compared to a base that holds many blocks, the
     /// tracked-path limit takes precedence over `base_bytes` amortization, so the bound on path

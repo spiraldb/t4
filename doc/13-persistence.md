@@ -188,7 +188,7 @@ If the write to `<log>.tmp` fails before the rename, the previous owner stamps a
    - `appended_bytes >= max_log_bytes.max(base_bytes)` (`max_log_bytes`
      defaults to `64 MiB`, `CacheBuilder::DEFAULT_MAX_LOG_BYTES`). Taking
      `max(base_bytes)` amortizes base rewrites against appended records.
-   - `flushed_versions >= flushed_version_threshold` bounds accumulated
+   - `registered_versions >= registered_version_threshold` bounds accumulated
      post-base version metadata.
    - `logged_paths.len() > logged_paths_limit` bounds `logged_paths` memory
      to `O(base_paths.len() + max_tracked_paths)` using contiguous sorted
@@ -212,10 +212,23 @@ If the write to `<log>.tmp` fails before the rename, the previous owner stamps a
    Only versions with disk blocks enter the base. Compaction preserves
    `PathTable` and provisional reads. A later disk write can register an omitted ID again.
 
-   If a temporary write, a transient `stat` on `<log>`, or the rename fails,
-   the live log stays active.
-   After an error such as `ENOSPC`, the writer retries after another
-   `max(1 MiB, max_log_bytes / 8)` bytes or a retirement flush.
+   A failure of `<log>.tmp` or the rename leaves the live log active.
+   A transient `stat` error on the live log has the same effect.
+   The writer retries after another `max(1 MiB, max_log_bytes / 8)` bytes
+   or `max(64, max_tracked_paths / 8)` registration attempts.
+   A retirement flush can trigger one early retry per base.
+
+   During a deferral, any of these limits stops new registrations.
+
+   - The count of distinct paths reaches twice `logged_paths_limit`.
+   - The version count reaches twice `registered_version_threshold`.
+   - Appended bytes reach the byte threshold plus the larger of that threshold and 1 MiB.
+
+   Each batch at the limit counts as one registration toward the next retry.
+   A successful rotation permits new registrations again.
+   The writer still accepts blocks for registered versions and records their removal.
+   Shutdown can seal the live log for warm recovery.
+
    Live log damage, removal of `<log>`, or a change to the destination identity
    invalidates the log and closes disk writes. In all three cases, the writer
    clears the owner stamps.
@@ -318,11 +331,9 @@ If the write to `<log>.tmp` fails before the rename, the previous owner stamps a
       `not_full` counts slots that need more space for a full write.
       Pins can still prevent reuse of every slot.
 
-      If the writer cannot place a memory victim, device eligibility determines the result.
-      With no eligible device, the writer evicts the victim immediately.
-      Otherwise, the writer defers the victim until the batch ends.
-      A successful batch returns the victim to the memory policy.
-      A failed batch evicts it.
+      For capacity replacement, the writer closes a disk chunk only if it holds the sole pin.
+      A skipped chunk keeps its index entry and its log record.
+      If the writer finds no slot, it evicts the memory victim to free space for new blocks.
 
 14. **Persistence is opt-in and accepts any log path.** Persistence runs only
     when the caller sets `CacheBuilder::with_log_file(path)`. Without it,

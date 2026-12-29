@@ -256,7 +256,6 @@ fn closed_client_retries_compatible_conditional_retirements_on_warm_metadata() {
                 .unconfirmed_generation()
                 .unwrap();
             run.apply(4, &Restart { process: 0 });
-            run.transport.advance_clock(Ticker::TICK);
             let before = run.slots[1].store.observations();
             if not_modified {
                 assert_eq!(block_on(client.head(&path)).unwrap(), meta);

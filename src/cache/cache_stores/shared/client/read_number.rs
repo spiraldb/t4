@@ -22,17 +22,25 @@ pub(super) struct ReadNumber {
 }
 
 impl ReadNumber {
-    pub(super) fn new(
+    pub(super) fn send_start_read(
         owner: std::sync::Arc<OwnerConnection>,
-        number: u64,
-        output: Option<RegionSpan>,
-    ) -> Self {
-        Self {
+        output_len: Option<u64>,
+        start: impl FnOnce(u64, u64, Option<SpanName>) -> Vec<u8>,
+    ) -> Result<Option<(Self, [WaitingCall; 2])>> {
+        let Some((number, calls)) = owner.admit_read()? else {
+            return Ok(None);
+        };
+        let output = output_len.and_then(|len| owner.span(len));
+        let span = output.as_ref().map(RegionSpan::name);
+        let read = Self {
             number,
             owner,
             output: output.map(std::sync::Arc::new),
             staged: Mutex::default(),
-        }
+        };
+        read.owner
+            .send_read_pair(number, &calls, |call| start(call, number, span));
+        Ok(Some((read, calls)))
     }
 
     pub(super) fn clone_output(&self) -> Option<std::sync::Arc<RegionSpan>> {

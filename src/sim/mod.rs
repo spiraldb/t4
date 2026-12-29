@@ -628,12 +628,12 @@ impl SimHost for SimCore {
         files: Vec<SimOpenFile>,
         queue_depth: usize,
         rx: mpsc::Receiver<WorkerRequest>,
-    ) -> (Box<dyn Send + Sync>, SimTaskHandle) {
+    ) -> io::Result<(Box<dyn Send + Sync>, SimTaskHandle)> {
         let epoch = files[0].process_epoch();
         let driver = SimDriver::new(Arc::clone(&self.io), files, queue_depth);
         let backend = BackendLoop::new(queue_depth, rx, driver);
-        let (registration, notify) = self.register_io_worker(epoch, backend);
-        (Box::new(registration), Arc::new(notify))
+        let (registration, notify) = self.register_io_worker(epoch, backend)?;
+        Ok((Box::new(registration), Arc::new(notify)))
     }
 }
 
@@ -654,11 +654,22 @@ impl SimCore {
         self.io.reserve_submission_seqs(count)
     }
 
+    fn check_open_epoch(&self, expected_epoch: u64) -> io::Result<()> {
+        if !self.is_epoch_alive(expected_epoch) {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "simulated process crashed or rebooted during cache open",
+            ));
+        }
+        Ok(())
+    }
+
     fn register_io_worker(
         self: &Arc<Self>,
         epoch: u64,
         backend: BackendLoop<SimDriver>,
-    ) -> (SimIoWorkerRegistration, SimWorkerNotify) {
+    ) -> io::Result<(SimIoWorkerRegistration, SimWorkerNotify)> {
+        self.check_open_epoch(epoch)?;
         let queued_in_channel = Arc::new(AtomicUsize::new(0));
         let slot = Arc::new(SimIoWorkerSlot {
             queued_in_channel: Arc::clone(&queued_in_channel),
@@ -670,11 +681,13 @@ impl SimCore {
             core: Arc::clone(self),
             worker_id,
         };
+        // If a crash raced the insertion, the guard removes the stale slot.
+        self.check_open_epoch(epoch)?;
         let notify = SimWorkerNotify {
             core: Arc::clone(self),
             queued_in_channel,
         };
-        (registration, notify)
+        Ok((registration, notify))
     }
 
     fn unregister_io_worker(&self, worker_id: u64) {
@@ -689,20 +702,12 @@ impl SimCore {
         task: Box<dyn SimWriterTask>,
         expected_epoch: u64,
     ) -> std::io::Result<u64> {
-        if self.process_epoch() != expected_epoch {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::Interrupted,
-                "simulated process crashed or rebooted during cache open",
-            ));
-        }
+        self.check_open_epoch(expected_epoch)?;
         let slot = Arc::new(SimSlot::new(expected_epoch, task));
         let id = self.scheduler().writers.insert(slot);
-        if self.process_epoch() != expected_epoch {
+        if let Err(err) = self.check_open_epoch(expected_epoch) {
             self.unregister_writer(id);
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::Interrupted,
-                "simulated process crashed or rebooted during cache open",
-            ));
+            return Err(err);
         }
         Ok(id)
     }

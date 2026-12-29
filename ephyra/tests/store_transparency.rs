@@ -1519,7 +1519,8 @@ impl CachedStore {
                     Some(GetRange::Offset(start)) => {
                         ByteRange::Offset(*start).crosses_eof(meta.size)
                     }
-                    _ => false,
+                    Some(GetRange::Suffix(len)) => ByteRange::Suffix(*len).crosses_eof(meta.size),
+                    None => false,
                 }));
         if verified && requires_head {
             self.store.gets.lock().unwrap().clear();
@@ -1657,6 +1658,32 @@ impl CachedStore {
     async fn body(result: GetResult) -> Bytes {
         result.bytes().await.expect("the body reads")
     }
+}
+
+#[test]
+fn oversized_suffix_after_a_wrong_size_hint_preserves_verified_metadata() {
+    let mut cached = CachedStore::new(CacheShape {
+        memory_blocks: 1,
+        disk_blocks: None,
+        disk_write_through: false,
+        write_through_limit: None,
+        max_tracked_paths: None,
+    });
+    block_on(async {
+        let name = ObjectName::First;
+        cached
+            .compare(&Read::OpenListed {
+                name,
+                hint: OpenListedHint::WrongSizeSameETag,
+            })
+            .await;
+        let suffix = ReadRange::Suffix(ByteCount {
+            blocks: 0,
+            extra: 100,
+        });
+        cached.compare_get(name, suffix, false, None, None).await;
+    });
+    cached.assert_at_rest();
 }
 
 #[ephyra::test(gen = (any::<CacheShape>(), Step::sequence()), tests = 2_000)]

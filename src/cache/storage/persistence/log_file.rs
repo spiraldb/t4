@@ -243,7 +243,7 @@ impl PersistenceLog {
 
         let mut guard = self.append.lock().unwrap();
         let append = guard.as_mut().unwrap();
-        let result = self.publish_compaction(append, &attempt, prepared);
+        let result = self.publish_compaction(append, &attempt, prepared, paths.capacity().get());
         append.compaction = None;
         attempt.settled = true;
         if let Ok(Some(old)) = result {
@@ -263,6 +263,7 @@ impl PersistenceLog {
         append: &mut LogAppend,
         attempt: &Compaction<'_>,
         prepared: io::Result<LogAppend>,
+        paths_capacity: usize,
     ) -> io::Result<Option<LogAppend>> {
         if append.state.is_closed_cleanly() {
             return Ok(None);
@@ -289,22 +290,28 @@ impl PersistenceLog {
                     "the persistence log pathname was removed before publication",
                 ));
             }
-            Err(_) => return Ok(self.defer_compaction(append)),
+            Err(_) => return Ok(self.defer_compaction(append, paths_capacity)),
             Ok(_) => {}
         }
         let result = result.and_then(|replacement| {
             self.file_system.rename(&attempt.temporary, &self.path)?;
             Ok(replacement)
         });
-        let Ok(replacement) = result else {
-            return Ok(self.defer_compaction(append));
-        };
-        Ok(Some(std::mem::replace(append, replacement)))
+        Ok(match result {
+            Ok(replacement) => Some(std::mem::replace(append, replacement)),
+            Err(_) => self.defer_compaction(append, paths_capacity),
+        })
     }
 
-    fn defer_compaction(&self, append: &mut LogAppend) -> Option<LogAppend> {
+    fn defer_compaction(&self, append: &mut LogAppend, paths_capacity: usize) -> Option<LogAppend> {
+        // A failed rotation leaves the live log intact. Only the first
+        // deferral per base permits an early retry after retirement.
         let step = (self.max_log_bytes.get() / 8).max(1 << 20);
-        append.retry_at = append.appended_bytes.saturating_add(step);
+        append.retry = Some(CompactionRetry {
+            bytes: append.appended_bytes.saturating_add(step),
+            paths_left: (paths_capacity / 8).max(64),
+            on_retirement: append.retry.is_none(),
+        });
         None
     }
 
@@ -541,12 +548,33 @@ impl LogChanges<'_> {
         if self.accepts_version(id) {
             return true;
         }
+        if !self.try_new_paths(paths) {
+            return false;
+        }
         let Some(entry) = paths.version_meta(id) else {
             return false;
         };
         let (path, tag, version) = entry.metadata();
         self.path(path, tag, version);
         self.accepts_version(id)
+    }
+
+    /// A refused batch still advances the retry after registrations stop.
+    pub(in crate::cache::storage) fn try_new_paths(&mut self, paths: &PathTable) -> bool {
+        let Some(append) = self.append.as_mut() else {
+            return false;
+        };
+        if !append.accepts_new_paths(self.log.max_log_bytes.get(), paths.capacity().get()) {
+            append.count_path_attempt();
+            return false;
+        }
+        append.accepts_entries()
+    }
+
+    #[cfg(all(test, feature = "shuttle"))]
+    pub(in crate::cache::storage) fn registration_counts(&self) -> (usize, usize) {
+        let append = self.append.as_ref().unwrap();
+        (append.logged_paths.len(), append.known_versions.len())
     }
 
     pub(in crate::cache::storage) fn is_failed(&self) -> bool {
@@ -704,7 +732,11 @@ impl LogChanges<'_> {
         }
         if append.has_pending_frees {
             append.write_pending(cache_files)?;
-            append.retry_at = 0;
+            if let Some(retry) = &mut append.retry
+                && retry.on_retirement
+            {
+                retry.paths_left = 0;
+            }
         }
         Ok(append.needs_compaction(log.max_log_bytes.get(), paths_cap))
     }
@@ -836,25 +868,30 @@ impl Hasher for VersionIdHasher {
 
 type VersionIdSet = HashSet<u64, BuildHasherDefault<VersionIdHasher>>;
 
+struct CompactionRetry {
+    bytes: u64,
+    paths_left: usize,
+    on_retirement: bool,
+}
+
 struct LogAppend {
     file: OpenFile,
     pending: Vec<LogEntry>,
     has_pending_frees: bool,
     base_bytes: u64,
     appended_bytes: u64,
-    flushed_versions: usize,
+    registered_versions: usize,
     known_versions: VersionIdSet,
     base_paths: BasePaths,
     logged_paths: HashMap<Box<[u8]>, PathStamp>,
     state: AppendState,
     compaction: Option<CompactionDelta>,
-    retry_at: u64,
+    retry: Option<CompactionRetry>,
 }
 
 impl LogAppend {
-    /// Every encoded `LogEntry::Path` is at least 25 bytes (plus record header share), so bounding
-    /// `base_cost` by `base_bytes / 24` guarantees `appended_bytes > base_bytes` whenever the
-    /// flushed-version bound triggers compaction.
+    /// Each `Path` uses at least 25 bytes. The version threshold thus covers
+    /// the cost of the base rewrite after the writer flushes the batch.
     const MIN_BYTES_PER_LOGGED_VERSION: u64 = 24;
 
     fn from_base(file: OpenFile, base_bytes: u64, base: &LogBase) -> Self {
@@ -862,20 +899,20 @@ impl LogAppend {
         let base_paths = BasePaths::from_base(base);
         #[cfg(not(feature = "__fuzz"))]
         debug_assert_eq!(known_versions.len(), base_paths.len());
-        let flushed_versions = base_paths.len();
+        let registered_versions = base_paths.len();
         Self {
             file,
             pending: Vec::new(),
             has_pending_frees: false,
             base_bytes,
             appended_bytes: 0,
-            flushed_versions,
+            registered_versions,
             known_versions,
             base_paths,
             logged_paths: HashMap::new(),
             state: AppendState::Active,
             compaction: None,
-            retry_at: 0,
+            retry: None,
         }
     }
 
@@ -892,6 +929,8 @@ impl LogAppend {
     }
 
     fn queue_path(&mut self, path: &[u8], e_tag: &str, version: FileVersion) {
+        self.count_path_attempt();
+        self.registered_versions = self.registered_versions.saturating_add(1);
         self.known_versions.insert(version.id().get());
         let latest = PathStamp {
             version,
@@ -902,7 +941,7 @@ impl LogAppend {
         self.pending.push(LogEntry::Path(named));
     }
 
-    fn flushed_version_threshold(&self, paths_capacity: usize) -> usize {
+    fn registered_version_threshold(&self, paths_capacity: usize) -> usize {
         let byte_equivalent = usize::try_from(self.base_bytes / Self::MIN_BYTES_PER_LOGGED_VERSION)
             .unwrap_or(usize::MAX);
         let base_cost = self.base_paths.len().max(byte_equivalent);
@@ -920,19 +959,41 @@ impl LogAppend {
         base_versions.saturating_add(new_path_budget)
     }
 
+    fn count_path_attempt(&mut self) {
+        if let Some(retry) = &mut self.retry {
+            retry.paths_left = retry.paths_left.saturating_sub(1);
+        }
+    }
+
+    /// Keep space for one retry interval even with a small byte threshold.
+    fn accepts_new_paths(&self, max_log_bytes: u64, paths_capacity: usize) -> bool {
+        if self.retry.is_none() {
+            return true;
+        }
+        let bytes = max_log_bytes.max(self.base_bytes);
+        let versions = self.registered_version_threshold(paths_capacity);
+        let paths = self.logged_paths_limit(paths_capacity);
+        self.appended_bytes < bytes.saturating_add(bytes.max(1 << 20))
+            && self.registered_versions < versions.saturating_mul(2)
+            && self.logged_paths.len() < paths.saturating_mul(2)
+    }
+
     fn needs_compaction(&self, max_log_bytes: u64, paths_capacity: usize) -> bool {
-        self.state == AppendState::Active
-            && self.compaction.is_none()
-            && self.appended_bytes >= self.retry_at
-            && (self.appended_bytes >= max_log_bytes.max(self.base_bytes)
-                || self.flushed_versions >= self.flushed_version_threshold(paths_capacity)
-                || self.logged_paths.len() > self.logged_paths_limit(paths_capacity))
+        if self.state != AppendState::Active || self.compaction.is_some() {
+            return false;
+        }
+        if let Some(retry) = &self.retry {
+            return self.appended_bytes >= retry.bytes || retry.paths_left == 0;
+        }
+        self.appended_bytes >= max_log_bytes.max(self.base_bytes)
+            || self.registered_versions >= self.registered_version_threshold(paths_capacity)
+            || self.logged_paths.len() > self.logged_paths_limit(paths_capacity)
     }
 
     fn clear_metadata(&mut self) {
         let _ = std::mem::take(&mut self.pending);
         self.has_pending_frees = false;
-        self.flushed_versions = 0;
+        self.registered_versions = 0;
         let _ = std::mem::take(&mut self.known_versions);
         self.base_paths = BasePaths::default();
         let _ = std::mem::take(&mut self.logged_paths);
@@ -1003,11 +1064,6 @@ impl LogAppend {
             if let Err(error) = self.file.append(&record) {
                 self.mark_failed(cache_files);
                 return Err(error);
-            }
-            for entry in slice {
-                if matches!(entry, LogEntry::Path(_)) {
-                    self.flushed_versions = self.flushed_versions.saturating_add(1);
-                }
             }
             self.appended_bytes = self.appended_bytes.saturating_add(record.len() as u64);
             start = end;
@@ -1183,7 +1239,7 @@ mod tests {
         );
         let mut append = LogAppend::from_base(file, 0, &base);
         assert_eq!(append.base_paths.len(), 3);
-        assert_eq!(append.flushed_versions, 3);
+        assert_eq!(append.registered_versions, 3);
         assert!(append.logged_paths.is_empty());
         assert!(append.base_paths.contains(b"base/a"));
         assert!(append.base_paths.contains(b"base/m"));
@@ -1226,7 +1282,7 @@ mod tests {
         assert!(CacheFileOwner::of(&cache_file).unwrap().is_none());
         assert!(
             failed.state == AppendState::Failed
-                && failed.flushed_versions == 0
+                && failed.registered_versions == 0
                 && failed.known_versions.is_empty()
                 && failed.base_paths.bytes.is_empty()
                 && failed.logged_paths.is_empty()

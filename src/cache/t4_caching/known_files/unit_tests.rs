@@ -232,8 +232,8 @@ fn compatible_snapshots_share_one_observation_until_displacement() {
             let listed = known.remember_listed(meta.clone());
             assert!(!listed.is_live_verified());
             cache.admit_written_metadata(b"a", "v1", meta.size);
-            let _ = cache.try_read_memory(b"a", "v1", meta.size, 0..1, Some(listed.version_hint()));
-            let hint = listed.version_hint().get().unwrap();
+            let _ = cache.try_read_memory(b"a", "v1", meta.size, 0..1, Some(&listed.version_hint));
+            let hint = listed.version_hint.get().unwrap();
             let before_refresh = known.before(path);
             let mut snapshots = vec![listed];
             for generation in 1..=3 {
@@ -243,7 +243,7 @@ fn compatible_snapshots_share_one_observation_until_displacement() {
                 let obs = known.metas.observation_of(KnownFiles::key(path)).unwrap();
                 for snapshot in &snapshots {
                     assert_eq!(snapshot.live_observation(), obs);
-                    assert_eq!(snapshot.version_hint().get(), Some(hint));
+                    assert_eq!(snapshot.version_hint.get(), Some(hint));
                 }
             }
             // The same bytes do not grant a late answer the current lease.
@@ -272,7 +272,7 @@ fn compatible_snapshots_share_one_observation_until_displacement() {
             assert!(snapshots.iter().all(|file| !file.is_live_verified()));
             let reused = known.remember_list_result(&meta, &known.before_listing());
             assert!(reused.is_live_verified());
-            assert_eq!(reused.version_hint().get(), None);
+            assert_eq!(reused.version_hint.get(), None);
             assert!(snapshots.iter().all(|file| !file.is_live_verified()));
         }
     });
@@ -321,6 +321,17 @@ fn cancelled_and_revoked_writes_release_both_tickets() {
         assert!(reserve().resolve(Some(&oversized), all).is_none());
         assert_released();
         drop(reserve());
+        assert_released();
+
+        // A weak tag cannot identify the bytes of a committed write.
+        let weak = PutResult {
+            e_tag: Some(r#"W/"v1""#.into()),
+            version: None,
+            extensions: Default::default(),
+        };
+        let result = reserve().complete(Ok(weak.clone()), None).now_or_never();
+        assert_eq!(result.unwrap().unwrap(), weak);
+        assert_eq!(cache.known_size(b"write"), None);
         assert_released();
 
         // A failed conditional update retires only the rejected tag.

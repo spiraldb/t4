@@ -48,10 +48,6 @@ pub(in crate::cache::storage) struct DiskBatchHeadroom<'a> {
 }
 
 impl<'a> DiskBatchHeadroom<'a> {
-    pub(in crate::cache::storage) fn can_allocate(&mut self) -> bool {
-        self.batch.as_mut().is_none_or(HeadroomBatch::can_allocate)
-    }
-
     pub(in crate::cache::storage) fn can_place(&mut self, len: u32) -> bool {
         self.batch.as_mut().is_none_or(|batch| batch.can_place(len))
     }
@@ -145,7 +141,10 @@ impl CacheFiles {
                 "each disk cache file must hold at least one 1 MiB block",
             ));
         }
-        let chunks_per_file = blocks.min(u64::from(u32::MAX / count)) as u32;
+        let too_many_chunks =
+            || Error::InvalidArgument("a disk tier holds at most 2^32 - 1 chunks");
+        let chunks_per_file = u32::try_from(blocks).map_err(|_| too_many_chunks())?;
+        let striping = DiskStriping::new(count, chunks_per_file).ok_or_else(too_many_chunks)?;
         if let Some(log_path) = log_file {
             Self::verify_no_log_path_collision(file_system, files, log_path)?;
         }
@@ -192,9 +191,6 @@ impl CacheFiles {
             Some(id) => id,
             None => opened[0].identity()?,
         };
-        let striping = DiskStriping::new(count, chunks_per_file).ok_or(Error::InvalidArgument(
-            "a disk tier holds 2^32 chunks or fewer",
-        ))?;
         let headroom = DriveHeadroom::of(&opened, chunks_per_file, striping)?;
         let mut files = Self::on(IoWorker::new(queue_depth, opened)?, count, chunks_per_file)?;
         if let Some(base) = &kept {
@@ -777,6 +773,22 @@ mod tests {
             err,
             Error::Io(ref io_err) if io_err.kind() == std::io::ErrorKind::NotFound
         ));
+    }
+
+    #[test]
+    fn oversized_tiers_fail_before_any_file_opens() {
+        let dir = tempfile::tempdir().unwrap();
+        for count in [1, 2] {
+            let capacity = (1_u64 << 32) / count * BLOCK_SIZE_U64;
+            let files: Vec<_> = (0..count)
+                .map(|i| DiskFile::new(dir.path().join(i.to_string()), capacity))
+                .collect();
+            assert!(matches!(
+                CacheFiles::open(&FileSystem::default(), &files, None, NonZeroU32::MIN, false),
+                Err(Error::InvalidArgument(_))
+            ));
+            assert!(files.iter().all(|file| !file.path.exists()));
+        }
     }
 
     #[test]

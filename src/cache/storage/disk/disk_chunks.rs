@@ -25,7 +25,7 @@ pub(super) struct DiskChunks {
 impl DiskChunks {
     pub(super) fn new(files: NonZeroU32, chunks_per_file: u32) -> Result<Self> {
         let striping = ChunkStriping::new(files, chunks_per_file).ok_or(Error::InvalidArgument(
-            "a disk tier holds 2^32 chunks or fewer",
+            "a disk tier holds at most 2^32 - 1 chunks",
         ))?;
         Ok(Self {
             striping,
@@ -304,6 +304,10 @@ impl DiskChunkReader<'_> {
 
     pub(in crate::cache::storage) fn is_published(&self) -> bool {
         self.pin.is_published()
+    }
+
+    pub(in crate::cache::storage) fn unpublish_if_sole_holder(&self) -> bool {
+        self.pin.unpublish_if_sole_holder()
     }
 
     pub(in crate::cache::storage) fn unpublish(&self) -> bool {

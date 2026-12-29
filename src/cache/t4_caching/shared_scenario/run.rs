@@ -1167,24 +1167,16 @@ impl ScenarioRun<'_> {
         observed
     }
 
-    // An explicit barrier requires a delivery attempt. A successor can start
-    // before the last failed attempt's retry deadline.
-    fn prepare_barrier(&self, proc: &Process) -> Option<u64> {
-        let store = proc.cache.cache_store();
-        let role = store.shared_role().unwrap();
-        let target = role.unconfirmed_generation()?;
-        let delay = role.closed_retry_delay(target);
-        if !delay.is_zero() {
-            self.transport.advance_clock(delay);
-        }
-        Some(target)
-    }
-
     fn barrier(&self, slot: usize) -> ShutdownBarrier {
         let proc = self.process(slot).unwrap();
         ShutdownBarrier {
             built: proc.built,
-            target_generation: self.prepare_barrier(proc),
+            target_generation: proc
+                .cache
+                .cache_store()
+                .shared_role()
+                .unwrap()
+                .unconfirmed_generation(),
             owner: self.local_owner(),
             pending: proc.pending,
             overlapped: self
@@ -1324,9 +1316,6 @@ impl ScenarioRun<'_> {
         let slot = self.slot(process);
         if let Some(flush) = self.begin_flush(slot) {
             let proc = self.process(slot).unwrap();
-            if flush.had_unconfirmed {
-                self.prepare_barrier(proc);
-            }
             block_on(proc.cache.cache_store().sync_forgets());
             self.finish_flush(&flush);
             self.confirm(slot);

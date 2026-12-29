@@ -53,6 +53,21 @@ impl Tiers {
         PinnedBlock::Disk(&victim, changes).evict(&self.blocks)
     }
 
+    /// A failed close leaves the reader and its log entry intact for the policy.
+    pub(super) fn replace_disk_victim(
+        &self,
+        victim: &DiskChunkReader<'_>,
+        changes: &mut ChangesGuard<'_>,
+    ) -> bool {
+        if !victim.unpublish_if_sole_holder() {
+            return false;
+        }
+        changes.free_disk_chunk(victim);
+        self.blocks
+            .remove_if(victim.block(), Location::Disk(victim.chunk()));
+        true
+    }
+
     pub(super) fn publish_memory(
         &self,
         reader: &MemoryChunkReader<'_>,
@@ -166,11 +181,19 @@ impl PinnedBlock<'_, '_> {
             Self::Memory(reader) => reader.unpublish(),
             Self::Disk(reader, changes) => {
                 let closed = reader.unpublish();
-                if closed && let Some(log) = changes.log_mut() {
-                    log.free(reader.block().file_version(), reader.chunk());
+                if closed {
+                    changes.free_disk_chunk(reader);
                 }
                 closed
             }
+        }
+    }
+}
+
+impl ChangesGuard<'_> {
+    fn free_disk_chunk(&mut self, reader: &DiskChunkReader<'_>) {
+        if let Some(log) = self.log_mut() {
+            log.free(reader.block().file_version(), reader.chunk());
         }
     }
 }

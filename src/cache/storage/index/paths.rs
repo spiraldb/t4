@@ -652,7 +652,11 @@ impl PathTable {
         match self.paths.mutate(
             path,
             |size, entry| Some(Self::match_version(*size, entry, e_tag, version.size())),
-            |_| FileEntry::new(version.id(), path, e_tag, version.size()),
+            |_| {
+                let entry = FileEntry::new(version.id(), path, e_tag, version.size());
+                entry.touch();
+                entry
+            },
         ) {
             Mutation::Reused(found) => found.map(|current| (current, None)),
             Mutation::Inserted => Some((version, None)),
@@ -1129,6 +1133,21 @@ mod tests {
             assert_eq!(table.find_with_hint(b"c", "v1", 64, Some(&hint)), Some(c));
             assert!(entry.referenced.load(Ordering::Relaxed));
             assert_eq!(hint.load_unpacked().unwrap().2, 1);
+        });
+    }
+
+    #[test]
+    fn adoption_gives_a_persisted_version_a_second_chance() {
+        crate::io::test_schedule::TestSchedule::once(|| {
+            let table = PathTable::with_capacity(NonZeroUsize::new(2).unwrap());
+            let a = FileVersion::named(FileVersionId::new(0), 64).unwrap();
+            table.resume_ids_at(1);
+            assert_eq!(table.adopt(b"a", "v1", a), Some((a, None)));
+            let (b, _) = table.stage_read(b"b", "v1", 64).unwrap();
+            assert!(table.commit_provisional(b"b", "v1", b).0);
+            let (_, retired) = table.name_for_write(b"c", "v1", 64);
+            assert_eq!(retired.evicted(), Some(b.id()));
+            assert!(table.contains_id(a.id()));
         });
     }
 

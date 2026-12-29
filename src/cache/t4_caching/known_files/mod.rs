@@ -27,6 +27,8 @@ use crate::io::sync::{Arc, Mutex, MutexGuard};
 #[derive(Debug)]
 pub(super) struct KnownFile {
     meta: ObjectMeta,
+    /// Classify the tag once. Memory hits need no scan of the tag.
+    has_strong_etag: bool,
     /// LIST responses omit attributes.
     attributes: Option<Attributes>,
     /// Snapshots can read the generation. Only the slot owns its lease.
@@ -40,8 +42,9 @@ pub(super) struct KnownFile {
 }
 
 impl KnownFile {
-    pub(super) fn version_hint(&self) -> &VersionHint {
-        &self.version_hint
+    #[inline]
+    pub(super) fn cache_identity(&self) -> Option<(&str, &VersionHint)> {
+        self.strong_etag().map(|tag| (tag, &self.version_hint))
     }
 
     fn snapshot(
@@ -56,6 +59,7 @@ impl KnownFile {
                 location: location.clone(),
                 ..meta.clone()
             },
+            has_strong_etag: meta.e_tag.as_deref().is_some_and(Self::is_strong_etag),
             attributes: attributes.cloned(),
             observation: compatible
                 .map(|file| Arc::clone(&file.observation))
@@ -92,13 +96,18 @@ impl KnownFile {
     }
 
     #[inline]
+    pub(super) fn strong_etag(&self) -> Option<&str> {
+        self.meta.e_tag.as_deref().filter(|_| self.has_strong_etag)
+    }
+
+    #[inline]
     pub(super) fn attributes(&self) -> Option<&Attributes> {
         self.attributes.as_ref()
     }
 
     #[inline]
     pub(super) fn is_live_verified(&self) -> bool {
-        self.live_observation() != 0 && self.meta.e_tag.is_some()
+        self.live_observation() != 0 && self.has_strong_etag
     }
 
     pub(super) fn is_detached_hint(&self) -> bool {
@@ -133,18 +142,17 @@ impl KnownFile {
                 || self.meta.version == meta.version)
     }
 
-    fn other_versions(meta: &ObjectMeta) -> PathRetirement<'_> {
-        meta.e_tag
-            .as_deref()
-            .map_or(PathRetirement::All, |e_tag| PathRetirement::ExceptVersion {
-                e_tag,
-                size: meta.size,
-            })
+    fn is_strong_etag(tag: &str) -> bool {
+        !tag.is_empty()
+            && tag.trim() == tag
+            && tag != "*"
+            && !tag.contains(',')
+            && !tag.starts_with("W/")
     }
 
     /// Only a tag and a size can identify the same bytes.
     pub(super) fn has_bytes_of(&self, meta: &ObjectMeta) -> bool {
-        meta.e_tag.is_some() && self.meta.e_tag == meta.e_tag && self.meta.size == meta.size
+        self.has_strong_etag && self.meta.e_tag == meta.e_tag && self.meta.size == meta.size
     }
 }
 
@@ -183,7 +191,8 @@ const _: () = assert!(size_of::<KnownEntry>() == 16);
 impl KnownEntry {
     /// A 304 supports the requested tag. A 412 rules out the requested tag.
     fn on_conditional_error(&self, retirement: PathRetirement<'_>) -> bool {
-        KnownFiles::single_etag(self.e_tag())
+        self.file()
+            .strong_etag()
             .is_some_and(|tag| !retirement.matches_meta(tag, self.file().meta.size))
     }
 
@@ -206,14 +215,10 @@ impl KnownEntry {
         }
     }
 
-    fn file(&self) -> &KnownFile {
+    fn file(&self) -> &Arc<KnownFile> {
         match self {
             Self::Verified { file, .. } | Self::Listed(file) => file,
         }
-    }
-
-    fn e_tag(&self) -> Option<&str> {
-        self.file().meta.e_tag.as_deref()
     }
 }
 
@@ -519,7 +524,7 @@ impl KnownFiles {
         let key = Self::key(location);
         self.metas
             .read(key, |entry| {
-                if entry.e_tag() != Some(expected_e_tag) {
+                if entry.file().strong_etag() != Some(expected_e_tag) {
                     return None;
                 }
                 match entry {
@@ -654,7 +659,7 @@ impl KnownFiles {
             .map(|(_, entry)| entry)
             .filter(|entry| entry.file().has_bytes_of(meta));
         let barrier_gen = if !matches!(&compatible, Some(KnownEntry::Verified { .. })) {
-            self.retire_cache_paths(Some((key, KnownFile::other_versions(meta))))
+            self.retire_cache_paths(Some((key, Self::other_versions(meta))))
         } else {
             0
         };
@@ -662,7 +667,7 @@ impl KnownFiles {
             location,
             meta,
             attributes,
-            compatible.as_ref().map(KnownEntry::file),
+            compatible.as_ref().map(|entry| entry.file().as_ref()),
             barrier_gen,
         );
         let lease = match compatible {
@@ -698,6 +703,7 @@ impl KnownFiles {
             return file;
         }
         let file = Arc::new(KnownFile {
+            has_strong_etag: Self::single_etag(meta.e_tag.as_deref()).is_some(),
             meta,
             attributes: None,
             observation: Arc::default(),
@@ -812,9 +818,30 @@ impl KnownFiles {
         self.forget_write(location, Some(PathRetirement::All));
     }
 
+    /// An untagged snapshot owns no blocks. A late error cannot invalidate its successor.
+    pub(super) fn forget_if_current(&self, file: &Arc<KnownFile>) -> bool {
+        let key = Self::key(&file.meta.location);
+        let mut writes = self.stripe_for(key).writes.lock();
+        let current = self
+            .metas
+            .read(key, |entry| Arc::ptr_eq(entry.file(), file))
+            == Some(true);
+        if current {
+            self.apply_path_invalidation(&mut writes, key, MetasMutation::Remove, None);
+        }
+        current
+    }
+
     pub(super) fn single_etag(raw: Option<&str>) -> Option<&str> {
-        raw.map(str::trim).filter(|tag| {
-            !tag.is_empty() && *tag != "*" && !tag.contains(',') && !tag.starts_with("W/")
+        raw.filter(|tag| KnownFile::is_strong_etag(tag))
+    }
+
+    fn other_versions(meta: &ObjectMeta) -> PathRetirement<'_> {
+        Self::single_etag(meta.e_tag.as_deref()).map_or(PathRetirement::All, |e_tag| {
+            PathRetirement::ExceptVersion {
+                e_tag,
+                size: meta.size,
+            }
         })
     }
 
@@ -869,7 +896,7 @@ impl KnownFiles {
         let (action, scope) = match &compatible {
             Some(KnownEntry::Verified { file, .. }) => (
                 MetasMutation::BumpCompatibleObservation { verified: true },
-                KnownFile::other_versions(&file.meta),
+                Self::other_versions(&file.meta),
             ),
             Some(KnownEntry::Listed(_)) => (
                 MetasMutation::BumpCompatibleObservation { verified: false },
@@ -1009,7 +1036,7 @@ impl Stream for ObservedFileStream<'_> {
                 let (known, location, conditions) = match &this.source {
                     StreamSource::Pinned(known, file) => {
                         let meta = file.meta();
-                        pinned = GetOptions::new().with_if_match(meta.e_tag.clone());
+                        pinned = GetOptions::new().with_if_match(file.strong_etag());
                         (*known, &meta.location, &pinned)
                     }
                     StreamSource::Forwarded(known, path, options) => {
@@ -1123,7 +1150,10 @@ impl WriteReservation<'_> {
             }
             _ => Some(PathRetirement::All),
         };
-        let tag = result.as_ref().ok().and_then(|put| put.e_tag.as_deref());
+        let tag = result
+            .as_ref()
+            .ok()
+            .and_then(|put| KnownFiles::single_etag(put.e_tag.as_deref()));
         if let Some(fill) = self.resolve(tag, retirement) {
             fill.store
                 .local_cache()

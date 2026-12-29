@@ -800,6 +800,7 @@ fn ambiguous_conditions_retire_warm_metadata_and_blocks() {
             "list",
             "weak-304",
             "weak-412",
+            "padded-412",
             "timestamp",
             "empty",
             "mixed",
@@ -834,6 +835,7 @@ fn ambiguous_conditions_retire_warm_metadata_and_blocks() {
                 "mixed" => options.if_match = Some(r#""v1", W/"v2""#.into()),
                 "weak-304" => options.if_none_match = Some(old_tag),
                 "weak-412" => options.if_match = Some(r#" W/"other""#.into()),
+                "padded-412" => options.if_match = Some(" other ".into()),
                 "timestamp" => options.if_unmodified_since = Some(std::time::UNIX_EPOCH.into()),
                 _ => unreachable!(),
             }

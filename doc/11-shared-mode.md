@@ -96,13 +96,13 @@ Spiral's `ManagedStore`), and an idle-exiting daemon drops warm cache state
    Other `CacheStore` operations in shared mode:
    - **`shutdown().await`** drains the disk tier on the owner. A client
      attempts to flush pending retirements. If the client takes ownership
-     during that flush, it also drains the disk tier. Otherwise it disconnects
-     and stops regular read sessions.
+     during that flush, it also drains the disk tier. Otherwise, the client
+     disconnects and stops regular read sessions.
 
      After shutdown, a barrier for unconfirmed retirements can still call
-     `deliver_once`. The worker opens a temporary connection to the owner,
-     waits for the barrier reply, and disconnects. It never publishes a
-     session or attempts to take the file lock.
+     `deliver_once`. The worker opens a temporary connection without a shared
+     region to the owner, waits for the barrier reply, and disconnects. It
+     never publishes a session or attempts to take the file lock.
    - **`try_read_memory` and `try_read_resident_block`:** Both methods return
      `None` on clients because clients have no shared memory pool access. On
      the owner, single-block memory hits return zero-copy `Bytes` backed by
@@ -160,12 +160,12 @@ Spiral's `ManagedStore`), and an idle-exiting daemon drops warm cache state
      - `TakeGets` sends the client's `ReadPlan` for one run. The owner
        returns `Next` with another run or all fetches for the round.
      - `Land` and `LandStaged` stream fetched bytes, and `Abandon` reports a
-       failed GET (none expect a reply). When the shared region is unavailable
-       or full, `ClientFetch::land` chunks inline `Land` payloads into pieces
-       of at most `1 MiB` (`BLOCK_SIZE`) with sender queue backpressure so
-       large inline streams never trip `FrameSender::MAX_QUEUED_BYTES`
-       (`32 MiB`). The owner settles complete blocks before `Commit`.
-       `Commit` checks the GET length and returns the result in `Committed`.
+       failed GET (none expect a reply). When the region lacks space,
+       `ClientFetch::land` splits inline `Land` payloads into pieces of at most
+       `1 MiB` (`BLOCK_SIZE`). Backpressure keeps the sender queue within
+       `FrameSender::MAX_QUEUED_BYTES` (`32 MiB`). The owner settles complete
+       blocks before `Commit`. `Commit` checks the GET length and returns the
+       result in `Committed`.
      - `Finish` pipelines with `StartRead` (or follows `Retry`) and returns
        once tier work and fetches settle: either `Retry` for the next round
        or `Served` / `ServedInSpan`.
@@ -190,6 +190,12 @@ Spiral's `ManagedStore`), and an idle-exiting daemon drops warm cache state
        `Uncacheable` and a size reply with no match. A local refusal or
        disconnect confirms nothing.
 
+       After a replacement connection replays the outbox, replies on the
+       previous connection cannot confirm that replay. A barrier follows
+       the replacement until the owner confirms the target generation or
+       the client takes ownership. If no owner answers, the next barrier
+       can retry immediately.
+
        Both `list` and `list_with_offset` synchronize retirements once per
        ready batch before yielding its items. The client synchronizes once per
        `list_with_delimiter` result. If retirements remain, an empty-path
@@ -201,9 +207,9 @@ Spiral's `ManagedStore`), and an idle-exiting daemon drops warm cache state
        and the owner rejects them before planning. Any malformed or
        out-of-state frame closes the connection without panicking the owner
        (fuzzed by `shared_owner`).
-   - **Shared region (1 GiB, `ClientRegion::BYTES`):** During the handshake,
-     the client creates a 1 GiB shared memory object that cannot shrink. It
-     passes that descriptor alongside the cache file descriptor:
+   - **Shared region (1 GiB, `ClientRegion::BYTES`)**
+     For reads, the client creates a shared memory object that cannot shrink.
+     It passes the descriptor alongside the descriptor for the cache file.
      - **Linux:** `memfd_create` seals the mapping with `F_SEAL_SHRINK`,
        `F_SEAL_GROW`, and `F_SEAL_SEAL`. Before it reads the size, the owner
        checks `F_SEAL_SHRINK` and requires `fstatfs` to report `TMPFS_MAGIC`.
@@ -213,8 +219,10 @@ Spiral's `ManagedStore`), and an idle-exiting daemon drops warm cache state
        `ftruncate`) fixes the size once, and XNU returns `EINVAL` on any
        later `ftruncate`. The owner probes `ftruncate` to the current size
        and rejects any descriptor that accepts it (such as a regular file).
-     - If the client cannot create or map the region, it sends the bytes
-       in socket frames.
+     - A region that cannot shrink cannot raise `SIGBUS` in the owner.
+       A session without a region accepts retirements and `KnownSize`.
+       The owner refuses `StartRead` with `Uncacheable` so the client can
+       read from the remote store. A span without a region closes the session.
    - **Span management and active-span exclusivity:** The client allocates
      page-aligned spans first-fit (`FreeSpans`) and merges adjacent freed
      spans. On Linux, the client leaves the first 8 MiB intact

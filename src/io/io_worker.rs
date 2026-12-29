@@ -12,7 +12,7 @@ use crate::{Error, Result};
 use core::fmt;
 use std::num::NonZeroU32;
 
-use crate::io::file_system::OpenFile;
+use crate::io::file_system::{OpenFile, UnlockOnDrop};
 #[cfg(any(unix, all(feature = "shuttle", any(test, t4_simulated))))]
 use crate::io::new_backend;
 
@@ -40,6 +40,12 @@ cfg_if::cfg_if! {
                     bell.notify();
                 }
             }
+
+            fn close(&self) {
+                if let Some(bell) = &self.0 {
+                    bell.close();
+                }
+            }
         }
     } else {
         #[derive(Default)]
@@ -47,11 +53,12 @@ cfg_if::cfg_if! {
 
         impl SubmissionWake {
             fn notify(&self) {}
+            fn close(&self) {}
         }
     }
 }
 
-/// The last clone's drop joins the thread, so its files are closed once the drop returns.
+/// The last clone joins the worker unless the worker itself drops that clone.
 #[derive(Clone)]
 pub(crate) struct IoWorker {
     // Before `_thread`, so it drops first: the worker sees its channel close before the join.
@@ -63,48 +70,8 @@ pub(crate) struct IoWorker {
     _thread: Arc<WorkerThread>,
 }
 
-/// Releases open-file-description `flock`s once BOTH the last `IoWorker` handle and
-/// `t4-io-worker` (after `BackendLoop` finishes draining and drops its ring/files) have dropped.
-/// Without an explicit `unlock()`, both Linux `io-wq` (`cq.tail` published nanoseconds before
-/// `fput`) and concurrent subprocess spawns (`fork`/`posix_spawn` transiently duplicating
-/// descriptors before `CLOEXEC`) can keep the kernel file reference above zero briefly after
-/// userspace closes them.
-#[derive(Default)]
-struct UnlockOnDrop {
-    #[cfg(all(unix, not(all(feature = "shuttle", any(test, t4_simulated)))))]
-    files: Vec<OpenFile>,
-}
-
-impl UnlockOnDrop {
-    #[cfg(any(unix, all(feature = "shuttle", any(test, t4_simulated))))]
-    fn share(files: &[OpenFile]) -> std::io::Result<Self> {
-        #[cfg(all(unix, not(all(feature = "shuttle", any(test, t4_simulated)))))]
-        let files = files
-            .iter()
-            .map(OpenFile::try_clone)
-            .collect::<std::io::Result<Vec<_>>>()?;
-        #[cfg(not(all(unix, not(all(feature = "shuttle", any(test, t4_simulated))))))]
-        let _ = files;
-        Ok(Self {
-            #[cfg(all(unix, not(all(feature = "shuttle", any(test, t4_simulated)))))]
-            files,
-        })
-    }
-}
-
-impl Drop for UnlockOnDrop {
-    fn drop(&mut self) {
-        #[cfg(all(unix, not(all(feature = "shuttle", any(test, t4_simulated)))))]
-        for file in &self.files {
-            let _ = file.unlock();
-        }
-    }
-}
-
-/// Tracks the worker thread and file locks released once both the owner and `t4-io-worker` finish.
-/// A foreign `Waker` can hold the final `IoWorker` clone and drop it inline on `t4-io-worker`, so
-/// `Drop` joins only when called from another thread; the worker closure's own `Arc<UnlockOnDrop>`
-/// keeps `flock`s held until `BackendLoop` finishes draining and drops.
+/// A foreign waker can drop the final handle on the worker thread.
+/// The worker keeps its own lock guard until the backend drops.
 struct WorkerThread {
     wake: SubmissionWake,
     thread: Option<JoinHandle<()>>,
@@ -119,7 +86,7 @@ impl Drop for WorkerThread {
     fn drop(&mut self) {
         // Every IoWorker drops its sender before its WorkerThread reference.
         // Wake the kernel wait after disconnect and before the final join.
-        self.wake.notify();
+        self.wake.close();
         if let Some(thread) = self.thread.take()
             && thread.thread().id() != thread::current().id()
         {
@@ -190,7 +157,7 @@ impl IoWorker {
         let host = std::sync::Arc::clone(sim_files[0].host());
         let (tx, rx) = mpsc::channel();
         let (registration, notify) =
-            host.start_io_worker(sim_files, queue_depth.get() as usize, rx);
+            host.start_io_worker(sim_files, queue_depth.get() as usize, rx)?;
         Ok(Self {
             tx,
             queue_depth,
@@ -262,10 +229,9 @@ impl IoWorker {
         let thread = thread::Builder::new()
             .name("t4-io-worker".into())
             .spawn(move || {
-                // Declared before `_close_waker` and `backend` so `backend` drains and posts all
-                // completions first, `_close_waker` detaches the relay channel next, and
-                // `worker_unlock` releases file locks last.
-                let _unlock = worker_unlock;
+                // The backend posts completions before the relay closes. The worker
+                // drops its lock guard last. An unreaped write retains a separate clone.
+                let unlock = worker_unlock;
                 let backend_waker = Arc::clone(&worker_waker);
                 let _close_waker = CloseRelayOnDrop(worker_waker);
                 let mut backend = match backend(rx) {
@@ -278,6 +244,7 @@ impl IoWorker {
                         return;
                     }
                 };
+                backend.set_unlock(Arc::clone(&unlock));
                 backend.set_read_waker(backend_waker);
                 #[cfg(all(unix, test))]
                 backend.set_read_gate(worker_read_gate);
@@ -432,6 +399,201 @@ mod test {
         let mut buf = AlignedBuf::new_zeroed(PAGE_SIZE_NZ_U32).unwrap();
         buf.as_mut_slice()[..text.len()].copy_from_slice(text.as_bytes());
         buf
+    }
+
+    #[cfg(all(unix, not(feature = "shuttle")))]
+    mod fatal_drain {
+        use std::future::Future;
+        use std::pin::Pin;
+        use std::sync::Mutex;
+        use std::sync::atomic::AtomicUsize;
+        use std::task::{Context, Poll, Wake, Waker};
+
+        use super::*;
+        use crate::Result;
+        use crate::io::backend_loop::{BackendLoop, CompletionEvent, IoDriver, SubmissionEntry};
+        use crate::io::file_system::{FileSystem, UnlockOnDrop};
+        use crate::io::io_task::{FileReadTask, FileWriteTask, WorkerRequest};
+        use crate::io::sync::mpsc;
+
+        struct FatalWaitDriver {
+            slots: usize,
+            untaken: usize,
+            waits: Arc<AtomicUsize>,
+        }
+
+        impl IoDriver for FatalWaitDriver {
+            fn available_submission_slots(&mut self) -> usize {
+                self.slots
+            }
+
+            fn push(&mut self, _: SubmissionEntry) -> Result<()> {
+                self.slots -= 1;
+                Ok(())
+            }
+
+            fn submit(&mut self) -> Result<()> {
+                if self.untaken != 0 {
+                    return Err(Error::Io(std::io::Error::other("partial submit")));
+                }
+                Ok(())
+            }
+
+            fn unsubmitted(&mut self) -> usize {
+                self.untaken
+            }
+
+            fn pop_completion(&mut self) -> Option<CompletionEvent> {
+                None
+            }
+
+            fn wait_for_progress(
+                &mut self,
+                rx: Option<&mpsc::Receiver<WorkerRequest>>,
+            ) -> Result<()> {
+                assert!(rx.is_none());
+                self.waits.fetch_add(1, Ordering::Relaxed);
+                Err(Error::Io(std::io::Error::from_raw_os_error(libc::EBADF)))
+            }
+        }
+
+        struct RetryingWriteWaker {
+            tx: mpsc::Sender<WorkerRequest>,
+            wakes: AtomicUsize,
+            queued_at_wake: AtomicUsize,
+            retry: Mutex<Option<FileWriteTask>>,
+        }
+
+        impl UninitPage {
+            fn write(self: &Arc<Self>, tx: &mpsc::Sender<WorkerRequest>) -> FileWriteTask {
+                let mut buf = self.lend();
+                buf.copy_in(0, &[1; PAGE_SIZE]);
+                FileWriteTask::submit(
+                    tx,
+                    #[cfg(feature = "simulation")]
+                    None,
+                    vec![PageWrite {
+                        buf,
+                        at: FilePosition::new(0, 0),
+                    }],
+                )
+                .unwrap()
+            }
+        }
+
+        impl Wake for RetryingWriteWaker {
+            fn wake(self: Arc<Self>) {
+                if self.wakes.fetch_add(1, Ordering::Relaxed) == 0 {
+                    self.queued_at_wake.store(self.tx.len(), Ordering::Relaxed);
+                    let mut retry = UninitPage::new().write(&self.tx);
+                    let waker = Waker::from(Arc::clone(&self));
+                    assert!(
+                        Pin::new(&mut retry)
+                            .poll(&mut Context::from_waker(&waker))
+                            .is_pending()
+                    );
+                    *self.retry.lock().unwrap() = Some(retry);
+                }
+            }
+        }
+
+        #[test]
+        fn fatal_wait_snapshots_the_channel_before_the_active_write_retries() {
+            let (tx, rx) = mpsc::channel();
+            let retry = Arc::new(RetryingWriteWaker {
+                tx,
+                wakes: AtomicUsize::new(0),
+                queued_at_wake: AtomicUsize::new(usize::MAX),
+                retry: Mutex::new(None),
+            });
+            let pages = [UninitPage::new(), UninitPage::new(), UninitPage::new()];
+            let [mut active, pending, queued] = pages.each_ref().map(|page| page.write(&retry.tx));
+            let waker = Waker::from(Arc::clone(&retry));
+            assert!(
+                Pin::new(&mut active)
+                    .poll(&mut Context::from_waker(&waker))
+                    .is_pending()
+            );
+            let waits = Arc::new(AtomicUsize::new(0));
+            let driver = FatalWaitDriver {
+                slots: 1,
+                untaken: 0,
+                waits: Arc::clone(&waits),
+            };
+            let mut backend = BackendLoop::new(1, rx, driver);
+            backend.set_read_waker(Arc::new(crate::io::waker_relay::WakerRelay::inline()));
+            backend.run();
+
+            assert_eq!(waits.load(Ordering::Relaxed), 2);
+            assert_eq!(retry.queued_at_wake.load(Ordering::Relaxed), 0);
+            assert_eq!(retry.wakes.load(Ordering::Relaxed), 2);
+            assert_eq!(pages.each_ref().map(Arc::strong_count), [2, 1, 1]);
+            let mut cx = Context::from_waker(Waker::noop());
+            for mut task in [active, pending, queued] {
+                assert!(matches!(
+                    Pin::new(&mut task).poll(&mut cx),
+                    Poll::Ready(Err(_))
+                ));
+            }
+            // The retry missed the snapshot. Only receiver disconnect can answer it.
+            let mut task = retry.retry.lock().unwrap().take().unwrap();
+            assert!(matches!(Pin::new(&mut task).poll(&mut cx),
+                Poll::Ready(Err(Error::Io(err))) if err.kind() == std::io::ErrorKind::BrokenPipe
+            ));
+        }
+
+        #[test]
+        fn fatal_read_drain_releases_an_unsubmitted_write_and_its_lock() {
+            let (tx, rx) = mpsc::channel();
+            let read_page = UninitPage::new();
+            let write_page = UninitPage::new();
+            let read =
+                FileReadTask::new(tx.clone(), read_page.lend(), FilePosition::new(0, 0)).unwrap();
+            let write = write_page.write(&tx);
+            let driver = FatalWaitDriver {
+                slots: 2,
+                untaken: 1,
+                waits: Arc::default(),
+            };
+            let mut backend = BackendLoop::new(2, rx, driver);
+            let unlock = Arc::new(UnlockOnDrop::default());
+            backend.set_unlock(Arc::clone(&unlock));
+            backend.run();
+            assert!(block_on(read).is_err());
+            assert!(block_on(write).is_err());
+            assert_eq!(Arc::strong_count(&read_page), 2);
+            assert_eq!(Arc::strong_count(&write_page), 1);
+            assert_eq!(Arc::strong_count(&unlock), 1);
+        }
+
+        #[test]
+        fn unreaped_write_keeps_the_file_locked_after_the_worker_drops() {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("unreaped.cache");
+            let fs = FileSystem::default();
+            let file = fs.open_cache_file(&path, false).unwrap();
+            file.try_lock().unwrap();
+            let unlock = UnlockOnDrop::share(&[file]).unwrap();
+            let worker = IoWorker::start(NonZero::<u32>::MIN, unlock, |rx| {
+                let driver = FatalWaitDriver {
+                    slots: 1,
+                    untaken: 0,
+                    waits: Arc::default(),
+                };
+                Ok((BackendLoop::new(1, rx, driver), Default::default()))
+            })
+            .unwrap();
+            let task = worker
+                .write(vec![PageWrite {
+                    buf: page_of("write"),
+                    at: FilePosition::new(0, 0),
+                }])
+                .unwrap();
+            assert!(block_on(task).is_err());
+            drop(worker);
+            let probe = fs.open_existing(&path, true).unwrap();
+            assert!(matches!(probe.try_lock(), Err(Error::Busy)));
+        }
     }
 
     /// On the simulated disk under shuttle, else files the OS removes once closed.

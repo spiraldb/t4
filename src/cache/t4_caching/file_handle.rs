@@ -13,10 +13,9 @@ use crate::cache::policy::ReadIntent;
 use crate::cache::storage::ObjectCache;
 use crate::io::sync::Arc;
 
-/// A remote file opened through a [`T4Caching`]. When [`Self::meta`] carries an `e_tag`, reads
-/// are pinned to the version opened via `If-Match`: a read of a file changed since fails rather
-/// than mix two versions. Objects without an `e_tag` bypass the cache and forward unconditioned
-/// range `GET`s to the inner store, which can observe concurrent overwrites.
+/// A remote file opened through a [`T4Caching`]. A strong ETag pins reads via `If-Match`.
+/// Without a strong ETag, reads bypass the cache and send unconditional range `GET`s.
+/// These reads can observe concurrent overwrites.
 #[derive(Clone)]
 pub struct FileHandle {
     /// Inline handle for in-process caches (`None` in shared mode), declared before `store` so any
@@ -47,7 +46,7 @@ impl T4Caching {
     /// if the ETag and size match. A different hint leaves the verified entry
     /// intact until a conditional read confirms the change.
     ///
-    /// Without an `e_tag`, reads bypass the cache and send range `GET`s with no condition,
+    /// Without a strong ETag, reads bypass the cache and send range `GET`s with no condition,
     /// because the object can change between them.
     ///
     /// A write through this [`T4Caching`] makes it stop trusting older `listed` metadata for
@@ -85,26 +84,23 @@ impl FileHandle {
         self.file.meta()
     }
 
-    /// Synchronously reads `range` of the file (clamped to its end, as [`Self::read`] does) if
-    /// every block it touches is already resident in local memory.
+    /// Reads `range` from local memory. Like [`Self::read`], this method clamps the range to the file size.
+    /// The method requires a strong ETag and a valid, nonempty range.
+    /// It returns `None` if this process does not own all the requested blocks in memory.
+    /// It never starts disk or network I/O.
     ///
-    /// Returns `None` without starting disk or network I/O on any cache miss, disk-only block,
-    /// invalid or empty range (matching [`Self::read`]'s range validation), missing `e_tag`, or
-    /// when local memory is not directly owned by this process (for example, a shared-mode
-    /// client).
-    ///
-    /// When `Some(bytes)` is returned, the bytes' address agrees with their file offset mod 4 KiB.
+    /// The address of the first byte matches its file offset modulo 4 KiB.
     pub fn try_read_memory(&self, range: Range<u64>) -> Option<Bytes> {
         let cache = self.local_cache()?;
         let meta = self.file.meta();
-        let e_tag = meta.e_tag.as_deref()?;
+        let (e_tag, hint) = self.file.cache_identity()?;
         let size = meta.size;
         if range.start >= range.end || range.start >= size {
             return None;
         }
         let range = range.start..range.end.min(size);
         let path = meta.location.as_ref().as_bytes();
-        cache.try_read_memory(path, e_tag, size, range, Some(self.file.version_hint()))
+        cache.try_read_memory(path, e_tag, size, range, Some(hint))
     }
 
     /// `range` of the file, clamped to its end. The bytes' address agrees with their file offset
@@ -147,16 +143,9 @@ impl FileHandle {
     ) -> Option<Bytes> {
         let cache = self.local_cache()?;
         let meta = self.file.meta();
-        let e_tag = meta.e_tag.as_deref()?;
+        let (e_tag, hint) = self.file.cache_identity()?;
         let path = meta.location.as_ref().as_bytes();
-        cache.try_read_resident_block(
-            path,
-            e_tag,
-            meta.size,
-            range,
-            intent,
-            Some(self.file.version_hint()),
-        )
+        cache.try_read_resident_block(path, e_tag, meta.size, range, intent, Some(hint))
     }
 
     async fn read_slow(

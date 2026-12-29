@@ -1183,6 +1183,7 @@ fn concurrent_disk_events_and_reply_deliver_every_event_before_ready() {
 #[cfg(all(feature = "shuttle", feature = "object-store"))]
 #[test]
 fn receipt_binding_rejects_stale_connections_disconnects_and_confirms_every_start_read_reply() {
+    use super::super::read_number::ReadNumber;
     use crate::cache::storage::PathRetirement;
 
     crate::io::test_schedule::TestSchedule::once(|| {
@@ -1261,8 +1262,11 @@ fn receipt_binding_rejects_stale_connections_disconnects_and_confirms_every_star
                 .unwrap()
                 .record_path(b"before-start", PathRetirement::All)
                 .unwrap();
-            let (read, output, [started, _finish]) = conn
-                .send_start_read(None, |call, read, output| {
+            let conn = std::sync::Arc::new(conn);
+            let (number, [started, _finish]) = ReadNumber::send_start_read(
+                std::sync::Arc::clone(&conn),
+                None,
+                |call, read, output| {
                     ClientFrame::encode_start(
                         call,
                         read,
@@ -1272,9 +1276,10 @@ fn receipt_binding_rejects_stale_connections_disconnects_and_confirms_every_star
                         None,
                         output,
                     )
-                })
-                .unwrap()
-                .unwrap();
+                },
+            )
+            .unwrap()
+            .unwrap();
             assert!(
                 matches!(next_frame(&mut requests), ClientFrame::ForgetPath { .. }),
                 "retirement frame must precede StartRead on the wire"
@@ -1304,8 +1309,11 @@ fn receipt_binding_rejects_stale_connections_disconnects_and_confirms_every_star
                 outbox.lock().unwrap().is_empty(),
                 "StartRead reply variant {kind} must confirm attached retirement receipt"
             );
-            assert!(output.is_none());
-            conn.release_read(read);
+            assert!(number.clone_output().is_none());
+            let read = number.number();
+            drop(number);
+            assert_eq!(next_frame(&mut requests), ClientFrame::EndRead { read });
+            assert_eq!(conn.open_read_count(), 0);
             drop((conn, peer));
         }
     });

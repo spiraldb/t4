@@ -293,3 +293,175 @@ fn canceled_handoff_waits_reuse_their_slots() {
         assert!(live.poll(&mut cx).is_ready());
     });
 }
+
+#[test]
+fn a_superseded_barrier_reply_requires_confirmation_on_the_new_connection() {
+    crate::io::test_schedule::TestSchedule::check(|| {
+        let dir = TestDirectory::new();
+        let inner = Arc::new(InMemory::new());
+        let owner = shared(&inner, &dir).build().unwrap();
+        let client = shared(&inner, &dir).build().unwrap();
+        let store = client.cache_store();
+        let role = store.shared_role().unwrap();
+        let owned = owner.cache_store();
+        let cache = owned.local_cache().unwrap();
+        cache.resolve(b"old", Some("v1"), 42).unwrap();
+
+        // Hold the first reply until the replacement connection replays the outbox.
+        let (peer, socket) = UnixStream::pair().unwrap();
+        let peer = FrameSocket::new(peer).unwrap();
+        let socket = FrameSocket::new(socket).unwrap();
+        let frames = FrameReceiver::new(socket.try_clone().unwrap());
+        let first = OwnerConnection::start_with_call_timeout(
+            socket,
+            frames,
+            None,
+            Arc::clone(&role.retirements),
+            role.hand_off().connections,
+            OwnerConnection::CALL_TIMEOUT,
+        )
+        .unwrap();
+        let previous = role
+            .client
+            .write()
+            .unwrap()
+            .replace(std::sync::Arc::new(first));
+        drop(previous);
+        let target = store.forget_all_paths();
+        let mut barrier = std::pin::pin!(store.sync_forgets());
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(barrier.as_mut().poll(&mut cx).is_pending());
+        let mut requests = FrameReceiver::new(peer.try_clone().unwrap());
+        let mut receive = || ClientFrame::decode(requests.receive(64).unwrap().unwrap()).unwrap();
+        assert_eq!(receive(), ClientFrame::ForgetAllPaths);
+        let ClientFrame::KnownSize { call, .. } = receive() else {
+            panic!("expected a barrier");
+        };
+        assert!(role.try_connect_owner(&mut role.hand_off()).unwrap());
+        assert!(store.confirmed_generation() < target);
+        peer.send(&OwnerFrame::KnownSize { call, size: None }.encode())
+            .unwrap();
+        block_on(barrier);
+        assert_eq!(store.confirmed_generation(), target);
+        assert_eq!(cache.known_size(b"old"), None);
+    });
+}
+
+#[test]
+fn failed_handoff_spawn_does_not_consume_a_barrier_attempt() {
+    crate::io::test_schedule::TestSchedule::check(|| {
+        let dir = TestDirectory::new();
+        let inner = Arc::new(InMemory::new());
+        let owner = shared(&inner, &dir).build().unwrap();
+        let client = shared(&inner, &dir).build().unwrap();
+        block_on(client.shutdown()).unwrap();
+        let store = client.cache_store();
+        let role = store.shared_role().unwrap();
+        let target = store.forget_all_paths();
+        role.fail_next_spawn
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        block_on(store.sync_forgets());
+        assert!(store.confirmed_generation() < target);
+        {
+            let state = role.state.lock().unwrap();
+            assert!(state.active.is_none());
+            assert_eq!(state.barriers, 0);
+        }
+        block_on(store.sync_forgets());
+        assert_eq!(role.state.lock().unwrap().barriers, 1);
+        assert_eq!(store.confirmed_generation(), target);
+        assert!(store.owner_connection().is_none());
+        drop(owner);
+    });
+}
+
+#[test]
+fn closed_client_retries_after_welcome_without_a_region_or_a_clock_tick() {
+    crate::io::test_schedule::TestSchedule::check(|| {
+        let dir = TestDirectory::new();
+        let inner = Arc::new(InMemory::new());
+        let owner = shared(&inner, &dir).build().unwrap();
+        let client = shared(&inner, &dir).build().unwrap();
+        block_on(client.shutdown()).unwrap();
+        drop(owner);
+        let store = client.cache_store();
+        let role = store.shared_role().unwrap();
+        let target = store.forget_all_paths();
+
+        let file = dir
+            .file_system
+            .open_existing(&dir.path().join("cache"), true)
+            .unwrap();
+        let address = OwnerAddress::of(
+            file.identity().unwrap(),
+            #[cfg(feature = "shuttle")]
+            &dir.transport,
+        )
+        .unwrap();
+        let listener = address.listen().unwrap();
+        let mut barrier = std::pin::pin!(store.sync_forgets());
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(barrier.as_mut().poll(&mut cx).is_pending());
+        let (peer, _) = listener.accept().unwrap();
+        let peer = FrameSocket::new(peer).unwrap();
+        let hello = Hello::receive(&peer).unwrap();
+        peer.send(
+            &OwnerFrame::Welcome {
+                version: PROTOCOL_VERSION,
+                region: false,
+            }
+            .encode(),
+        )
+        .unwrap();
+        let mut requests = FrameReceiver::new(peer.try_clone().unwrap());
+        let mut receive = || ClientFrame::decode(requests.receive(64).unwrap().unwrap()).unwrap();
+        assert_eq!(receive(), ClientFrame::ForgetAllPaths);
+        assert!(matches!(receive(), ClientFrame::KnownSize { path, .. } if path.is_empty()));
+        drop((requests, peer, listener));
+        address.remove();
+        block_on(barrier);
+        assert!(hello.into_region().is_none());
+        assert!(store.confirmed_generation() < target);
+        let retry = role.state.lock().unwrap().next_try;
+        assert!(retry.saturating_sub(role.clock.now()) <= super::super::CacheRole::RETRY);
+
+        let successor = shared(&inner, &dir).build().unwrap();
+        let owned = successor.cache_store();
+        let cache = owned.local_cache().unwrap();
+        cache.resolve(b"old", Some("v1"), 42).unwrap();
+        block_on(store.sync_forgets());
+        assert_eq!(store.confirmed_generation(), target);
+        assert_eq!(cache.known_size(b"old"), None);
+        assert!(store.owner_connection().is_none());
+    });
+}
+
+#[test]
+fn a_session_without_a_region_accepts_retirements_and_refuses_reads() {
+    crate::io::test_schedule::TestSchedule::check(|| {
+        let dir = TestDirectory::new();
+        let inner = Arc::new(InMemory::new());
+        let owner = shared(&inner, &dir).build().unwrap();
+        let owned = owner.cache_store();
+        let cache = owned.local_cache().unwrap();
+        cache.resolve(b"old", Some("v1"), 42).unwrap();
+        let mut client = RawClient::admitted_with(&dir, None);
+        client.send(&ClientFrame::ForgetAllPaths);
+        assert!(client.quiet());
+        assert_eq!(cache.known_size(b"old"), None);
+
+        let (_, meta) = put_file(&inner, &Path::from("new"), 42);
+        client.send(&start_read(1, &meta, 0..42));
+        assert_eq!(client.answer(), OwnerFrame::Uncacheable { call: 100 });
+        client.send(&ClientFrame::EndRead { read: 1 });
+        assert_eq!(client.answer(), OwnerFrame::Ended { read: 1 });
+        assert_eq!(cache.known_size(b"new"), None);
+        client.send(&start_read_into(
+            2,
+            &meta,
+            0..42,
+            SpanName::new(0, crate::PAGE_SIZE_U64),
+        ));
+        assert!(client.closed());
+    });
+}

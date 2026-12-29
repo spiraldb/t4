@@ -83,6 +83,69 @@ fn a_discarded_block_is_fetched_every_time() {
     });
 }
 
+#[cfg(all(unix, feature = "object-store"))]
+#[test]
+fn promotions_limit_ram_pins_and_submit_fallback_reads_before_the_first_completion() {
+    use crate::cache::policy::IoPhase;
+    use futures_util::FutureExt;
+
+    #[derive(Default)]
+    struct DiskReads(Mutex<usize>);
+
+    impl ReadPolicy for DiskReads {
+        fn plan(&self, _: &LocatedRead<'_>) -> crate::cache::policy::ReadPlan {
+            panic!("the disk tier holds all blocks")
+        }
+
+        fn on_io(&self, event: &IoEvent<'_>) {
+            if matches!(event.phase(), IoPhase::Started) {
+                *self.0.lock().unwrap() += 1;
+            }
+        }
+    }
+
+    for memory in [17, 1] {
+        crate::io::test_schedule::TestSchedule::once(move || {
+            let (cache, policy) = cache(memory, 18);
+            policy.set_admit(Admit::Disk);
+            policy.set_disk_hit(DiskHit::Promote);
+            policy.set_victim_action(VictimAction::Drop);
+            let size = 17 * MIB + 37;
+            let file = cache.resolve(b"promote", Some("v1"), size).unwrap();
+            let data = file_bytes(size);
+            read_through(&cache, &file, &data, 0..size);
+
+            let reads = DiskReads::default();
+            let pause = cache.pausing_next_read();
+            let mut read = std::pin::pin!(cache.read(&file, 17..size, None, &reads));
+            assert!(read.as_mut().now_or_never().is_none());
+            pause.wait_until_started();
+            let started = *reads.0.lock().unwrap();
+            let free = cache.tiers.memory.free_count();
+            pause.resume();
+            if memory == 17 {
+                assert_eq!(started, 16);
+                assert_eq!(free, 1);
+            } else {
+                assert_eq!(free, 0);
+                assert!(started > 1, "page reads must overlap the promotion");
+            }
+            let read = block_on(read).unwrap();
+            assert!(read.fetches().is_empty());
+            assert_eq!(read.into_bytes().unwrap(), data[17..]);
+            assert_eq!(*reads.0.lock().unwrap(), 18);
+            let promoted = cache.tiers.disk().files.free_chunk_count();
+            if memory == 17 {
+                // The last promotion must reuse a RAM slot from an earlier completion.
+                assert_eq!(promoted, 18);
+            } else {
+                assert!((1..18).contains(&promoted));
+            }
+            cache.check_at_rest().unwrap();
+        });
+    }
+}
+
 #[test]
 fn a_promoted_block_moves_to_memory() {
     crate::io::test_schedule::TestSchedule::once(|| {

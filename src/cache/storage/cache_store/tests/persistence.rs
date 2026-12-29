@@ -484,6 +484,93 @@ fn temporary_log_enospc_preserves_disk_writes_and_retries_after_retirement() {
 }
 
 #[test]
+fn shutdown_waits_for_a_late_rotation_and_preserves_the_sealed_log() {
+    use futures_util::FutureExt;
+
+    crate::io::test_schedule::TestSchedule::once(|| {
+        let fixture = TruncationFixture::new(1);
+        let (cache, _) = fixture.open_with_max_log_bytes(1, 256, Admit::Disk);
+        let fs = &fixture.file_system;
+        let live = Path::new("cache.log");
+        let original = fs.file_identity(live).unwrap();
+        let tmp = Path::new("cache.log.tmp");
+        fs.fail_writes_to(tmp);
+        let pause = fs.pausing_next_write_to(tmp);
+
+        let file = cache.resolve(b"late", Some(&"x".repeat(512)), 64).unwrap();
+        let mut read = block_on(cache.read(&file, 0..64, None, &FetchRuns::default())).unwrap();
+        block_on(cache.take_fetched(&mut read, 0..64, &[7; 64])).unwrap();
+        assert_eq!(&read.into_bytes().unwrap()[..], &[7; 64]);
+
+        let mut shutdown = std::pin::pin!(cache.shutdown());
+        assert!(shutdown.as_mut().now_or_never().is_none());
+        pause.wait_until_started();
+        pause.resume();
+        block_on(shutdown).unwrap();
+        fs.allow_writes_to(tmp);
+        block_on(cache.shutdown()).unwrap();
+        assert_eq!(fs.file_identity(live).unwrap(), original);
+        let base = cache.tiers.disk().files.replay_log().unwrap();
+        assert_eq!(base.versions()[0].version(), file.version());
+    });
+}
+
+#[test]
+fn persistent_temporary_log_failure_bounds_churn_and_preserves_warm_blocks() {
+    crate::io::test_schedule::TestSchedule::once(|| {
+        let mut fixture = TruncationFixture::new(4);
+        fixture.max_paths = Some(NonZeroUsize::MIN);
+        let (cache, _) = fixture.open_drives(&["cache"]);
+        let files = &cache.tiers.disk().files;
+        let tmp = Path::new("cache.log.tmp");
+        fixture.file_system.fail_writes_to(tmp);
+        let churn = |range: Range<u64>| {
+            for step in range {
+                let name = format!("churn-{step}");
+                let file = cache.resolve(name.as_bytes(), Some("v1"), 8).unwrap();
+                let data = step.to_le_bytes();
+                assert_eq!(read_through(&cache, &file, &data, 0..8).0, data);
+                assert_eq!(cache.tiers.paths.len(), 1);
+            }
+        };
+        let counts = || files.log_changes().unwrap().registration_counts();
+        churn(0..256);
+        files.flush_log();
+        assert_eq!(counts(), (128, 128));
+        let size = fixture.size("cache.log");
+        let retained = files.replay_log().unwrap();
+        assert_eq!(retained.versions().len(), 4);
+        churn(256..2048);
+        files.flush_log();
+        assert_eq!(counts(), (128, 128));
+        assert!(!files.is_closed());
+        assert_eq!(fixture.size("cache.log"), size);
+        assert_eq!(files.replay_log().unwrap(), retained);
+        cache.check_at_rest().unwrap();
+        block_on(cache.shutdown()).unwrap();
+        drop(cache);
+
+        fixture.file_system.allow_writes_to(tmp);
+        let (warm, policy) = fixture.open_drives(&["cache"]);
+        policy.set_disk_hit(DiskHit::Stay);
+        for version in retained.versions() {
+            let name = std::str::from_utf8(version.path()).unwrap();
+            let step: u64 = name.strip_prefix("churn-").unwrap().parse().unwrap();
+            let file = warm.resolve(version.path(), Some("v1"), 8).unwrap();
+            let data = step.to_le_bytes();
+            assert_eq!(
+                read_through(&warm, &file, &data, 0..8),
+                (data.to_vec(), vec![])
+            );
+        }
+        let fresh = warm.resolve(b"fresh", Some("v1"), 8).unwrap();
+        read_through(&warm, &fresh, b"abcdefgh", 0..8);
+        disk_chunk(&warm, &fresh, 0);
+        warm.check_at_rest().unwrap();
+    });
+}
+
+#[test]
 fn consecutive_failed_data_writes_still_trigger_online_compaction() {
     let block_data = vec![0x64u8; MIB as usize];
     crate::io::test_schedule::TestSchedule::once(move || {

@@ -223,6 +223,27 @@ mod tests {
     }
 
     #[test]
+    fn worker_registration_rejects_files_from_a_dead_process() {
+        let sim = Simulation::manual(17);
+        let fs = sim.file_system();
+        let depth = NonZeroU32::new(1).unwrap();
+        let path = Path::new("epoch.cache");
+        for crash in [Simulation::crash_process, Simulation::reboot_host] {
+            let stale = fs.open_cache_file(path, false).unwrap();
+            crash(&sim);
+            assert!(matches!(
+                IoWorker::new(depth, vec![stale]),
+                Err(crate::Error::Io(err)) if err.kind() == io::ErrorKind::Interrupted
+            ));
+            assert!(sim.core().snapshot_workers().is_empty());
+            let current = fs.open_cache_file(path, false).unwrap();
+            let worker = IoWorker::new(depth, vec![current]).unwrap();
+            assert_eq!(sim.core().snapshot_workers().len(), 1);
+            drop(worker);
+        }
+    }
+
+    #[test]
     fn drop_reaps_ready_writes_and_discards_unexecuted_writes() {
         let sim = Simulation::manual(17);
         let fs = sim.file_system();
