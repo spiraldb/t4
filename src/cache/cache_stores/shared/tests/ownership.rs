@@ -391,6 +391,37 @@ fn a_stalled_handshake_does_not_block_a_read_or_a_barrier_poll() {
 
 #[cfg(feature = "shuttle")]
 #[test]
+fn a_late_handoff_waiter_reuses_the_first_barrier_receipt() {
+    use std::task::{Context, Waker};
+
+    crate::io::test_schedule::TestSchedule::once(|| {
+        let dir = TestDirectory::new();
+        let inner = Arc::new(InMemory::new());
+        let owner = shared(&inner, &dir).build().unwrap();
+        let client = shared(&inner, &dir).build().unwrap();
+        drop(owner);
+        wait_until(|| owner_gone(&client));
+        let _successor = shared(&inner, &dir).build().unwrap();
+        let store = client.cache_store();
+        store.forget_all_paths();
+        dir.transport.hold_handshakes();
+        let mut first = std::pin::pin!(store.sync_forgets());
+        let mut late = std::pin::pin!(store.sync_forgets());
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(first.as_mut().poll(&mut cx).is_pending());
+        assert!(late.as_mut().poll(&mut cx).is_pending());
+        dir.transport.release_handshakes();
+        block_on(first);
+        assert_eq!(store.unconfirmed_retirements(), 0);
+        let connection = store.owner_connection().unwrap();
+        let sent = connection.socket_bytes().0;
+        block_on(late);
+        assert_eq!(connection.socket_bytes().0, sent);
+    });
+}
+
+#[cfg(feature = "shuttle")]
+#[test]
 fn concurrent_barriers_share_one_retry_after_a_failed_handshake() {
     use std::task::{Context, Waker};
 

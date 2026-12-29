@@ -929,6 +929,7 @@ impl SharedCacheStore {
             return;
         };
         if let Server::Owner(owner) = self.role.server(Probe::Barrier(target)).await
+            && self.confirmed_generation() < target
             && owner.sync_barrier().await.is_err()
         {
             owner.disconnect();
