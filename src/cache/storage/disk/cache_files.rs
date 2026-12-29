@@ -406,7 +406,7 @@ impl CacheFiles {
             || self
                 .log
                 .as_ref()
-                .is_some_and(|log| log.knows_version(version))
+                .is_some_and(|log| log.accepts_version(version))
     }
 
     pub(in crate::cache::storage) fn has_log(&self) -> bool {
@@ -447,7 +447,7 @@ impl CacheFiles {
     }
 
     #[cfg(all(test, feature = "shuttle"))]
-    pub(in crate::cache::storage) fn log_knows_version(&self, id: FileVersionId) -> bool {
+    pub(in crate::cache::storage) fn log_retains_version(&self, id: FileVersionId) -> bool {
         self.log_changes().unwrap().retains_version(id)
     }
 

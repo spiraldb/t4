@@ -363,7 +363,7 @@ mod shuttle_tests {
             let cache = logged_single_path_cache();
             let disk_key = persist_block(&cache, b"disk");
             let files = &cache.tiers.disk().files;
-            assert!(files.log_knows_version(disk_key.file_version()));
+            assert!(files.log_retains_version(disk_key.file_version()));
             for path in [b"cold".as_slice(), b"disk"] {
                 for write in [false, true] {
                     let hint =
@@ -371,7 +371,7 @@ mod shuttle_tests {
                             .unwrap();
                     let id = hint.get().unwrap();
                     let key = BlockKey::new(id, 0);
-                    assert!(!files.log_knows_version(id));
+                    assert!(!files.log_retains_version(id));
                     assert!(!cache.tiers.paths.contains_id(disk_key.file_version()));
                     assert!(matches!(
                         cache.tiers.blocks.get(key),

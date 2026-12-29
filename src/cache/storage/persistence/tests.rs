@@ -298,7 +298,7 @@ fn online_compaction_triggers_at_max_of_cap_and_base_and_preserves_memory_only_p
         changes.path(b"digest/mem_only", "em", mem_only);
         changes.flush().unwrap();
     }
-    assert!(log.knows_version(mem_only.id()));
+    assert!(log.accepts_version(mem_only.id()));
     assert!(!log.compact_if_needed(&paths).unwrap());
     assert_eq!(std::fs::metadata(&log_path).unwrap().ino(), inode_before);
 
@@ -327,12 +327,12 @@ fn online_compaction_triggers_at_max_of_cap_and_base_and_preserves_memory_only_p
     assert_ne!(std::fs::metadata(&log_path).unwrap().ino(), inode_before);
 
     // The compacted base omits this path. The live directory keeps it.
-    assert!(!log.knows_version(mem_only.id()));
+    assert!(!log.accepts_version(mem_only.id()));
     assert_eq!(paths.find(b"digest/mem_only", "em", MIB), Some(mem_only));
 
     // Disk-resident version remains known and in PathTable; next_id >= paths.next_id().
     let last = last_disk_version.unwrap();
-    assert!(log.knows_version(last.id()));
+    assert!(log.accepts_version(last.id()));
     let replayed = log.replay().unwrap();
     assert!(replayed.next_id() >= paths.next_id());
     assert!(
@@ -452,7 +452,7 @@ fn compaction_preserves_foreground_changes_and_cancels_on_unwind() {
         log.compact_if_needed_with_hooks(&paths, foreground, || {})
             .unwrap()
     );
-    assert!(!log.knows_version(b));
+    assert!(!log.accepts_version(b));
     assert_eq!(
         log.replay(),
         Some(LogBase::new(
@@ -1104,7 +1104,7 @@ fn mark_failed_releases_pending_metadata_and_latches_failure() {
 
     log.mark_failed();
     assert_eq!(log.pending_metadata_counts(), (0, 0));
-    assert!(!log.knows_version(FileVersionId::new(3)));
+    assert!(!log.accepts_version(FileVersionId::new(3)));
     assert!(log.replay().is_none());
 
     let (after_v, _) = paths.name(b"digest/after", "v1", MIB);
