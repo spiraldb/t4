@@ -3,8 +3,8 @@ use std::num::NonZeroU8;
 use std::ops::Range;
 use std::time::Duration;
 
-use futures_util::FutureExt;
 use futures_util::future::{BoxFuture, join, join_all, try_join};
+use futures_util::{FutureExt, StreamExt, stream::FuturesUnordered};
 
 use crate::cache::BlockKey;
 use crate::cache::io_report::IoReport;
@@ -353,18 +353,32 @@ impl<'c> TierWork<'c> {
     }
 
     async fn finish_promotions(&mut self, read: &mut PartialRead) -> Result<()> {
-        let promotions = std::mem::take(&mut self.promotions);
+        const MAX_IN_FLIGHT_PROMOTIONS: usize = 16;
+        let mut promotions = std::mem::take(&mut self.promotions).into_iter();
         let (tiers, reads, clock) = (self.tiers, self.reads, self.clock);
-        let promoted = join_all(promotions.into_iter().map(|(on_disk, block)| async move {
-            (tiers.promote(on_disk, &block, reads, clock).await, block)
-        }))
-        .await;
-        let placement = promoted
-            .into_iter()
-            .try_for_each(|(promotion, block)| match promotion? {
-                Promotion::InMemory(reader) => read.place_memory_hit(&block, reader),
-                Promotion::NoRoom(on_disk) => self.queue_page_read(read, &block, on_disk),
-            });
+        let mut pending = FuturesUnordered::new();
+        let mut placement = Ok(());
+        loop {
+            while placement.is_ok()
+                && pending.len() < MAX_IN_FLIGHT_PROMOTIONS
+                && let Some((on_disk, block)) = promotions.next()
+            {
+                pending.push(
+                    async move { (tiers.promote(on_disk, &block, reads, clock).await, block) },
+                );
+            }
+            let Some((promotion, block)) = pending.next().await else {
+                break;
+            };
+            // Drain the window after an error so each failed read evicts its chunk.
+            if placement.is_ok() {
+                placement = match promotion {
+                    Ok(Promotion::InMemory(reader)) => read.place_memory_hit(&block, reader),
+                    Ok(Promotion::NoRoom(on_disk)) => self.queue_page_read(read, &block, on_disk),
+                    Err(error) => Err(error),
+                };
+            }
+        }
         // A later error must not cancel earlier reads or skip eviction of their failed chunks.
         Self::page_reads_done(self.tiers, std::mem::take(&mut self.page_reads)).await?;
         placement

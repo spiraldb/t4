@@ -711,11 +711,13 @@ fn a_dropped_batch_keeps_its_chunks_until_its_io_completes() {
 
         assert!(cache.tiers.disk().enqueue(chunk_b, key_b));
         cache.wait_for_disk_writes();
+        assert_eq!(location(&cache, &b), None);
+        assert!(policy.queued(Tier::Memory).is_empty());
+        assert_eq!(cache.tiers.memory.free_count(), 1);
+        // The stalled write still owns both pins. Only B can accept a new fill.
+        assert!(read_fetching(&cache, &b, true));
         assert_eq!(memory_chunk(&cache, &b), Some(chunk_b));
-        assert_eq!(
-            policy.occupied_chunks_at_rest(Tier::Memory).unwrap(),
-            [chunk_b]
-        );
+        assert_eq!(policy.queued(Tier::Memory), [chunk_b]);
         pause.resume();
         let mut waits = 0;
         while cache.tiers.disk().files.free_chunk_count() != 1

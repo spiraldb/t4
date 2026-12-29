@@ -188,13 +188,9 @@ table.
    `on_admit` only if the same block still owns the published memory chunk.
 
    - If the queue is full and the disk can accept a block, `t4` returns the victim.
-   - If no disk chunk is available but a device remains eligible, the victim waits for the batch result.
-     A successful batch returns the victim to CLOCK (`13-persistence.md`, decision 13).
-   - If no disk chunk is available and no device remains eligible, `t4` evicts the victim from memory.
+   - If the writer finds no disk chunk, it evicts the victim from memory.
      A closed queue or disk also causes eviction.
-     If a write or log flush fails, `t4` unpublishes and evicts all memory
-     victims in the batch, even those without a disk chunk.
-     This frees memory for new blocks.
+     If a write or log flush fails, `t4` evicts all memory victims in the batch.
    - If the writer panics, `t4` evicts victims still in the queue. If an active
      batch unwinds or is canceled, `t4` returns its unresolved victims under
      `catch_foreign_unwind`. If the policy panics, `t4` evicts the block
@@ -225,9 +221,9 @@ table.
    page-aligned `ReadOutput` buffers rather than memory chunks. Memory victims
    marked `VictimAction::ToDisk` enqueue in `PendingDisk` and stay readable in
    memory until the background `t4-disk-writer` thread flushes them in batches.
-   Disk victims drop without waiting for a flush. See `13-persistence.md`
-   (decisions 3 and 9) for batch sizing, `PendingDisk` queuing, and the
-   `t4-disk-waker` helper thread.
+   The writer skips disk chunks that readers hold and returns them to the policy after the scan.
+   Path retirement and read errors can still close those chunks.
+   `13-persistence.md` describes the queue and the `t4-disk-waker` thread.
 
    Each tier has a `ChunkTable` indexed by `ChunkId` that stores each chunk's
    owner (`BlockKey`) and active holder count. Holders include zero-copy

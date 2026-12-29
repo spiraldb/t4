@@ -41,7 +41,7 @@ impl StripeWord {
             }),
         {}
 
-        // The relaxed probe can be stale. Model the fetch_add even on a disabled word.
+        // A successful acquire increments the count without a carry into the flags.
         proof fn acquire_fast(w: u32)
             by (bit_vector)
             requires Self::valid(w), Self::count(w) < STRIPE_COUNT_MASK,
@@ -398,9 +398,6 @@ impl CallerPins {
         }
         let word = self.stripe_word(stripe_idx, chunk);
         let observed = word.load(Ordering::Relaxed);
-        if observed & STRIPE_ENABLED == 0 || (observed & STRIPE_COUNT_MASK) == STRIPE_COUNT_MASK {
-            return None;
-        }
         self.acquire_after_probe(
             stripe_idx,
             chunk,
@@ -413,7 +410,7 @@ impl CallerPins {
 
     // The probe is only a hint. Eviction can disable the stripe before the increment.
     #[inline]
-    pub(super) fn acquire_after_probe(
+    fn acquire_after_probe(
         &self,
         stripe_idx: usize,
         chunk: ChunkId,
@@ -422,38 +419,26 @@ impl CallerPins {
         is_published_for: impl FnOnce(ChunkId, BlockKey) -> bool,
         on_unpin: impl FnOnce(ChunkId),
     ) -> Option<u8> {
-        const STRIPE_FAST_ADD_LIMIT: u32 = STRIPE_COUNT_MASK - 65_536;
         let word = self.stripe_word(stripe_idx, chunk);
-        // Acquire pairs with stripe enable. The shared table pin protects the owner
-        // and bytes until this reader releases its hold, even if a drain starts.
-        // Near saturation, use a CAS so the count cannot spill into STRIPE_DRAINING.
-        let prev = if (observed & STRIPE_COUNT_MASK) < STRIPE_FAST_ADD_LIMIT {
-            word.fetch_add(1, Ordering::Acquire)
-        } else {
-            loop {
-                if (observed & STRIPE_ENABLED == 0)
-                    || (observed & STRIPE_COUNT_MASK) == STRIPE_COUNT_MASK
-                {
-                    return None;
-                }
-                match word.compare_exchange_weak(
-                    observed,
-                    observed + 1,
-                    Ordering::Acquire,
-                    Ordering::Relaxed,
-                ) {
-                    Ok(prev) => break prev,
-                    Err(actual) => observed = actual,
-                }
+        // A stale probe can miss saturation. Check the count and both flags
+        // in the same CAS so no reader can carry into the drain bit.
+        loop {
+            if observed & (STRIPE_ENABLED | STRIPE_DRAINING) != STRIPE_ENABLED
+                || observed & STRIPE_COUNT_MASK == STRIPE_COUNT_MASK
+            {
+                return None;
             }
-        };
-        debug_assert_ne!(prev, STRIPE_DRAINING, "a drain token requires a live hold");
-        if prev & STRIPE_COUNT_MASK == STRIPE_COUNT_MASK {
-            // A stale probe bypassed the saturation check. Undo the carry into bit 30.
-            word.fetch_sub(1, Ordering::Relaxed);
-            panic!("{chunk:?} has too many striped caller pins");
+            match word.compare_exchange_weak(
+                observed,
+                observed + 1,
+                Ordering::Acquire,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(actual) => observed = actual,
+            }
         }
-        if prev & STRIPE_ENABLED == 0 || !is_published_for(chunk, block) {
+        if !is_published_for(chunk, block) {
             self.release_striped(stripe_idx as u8, chunk, on_unpin);
             return None;
         }
@@ -712,37 +697,29 @@ impl CallerPins {
         }
     }
 
-    /// Transitions every enabled stripe of `chunk` out of `STRIPE_ENABLED`. Returns `true` if all
-    /// enabled stripes already had zero active holds so the caller is responsible for unpinning and
-    /// freeing the token immediately.
+    /// The caller releases the shared pin if no stripe still owes a drain.
     fn disable_all_stripes(&self, chunk: ChunkId, ctrl: &ChunkCtrl) -> bool {
-        // Keep one token until every enabled stripe is disabled. Each successful transition
-        // to a nonzero word transfers one additional token to its last holder.
         let mut mask = ctrl.enabled_mask.swap(0, Ordering::Acquire);
-        ctrl.pending_drains.store(1, Ordering::Relaxed);
+        // Reserve one token per stripe and one for this loop. Each busy
+        // stripe transfers its token to the last reader.
+        ctrl.pending_drains
+            .store(mask.count_ones() + 1, Ordering::Relaxed);
+        let mut unused = 1;
         while mask != 0 {
             let stripe_idx = mask.trailing_zeros() as usize;
             mask &= mask - 1;
             let word = self.stripe_word(stripe_idx, chunk);
-            let mut cur = word.load(Ordering::Relaxed);
-            loop {
-                debug_assert_ne!(cur & STRIPE_ENABLED, 0);
-                let next = StripeWord::begin_drain_stripe(cur);
-                if next != 0 {
-                    ctrl.pending_drains.fetch_add(1, Ordering::Relaxed);
-                }
-                match word.compare_exchange(cur, next, Ordering::AcqRel, Ordering::Relaxed) {
-                    Ok(_) => break,
-                    Err(observed) => {
-                        if next != 0 {
-                            ctrl.pending_drains.fetch_sub(1, Ordering::Relaxed);
-                        }
-                        cur = observed;
-                    }
-                }
+            let prev = word.update(
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+                StripeWord::begin_drain_stripe,
+            );
+            debug_assert_ne!(prev & STRIPE_ENABLED, 0);
+            if prev & STRIPE_COUNT_MASK == 0 {
+                unused += 1;
             }
         }
-        ctrl.pending_drains.fetch_sub(1, Ordering::AcqRel) == 1
+        ctrl.pending_drains.fetch_sub(unused, Ordering::AcqRel) == unused
     }
 
     fn try_reserve_token(&self, on_unpin: &impl Fn(ChunkId)) -> bool {

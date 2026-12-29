@@ -345,9 +345,8 @@ impl<'a> HeadroomBatch<'a> {
             .is_some_and(|free| free >= self.headroom.keep_free)
     }
 
-    /// If an eligible device has no available slot, the writer defers the memory victim.
-    /// A device with only full in-place extents also qualifies without a free-space probe.
-    pub(super) fn can_allocate(&mut self) -> bool {
+    /// A device with only full in-place extents qualifies without a free-space probe.
+    fn can_allocate(&mut self) -> bool {
         self.sample();
         (0..self.budgets.len()).any(|drive| self.eligible(drive))
     }

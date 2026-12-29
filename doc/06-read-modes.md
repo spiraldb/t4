@@ -83,6 +83,10 @@ PVLDB 16(11), 2023) establish five constraints:
    `ObjectCache::start_read` returns a `PartialRead` and `TierWork`, and the
    front end awaits `TierWork` alongside GETs.
 
+   Each `TierWork` runs up to 16 promotions at once.
+   It places each completed block into the read and releases the temporary pin.
+   If memory has no space, it submits a page read immediately.
+
    `InFlight` (`src/cache/storage/in_flight.rs`) ensures each absent block is
    fetched once:
    - **Single-flight claiming:** A read claims every remote block it will
@@ -92,9 +96,10 @@ PVLDB 16(11), 2023) establish five constraints:
    - **Racing in-flight blocks:** A racing read may join an existing claim
      when its planned `race` count exceeds the requests already in flight.
      The first completed fetch caches the block and discards the other copies.
-   - **Failure recovery:** If a fetch fails, cancels, or cannot allocate a
-     chunk, waiting readers receive `FetchEnd::Abandoned` and retry those
-     blocks themselves.
+   - **Failure recovery.** If all producers fail or cancel, readers receive
+     `FetchEnd::Abandoned` and retry the block.
+     If no tier can accept the block, the producer passes the bytes to the readers.
+     The same rule applies if eviction closes the chunk before the producer checks the index entry.
    - **`Admit::Discard`:** Discarded blocks still claim an `InFlight` slot so
      concurrent readers share one remote GET. Rather than allocate a temporary
      1 MiB heap buffer upfront, `Landing::Passing` retains zero-copy `Bytes`

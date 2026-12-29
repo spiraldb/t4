@@ -166,7 +166,7 @@ impl Clock {
             return victims;
         }
         let tier_chunks = self.chunk_count as usize;
-        let mut remaining_budget = 2 * tier_chunks;
+        let mut remaining_budget = 2usize.saturating_mul(tier_chunks);
 
         while victims.len() < count && remaining_budget > 0 {
             let needed = count - victims.len();

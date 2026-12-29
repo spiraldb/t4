@@ -23,9 +23,13 @@ impl Tiers {
             self.compact_log();
             return;
         }
+        // Refuse new paths before eviction. The writer alone can register a path,
+        // and ensure_path checks the limit again for each member of this batch.
+        let registered_only = files
+            .log_changes()
+            .is_some_and(|mut log| !log.try_new_paths(&self.paths));
         let mut headroom = files.begin_disk_batch();
         let mut moves = Vec::new();
-        let mut deferred = Vec::new();
         for write in batch {
             let moving = match write {
                 PendingWrite::Victim(victim) => {
@@ -36,24 +40,27 @@ impl Tiers {
                     DiskMove::Victim { reader, victim }
                 }
                 PendingWrite::Landed(landed) if self.blocks.get(landed.block()).is_some() => {
-                    self.leave_uncached(landed);
+                    self.finish_landed(landed);
                     continue;
                 }
                 PendingWrite::Landed(landed) => DiskMove::Landed(landed),
             };
-            if !files.can_persist_version(&self.paths, moving.block().file_version())
-                || files.is_closed()
-            {
+            let version = moving.block().file_version();
+            let eligible = if registered_only {
+                files
+                    .log_changes()
+                    .is_some_and(|log| log.accepts_version(version))
+            } else {
+                files.can_persist_version(&self.paths, version)
+            };
+            if !eligible || files.is_closed() {
                 self.discard_unwritten(moving);
                 continue;
             }
             let len = moving.write_len();
-            let can_allocate = headroom.can_allocate();
             let Some(writer) = self.allocate_disk_chunk_for_write(files, &mut headroom, len) else {
-                match moving {
-                    DiskMove::Victim { victim, .. } if can_allocate => deferred.push(victim),
-                    other => self.discard_unwritten(other),
-                }
+                // A pinned disk tier must not send the same RAM victim back to the queue.
+                self.discard_unwritten(moving);
                 continue;
             };
             let hold = files.hold_chunk_for_write(&writer);
@@ -63,7 +70,7 @@ impl Tiers {
             moves.push((moving, writer, buf, len));
         }
         // A closed tier already discarded these writes and retired lost versions.
-        if moves.is_empty() && deferred.is_empty() && files.is_closed() {
+        if moves.is_empty() && files.is_closed() {
             return;
         }
         let discard_all = |moves: Vec<(DiskMove<'_>, DiskChunkWriter<'_>, AlignedBuf, u32)>| {
@@ -84,9 +91,6 @@ impl Tiers {
         if flushed.is_err() {
             drop(headroom);
             discard_all(moves);
-            for victim in deferred {
-                victim.evict();
-            }
             self.retire_unreachable();
             return;
         }
@@ -116,13 +120,6 @@ impl Tiers {
             self.publish_disk_moves(moves);
         }
         self.compact_log();
-        for victim in deferred {
-            if write_ok {
-                victim.keep_in_memory();
-            } else {
-                victim.evict();
-            }
-        }
     }
 
     fn compact_log(&self) {
@@ -179,8 +176,10 @@ impl Tiers {
             if !victims.is_empty() {
                 let mut changes = self.changes_guard();
                 for chunk in victims {
-                    if let Some(victim) = files.pin_chunk_for_eviction(chunk) {
-                        self.evict_disk_reader_locked(victim, &mut changes);
+                    if let Some(victim) = files.pin_chunk_for_eviction(chunk)
+                        && !self.replace_disk_victim(&victim, &mut changes)
+                    {
+                        skipped.pending.push_back(victim);
                     }
                 }
             }
@@ -228,9 +227,14 @@ impl Tiers {
         }
         drop(changes);
         for landed in landed_to_finish {
-            self.leave_uncached(landed);
+            self.finish_landed(landed);
         }
         admitted.finish(&*self.placement);
+    }
+
+    fn finish_landed(&self, landed: LandedBlock) {
+        let location = self.published_location(landed.block(), None);
+        landed.finish_at_published(location);
     }
 
     fn discard_unwritten(&self, moving: DiskMove<'_>) {
@@ -239,7 +243,7 @@ impl Tiers {
                 self.evict_memory_reader(reader);
                 victim.resolved();
             }
-            DiskMove::Landed(landed) => self.leave_uncached(landed),
+            DiskMove::Landed(landed) => self.finish_landed(landed),
         }
     }
 }
