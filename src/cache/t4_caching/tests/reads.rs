@@ -800,6 +800,7 @@ fn ambiguous_conditions_retire_warm_metadata_and_blocks() {
             "list",
             "weak-304",
             "weak-412",
+            "padded-412",
             "timestamp",
             "empty",
             "mixed",
@@ -834,6 +835,7 @@ fn ambiguous_conditions_retire_warm_metadata_and_blocks() {
                 "mixed" => options.if_match = Some(r#""v1", W/"v2""#.into()),
                 "weak-304" => options.if_none_match = Some(old_tag),
                 "weak-412" => options.if_match = Some(r#" W/"other""#.into()),
+                "padded-412" => options.if_match = Some(" other ".into()),
                 "timestamp" => options.if_unmodified_since = Some(std::time::UNIX_EPOCH.into()),
                 _ => unreachable!(),
             }
@@ -964,5 +966,58 @@ fn large_ranges_and_listed_if_match_fetch_one_window_per_poll() {
             assert_eq!(inner.take_asked(), [bounded(split..size)]);
             assert!(block_on(body.next()).is_none());
         }
+    });
+}
+
+#[test]
+fn repeated_hedge_wins_exclude_the_primary_delay_from_the_next_trigger() {
+    crate::io::test_schedule::TestSchedule::once(|| {
+        let clock = crate::io::time::Clock::default();
+        let inner = Arc::new(CountingStore::default());
+        let path = Path::from("slow");
+        let size = 4 * MIB;
+        let data = Bytes::from(vec![3; size as usize]);
+        put(inner.as_ref(), &path, &data);
+        let ttfb = Duration::from_millis(10);
+        let body_time = Duration::from_millis(20);
+        let request_clock = clock.clone();
+        inner.on_get(move |mem, loc, opts| {
+            if !opts.head {
+                request_clock.advance(ttfb);
+            }
+            Box::pin(mem.get_opts(loc, opts))
+        });
+        let timer = clock.clone();
+        let store = T4Caching::builder(inner.clone())
+            .with_test_clock(clock.clone())
+            .with_memory_capacity(4 * MIB)
+            .with_placement_policy(|sizes| FixedPlacementPolicy::new(sizes, Admit::Discard))
+            .with_sleep(move |delay| {
+                timer.advance(delay);
+                Box::pin(std::future::ready(()))
+            })
+            .build()
+            .unwrap();
+        for i in 0..2 * RaceStragglers::HEARD {
+            inner.stall_next_body(0);
+            let response_clock = clock.clone();
+            inner.next_body(move |bytes| {
+                stream::once(async move {
+                    response_clock.advance(body_time);
+                    Ok(bytes)
+                })
+                .boxed()
+            });
+            let start = clock.now();
+            assert_eq!(get_range(&store, &path, 0..size), data);
+            let trigger = clock.now() - start - ttfb - body_time;
+            let expected = if i < RaceStragglers::HEARD {
+                RaceStragglers::START
+            } else {
+                ttfb + body_time
+            };
+            assert_eq!(trigger, expected, "hedge {i}");
+        }
+        assert_eq!(inner.take_asked().len(), 1 + 4 * RaceStragglers::HEARD);
     });
 }

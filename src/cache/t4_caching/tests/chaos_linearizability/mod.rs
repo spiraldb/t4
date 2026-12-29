@@ -549,9 +549,8 @@ enum ProxyFault {
     OversizedBody {
         extra_bytes: usize,
     },
-    /// Simulates a misconfigured `200`-for-`206` upstream proxy returning `0..meta.size` and the
-    /// full object body when a sub-range `start..end` was requested.
-    WrongRangeFullObject,
+    /// The proxy returns the wrong range and a body that matches that range.
+    WrongRange(Range<u64>),
     /// Simulates an upstream proxy returning a mismatched ETag on a range GET while ignoring
     /// `If-Match`.
     MismatchedEtagResponse {
@@ -918,12 +917,13 @@ impl ChaosObjectStore {
                 tail.resize(tail.len() + extra_bytes.max(1), 0xEE);
                 stream::iter([Ok(first), Ok(Bytes::from(tail))]).boxed()
             }
-            ProxyFault::WrongRangeFullObject => {
+            ProxyFault::WrongRange(wrong) => {
                 let full = self
                     .read_backing_direct(location)
                     .unwrap_or_else(|| body.clone());
-                range = 0..meta.size;
-                stream::once(async move { Ok(full) }).boxed()
+                range = wrong;
+                let bytes = full.slice(range.start as usize..range.end as usize);
+                stream::once(async move { Ok(bytes) }).boxed()
             }
             ProxyFault::MismatchedEtagResponse { bogus_etag } => {
                 meta.e_tag = Some(bogus_etag);

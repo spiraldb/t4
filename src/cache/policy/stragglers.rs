@@ -2,6 +2,7 @@ use std::time::Duration;
 
 use super::read::{FetchRuns, Io, IoEvent, IoPhase, LocatedRead, ReadPlan, ReadPolicy};
 use crate::cache::BLOCK_SIZE_U64;
+use crate::io::sync::atomic::{AtomicU64, Ordering};
 use crate::io::sync::{Mutex, MutexGuard};
 
 /// Races normal and latency GETs once after a size-dependent delay.
@@ -10,6 +11,7 @@ use crate::io::sync::{Mutex, MutexGuard};
 pub struct RaceStragglers {
     fetches: FetchRuns,
     quantile: f64,
+    estimates: PublishedEstimates,
     heard: Mutex<Heard>,
 }
 
@@ -28,6 +30,7 @@ impl RaceStragglers {
         Self {
             fetches: FetchRuns::default(),
             quantile,
+            estimates: PublishedEstimates::default(),
             heard: Mutex::default(),
         }
     }
@@ -44,8 +47,7 @@ impl RaceStragglers {
 
     /// The delay for a GET of exactly `bytes` bytes.
     pub fn trigger_for(&self, bytes: u64) -> Duration {
-        let estimates = self.heard().estimates();
-        estimates.trigger_for(bytes)
+        self.estimates.load().trigger_for(bytes)
     }
 
     fn heard(&self) -> MutexGuard<'_, Heard> {
@@ -68,7 +70,7 @@ impl ReadPolicy for RaceStragglers {
         if plan.gets().is_empty() || read.is_bulk() {
             return plan;
         }
-        let estimates = self.heard().estimates();
+        let estimates = self.estimates.load();
         for get in plan.gets_mut() {
             let blocks = get.blocks();
             let start = read.block_bytes(blocks.start).start;
@@ -84,8 +86,47 @@ impl ReadPolicy for RaceStragglers {
             answered, received, ..
         } = event.phase()
         {
-            self.heard()
-                .on_landed(event.io().bytes(), answered, received, self.quantile);
+            let mut heard = self.heard();
+            heard.on_landed(event.io().bytes(), answered, received, self.quantile);
+            self.estimates.publish(heard.estimates());
+        }
+    }
+}
+
+/// The sample lock serializes writers. A writer fills the inactive slot first,
+/// so a reader can always use a complete pair if the writer pauses.
+#[derive(Debug, Default)]
+struct PublishedEstimates {
+    generation: AtomicU64,
+    slots: [[AtomicU64; 2]; 2],
+}
+
+impl PublishedEstimates {
+    fn publish(&self, estimates: Estimates) {
+        let next = self.generation.load(Ordering::Relaxed).wrapping_add(1);
+        let slot = &self.slots[(next & 1) as usize];
+        for (field, time) in slot.iter().zip([estimates.base, estimates.per_mib]) {
+            // Zero denotes an empty sample window. A zero-duration sample is valid.
+            let ns = time.map_or(0, |t| u64::try_from(t.as_nanos() + 1).unwrap_or(u64::MAX));
+            field.store(ns, Ordering::Release);
+        }
+        self.generation.store(next, Ordering::Release);
+    }
+
+    fn load(&self) -> Estimates {
+        loop {
+            let generation = self.generation.load(Ordering::Acquire);
+            let slot = &self.slots[(generation & 1) as usize];
+            let [base, per_mib] = slot.each_ref().map(|field| {
+                field
+                    .load(Ordering::Acquire)
+                    .checked_sub(1)
+                    .map(Duration::from_nanos)
+            });
+            // If either load saw a reused slot, it also acquired the intervening publication.
+            if self.generation.load(Ordering::Relaxed) == generation {
+                return Estimates { base, per_mib };
+            }
         }
     }
 }
@@ -258,6 +299,28 @@ mod tests {
         }
         assert_eq!(policy.trigger(), Duration::from_millis(10));
         assert_eq!(late_races(&policy, None), [Some(policy.trigger())]);
+    }
+
+    #[cfg(feature = "shuttle")]
+    #[test]
+    fn planning_reads_one_complete_pair_while_the_sample_lock_is_held() {
+        use crate::io::sync::{Arc, thread};
+
+        crate::io::test_schedule::TestSchedule::check(|| {
+            let policy = Arc::new(RaceStragglers::default());
+            let _guard = policy.heard();
+            let estimate = |ms| Estimates {
+                base: Some(Duration::from_millis(ms)),
+                per_mib: Some(Duration::from_millis(30 - ms)),
+            };
+            policy.estimates.publish(estimate(0));
+            let reader = Arc::clone(&policy);
+            let plan = thread::spawn(move || late_races(&reader, None));
+            // The second update reuses the slot that the planner can still read.
+            policy.estimates.publish(estimate(10));
+            policy.estimates.publish(estimate(20));
+            assert_eq!(plan.join().unwrap(), [Some(Duration::from_millis(30))]);
+        });
     }
 
     #[test]

@@ -61,11 +61,9 @@ impl CacheBuilder<T4Caching> {
     /// Enables best-effort write-through caching with the 64 MiB default staging budget
     /// ([`Self::DEFAULT_WRITE_THROUGH_LIMIT`]).
     ///
-    /// Committed `put`, `put_opts`, `put_multipart`, and `put_multipart_opts` payloads with a
-    /// cacheable `e_tag` (at most 1,024 bytes) are admitted while staged bytes fit. Live staged
-    /// writes across all clones also share a 16,384-piece limit. Exhausted staging, missing or
-    /// oversized `e_tag`, uncacheable paths, or local cache errors never fail a committed remote
-    /// write.
+    /// The cache can admit committed single-part and multipart writes with a strong ETag of at most 1,024 bytes.
+    /// All clones share the byte budget and a limit of 16,384 pieces.
+    /// A cache error or a budget limit cannot cause a committed remote write to fail.
     ///
     /// [`PutResult`] carries no `last_modified`, so writes invalidate cached metadata instead of
     /// fabricating [`ObjectMeta`]. The first read after an admitted write issues one `HEAD` and
@@ -280,7 +278,7 @@ impl T4Caching {
         match range {
             GetRange::Bounded(range) => Self::bounded_crosses_eof(range, size),
             GetRange::Offset(off) => *off >= size,
-            GetRange::Suffix(_) => false,
+            GetRange::Suffix(n) => *n > size || size == 0,
         }
     }
 
@@ -394,7 +392,7 @@ impl T4Caching {
             if refresh {
                 file = self.ask_store(location).await?;
             }
-            if file.meta().e_tag.is_some()
+            if file.strong_etag().is_some()
                 && let Ok(known) = ObjectRead::bounded_bytes_of(range.clone(), file.meta().size)
             {
                 let extensions = Extensions::new();
@@ -421,54 +419,49 @@ impl T4Caching {
         range: Range<u64>,
     ) -> object_store::Result<Bytes> {
         let options = GetOptions::new().with_range(Some(range));
-        self.forward_checked(location, options, |_| Ok(()))
-            .await?
-            .bytes()
-            .await
+        self.forward(location, options).await?.bytes().await
     }
 
     /// Each untagged span must agree with the initial metadata and the other spans.
     async fn fetch_untagged_span(
         &self,
-        file: &KnownFile,
+        file: &Arc<KnownFile>,
         merged: Range<u64>,
         observed_version: &OnceLock<String>,
     ) -> object_store::Result<Bytes> {
         let location = &file.meta().location;
-        let validate = |answer: &GetResult| {
-            let reason = if answer.range != merged {
-                format!("expected range {merged:?}, got {:?}", answer.range)
-            } else if !file.matches_untagged(&answer.meta) {
-                "untagged object metadata changed during get_ranges".to_owned()
-            } else if let Some(version) = &answer.meta.version
+        let mismatch = |reason: String| object_store::Error::Precondition {
+            path: location.to_string(),
+            source: reason.into(),
+        };
+        let result = async {
+            let options = GetOptions::new()
+                .with_range(Some(merged.clone()))
+                .with_version(file.meta().version.clone());
+            let answer = self.backend.inner.get_opts(location, options).await?;
+            ObjectRead::validate_extent(&answer, &merged).map_err(mismatch)?;
+            if !file.matches_untagged(&answer.meta) {
+                return Err(mismatch("object metadata changed during get_ranges".into()));
+            }
+            if let Some(version) = &answer.meta.version
                 && observed_version.get_or_init(|| version.clone()) != version
             {
-                "untagged object version changed between spans".to_owned()
-            } else {
-                return Ok(());
-            };
-            Err(object_store::Error::Precondition {
-                path: location.to_string(),
-                source: reason.into(),
-            })
-        };
-        let options = GetOptions::new()
-            .with_range(Some(merged.clone()))
-            .with_version(file.meta().version.clone());
-        let answer = self.forward_checked(location, options, validate).await?;
-        let bytes = answer.bytes().await?;
-        let expected_len = merged.end - merged.start;
-        if bytes.len() as u64 != expected_len {
-            return Err(object_store::Error::Precondition {
-                path: location.to_string(),
-                source: format!(
-                    "inner store returned {} bytes for range {merged:?} of {location} (expected {expected_len})",
+                return Err(mismatch("object version changed between spans".into()));
+            }
+            let bytes = answer.bytes().await?;
+            if bytes.len() as u64 != merged.end - merged.start {
+                return Err(mismatch(format!(
+                    "inner store returned {} bytes for range {merged:?}",
                     bytes.len()
-                )
-                .into(),
-            });
+                )));
+            }
+            Ok(bytes)
         }
-        Ok(bytes)
+        .await;
+        if result.is_err() && self.backend.known.forget_if_current(file) {
+            self.backend.known.sync_forgets().await;
+        }
+        result
     }
 
     /// `If-Match` on a non-HEAD read is missing on purpose: `get_opts` checks it.
@@ -525,57 +518,49 @@ impl T4Caching {
         }
     }
 
-    /// The store's answer to a read the cache can't serve: it may find the file changed, so it is
-    /// kept, and any body stream error invalidates `KnownFiles` and `PathTable`.
+    /// Only a request for the current version can update or invalidate the cache.
     #[cold]
     fn forward<'a>(
         &'a self,
         location: &'a Path,
         options: GetOptions,
     ) -> BoxFuture<'a, object_store::Result<GetResult>> {
-        Box::pin(self.forward_checked(location, options, |_| Ok(())))
+        Box::pin(self.forward_checked(location, options))
     }
 
     async fn forward_checked(
         &self,
         location: &Path,
         options: GetOptions,
-        validate: impl FnOnce(&GetResult) -> object_store::Result<()>,
     ) -> object_store::Result<GetResult> {
         let known = &self.backend.known;
         // A historical GET cannot establish the current version or prove its absence.
         let before = options.version.is_none().then(|| known.before(location));
         let conditions = options.clone();
-        let response = self.backend.inner.get_opts(location, options).await;
-        let answer = match response.and_then(|answer| validate(&answer).map(|()| answer)) {
+        let answer = match self.backend.inner.get_opts(location, options).await {
             Ok(answer) => answer,
             Err(error) => {
-                if (before.is_some() || matches!(error, object_store::Error::Precondition { .. }))
-                    && known.forget_on_error(location, &conditions, &error)
-                {
+                if before.is_some() && known.forget_on_error(location, &conditions, &error) {
                     known.sync_forgets().await;
                 }
                 return Err(error);
             }
         };
+        if !conditions.head {
+            let expected = match &conditions.range {
+                Some(range) => ObjectRead::bytes_of(range, answer.meta.size)?,
+                None => 0..answer.meta.size,
+            };
+            ObjectRead::validate_extent(&answer, &expected).map_err(|reason| {
+                object_store::Error::Generic {
+                    store: "t4",
+                    source: format!("{reason} for {location}").into(),
+                }
+            })?;
+        }
         let Some(before) = before else {
             return Ok(answer);
         };
-        if !conditions.head
-            && let Some(requested) = &conditions.range
-        {
-            let expected = ObjectRead::bytes_of(requested, answer.meta.size)?;
-            if answer.range != expected {
-                return Err(object_store::Error::Generic {
-                    store: "t4",
-                    source: format!(
-                        "inner store response range {:?} did not match requested {:?} (expected {:?}) for {location}",
-                        answer.range, requested, expected,
-                    )
-                    .into(),
-                });
-            }
-        }
         known.remember_answer(location, &answer, &before);
         known.sync_forgets().await;
         Ok(known.observe_answer_stream(location, conditions, answer))
@@ -642,11 +627,7 @@ impl ObjectStore for T4Caching {
         location: &Path,
         options: GetOptions,
     ) -> object_store::Result<GetResult> {
-        if options.version.is_some() {
-            // Of a version named, not of the file as it is: nothing to keep.
-            return self.backend.inner.get_opts(location, options).await;
-        }
-        if !Self::serves(&options) {
+        if options.version.is_some() || !Self::serves(&options) {
             return self.forward(location, options).await;
         }
         if options.head {
@@ -679,7 +660,7 @@ impl ObjectStore for T4Caching {
             {
                 file = self.refresh_metadata(location).await?;
             }
-            if file.meta().e_tag.is_none() {
+            if file.strong_etag().is_none() {
                 return self.forward(location, options).await;
             }
             (file, false)
@@ -733,11 +714,9 @@ impl ObjectStore for T4Caching {
         Ok(Self::answer(&told, range, bytes))
     }
 
-    /// Merges ranges as the trait's default does, pinned to a single `KnownFile` version so
-    /// separate spans never mix bytes across an external overwrite. Single-version pinning
-    /// requires the store to return an `e_tag` or `version`; without either, separate spans
-    /// check `ObjectMeta` consistency. Retries up to 3 times on `Precondition` before returning
-    /// `Precondition` if an object (including an unversioned one) keeps changing.
+    /// A strong ETag or a version pins all spans to one object.
+    /// Otherwise each span must agree with the initial metadata.
+    /// The adapter makes up to three attempts if a condition fails or the pinned version disappears.
     async fn get_ranges(
         &self,
         location: &Path,
@@ -763,7 +742,8 @@ impl ObjectStore for T4Caching {
                     ObjectRead::bytes_of(&GetRange::Bounded(range.clone()), file.meta().size)
                 })
                 .collect::<object_store::Result<_>>()?;
-            let result = if file.meta().e_tag.is_some() {
+            let tagged = file.strong_etag().is_some();
+            let result = if tagged {
                 let extensions = Extensions::new();
                 let reader = ObjectRead::new(&self.backend, &file, &extensions, None);
                 coalesce_ranges(
@@ -783,11 +763,13 @@ impl ObjectStore for T4Caching {
             };
             match result {
                 Ok(result) => return Ok(result),
-                Err(object_store::Error::Precondition { .. }) if attempt + 1 < MAX_ATTEMPTS => {
-                    file = self.refresh_metadata(location).await?;
-                }
+                Err(error) if attempt + 1 == MAX_ATTEMPTS => return Err(error),
+                Err(object_store::Error::Precondition { .. }) => {}
+                Err(object_store::Error::NotFound { .. })
+                    if !tagged && file.meta().version.is_some() => {}
                 Err(error) => return Err(error),
             }
+            file = self.refresh_metadata(location).await?;
         }
         unreachable!("final attempt returns directly")
     }
@@ -937,7 +919,7 @@ impl ObjectBackend {
         intent: Option<ReadIntent>,
     ) -> CachedBlock {
         let meta = file.meta();
-        let Some(e_tag) = meta.e_tag.as_deref() else {
+        let Some((e_tag, hint)) = file.cache_identity() else {
             return CachedBlock::Bypass;
         };
         if !file.is_live_verified() && !self.can_read_cache(meta) {
@@ -953,7 +935,7 @@ impl ObjectBackend {
                 meta.size,
                 range,
                 intent,
-                Some(file.version_hint()),
+                Some(hint),
             )
             .map_or(CachedBlock::Miss, CachedBlock::Hit)
     }
@@ -988,6 +970,16 @@ pub(super) struct ObjectRead<'a> {
 }
 
 impl<'a> ObjectRead<'a> {
+    fn validate_extent(answer: &GetResult, expected: &Range<u64>) -> Result<(), String> {
+        if answer.range != *expected {
+            return Err(format!(
+                "inner store returned range {:?}, expected {expected:?}",
+                answer.range
+            ));
+        }
+        Ok(())
+    }
+
     fn bytes_of(range: &GetRange, file_size: u64) -> object_store::Result<Range<u64>> {
         range
             .as_range(file_size)
@@ -1038,8 +1030,8 @@ impl<'a> ObjectRead<'a> {
         self.fetch_direct(range).await
     }
 
-    /// `range` through the cache, or `None` if it can't serve the file: without an e_tag,
-    /// uncacheable, or bypassed because `KnownFiles` already knows a different version.
+    /// Returns `None` for a file without a strong ETag or a file that the cache cannot serve.
+    /// A different verified version in `KnownFiles` also bypasses the cache.
     pub(super) async fn read_cached(
         &self,
         range: Range<u64>,
@@ -1069,7 +1061,7 @@ impl<'a> ObjectRead<'a> {
         range: Range<u64>,
     ) -> object_store::Result<Option<Bytes>> {
         let meta = self.file.meta();
-        let Some(e_tag) = meta.e_tag.as_deref() else {
+        let Some(e_tag) = self.file.strong_etag() else {
             return Ok(None);
         };
         let path = meta.location.as_ref().as_bytes();
@@ -1104,16 +1096,17 @@ impl RangeReader for ObjectRead<'_> {
         if let Some(intent) = self.intent {
             extensions.insert(intent);
         }
+        let tag = self.file.strong_etag();
         let options = GetOptions {
             range: Some(GetRange::Bounded(range.clone())),
-            if_match: meta.e_tag.clone(),
+            if_match: tag.map(str::to_owned),
             extensions,
             ..Default::default()
         };
         let answer = match self.store.inner.get_opts(&meta.location, options).await {
             Ok(answer) => answer,
             Err(error) => {
-                let conditions = GetOptions::new().with_if_match(meta.e_tag.clone());
+                let conditions = GetOptions::new().with_if_match(tag);
                 if known.forget_on_error(&meta.location, &conditions, &error) {
                     self.file.clear_detached_hint();
                     known.sync_forgets().await;
@@ -1122,25 +1115,25 @@ impl RangeReader for ObjectRead<'_> {
             }
         };
         self.file.clear_detached_hint();
-        if meta.e_tag.is_some() && (!self.file.has_bytes_of(&answer.meta) || answer.range != range)
-        {
-            let error = object_store::Error::Precondition {
-                path: meta.location.to_string(),
-                source: format!(
-                    "inner store response mismatched pinned version for {}: expected e_tag {:?} size {} range {:?}, got e_tag {:?} size {} range {:?}",
-                    meta.location,
-                    meta.e_tag,
-                    meta.size,
-                    range,
-                    answer.meta.e_tag,
-                    answer.meta.size,
-                    answer.range,
-                )
-                .into(),
-            };
-            known.forget_rejected_read(meta);
+        let mismatch = match Self::validate_extent(&answer, &range) {
+            Err(reason) => Some(reason),
+            Ok(()) if tag.is_some() && !self.file.has_bytes_of(&answer.meta) => Some(format!(
+                "expected ETag {:?} and size {}, got ETag {:?} and size {}",
+                tag, meta.size, answer.meta.e_tag, answer.meta.size,
+            )),
+            Ok(()) => None,
+        };
+        if let Some(reason) = mismatch {
+            if tag.is_some() {
+                known.forget_rejected_read(meta);
+            } else {
+                known.forget_if_current(self.file);
+            }
             known.sync_forgets().await;
-            return Err(error);
+            return Err(object_store::Error::Precondition {
+                path: meta.location.to_string(),
+                source: reason.into(),
+            });
         }
         let snapshot = known.remember_answer(&meta.location, &answer, &before);
         self.store.sync_retirement(&snapshot).await;

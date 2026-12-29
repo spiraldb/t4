@@ -66,10 +66,10 @@ store.shutdown().await?;
 `T4Caching` assumes that objects stay immutable outside this instance.
 Writes through this instance invalidate the old version.
 Conditional responses and reads past EOF can reveal external changes.
-A caller with a new ETag or size can use `open_listed` to pin that version.
+A caller can use `open_listed` to pin a version with a strong ETag and size.
 The hint leaves verified metadata intact until a read confirms the change.
 
-The default `object-store` feature provides `T4Caching`. If an object has no ETag, `T4Caching` reads it from the underlying store without caching because the bytes can change. `T4Caching::open` and `T4Caching::open_listed` return a `FileHandle` for repeated reads of the same object version.
+The default `object-store` feature provides `T4Caching`. Without a strong ETag, `T4Caching` reads the bytes directly from the store. `T4Caching::open` and `T4Caching::open_listed` return a `FileHandle` for repeated reads of the same object version.
 
 With `default-features = false`, `t4` drops the `object_store` dependency. You can still enable the `io-uring` feature on Linux. A `RemoteStorage` implementation supplies one method, `get(path, version, range)`, which returns a byte stream. The implementation must return an error if the version does not match.
 
@@ -93,7 +93,7 @@ The caller provides the file size, so `open` sends no `HEAD` request. Call `Remo
 
 Write-through is best effort. It admits the bytes of a committed write into memory or disk so that the first subsequent read does not fetch them from remote storage.
 
-`T4Caching` supports write-through for a local cache or the owner of a shared cache. With `.with_write_through()`, the cache can admit committed single and multipart writes that return an ETag. A connected client skips payload staging and queues retirement of the stale path on the owner. The client does not populate the owner's cache blocks.
+`T4Caching` supports write-through for a local cache or the owner of a shared cache. With `.with_write_through()`, the cache can admit committed single and multipart writes that return a strong ETag. A connected client skips payload staging and queues retirement of the stale path on the owner. The client does not populate the owner's cache blocks.
 
 Write-through is off by default. With `.with_write_through()`, all clones share a 64 MiB staging budget. `.with_write_through_limit(bytes)` sets a different budget. Staging or local cache errors never fail a committed remote write. While the blocks remain resident, the first read after an admitted write sends at most one `HEAD` and no body `GET`.
 

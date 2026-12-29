@@ -15,16 +15,7 @@ pub(super) struct IoReport<'r> {
 
 impl<'r> IoReport<'r> {
     pub(super) fn start(policy: &'r dyn ReadPolicy, io: Io<'r>, clock: &Clock) -> Self {
-        Self::start_at(policy, io, clock.now(), clock)
-    }
-
-    /// A late racer counts from its GET's first request, as the GET does.
-    pub(super) fn start_at(
-        policy: &'r dyn ReadPolicy,
-        io: Io<'r>,
-        started: Duration,
-        clock: &Clock,
-    ) -> Self {
+        let started = clock.now();
         policy.on_io(&IoEvent::new(io.clone(), IoPhase::Started));
         Self {
             policy,

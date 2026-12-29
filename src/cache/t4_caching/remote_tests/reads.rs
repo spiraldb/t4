@@ -907,3 +907,29 @@ fn streaming_late_racer_keeps_hung_primary_place_unfrozen() {
     assert_eq!(cache.inner.network.bytes_in_flight(), 0);
     assert_eq!(cache.inner.network.stalled_bytes_in_flight(), 0);
 }
+
+#[cfg(unix)]
+#[test]
+fn shared_client_counts_committed_bytes_without_retaining_pieces() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = TestStorage::versioned_table();
+    let build = || {
+        source
+            .disk_builder(&dir)
+            .with_multiprocess_sharing()
+            .build()
+            .unwrap()
+    };
+    let _owner = build();
+    let client = build();
+    assert!(client.inner.local_cache().is_none());
+    let piece = Bytes::from(vec![7; 4]);
+    let pieces = (0..16_384).map(|_| {
+        assert!(piece.is_unique(), "the client retained the previous piece");
+        piece.clone()
+    });
+    let file = block_on(client.admit_committed("path", Some("v1".into()), pieces));
+    assert_eq!(file.size(), 4 * 16_384);
+    assert!(piece.is_unique());
+    assert_eq!(source.get_count(), 0);
+}

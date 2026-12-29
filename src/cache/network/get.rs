@@ -170,8 +170,8 @@ impl Network {
         let own = blocks.range();
         let bytes = joined.start().unwrap_or(own.start)..own.end;
         let path = reader.path().as_bytes();
-        let sent = self.clock.now();
-        let waited = sent - waiting;
+        let primary_start = self.clock.now();
+        let waited = primary_start - waiting;
         let racers = blocks.race();
         let landed = AtomicU64::new(0);
         let mut body = BodyLanding::new(&place, joined, blocks, &self.clock, &landed);
@@ -180,17 +180,14 @@ impl Network {
             let Some((after, sleep)) = late_race.zip(self.sleep.as_ref()) else {
                 return pending().await;
             };
-            let elapsed = self.clock.now().saturating_sub(sent);
+            let elapsed = self.clock.now().saturating_sub(primary_start);
             if elapsed < after {
                 sleep(after - elapsed).await;
             }
             let from = bytes.start.saturating_add(landed.load(Ordering::Relaxed));
             let racer = racers.get();
             let rest = from..bytes.end;
-            match self
-                .late_answer(reader, path, rest, racer, sent, &place)
-                .await
-            {
+            match self.late_answer(reader, path, rest, racer, &place).await {
                 Some(answer) => answer,
                 None => pending().await,
             }
@@ -315,26 +312,12 @@ impl Network {
         path: &'a [u8],
         rest: Range<u64>,
         racer: u8,
-        sent: Duration,
         place: &GetPlace,
     ) -> Option<(u64, Bytes, IoReport<'a>)> {
         if rest.is_empty() {
             return None;
         }
-        let get = Io::Get {
-            path,
-            bytes: rest.clone(),
-            racer,
-        };
-        let mut report = IoReport::start_at(&*self.reads, get, sent, &self.clock);
-        let answer = match reader.get(rest.clone()).await {
-            Ok(answer) => answer,
-            Err(_) => {
-                report.failed();
-                return None;
-            }
-        };
-        report.answered();
+        let (answer, report) = self.start_racer(reader, path, &rest, racer).await.ok()?;
         match RangeCollector::collect::<R>(answer, rest.clone(), place, ReadOutput::copy_in).await {
             Ok(body) => Some((rest.start, body, report)),
             Err(_) => {

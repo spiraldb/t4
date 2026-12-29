@@ -247,6 +247,26 @@ fn range_reads_refresh_on_growth_and_crossing_eof_while_pinned_clamps() {
         assert_eq!(block_on(ans.bytes()).unwrap(), v2.slice(50..200));
         assert!(!inner.take_asked().contains(&Asked::Head));
 
+        for size in [0, 100] {
+            let path = Path::from(format!("listed-suffix-{size}"));
+            put(inner.as_ref(), &path, &v2);
+            let mut hint = head(inner.as_ref(), &path);
+            hint.size = size;
+            let opts = GetOptions::new()
+                .with_if_match(hint.e_tag.clone())
+                .with_range(Some(GetRange::Suffix(200)));
+            store.open_listed(hint);
+            inner.take_asked();
+            let answer = block_on(store.get_opts(&path, opts)).unwrap();
+            assert_eq!(answer.range, 300..500);
+            assert_eq!(block_on(answer.bytes()).unwrap(), v2.slice(300..));
+            assert_eq!(
+                inner.take_asked(),
+                [Asked::Get(Some(GetRange::Suffix(200)))]
+            );
+            assert_eq!(head(&store, &path).size, 500);
+        }
+
         // Pinned `FileHandle` and store-`Verified` `If-Match` clamp/fail with 0 store calls.
         let p_pin = Path::from("grow-pinned");
         put(inner.as_ref(), &p_pin, &v1);
@@ -319,7 +339,7 @@ fn inner_store_ignoring_if_match_or_returning_wrong_range_fails_precondition() {
 }
 
 #[test]
-fn named_version_untagged_get_ranges_validates_version_and_preserves_known_files() {
+fn untagged_get_ranges_retries_on_version_or_size_changes() {
     TestSchedule::once(|| {
         let (_dir, store, inner) = t4_caching();
         let path = Path::from("named-ver-untagged");
@@ -356,44 +376,10 @@ fn named_version_untagged_get_ranges_validates_version_and_preserves_known_files
             ]
         );
 
-        // 2. Named-version `NotFound` during `get_ranges_untagged` must NOT evict current
-        // `KnownFiles` metadata installed since `HEAD`.
-        let path2 = Path::from("named-ver-404");
-        put(inner.as_ref(), &path2, &v1);
-        let cur_ver = Arc::new(AtomicUsize::new(1));
-        let (head_ver, get_ver) = (Arc::clone(&cur_ver), Arc::clone(&cur_ver));
-        inner.on_get(move |mem, loc, mut opts| {
-            let (head_ver, get_ver) = (Arc::clone(&head_ver), Arc::clone(&get_ver));
-            Box::pin(async move {
-                if !opts.head && opts.version.as_deref() == Some("ver-1") {
-                    // Simulate newer version replacing current object while ver-1 is purged.
-                    get_ver.store(2, Ordering::Release);
-                    return Err(object_store::Error::NotFound {
-                        path: loc.to_string(),
-                        source: "historical version purged".into(),
-                    });
-                }
-                opts.version = None;
-                let mut ans = mem.get_opts(loc, opts).await?;
-                ans.meta.e_tag = None;
-                ans.meta.version = Some(format!("ver-{}", head_ver.load(Ordering::Acquire)));
-                Ok(ans)
-            })
-        });
-        assert_eq!(head(&store, &path2).version.as_deref(), Some("ver-1"));
-        assert_not_found(block_on(store.get_ranges(&path2, &ranges)));
-        // `KnownFiles` was untouched by the historical-version 404 (still serves cached HEAD
-        // without asking the inner store again).
-        inner.take_asked();
-        assert_eq!(head(&store, &path2).version.as_deref(), Some("ver-1"));
-        assert_eq!(inner.take_asked(), Vec::<Asked>::new());
-
-        // 3. Untagged & unversioned `get_ranges` across `100 -> 200` byte growth between `HEAD`
-        // and `GET` detects `answer.meta.size != expected_size` and retries against grown size
-        // instead of returning a truncated `50..100` slice for `50..150`.
-        let path3 = Path::from("unversioned-growth");
+        // The unversioned file grows between HEAD and GET. Retry with the original ranges.
+        let path = Path::from("unversioned-growth");
         let grown = file_bytes(200, 0x7a);
-        put(inner.as_ref(), &path3, &file_bytes(100, 0x3b));
+        put(inner.as_ref(), &path, &file_bytes(100, 0x3b));
         let (grew, grown_h) = (Arc::new(AtomicUsize::new(0)), grown.clone());
         inner.on_get(move |mem, loc, opts| {
             let (grew, grown) = (Arc::clone(&grew), grown_h.clone());
@@ -407,7 +393,252 @@ fn named_version_untagged_get_ranges_validates_version_and_preserves_known_files
                 Ok(ans)
             })
         });
-        let got = block_on(store.get_ranges(&path3, &[0..10, 50..150])).unwrap();
+        let got = block_on(store.get_ranges(&path, &[0..10, 50..150])).unwrap();
         assert_eq!(got, [grown.slice(0..10), grown.slice(50..150)]);
+    });
+}
+
+#[test]
+fn purged_untagged_version_refreshes_after_header_or_body_not_found() {
+    TestSchedule::once(|| {
+        for body in [false, true] {
+            for replace in [false, true] {
+                let (_dir, store, inner) = t4_caching();
+                let path = Path::from("purged");
+                put(inner.as_ref(), &path, &file_bytes(64, 1));
+                inner.on_get(move |mem, loc, mut opts| {
+                    Box::pin(async move {
+                        let pin = opts.version.take();
+                        assert_eq!(pin.is_some(), !opts.head);
+                        let mut answer = mem.get_opts(loc, opts).await?;
+                        answer.meta.e_tag = None;
+                        answer.meta.version =
+                            Some(if answer.meta.size == 64 { "v1" } else { "v2" }.into());
+                        if pin.as_deref() == Some("v1") {
+                            if replace {
+                                mem.put(loc, file_bytes(80, 2).into()).await?;
+                            } else {
+                                mem.delete(loc).await?;
+                            }
+                            let error = object_store::Error::NotFound {
+                                path: loc.to_string(),
+                                source: "version purged".into(),
+                            };
+                            if !body {
+                                return Err(error);
+                            }
+                            answer.payload =
+                                GetResultPayload::Stream(stream::once(ready(Err(error))).boxed());
+                        } else if pin.is_some() {
+                            assert_eq!(pin.as_deref(), Some("v2"));
+                        }
+                        Ok(answer)
+                    })
+                });
+                assert_eq!(head(&store, &path).version.as_deref(), Some("v1"));
+                inner.take_asked();
+                let read = block_on(store.get_ranges(&path, &[0..8, 8..16]));
+                if replace {
+                    let v2 = file_bytes(80, 2);
+                    assert_eq!(read.unwrap(), [v2.slice(..8), v2.slice(8..16)]);
+                    assert_eq!(
+                        inner.take_asked(),
+                        [bounded(0..16), Asked::Head, bounded(0..16)]
+                    );
+                    assert_eq!(head(&store, &path).version.as_deref(), Some("v2"));
+                    assert!(inner.take_asked().is_empty());
+                } else {
+                    assert_not_found(read);
+                    assert_eq!(inner.take_asked(), [bounded(0..16), Asked::Head]);
+                    assert_not_found(block_on(store.head(&path)));
+                    assert_eq!(inner.take_asked(), [Asked::Head]);
+                }
+            }
+        }
+    });
+}
+
+impl CountingStore {
+    fn serve_untagged_v1(&self) {
+        self.on_get(|mem, loc, mut opts| {
+            Box::pin(async move {
+                if !opts.head {
+                    assert_eq!(opts.version.take().as_deref(), Some("v1"));
+                }
+                let mut answer = mem.get_opts(loc, opts).await?;
+                answer.meta.e_tag = None;
+                answer.meta.version = Some("v1".into());
+                Ok(answer)
+            })
+        });
+    }
+}
+
+#[test]
+fn failed_untagged_spans_evict_the_snapshot_even_on_the_last_attempt() {
+    TestSchedule::once(|| {
+        for fault in ["header", "body", "precondition", "short", "long"] {
+            let (_dir, store, inner) = t4_caching();
+            let path = Path::from(fault);
+            put(inner.as_ref(), &path, &file_bytes(64, 1));
+            inner.serve_untagged_v1();
+            let reset = || object_store::Error::Generic {
+                store: "test",
+                source: "reset".into(),
+            };
+            if fault == "header" {
+                inner.script_get_errors([Some(reset())]);
+            } else {
+                for _ in 0..3 {
+                    inner.next_body(move |body| {
+                        let result = match fault {
+                            "body" => Err(reset()),
+                            "precondition" => {
+                                Err(precondition(&Path::from(fault), "version changed"))
+                            }
+                            "short" => Ok(body.slice(1..)),
+                            "long" => Ok(Bytes::from(vec![0; body.len() + 1])),
+                            _ => unreachable!(),
+                        };
+                        stream::once(ready(result)).boxed()
+                    });
+                }
+            }
+            let read = block_on(store.get_ranges(&path, &[0..8, 8..16]));
+            if fault == "precondition" {
+                assert_precondition(read);
+                assert_eq!(inner.take_asked().len(), 6);
+            } else {
+                // GetResult::bytes also reports short and long streams as generic errors.
+                assert_generic_err(read);
+            }
+            inner.clear_on_get();
+            inner.take_asked();
+            assert!(head(&store, &path).e_tag.is_some(), "{fault}");
+            assert_eq!(inner.take_asked(), [Asked::Head]);
+        }
+    });
+}
+
+#[test]
+fn delayed_untagged_span_failure_keeps_newer_metadata_and_blocks() {
+    TestSchedule::once(|| {
+        for body in [false, true] {
+            let (_dir, store, inner) = t4_caching();
+            let path = Path::from("delayed");
+            put(inner.as_ref(), &path, &file_bytes(64, 1));
+            inner.serve_untagged_v1();
+            assert_eq!(head(&store, &path).version.as_deref(), Some("v1"));
+            let gate = Arc::new(ManualGate::default());
+            let wait = Arc::clone(&gate);
+            if body {
+                let error = precondition(&path, "late body");
+                inner.next_body(move |_| {
+                    stream::once(async move {
+                        wait.wait().await;
+                        Err(error)
+                    })
+                    .boxed()
+                });
+            } else {
+                inner.on_get(move |_, loc, opts| {
+                    let wait = Arc::clone(&wait);
+                    Box::pin(async move {
+                        assert_eq!(opts.version.as_deref(), Some("v1"));
+                        wait.wait().await;
+                        Err(precondition(loc, "late headers"))
+                    })
+                });
+            }
+            let mut read = pin!(store.get_ranges(&path, &[0..8, 8..16]));
+            assert!(read.as_mut().now_or_never().is_none());
+            inner.clear_on_get();
+            let v2 = file_bytes(64, 2);
+            put(&store, &path, &v2);
+            assert_eq!(get_range(&store, &path, 0..64), v2);
+            let (current, _) = block_on(store.known_file(&path)).unwrap();
+            inner.take_asked();
+            gate.open();
+            assert_eq!(block_on(read).unwrap(), [v2.slice(..8), v2.slice(8..16)]);
+            let (after, cached) = block_on(store.known_file(&path)).unwrap();
+            assert!(cached && Arc::ptr_eq(&current, &after));
+            let handle = block_on(store.open(&path)).unwrap();
+            assert_eq!(handle.try_read_memory(0..64), Some(v2));
+            assert_eq!(inner.take_asked(), [Asked::Head]);
+        }
+    });
+}
+
+#[test]
+fn weak_etags_preserve_metadata_but_never_pin_or_admit_bytes() {
+    TestSchedule::once(|| {
+        for tag in [r#"W/"v1""#, r#"  W/"v1""#] {
+            let (_dir, store, inner) = t4_caching();
+            let path = Path::from("weak");
+            let data = file_bytes(64, 7);
+            put(inner.as_ref(), &path, &data);
+            inner.on_get(move |mem, loc, opts| {
+                Box::pin(async move {
+                    assert_eq!(opts.if_match, None);
+                    let mut answer = mem.get_opts(loc, opts).await?;
+                    answer.meta.e_tag = Some(tag.into());
+                    Ok(answer)
+                })
+            });
+            let file = block_on(store.open(&path)).unwrap();
+            assert_eq!(file.meta().e_tag.as_deref(), Some(tag));
+            let listed = store.open_listed(file.meta().clone());
+            for handle in [listed, file] {
+                assert_eq!(
+                    block_on(handle.read(8..16, None)).unwrap(),
+                    data.slice(8..16)
+                );
+                assert_eq!(handle.try_read_memory(8..16), None);
+            }
+            assert_eq!(get_range(&store, &path, 8..16), data.slice(8..16));
+            let answer = block_on(store.get(&path)).unwrap();
+            assert_eq!(answer.meta.e_tag.as_deref(), Some(tag));
+            assert_eq!(block_on(answer.bytes()).unwrap(), data);
+            let spans = block_on(store.get_ranges(&path, &[0..8, 8..16])).unwrap();
+            assert_eq!(spans, [data.slice(..8), data.slice(8..16)]);
+            assert_eq!(block_on(store.known_size(&path)), None);
+        }
+    });
+}
+
+#[test]
+fn invalid_extents_fail_before_headers_and_only_current_handles_evict_metadata() {
+    TestSchedule::once(|| {
+        let (_dir, store, inner) = t4_caching();
+        let path = Path::from("extent");
+        put(inner.as_ref(), &path, &file_bytes(MIB, 3));
+        inner.on_get(|mem, loc, mut opts| {
+            Box::pin(async move {
+                opts.version = None;
+                if opts.range.is_some() {
+                    opts.range = Some(GetRange::Bounded(50..100));
+                }
+                let mut answer = mem.get_opts(loc, opts).await?;
+                answer.meta.e_tag = None;
+                // The entire body from the proxy covers only the first MiB.
+                answer.meta.size = 40 * MIB;
+                Ok(answer)
+            })
+        });
+        let file = block_on(store.open(&path)).unwrap();
+        assert_precondition(block_on(file.read(0..50, None)));
+        assert_eq!(store.known_files_len(), 0);
+        let current = head(&store, &path);
+        // The replacement has identical metadata but a different snapshot.
+        assert_precondition(block_on(file.read(0..50, None)));
+        assert_eq!(store.known_files_len(), 1);
+        assert_generic_err(block_on(store.get_opts(&path, GetOptions::new())));
+        let historical = GetOptions::new().with_version(Some("old"));
+        assert_generic_err(block_on(store.get_opts(&path, historical.clone())));
+        inner.script_get_errors([Some(precondition(&path, "unavailable version"))]);
+        assert_precondition(block_on(store.get_opts(&path, historical)));
+        inner.take_asked();
+        assert_eq!(head(&store, &path), current);
+        assert!(inner.take_asked().is_empty());
     });
 }
