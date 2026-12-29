@@ -502,14 +502,14 @@ fn a_condition_that_rules_out_the_version_kept_forgets_it() {
         let if_none_match = |e_tags| GetOptions::new().with_if_none_match(Some(e_tags));
         let if_match = |e_tags| GetOptions::new().with_if_match(Some(e_tags));
         let both = if_match("new").with_if_none_match(Some("old, new"));
-        for (options, changed) in [
-            (both, true),
-            (if_none_match("new"), true),
-            (if_match("old, other"), true),
-            (if_none_match("old"), false),
-            (if_none_match("other, old"), false),
-            (if_none_match("*"), false),
-            (if_match("other"), false),
+        for (options, changed, keep) in [
+            (both, true, false),
+            (if_none_match("new"), true, false),
+            (if_match("old, other"), true, false),
+            (if_none_match("old"), false, true),
+            (if_none_match("other, old"), false, false),
+            (if_none_match("*"), false, false),
+            (if_match("other"), false, true),
         ] {
             let (_dir, cache, store) = cached();
             let old = Version::new("1", Some("old"), "gzip", 1);
@@ -523,7 +523,7 @@ fn a_condition_that_rules_out_the_version_kept_forgets_it() {
             block_on(cache.get_opts(&OneFileStore::path(), options)).unwrap_err();
             store.take_asked();
             assert_eq!(read(&cache, false), answer_of(held, false), "{case}");
-            assert_eq!(store.take_asked().is_empty(), !changed, "{case}");
+            assert_eq!(store.take_asked().is_empty(), keep, "{case}");
         }
     });
 }

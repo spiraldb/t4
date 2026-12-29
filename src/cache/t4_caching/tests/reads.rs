@@ -642,11 +642,11 @@ fn large_get_fetches_only_the_next_window_until_eof_drop_or_overwrite() {
                 assert!(inner.take_asked().is_empty());
                 continue;
             }
-            assert_eq!(inner.take_asked(), [Asked::Head]);
+            assert_eq!(inner.take_asked(), [bounded(0..WINDOW)]);
             let mut body = result.into_stream();
             let first = bytes.slice(..WINDOW as usize);
             assert_eq!(block_on(body.try_next()).unwrap().unwrap(), first);
-            assert_eq!(inner.take_asked(), [bounded(0..WINDOW)]);
+            assert!(inner.take_asked().is_empty());
             if overwrite {
                 put(inner.as_ref(), &path, &file_bytes(size, 9));
                 assert!(matches!(
@@ -675,6 +675,246 @@ fn large_get_fetches_only_the_next_window_until_eof_drop_or_overwrite() {
             }
             assert!(block_on(body.next()).is_none());
             assert!(inner.take_asked().is_empty());
+        }
+    });
+}
+
+#[test]
+fn rejected_block_headers_retire_the_pin_without_publication() {
+    crate::io::test_schedule::TestSchedule::once(|| {
+        for fault in ["tag", "size", "range"] {
+            let (_dir, store, inner) = t4_caching();
+            let path = Path::from(fault);
+            put(inner.as_ref(), &path, &file_bytes(MIB + 1, 4));
+            let handle = block_on(store.open(&path)).unwrap();
+            block_on(handle.read(0..1, None)).unwrap();
+            inner.on_get(move |mem, path, opts| {
+                Box::pin(async move {
+                    let mut answer = mem.get_opts(path, opts).await?;
+                    match fault {
+                        "tag" => answer.meta.e_tag = Some("fabricated".into()),
+                        "size" => answer.meta.size += 1,
+                        "range" => answer.range.start -= 1,
+                        _ => unreachable!(),
+                    }
+                    Ok(answer)
+                })
+            });
+            assert!(matches!(
+                block_on(handle.read(MIB..MIB + 1, None)),
+                Err(object_store::Error::Precondition { .. })
+            ));
+            inner.clear_on_get();
+            inner.take_asked();
+            assert_eq!(block_on(store.known_size(&path)), None, "{fault}");
+            assert_eq!(&block_on(store.head(&path)).unwrap(), handle.meta());
+            assert_eq!(inner.take_asked(), [Asked::Head], "{fault}");
+        }
+    });
+}
+
+#[test]
+fn untagged_spans_ignore_the_backend_prefix_and_compare_version_evidence() {
+    crate::io::test_schedule::TestSchedule::once(|| {
+        let (_dir, store, inner) = t4_caching();
+        let path = Path::from("object");
+        let data = file_bytes(2 * MIB + 1, 3);
+        let ranges = [0..1, 2 * MIB..2 * MIB + 1];
+        put(inner.as_ref(), &path, &data);
+        inner.on_get(|mem, path, opts| {
+            Box::pin(async move {
+                let head = opts.head;
+                let mut answer = mem.get_opts(path, opts).await?;
+                answer.meta.location = Path::from("prefix/object");
+                answer.meta.e_tag = None;
+                answer.meta.version = (!head).then(|| "get-only".into());
+                Ok(answer)
+            })
+        });
+        let spans = block_on(store.get_ranges(&path, &ranges)).unwrap();
+        assert_eq!(spans, [data.slice(..1), data.slice((2 * MIB) as usize..)]);
+        assert_eq!(block_on(store.head(&path)).unwrap().location, path);
+        assert_eq!(
+            inner.take_asked(),
+            [Asked::Head, bounded(0..1), bounded(2 * MIB..2 * MIB + 1)]
+        );
+
+        // Two GETs can disagree even when the HEAD omits the version.
+        let other = Path::from("conflict");
+        put(inner.as_ref(), &other, &data);
+        inner.on_get(|mem, path, opts| {
+            Box::pin(async move {
+                let head = opts.head;
+                let mut answer = mem.get_opts(path, opts).await?;
+                answer.meta.e_tag = None;
+                answer.meta.version = (!head).then(|| answer.range.start.to_string());
+                Ok(answer)
+            })
+        });
+        assert!(matches!(
+            block_on(store.get_ranges(&other, &ranges)),
+            Err(object_store::Error::Precondition { .. })
+        ));
+    });
+}
+
+#[test]
+fn final_untagged_span_mismatch_retires_the_last_head() {
+    crate::io::test_schedule::TestSchedule::once(|| {
+        let (_dir, store, inner) = t4_caching();
+        let path = Path::from("object");
+        put(inner.as_ref(), &path, &file_bytes(16, 0));
+        inner.on_get(|mem, path, opts| {
+            Box::pin(async move {
+                let head = opts.head;
+                let mut answer = mem.get_opts(path, opts).await?;
+                answer.meta.e_tag = None;
+                answer.meta.version = None;
+                if !head {
+                    answer.meta.size += 1;
+                }
+                Ok(answer)
+            })
+        });
+        assert!(matches!(
+            block_on(store.get_ranges(&path, &[0..1, 1..2])),
+            Err(object_store::Error::Precondition { .. })
+        ));
+        assert_eq!(inner.take_asked().len(), 6);
+        inner.clear_on_get();
+        assert!(block_on(store.head(&path)).unwrap().e_tag.is_some());
+        assert_eq!(inner.take_asked(), [Asked::Head]);
+    });
+}
+
+#[test]
+fn ambiguous_conditions_retire_warm_metadata_and_blocks() {
+    crate::io::test_schedule::TestSchedule::once(|| {
+        for case in ["wildcard", "list", "weak-304", "weak-412", "timestamp"] {
+            let (_dir, store, inner) = t4_caching();
+            let path = Path::from(case);
+            let old = file_bytes(32, 1);
+            let new = file_bytes(32, 2);
+            put(inner.as_ref(), &path, &old);
+            if case == "weak-304" {
+                inner.on_get(|mem, path, mut opts| {
+                    Box::pin(async move {
+                        let conditions = opts.clone();
+                        opts.if_match = None;
+                        opts.if_none_match = None;
+                        let mut answer = mem.get_opts(path, opts).await?;
+                        answer.meta.e_tag = Some(r#"W/"same""#.into());
+                        conditions.check_preconditions(&answer.meta)?;
+                        Ok(answer)
+                    })
+                });
+            }
+            assert_eq!(get_range(&store, &path, 0..32), old);
+            let old_tag = block_on(store.head(&path)).unwrap().e_tag.unwrap();
+            put(inner.as_ref(), &path, &new);
+            let new_tag = block_on(inner.head(&path)).unwrap().e_tag.unwrap();
+            let mut options = GetOptions::new();
+            match case {
+                "wildcard" => options.if_none_match = Some("*".into()),
+                "list" => options.if_none_match = Some(format!("{old_tag}, {new_tag}")),
+                "weak-304" => options.if_none_match = Some(old_tag),
+                "weak-412" => options.if_match = Some(r#" W/"other""#.into()),
+                "timestamp" => options.if_unmodified_since = Some(std::time::UNIX_EPOCH.into()),
+                _ => unreachable!(),
+            }
+            let error = block_on(store.get_opts(&path, options)).unwrap_err();
+            assert!(matches!(
+                error,
+                object_store::Error::NotModified { .. } | object_store::Error::Precondition { .. }
+            ));
+            assert_eq!(block_on(store.known_size(&path)), None, "{case}");
+            inner.take_asked();
+            assert_eq!(get_range(&store, &path, 0..32), new);
+            assert_eq!(inner.take_asked(), [Asked::Head, bounded(0..32)], "{case}");
+        }
+    });
+}
+
+#[test]
+fn large_get_retries_an_overwrite_before_it_returns_headers() {
+    crate::io::test_schedule::TestSchedule::once(|| {
+        let (_dir, store, inner) = t4_caching();
+        let path = Path::from("overwrite");
+        let old = Bytes::from(vec![1; (32 * MIB + 1) as usize]);
+        put(inner.as_ref(), &path, &old);
+        let stale = block_on(store.head(&path)).unwrap();
+        let new = file_bytes(64, 2);
+        put(inner.as_ref(), &path, &new);
+        let fresh = block_on(inner.head(&path)).unwrap();
+        inner.take_asked();
+        let answer = block_on(store.get(&path)).unwrap();
+        assert_ne!(stale.e_tag, fresh.e_tag);
+        assert_eq!(answer.meta, fresh);
+        assert_eq!(answer.range, 0..64);
+        assert_eq!(block_on(answer.bytes()).unwrap(), new);
+        assert_eq!(inner.take_asked().last(), Some(&Asked::Get(None)));
+    });
+}
+
+#[test]
+fn large_ranges_and_listed_if_match_fetch_one_window_per_poll() {
+    crate::io::test_schedule::TestSchedule::once(|| {
+        const WINDOW: u64 = 32 * MIB;
+        let path = Path::from("ranges");
+        let size = WINDOW + 3 * MIB;
+        let data = file_bytes(size, 5);
+        for range in [
+            None,
+            Some(GetRange::Bounded(MIB..size - 1)),
+            Some(GetRange::Offset(MIB)),
+            Some(GetRange::Suffix(size - MIB)),
+        ] {
+            let inner = Arc::new(CountingStore::default());
+            let store = T4Caching::builder(inner.clone())
+                .with_memory_capacity(size)
+                .with_read_policy(ScriptedReads::new(|read| {
+                    ReadPlan::new(read.remote_runs().map(PlannedGet::once).collect())
+                }))
+                .build()
+                .unwrap();
+            put(inner.as_ref(), &path, &data);
+            let meta = block_on(inner.head(&path)).unwrap();
+            let expected = range
+                .as_ref()
+                .map_or(0..size, |r| r.as_range(size).unwrap());
+            let options = GetOptions {
+                if_match: if range.is_none() {
+                    store.open_listed(meta.clone());
+                    meta.e_tag.clone()
+                } else {
+                    block_on(store.head(&path)).unwrap();
+                    None
+                },
+                range,
+                ..Default::default()
+            };
+            inner.take_asked();
+            let answer = block_on(store.get_opts(&path, options)).unwrap();
+            assert_eq!(answer.meta, meta);
+            assert_eq!(answer.range, expected);
+            let split = expected.start + WINDOW;
+            assert_eq!(inner.take_asked(), [bounded(expected.start..split)]);
+            let mut body = answer.into_stream();
+            assert_eq!(
+                block_on(body.try_next()).unwrap().unwrap(),
+                data.slice(expected.start as usize..split as usize)
+            );
+            assert_eq!(
+                get_range(&store, &path, expected.start..expected.start + 1),
+                data.slice(expected.start as usize..expected.start as usize + 1)
+            );
+            assert!(inner.take_asked().is_empty());
+            assert_eq!(
+                block_on(body.try_next()).unwrap().unwrap(),
+                data.slice(split as usize..expected.end as usize)
+            );
+            assert_eq!(inner.take_asked(), [bounded(split..size)]);
+            assert!(block_on(body.next()).is_none());
         }
     });
 }
