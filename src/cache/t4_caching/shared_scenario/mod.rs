@@ -473,6 +473,11 @@ fn connected(store: &crate::cache::cache_stores::CacheStore) -> bool {
     store.local_cache().is_some() || store.owner_connection().is_some_and(|o| !o.owner_gone())
 }
 
+fn listed_range(range: &Range<u64>, size: u64) -> Range<u64> {
+    let start = range.start.min(size - 1);
+    start..range.end.clamp(start + 1, size)
+}
+
 impl SpawnAction {
     async fn execute(
         self,
@@ -492,8 +497,7 @@ impl SpawnAction {
             }
             Self::ReadListed { file, range, .. } => {
                 if let Some((version, meta)) = listed {
-                    let start = range.start.min(meta.size - 1);
-                    let range = start..range.end.clamp(start + 1, meta.size);
+                    let range = listed_range(&range, meta.size);
                     let handle = cache.open_listed(meta);
                     let result = handle.read(range.clone(), None).await;
                     match result {

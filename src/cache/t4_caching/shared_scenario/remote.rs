@@ -218,12 +218,14 @@ impl Remote {
     }
 
     /// Each copy gets its own ETag and write step, even when two paths share content.
-    /// Only ranged `If-Match` requests fetch blocks for the cache.
-    pub(super) fn fetched(&self) -> (usize, BTreeMap<(Content, usize, u64), u32>) {
+    /// Write-through paths also compete for slots without a ranged `If-Match` GET.
+    pub(super) fn fetched(
+        &self,
+        mut files: [bool; Model::FILES],
+    ) -> (usize, BTreeMap<(Content, usize, u64), u32>) {
         // A concurrent GET can see a put before its caller records the ETag.
         // Resolve the tags only once all calls return.
         let versions = self.versions.lock().unwrap();
-        let mut files = [false; Model::FILES];
         let fetched = self
             .fetched
             .lock()

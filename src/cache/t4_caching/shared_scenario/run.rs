@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::ops::Range;
 use std::pin::pin;
 use std::task::{Context, Poll, Waker};
@@ -25,6 +26,10 @@ use crate::io::file_system::FileSystem;
 use crate::io::sync::Arc;
 use crate::io::sync::thread::{self, JoinHandle};
 
+#[path = "fetches.rs"]
+mod fetches;
+use fetches::{FetchCount, LogFault, Outbox, PendingRead, ReadRequest};
+
 pub(super) struct ScenarioRun<'s> {
     settings: &'s SharedSettings,
     file_system: FileSystem,
@@ -35,15 +40,25 @@ pub(super) struct ScenarioRun<'s> {
     model: Model,
     slots: Vec<Slot>,
     spawned: Vec<Spawned>,
+    #[cfg(test)]
+    before_spawn: Option<Box<dyn FnOnce() + Send>>,
     held: bool,
     slices: Vec<HeldSlice>,
     last_kill: usize,
     counted_chunk_failures: usize,
+    read_fault: Option<usize>,
+    log_fault: Option<LogFault>,
+    outboxes: BTreeMap<(usize, usize), Outbox>,
     /// Each step permits a refetch of one content or, for a global disruption, all contents.
     disruptions: Vec<(usize, Option<Content>)>,
-    /// Chunks the reads given up may hold: a read's writes go on after it, each holding its
-    /// chunk till done, and a tier with no other room caches nothing meanwhile.
-    given_up_chunks: u64,
+    /// Reads since the last quiet step. A spawned read can run until Join.
+    reads: Vec<PendingRead>,
+    /// Extra GETs for individual blocks outside a stable cache lifetime.
+    fetch_history: BTreeMap<(Content, u64), FetchCount>,
+    /// Canceled reads and write-through puts can occupy chunks without a counted GET.
+    /// These totals span rebuilds because the remote counts span them too.
+    other_chunks: u64,
+    written_paths: [bool; Model::FILES],
     ticker: Ticker,
 }
 
@@ -221,12 +236,20 @@ impl<'s> ScenarioRun<'s> {
             model: Model::default(),
             slots,
             spawned: Vec::new(),
+            #[cfg(test)]
+            before_spawn: None,
             held: false,
             slices: Vec::new(),
             last_kill: 0,
             counted_chunk_failures: 0,
+            read_fault: None,
+            log_fault: None,
+            outboxes: BTreeMap::new(),
             disruptions: Vec::new(),
-            given_up_chunks: 0,
+            reads: Vec::new(),
+            fetch_history: BTreeMap::new(),
+            other_chunks: 0,
+            written_paths: [false; Model::FILES],
         };
         for slot in 0..run.slots.len() {
             run.build(slot, 0);
@@ -235,6 +258,7 @@ impl<'s> ScenarioRun<'s> {
     }
 
     pub(super) fn apply(&mut self, step: usize, operation: &SharedOperation) {
+        self.check_log_fault();
         self.ticker.progressed();
         if !matches!(
             operation,
@@ -253,55 +277,28 @@ impl<'s> ScenarioRun<'s> {
                 self.process(slot)
                     .is_some_and(|owner| owner.shutdown_started)
             }) || self.spawned.iter().any(|task| task.start.barrier.is_some()));
-        if (self.file_system.space_constrained()
+        let admission_closed = self.file_system.space_constrained()
             || self.file_system.append_failed()
-            || owner_disk_closed)
-            && matches!(
-                operation,
-                SharedOperation::Read { .. }
-                    | SharedOperation::Hold { .. }
-                    | SharedOperation::ReadAtOnce { .. }
-                    | SharedOperation::ReadListed { .. }
-                    | SharedOperation::Spawn { .. }
-            )
-        {
-            self.disruptions.push((step, None));
-        }
-        // Another operation on the same handle can queue work after a spawned barrier.
-        if let SharedOperation::Read { process, .. }
-        | SharedOperation::Hold { process, .. }
-        | SharedOperation::ReadAtOnce { process, .. }
-        | SharedOperation::ReadListed { process, .. }
-        | SharedOperation::GiveUp { process, .. }
-        | SharedOperation::ConditionalRead { process, .. }
-        | SharedOperation::List { process, .. }
-        | SharedOperation::Write { process, .. }
-        | SharedOperation::Copy { process, .. }
-        | SharedOperation::Rename { process, .. }
-        | SharedOperation::DeleteStream { process, .. }
-        | SharedOperation::PutMultipart { process, .. }
-        | SharedOperation::Forget { process, .. }
-        | SharedOperation::ForgetUnsynced { process, .. }
-        | SharedOperation::Spawn { process, .. } = *operation
-        {
-            let slot = self.slot(process);
-            let built = self.process(slot).map(|proc| proc.built);
-            for task in &mut self.spawned {
-                if task.start.flush.slot == slot
-                    && Some(task.start.flush.built) == built
-                    && let Some(barrier) = &mut task.start.barrier
-                {
-                    barrier.overlapped = true;
-                }
-            }
-        }
+            || owner_disk_closed;
+
         self.carry_out(step, operation);
+        self.refresh_outboxes(false);
+        self.check_log_fault();
+        if admission_closed {
+            self.allow_uncached(step, |_| true);
+        }
         for slice in &self.slices {
             assert_eq!(slice.bytes, slice.expected, "after {operation:?}");
         }
         if !self.held && self.spawned.is_empty() {
             self.check_quiet(step, operation);
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn before_next_spawn(&mut self, wait: impl FnOnce(&FileSystem) + Send + 'static) {
+        let fs = self.file_system.clone();
+        self.before_spawn = Some(Box::new(move || wait(&fs)));
     }
 
     #[cfg(test)]
@@ -336,6 +333,11 @@ impl<'s> ScenarioRun<'s> {
     }
 
     #[cfg(test)]
+    pub(super) fn log_fault_armed(&self) -> bool {
+        self.log_fault.is_some()
+    }
+
+    #[cfg(test)]
     pub(super) fn assert_log_closed(&self, process: usize) {
         let cache = &self.process(process).unwrap().cache;
         let error = block_on(cache.shutdown()).unwrap_err();
@@ -359,12 +361,16 @@ impl<'s> ScenarioRun<'s> {
 
     #[cfg(test)]
     pub(super) fn fetched_blocks(&self) -> u32 {
-        self.remote.fetched().1.values().sum()
+        self.fetch_counts().into_iter().sum()
     }
 
     #[cfg(test)]
     pub(super) fn fetch_counts(&self) -> Vec<u32> {
-        self.remote.fetched().1.into_values().collect()
+        self.remote
+            .fetched(self.written_paths)
+            .1
+            .into_values()
+            .collect()
     }
 
     #[cfg(test)]
@@ -385,7 +391,7 @@ impl<'s> ScenarioRun<'s> {
 
     pub(super) fn finish(mut self, step: usize) {
         self.release_handshakes();
-        self.join_spawned();
+        self.join_spawned(step);
         for slot in 0..self.slots.len() {
             self.sync(slot);
         }
@@ -398,6 +404,8 @@ impl<'s> ScenarioRun<'s> {
     }
 
     fn build(&mut self, slot: usize, step: usize) {
+        // A fresh temporary log clears the failure flag from the old writer.
+        self.check_log_fault();
         let cache = match self.try_build(slot) {
             Err(crate::Error::Io(ref e)) if e.kind() == std::io::ErrorKind::AddrInUse => {
                 self.try_build(slot)
@@ -405,6 +413,9 @@ impl<'s> ScenarioRun<'s> {
             other => other,
         }
         .unwrap_or_else(|error| panic!("process {slot} built at step {step}: {error}"));
+        if cache.cache_store().local_cache().is_none() {
+            self.outboxes.insert((slot, step), Outbox::default());
+        }
         self.slots[slot].process = Some(Process {
             cache,
             built: step,
@@ -479,7 +490,7 @@ impl<'s> ScenarioRun<'s> {
         match *operation {
             SharedOperation::CheckHeld => self.check_held(),
             SharedOperation::CancelMetadata { process, file } => {
-                self.cancel_metadata(self.slot(process), file % Model::FILES);
+                self.cancel_metadata(self.slot(process), file % Model::FILES, step);
             }
             SharedOperation::Read { process, ref read }
             | SharedOperation::Hold { process, ref read } => {
@@ -488,6 +499,7 @@ impl<'s> ScenarioRun<'s> {
                 let Some(flush) = self.begin_read(slot) else {
                     return;
                 };
+                self.note_read(slot, read, step, step);
                 let proc = self.process(slot).unwrap();
                 let witnessed = proc.witnessed[read.file()];
                 let retain = matches!(operation, SharedOperation::Hold { .. })
@@ -537,6 +549,9 @@ impl<'s> ScenarioRun<'s> {
                 let Some(flush) = self.begin_read(slot) else {
                     return;
                 };
+                for read in reads {
+                    self.note_read(slot, read, step, step);
+                }
                 let proc = self.process(slot).unwrap();
                 let before_witnessed = proc.witnessed;
                 let answers = self.drive(
@@ -627,6 +642,7 @@ impl<'s> ScenarioRun<'s> {
                     ConditionalOutcome::Matched { forwarded, .. }
                         if !forwarded || !self.spawned.is_empty() =>
                     {
+                        self.note_paths(slot, step, [file], false);
                         // A concurrent metadata update can fence out remember_answer.
                         // The caller still saw this version, even if the owner did not.
                         let proc = self.slots[slot].process.as_mut().unwrap();
@@ -638,6 +654,7 @@ impl<'s> ScenarioRun<'s> {
                         }
                     }
                     ConditionalOutcome::Precondition { retired_all: false } => {
+                        self.note_paths(slot, step, [file], false);
                         self.record_mutation_outcome(slot, step, &[]);
                     }
                     _ => self.record_mutation_outcome(slot, step, &[(file, witnessed_step)]),
@@ -665,6 +682,11 @@ impl<'s> ScenarioRun<'s> {
                 }
                 let is_owner = cache.cache_store().local_cache().is_some();
                 proc.shutdown_started |= is_owner;
+                if !is_owner {
+                    self.allow_direct(step, Some(slot));
+                } else if self.settings.on_disk {
+                    self.allow_uncached(step, |_| true);
+                }
                 self.finish_flush(&flush);
                 if is_owner && self.spawned_can_flush((slot, flush.built)) {
                     self.note_owner_retirement();
@@ -682,7 +704,7 @@ impl<'s> ScenarioRun<'s> {
                 self.transport.hold_handshakes();
                 self.held = true;
             }
-            SharedOperation::Join => self.join_spawned(),
+            SharedOperation::Join => self.join_spawned(step),
             SharedOperation::GiveUp {
                 process,
                 ref read,
@@ -692,6 +714,7 @@ impl<'s> ScenarioRun<'s> {
                 let Some(flush) = self.begin_read(slot) else {
                     return;
                 };
+                self.note_canceled_read(slot, read, step, polls);
                 let proc = self.process(slot).unwrap();
                 let witnessed = proc.witnessed[read.file()];
                 let result = self.cancel(slot, read.answer(&proc.cache), polls);
@@ -769,7 +792,8 @@ impl<'s> ScenarioRun<'s> {
                 let Some(flush) = self.begin_read(slot) else {
                     return;
                 };
-                let process = self.slots[slot].process.take().unwrap();
+                self.note_canceled_read(slot, read, step, polls);
+                let process = self.take_process(slot, step).unwrap();
                 let witnessed = process.witnessed[read.file()];
                 let cache = process.cache.clone();
                 let mut process = Some(process);
@@ -797,17 +821,17 @@ impl<'s> ScenarioRun<'s> {
             }
             SharedOperation::DiskFault(fault) => match fault {
                 SharedDiskFault::Read => {
-                    self.file_system.set_read_fault(true);
+                    let armed = self.file_system.set_read_fault(true);
+                    self.check_read_fault(armed);
+                    self.read_fault.get_or_insert(step);
                 }
                 SharedDiskFault::Write => self.file_system.fail_next_chunk_write(),
-                SharedDiskFault::Log => {
-                    self.file_system.fail_next_log_append();
-                    self.disruptions.push((step, None));
-                }
+                SharedDiskFault::Log => self.arm_log_fault(step),
                 SharedDiskFault::LowSpace => {
                     // Stay below the 66 MiB reserve. A batch with an earlier space
                     // sample still needs room for its chunks beside the log and owner pages.
                     self.file_system.set_free_bytes(Some(48 * BLOCK_SIZE_U64));
+                    self.allow_uncached(step, |_| true);
                     self.disruptions.push((step, None));
                 }
                 SharedDiskFault::RestoreSpace => self.file_system.set_free_bytes(None),
@@ -815,7 +839,7 @@ impl<'s> ScenarioRun<'s> {
             SharedOperation::MoveFiles { .. } | SharedOperation::RebootHost => {
                 // A read on a thread of its own holds its process, and that process's files,
                 // which the group on other files would find owned.
-                self.join_spawned();
+                self.join_spawned(step);
                 if matches!(operation, SharedOperation::RebootHost) {
                     for process in self.slots.iter().filter_map(|s| s.process.as_ref()) {
                         if let Some(owner) = process.cache.cache_store().local_cache() {
@@ -827,7 +851,6 @@ impl<'s> ScenarioRun<'s> {
                     slot.process = None;
                 }
                 self.disruptions.push((step, None));
-                self.given_up_chunks = 0;
                 if let SharedOperation::MoveFiles { files } = operation {
                     let next = Self::cache_files(files);
                     self.model.move_files(&self.files, &next);
@@ -861,9 +884,18 @@ impl<'s> ScenarioRun<'s> {
 
     fn drop_process(&mut self, process: usize, step: usize) {
         let slot = self.slot(process);
-        if self.slots[slot].process.take().is_some() {
+        if self.take_process(slot, step).is_some() {
             self.disruptions.push((step, None));
         }
+    }
+
+    fn take_process(&mut self, slot: usize, step: usize) -> Option<Process> {
+        self.check_log_fault();
+        let dropped = self.slots[slot].process.take()?;
+        if dropped.cache.cache_store().local_cache().is_some() {
+            self.allow_direct(step, None);
+        }
+        Some(dropped)
     }
 
     fn cancel<F: Future>(&self, slot: usize, future: F, polls: u8) -> Option<F::Output> {
@@ -883,7 +915,7 @@ impl<'s> ScenarioRun<'s> {
     /// A read given up abandons its claims, and leaves its writes in flight.
     fn note_given_up(&mut self, read: &ScenarioRead, step: usize) {
         self.disruptions.push((step, None));
-        self.given_up_chunks += self.model.most_blocks(read.file());
+        self.other_chunks += self.model.most_blocks(read.file());
     }
 
     /// A read the script waits on must not wait on a GET it holds.
@@ -893,14 +925,15 @@ impl<'s> ScenarioRun<'s> {
         }
     }
 
-    fn join_spawned(&mut self) {
+    fn join_spawned(&mut self, step: usize) {
         self.release_gets();
         // Keep later actions visible to a shutdown that completes before them.
         self.spawned.reverse();
         while let Some(spawned) = self.spawned.pop() {
             let outcome = spawned.thread.join().expect("a spawned action panicked");
-            self.complete(spawned.start, outcome);
+            self.complete(spawned.start, outcome, step);
         }
+        self.check_log_fault();
     }
 
     // Resolve and check the answer against the same snapshot, even if Join runs much later.
@@ -966,6 +999,7 @@ impl<'s> ScenarioRun<'s> {
         if let Some(unsettled) = unsettled {
             panic!("after step {step}, {after:?}, the processes never settle: {unsettled}");
         }
+        self.refresh_outboxes(true);
         let owner = self.local_owner();
         for process in self
             .slots
@@ -974,13 +1008,16 @@ impl<'s> ScenarioRun<'s> {
         {
             process.expected_owner = owner.filter(|_| process.connected());
         }
-        // The writer can consume a fault as it drains. Count it after all I/O settles.
+        // Both read EIO and write failure increment failed_chunks at consumption.
+        // The writer can also consume a log fault as it drains.
+        self.check_log_fault();
         let failures = self.file_system.failed_chunks();
         self.disruptions
             .extend((self.counted_chunk_failures..failures).map(|_| (step, None)));
         self.counted_chunk_failures = failures;
-        self.check_fetches(step, after);
         let armed = self.file_system.set_read_fault(false);
+        self.check_read_fault(armed);
+        self.check_fetches(step, after);
         self.check_what_a_kill_keeps(step, after);
         self.file_system.set_read_fault(armed);
     }
@@ -1101,43 +1138,6 @@ impl<'s> ScenarioRun<'s> {
             _ => None,
         }
     }
-
-    /// A block of a file written once is fetched once, and once more for each step since that
-    /// could drop it or abandon its fetch; unless more blocks were fetched than the tier holds
-    /// beside the chunks reads given up may still write, when eviction or want of room explains
-    /// any count.
-    fn check_fetches(&self, step: usize, after: &SharedOperation) {
-        let (paths, fetched) = self.remote.fetched();
-        let evicted = fetched.len() as u64 + self.given_up_chunks > self.settings.tier_blocks();
-        // A path eviction also permits a fresh fetch under a new version ID.
-        let paths_full = self
-            .settings
-            .max_tracked_paths
-            .is_some_and(|limit| paths > limit);
-        if evicted
-            || paths_full
-            || self.settings.uses_custom_reads()
-            || self.settings.in_flight_wait_timeout().is_some()
-        {
-            return;
-        }
-        for (&(content, _, block), &count) in &fetched {
-            let Some(written) = self.model.written_once(content) else {
-                continue;
-            };
-            let disruptions = self
-                .disruptions
-                .iter()
-                .filter(|&&(at, affected)| at > written && affected.is_none_or(|c| c == content))
-                .count();
-            assert!(
-                count as usize <= 1 + disruptions,
-                "after step {step}, {after:?}: block {block} of {content:?} fetched {count} \
-                 times, {disruptions} disruptions since it was written at step {written}; \
-                 every block fetched: {fetched:?}"
-            );
-        }
-    }
 }
 
 impl ScenarioRun<'_> {
@@ -1207,7 +1207,23 @@ impl ScenarioRun<'_> {
         Some(flush)
     }
 
+    // A read or mutation on the same handle can queue work after a spawned barrier.
+    fn note_shutdown_overlap(&mut self, slot: usize) {
+        let Some(built) = self.process(slot).map(|proc| proc.built) else {
+            return;
+        };
+        for task in &mut self.spawned {
+            if task.start.flush.slot == slot
+                && task.start.flush.built == built
+                && let Some(barrier) = &mut task.start.barrier
+            {
+                barrier.overlapped = true;
+            }
+        }
+    }
+
     fn begin_read(&mut self, slot: usize) -> Option<Flush> {
+        self.note_shutdown_overlap(slot);
         let mut flush = self.begin_flush(slot)?;
         flush.before_observations = Some(self.slots[slot].store.observations());
         Some(flush)
@@ -1328,7 +1344,7 @@ impl ScenarioRun<'_> {
         proc.shutdown = true;
     }
 
-    fn cancel_metadata(&mut self, slot: usize, file: usize) {
+    fn cancel_metadata(&mut self, slot: usize, file: usize, step: usize) {
         // A concurrent action can evict the entry before the warm HEAD.
         if !self.spawned.is_empty() || self.model.current(file).is_none() {
             return;
@@ -1340,6 +1356,7 @@ impl ScenarioRun<'_> {
         let expected = block_on(self.slots[slot].store.head(&path)).unwrap();
         let cache = proc.cache.clone();
         let flush = self.begin_read(slot).unwrap();
+        self.note_paths(slot, step, [file], false);
         let store = &self.slots[slot].store;
         let options = GetOptions::new()
             .with_head(true)
@@ -1382,6 +1399,8 @@ impl ScenarioRun<'_> {
     // Synchronous mutations keep the same slot until they return. Only results
     // that run a retirement barrier can affect the owner or confirm the outbox.
     fn record_mutation_outcome(&mut self, slot: usize, step: usize, floors: &[(usize, usize)]) {
+        self.note_shutdown_overlap(slot);
+        self.note_paths(slot, step, floors.iter().map(|&(file, _)| file), false);
         let proc = self.slots[slot].process.as_mut().unwrap();
         for &(file, floor) in floors {
             proc.witnessed[file] = proc.witnessed[file].max(floor);
@@ -1442,6 +1461,7 @@ impl ScenarioRun<'_> {
                 assert!(!src_exists);
                 // Both operations retire the destination even when the source is absent.
                 if let Some(content) = self.model.current(to) {
+                    self.allow_uncached(step, |read| read.file == to);
                     self.disruptions.push((step, Some(content)));
                 }
                 self.record_mutation_outcome(
@@ -1513,8 +1533,9 @@ impl ScenarioRun<'_> {
             upload.complete().await.unwrap();
         });
         block_on(self.remote.record(file, Some(version)));
-        if self.settings.is_write_through() {
-            self.given_up_chunks += size.div_ceil(BLOCK_SIZE_U64);
+        if self.settings.is_write_through() && cache.cache_store().local_cache().is_some() {
+            self.written_paths[file] = true;
+            self.other_chunks += size.div_ceil(BLOCK_SIZE_U64);
         }
         self.record_mutation_outcome(slot, step, &[(file, step)]);
     }
@@ -1556,6 +1577,22 @@ impl ScenarioRun<'_> {
         }
         let connected = proc_snapshot.connected();
         let closed_client = proc_snapshot.is_closed_client();
+        let through = if spawn { usize::MAX } else { step };
+        if let SpawnAction::Read(read) = &action {
+            self.note_read(slot, read, step, through);
+        } else if let (SpawnAction::ReadListed { file, range, .. }, Some((version, _))) =
+            (&action, &listed)
+        {
+            let content = version.content();
+            let range = super::listed_range(range, content.size());
+            self.note_fetch(
+                slot,
+                file % Model::FILES,
+                ReadRequest::Listed(content, range),
+                step,
+                through,
+            );
+        }
         let barrier = matches!(action, SpawnAction::Shutdown).then(|| self.barrier(slot));
         let flush = match action {
             SpawnAction::Read(_) | SpawnAction::ReadListed { .. } => self.begin_read(slot),
@@ -1564,11 +1601,23 @@ impl ScenarioRun<'_> {
             _ => self.begin_flush(slot),
         }
         .unwrap();
-        let retirement = match action {
-            SpawnAction::Write { .. } | SpawnAction::List { .. } => Retirement::Mutation,
-            SpawnAction::ForgetUnsynced { .. } => Retirement::Forget,
+        let retirement = match &action {
+            SpawnAction::ForgetUnsynced { file, all } => {
+                let files = (0..Model::FILES).filter(|&index| *all || index == file % Model::FILES);
+                self.note_paths(slot, step, files, true);
+                Retirement::Forget
+            }
+            SpawnAction::Write { file, .. } => {
+                self.note_paths(slot, step, [file % Model::FILES], false);
+                Retirement::Mutation
+            }
+            // Only the returned objects identify which paths this LIST can retire.
+            SpawnAction::List { .. } => Retirement::Mutation,
             _ => Retirement::None,
         };
+        if !matches!(retirement, Retirement::None) {
+            self.note_shutdown_overlap(slot);
+        }
         let peer_can_flush = barrier.is_some() && self.spawned_can_flush((slot, flush.built));
         let owner = self.local_owner();
         let held = &mut self.slots[slot];
@@ -1621,22 +1670,49 @@ impl ScenarioRun<'_> {
         let future = async move { action.execute(&cache, listed, version, floor).await };
         if spawn {
             self.slots[slot].process.as_mut().unwrap().unsynced = true;
-            let thread = thread::spawn(move || block_on(future));
+            #[cfg(test)]
+            let before = self.before_spawn.take();
+            let thread = thread::spawn(move || {
+                #[cfg(test)]
+                if let Some(wait) = before {
+                    wait();
+                }
+                block_on(future)
+            });
             self.spawned.push(Spawned { start, thread });
             if let Some((file, applied)) = applied {
                 applied.recv().unwrap();
-                block_on(self.remote.record(file, written));
+                self.record_write(slot, file, written, is_owner);
             }
         } else {
             let outcome = self.drive(slot, future);
             if let Outcome::Write(file) = outcome {
-                block_on(self.remote.record(file, written));
+                self.record_write(slot, file, written, is_owner);
             }
-            self.complete(start, outcome);
+            self.complete(start, outcome, step);
         }
     }
 
-    fn complete(&mut self, start: ActionStart, outcome: Outcome) {
+    fn record_write(
+        &mut self,
+        slot: usize,
+        file: usize,
+        version: Option<super::model::Version>,
+        is_owner: bool,
+    ) {
+        // A peer read can promote this handle before put_opts stages the payload.
+        let cache = &self.process(slot).unwrap().cache;
+        if self.settings.is_write_through()
+            && (is_owner || cache.cache_store().local_cache().is_some())
+            && let Some(version) = &version
+        {
+            self.written_paths[file] = true;
+            self.other_chunks += version.content().size().div_ceil(BLOCK_SIZE_U64);
+        }
+        block_on(self.remote.record(file, version));
+    }
+
+    fn complete(&mut self, start: ActionStart, outcome: Outcome, step: usize) {
         self.finish_flush(&start.flush);
         if matches!(outcome, Outcome::Listed(Some(_)) | Outcome::Write(_))
             || matches!(outcome, Outcome::Forget { connected, .. } if connected || start.connected)
@@ -1671,9 +1747,37 @@ impl ScenarioRun<'_> {
             self.model.check_size(file, floor, size_pending[file], size);
         }
         if let Outcome::Shutdown(result, client) = outcome {
+            if client.is_some() {
+                self.allow_direct(started, Some(slot));
+            } else if self.settings.on_disk {
+                self.allow_uncached(started, |_| true);
+            }
             self.finish_shutdown(slot, barrier.unwrap(), result, client);
             self.disruptions.push((started, None));
             return;
+        }
+        // A dropped sender can still retire the owner's blocks before Join.
+        if let Outcome::Forget { file, all, .. } = outcome {
+            self.allow_uncached(started, |read| all || file == read.file);
+            self.disruptions.push((started, None));
+        }
+        // LIST can see new paths after spawn, even after the script drops its client.
+        let mut listed = Vec::new();
+        if let Outcome::List(objects) = &outcome {
+            for meta in objects {
+                let (file, version) = self.remote.listed_step(meta, &current);
+                assert!(version >= current[file]);
+                listed.push((file, version));
+            }
+            if owner != Some((slot, built)) {
+                self.note_client_paths(
+                    (slot, built),
+                    started,
+                    step,
+                    listed.iter().map(|&(file, _)| file),
+                    false,
+                );
+            }
         }
         if self.process(slot).is_none_or(|proc| proc.built != built) {
             return;
@@ -1700,7 +1804,6 @@ impl ScenarioRun<'_> {
                 }
             }
             Outcome::Forget { file, all, .. } => {
-                self.disruptions.push((started, None));
                 proc.unsynced = true;
                 for (index, step) in current.into_iter().enumerate() {
                     if all || file == index {
@@ -1714,9 +1817,7 @@ impl ScenarioRun<'_> {
                     .settings
                     .max_tracked_paths
                     .is_some_and(|n| n < Model::FILES);
-                for meta in objects {
-                    let (file, step) = self.remote.listed_step(&meta, &current);
-                    assert!(step >= current[file]);
+                for (meta, (file, step)) in objects.into_iter().zip(listed) {
                     proc.witnessed[file] = proc.witnessed[file].max(step);
                     // FIFO eviction can fence out a later LIST result, or evict an earlier
                     // entry before LIST returns. Post-LIST inspection skips both: the caller
@@ -1743,6 +1844,7 @@ impl ScenarioRun<'_> {
         // Retain queued retirements in `proc.pending` whenever a post-shutdown or disconnected
         // client's `deliver_once` had no live owner to reach, retiring once a barrier confirms.
         if started > self.last_kill {
+            let proc = self.slots[slot].process.as_mut().unwrap();
             for (pending, floor) in proc.pending.iter_mut().zip(retired) {
                 *pending = (*pending).max(floor);
             }

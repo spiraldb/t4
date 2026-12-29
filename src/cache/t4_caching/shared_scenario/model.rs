@@ -250,6 +250,23 @@ impl Model {
         self.files[file].last()?.content()
     }
 
+    /// The version at the start and each replacement before the read ends.
+    pub(super) fn contents_during(
+        &self,
+        file: usize,
+        started: usize,
+        through: usize,
+    ) -> impl Iterator<Item = Content> {
+        let versions = &self.files[file];
+        let first = versions
+            .partition_point(|w| w.step <= started)
+            .saturating_sub(1);
+        versions[first..]
+            .iter()
+            .take_while(move |w| w.step <= through)
+            .filter_map(Written::content)
+    }
+
     /// The blocks of the largest version of `file` written so far.
     pub(super) fn most_blocks(&self, file: usize) -> u64 {
         (self.files[file].iter())

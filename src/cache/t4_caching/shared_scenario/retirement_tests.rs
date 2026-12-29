@@ -41,7 +41,7 @@ fn completed_read_advances_the_floor_before_join() {
             &old,
         );
         assert_eq!(run.process(0).unwrap().witnessed[0], 3);
-        run.join_spawned();
+        run.join_spawned(5);
         assert_eq!(run.process(0).unwrap().witnessed[0], 3);
     });
 }
