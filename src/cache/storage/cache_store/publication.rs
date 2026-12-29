@@ -90,7 +90,7 @@ impl Tiers {
         // check `paths.contains_id`. New reads can recover the ID from the log.
         let version = block.file_version();
         let logged = match &destination {
-            PinnedBlock::Disk(_, changes) => changes.log().map(|log| log.knows_version(version)),
+            PinnedBlock::Disk(_, changes) => changes.log().map(|log| log.accepts_version(version)),
             PinnedBlock::Memory(_) => None,
         };
         let live = || logged.unwrap_or_else(|| self.paths.contains_id(version));

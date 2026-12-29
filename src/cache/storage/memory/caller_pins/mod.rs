@@ -157,7 +157,9 @@ impl TokenOwners {
     }
 }
 
-/// One 128-byte cache line of 32 per-chunk atomic hold words within a reader stripe.
+/// Each stripe starts on a 128-byte boundary. Each word tracks one chunk.
+/// The low 30 bits count holds. Bit 31 enables fast acquisition.
+/// Bit 30 transfers a drain token to the last reader after eviction.
 #[repr(align(128))]
 struct StripeWordBlock([AtomicU32; Self::WORDS]);
 
@@ -172,37 +174,6 @@ impl StripeWordBlock {
 
     fn new() -> Self {
         Self(std::array::from_fn(|_| AtomicU32::new(0)))
-    }
-}
-
-/// Cache-line-isolated reader stripe (`128 B` covers both 64-byte lines with x86-64
-/// spatial-prefetcher pairs and 128-byte Apple Silicon / ARM coherence granules).
-///
-/// Each word in `chunks` tracks one chunk's holds on this stripe alone:
-/// - `STRIPE_ENABLED` (`1 << 31`): fast striped reads may acquire on this stripe with a single
-///   stripe-local `fetch_add(1, Acquire)`.
-/// - `STRIPE_DRAINING` (`1 << 30`): a drainer cleared `STRIPE_ENABLED` while readers were active
-///   on this stripe; the last reader (`STRIPE_DRAINING | 1 -> 0`) decrements `pending_drains`.
-/// - Low 30 bits (`STRIPE_COUNT_MASK`): active holds on this stripe.
-#[repr(align(128))]
-struct ReaderStripe {
-    chunks: Box<[StripeWordBlock]>,
-}
-
-const _: () = assert!(size_of::<ReaderStripe>() == 128 && align_of::<ReaderStripe>() == 128);
-
-impl ReaderStripe {
-    fn new(chunk_count: u32) -> Self {
-        let blocks = (chunk_count as usize).div_ceil(StripeWordBlock::WORDS);
-        Self {
-            chunks: (0..blocks).map(|_| StripeWordBlock::new()).collect(),
-        }
-    }
-
-    #[inline]
-    fn word(&self, chunk: ChunkId) -> &AtomicU32 {
-        let idx = chunk.index() as usize;
-        &self.chunks[idx / StripeWordBlock::WORDS].0[idx % StripeWordBlock::WORDS]
     }
 }
 
@@ -259,7 +230,8 @@ pub(super) struct CallerPins {
     creator: loom::thread::ThreadId,
     #[cfg(all(loom, test))]
     pool_live: std::sync::Arc<loom::sync::atomic::AtomicBool>,
-    stripes: Box<[ReaderStripe]>,
+    stripes: Box<[StripeWordBlock]>,
+    blocks_per_stripe: usize,
     ctrls: Box<[ChunkCtrl]>,
     free_tokens: AtomicU32,
     reclaim_cursor: AtomicU32,
@@ -286,20 +258,30 @@ impl CallerPins {
     pub(super) fn new(chunk_count: u32) -> Self {
         let reserved = (chunk_count / 8).max(1);
         let limit = chunk_count.saturating_sub(reserved);
+        let blocks_per_stripe = (chunk_count as usize).div_ceil(StripeWordBlock::WORDS);
         Self {
             #[cfg(all(loom, test))]
             creator: loom::thread::current().id(),
             #[cfg(all(loom, test))]
             pool_live: std::sync::Arc::new(loom::sync::atomic::AtomicBool::new(true)),
-            stripes: (0..Self::STRIPE_COUNT)
-                .map(|_| ReaderStripe::new(chunk_count))
+            stripes: (0..Self::STRIPE_COUNT * blocks_per_stripe)
+                .map(|_| StripeWordBlock::new())
                 .collect(),
+            blocks_per_stripe,
             ctrls: (0..chunk_count).map(|_| ChunkCtrl::new()).collect(),
             free_tokens: AtomicU32::new(limit),
             reclaim_cursor: AtomicU32::new(0),
             reclaim_stride: Self::reclaim_stride(chunk_count),
             limit,
         }
+    }
+
+    #[inline]
+    fn stripe_word(&self, stripe_idx: usize, chunk: ChunkId) -> &AtomicU32 {
+        let index = chunk.index() as usize;
+        debug_assert!(index < self.ctrls.len());
+        let block = stripe_idx * self.blocks_per_stripe + index / StripeWordBlock::WORDS;
+        &self.stripes[block].0[index % StripeWordBlock::WORDS]
     }
 
     // Start near the golden ratio conjugate to spread each window across the pool.
@@ -414,7 +396,7 @@ impl CallerPins {
         if idx >= self.ctrls.len() {
             return None;
         }
-        let word = self.stripes[stripe_idx].word(chunk);
+        let word = self.stripe_word(stripe_idx, chunk);
         let observed = word.load(Ordering::Relaxed);
         if observed & STRIPE_ENABLED == 0 || (observed & STRIPE_COUNT_MASK) == STRIPE_COUNT_MASK {
             return None;
@@ -441,7 +423,7 @@ impl CallerPins {
         on_unpin: impl FnOnce(ChunkId),
     ) -> Option<u8> {
         const STRIPE_FAST_ADD_LIMIT: u32 = STRIPE_COUNT_MASK - 65_536;
-        let word = self.stripes[stripe_idx].word(chunk);
+        let word = self.stripe_word(stripe_idx, chunk);
         // Acquire pairs with stripe enable. The shared table pin protects the owner
         // and bytes until this reader releases its hold, even if a drain starts.
         // Near saturation, use a CAS so the count cannot spill into STRIPE_DRAINING.
@@ -466,11 +448,11 @@ impl CallerPins {
             }
         };
         debug_assert_ne!(prev, STRIPE_DRAINING, "a drain token requires a live hold");
-        assert_ne!(
-            prev & STRIPE_COUNT_MASK,
-            STRIPE_COUNT_MASK,
-            "{chunk:?} has too many striped caller pins"
-        );
+        if prev & STRIPE_COUNT_MASK == STRIPE_COUNT_MASK {
+            // A stale probe bypassed the saturation check. Undo the carry into bit 30.
+            word.fetch_sub(1, Ordering::Relaxed);
+            panic!("{chunk:?} has too many striped caller pins");
+        }
         if prev & STRIPE_ENABLED == 0 || !is_published_for(chunk, block) {
             self.release_striped(stripe_idx as u8, chunk, on_unpin);
             return None;
@@ -509,11 +491,9 @@ impl CallerPins {
         #[cfg(all(loom, test))]
         assert!(unsafe { &(*this).pool_live }.load(Ordering::Acquire));
 
-        // SAFETY: Our active stripe hold keeps `PoolInner` and `CallerPins` alive until the
-        // `word.update` CAS below releases that hold.
-        let word: *const AtomicU32 = unsafe { (*this).stripes[stripe as usize].word(chunk) };
-        // Clear the drain bit in the same CAS as the last decrement. A speculative
-        // reader must never see a zero count with a drain token still available.
+        // SAFETY: The hold keeps the word live until the successful CAS.
+        // A different reader can free the pool immediately after that step.
+        let word: *const AtomicU32 = unsafe { (*this).stripe_word(stripe as usize, chunk) };
         let prev =
             unsafe { &*word }.update(Ordering::AcqRel, Ordering::Relaxed, StripeWord::release);
         debug_assert_ne!(prev & STRIPE_COUNT_MASK, 0);
@@ -583,7 +563,7 @@ impl CallerPins {
                             return PromoteOutcome::JoinedExisting { stripe };
                         }
                         if ctrl.phase.load(Ordering::Acquire) == ChunkCtrl::DRAINING
-                            || self.stripes[stripe_idx].word(chunk).load(Ordering::Acquire)
+                            || self.stripe_word(stripe_idx, chunk).load(Ordering::Acquire)
                                 & STRIPE_ENABLED
                                 != 0
                         {
@@ -609,8 +589,8 @@ impl CallerPins {
                     }
                     let mask = ctrl.enabled_mask.load(Ordering::Relaxed);
                     if mask & bit == 0 {
-                        let prev = self.stripes[stripe_idx]
-                            .word(chunk)
+                        let prev = self
+                            .stripe_word(stripe_idx, chunk)
                             .fetch_add(STRIPE_ENABLED | 1, Ordering::Release);
                         debug_assert_eq!(prev & (STRIPE_ENABLED | STRIPE_DRAINING), 0);
                         ctrl.enabled_mask.store(mask | bit, Ordering::Release);
@@ -674,8 +654,8 @@ impl CallerPins {
                     }
                     on_adopted(chunk);
                     ctrl.pending_drains.store(0, Ordering::Relaxed);
-                    let prev = self.stripes[stripe_idx]
-                        .word(chunk)
+                    let prev = self
+                        .stripe_word(stripe_idx, chunk)
                         .fetch_add(STRIPE_ENABLED | 1, Ordering::Release);
                     debug_assert_eq!(prev & (STRIPE_ENABLED | STRIPE_DRAINING), 0);
                     ctrl.enabled_mask.store(bit, Ordering::Release);
@@ -743,7 +723,7 @@ impl CallerPins {
         while mask != 0 {
             let stripe_idx = mask.trailing_zeros() as usize;
             mask &= mask - 1;
-            let word = self.stripes[stripe_idx].word(chunk);
+            let word = self.stripe_word(stripe_idx, chunk);
             let mut cur = word.load(Ordering::Relaxed);
             loop {
                 debug_assert_ne!(cur & STRIPE_ENABLED, 0);
@@ -848,7 +828,7 @@ impl CallerPins {
         while mask != 0 {
             let stripe_idx = mask.trailing_zeros() as usize;
             mask &= mask - 1;
-            if (self.stripes[stripe_idx].word(chunk).load(Ordering::Relaxed) & STRIPE_COUNT_MASK)
+            if (self.stripe_word(stripe_idx, chunk).load(Ordering::Relaxed) & STRIPE_COUNT_MASK)
                 != 0
             {
                 return false;
@@ -880,8 +860,8 @@ impl CallerPins {
                     & UNSTRIPED_OWNER
                     != 0;
                 unstriped
-                    || self.stripes.iter().any(|stripe| {
-                        let word = stripe.word(chunk).load(Ordering::Acquire);
+                    || (0..Self::STRIPE_COUNT).any(|stripe| {
+                        let word = self.stripe_word(stripe, chunk).load(Ordering::Acquire);
                         (word & (STRIPE_ENABLED | STRIPE_DRAINING)) != 0
                             && (word & STRIPE_COUNT_MASK) > 0
                     })

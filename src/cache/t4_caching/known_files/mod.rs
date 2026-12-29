@@ -71,9 +71,18 @@ impl KnownFile {
     }
 
     #[inline]
-    pub(super) async fn sync_retirement(&self, store: &CacheStore) {
+    pub(super) fn needs_retirement_sync(&self, store: &CacheStore) -> bool {
+        if matches!(store, CacheStore::InProcess(_)) {
+            debug_assert_eq!(self.barrier_gen.load(Ordering::Relaxed), 0);
+            return false;
+        }
         let generation = self.barrier_gen.load(Ordering::Acquire);
-        if generation != 0 && store.confirmed_generation() < generation {
+        generation != 0 && store.confirmed_generation() < generation
+    }
+
+    #[inline]
+    pub(super) async fn sync_retirement(&self, store: &CacheStore) {
+        if self.needs_retirement_sync(store) {
             store.sync_forgets().await;
         }
     }

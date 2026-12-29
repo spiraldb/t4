@@ -65,7 +65,7 @@ impl Default for RaceStragglers {
 impl ReadPolicy for RaceStragglers {
     fn plan(&self, read: &LocatedRead<'_>) -> ReadPlan {
         let mut plan = self.fetches.plan(read);
-        if read.is_bulk() {
+        if plan.gets().is_empty() || read.is_bulk() {
             return plan;
         }
         let estimates = self.heard().estimates();
