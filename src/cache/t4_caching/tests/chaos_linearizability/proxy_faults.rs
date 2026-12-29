@@ -103,7 +103,7 @@ fn chaos_proxy_contract_violations_and_mid_stream_errors_never_poison_cache() {
             chaos.set_sticky_fault(|_, opts| {
                 opts.range
                     .as_ref()
-                    .map(|_| ProxyFault::WrongRangeFullObject)
+                    .map(|_| ProxyFault::WrongRange(0..3 * MIB))
             });
             let handle = exec.drive(store.open(&path)).unwrap();
             assert!(
@@ -149,6 +149,21 @@ fn chaos_proxy_contract_violations_and_mid_stream_errors_never_poison_cache() {
                 "unconditional get_opts(range) must reject 200-for-206 wrong GetResult.range"
             );
             chaos.clear_faults();
+            AtRestCheck::verify(&store);
+
+            // A shifted response can have the right length even without a strong validator.
+            let mut untagged = meta_v1.clone();
+            untagged.e_tag = None;
+            chaos.push_fault(ProxyFault::WrongRange(50..100));
+            assert!(
+                exec.drive(store.open_listed(untagged).read(0..50, None))
+                    .is_err()
+            );
+
+            // A proxy can return a complete first MiB for an unbounded GET.
+            chaos.push_fault(ProxyFault::WrongRange(0..MIB));
+            let options = GetOptions::new().with_if_none_match(Some("other"));
+            assert!(exec.drive(store.get_opts(&path, options)).is_err());
             AtRestCheck::verify(&store);
 
             // Verify fault-free recovery after all previous faults: exact V1 bytes and clean tiers.

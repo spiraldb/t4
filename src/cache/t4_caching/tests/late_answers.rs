@@ -653,6 +653,37 @@ fn delete_stream_output_error_and_cancellation_forget_repopulated_entries() {
 }
 
 #[test]
+fn unversioned_span_not_found_retires_a_list_entry_upgraded_by_head() {
+    TestSchedule::once(|| {
+        for tag in [None, Some(r#"W/"old""#)] {
+            let (_dir, cache, store) = cached();
+            let path = OneFileStore::path();
+            let mut old = Version::new("old", tag, "gzip", 1);
+            old.meta.version = None;
+            store.hold(Some(&old));
+            list(&cache);
+            let meanwhile = cache.clone();
+            let behind = Arc::clone(&store);
+            store.before_answer(move || {
+                assert_eq!(
+                    block_on(meanwhile.head(&old.meta.location)).unwrap(),
+                    old.meta
+                );
+                behind.hold(None);
+            });
+            let late = block_on(cache.get_ranges(&path, &[0..50, 50..100]));
+            assert!(matches!(late, Err(object_store::Error::NotFound { .. })));
+            assert_eq!(store.take_asked(), [bounded(0..100), Asked::Head]);
+            assert!(matches!(
+                block_on(cache.head(&path)),
+                Err(object_store::Error::NotFound { .. })
+            ));
+            assert_eq!(store.take_asked(), [Asked::Head]);
+        }
+    });
+}
+
+#[test]
 fn a_late_not_found_evicts_a_verified_entry_without_an_intervening_local_write() {
     TestSchedule::once(|| {
         for write_other_path in [false, true] {

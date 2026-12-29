@@ -139,12 +139,12 @@ table.
    An old reader cannot use that ID to read another file's bytes.
    A 40-bit counter lasts over three years at 10,000 new versions per second.
 
-   In `T4Caching`, an object without an `e_tag` never caches data blocks
-   (`UncacheableObject::NoETag`) because the remote store cannot distinguish
-   in-place byte mutations (`KnownFiles` still retains store-verified `HEAD`,
-   `LIST`, and `GET` metadata and attributes for `HEAD` lookups, retiring any
-   prior `PathTable` entry while forwarding non-`HEAD` byte reads to the inner
-   store). In `RemoteCache`, `RemoteCache::open(path, None, size)` caches
+   Without a strong ETag, `T4Caching` retains verified metadata and attributes
+   in `KnownFiles` but never caches data blocks. A weak ETag cannot identify
+   exact bytes. The adapter preserves it in the metadata and retires the old
+   `PathTable` entry.
+
+   In `RemoteCache`, `RemoteCache::open(path, None, size)` caches
    immutable unversioned objects under a `0xff`-prefixed key because the caller
    promises the path always maps to identical bytes.
 
@@ -317,14 +317,18 @@ table.
     admits caller-committed vectored `Bytes` pieces, capped at 16,384 non-empty
     pieces. It returns a `RemoteFile` with zero remote requests.
 
-    **`ObjectStore` edge semantics.** Objects without an `e_tag` bypass block
-    caching in `T4Caching` while `KnownFiles` still retains their verified
-    `HEAD` metadata and attributes (decision 5). For a non-`HEAD` `GET` with `If-Match`,
-    `T4Caching` skips the initial `HEAD` and serves cached bytes when the
-    cached `e_tag` matches. It sends a `HEAD` only if attributes are missing
-    (decision 11). Reads with mismatched `If-Match`, `If-None-Match`,
-    `If-Modified-Since`, `If-Unmodified-Since`, conditional or ranged `HEAD`s,
-    or a named `version` forward to the inner store.
+    **`ObjectStore` edge semantics.** Each response to a byte request must
+    cover the requested range. A full GET must cover `0..meta.size`.
+    For a non-`HEAD` `GET` with `If-Match`, `T4Caching` skips the initial
+    `HEAD` and serves cached bytes when the strong ETag matches.
+    It requests attributes only if the cache lacks them (decision 11).
+
+    The adapter forwards these requests to the inner store.
+
+    - A GET with a different `If-Match` tag or an `If-None-Match` condition
+    - A GET with an `If-Modified-Since` or `If-Unmodified-Since` condition
+    - A conditional or ranged `HEAD`
+    - A request for a named `version`
 
     Plain `HEAD` requests report `range = 0..size`. `get_ranges` checks empty
     and out-of-bounds ranges rather than silently slicing or panicking.
@@ -389,13 +393,24 @@ table.
     Shared clients send retirements to the owner through `ForgetPath`.
     They replay unconfirmed retirements after a reconnect or takeover.
 
-    - `NotFound` retires all versions, even on an attribute refresh.
-    - A single `If-Match` failure retires the rejected ETag.
+    - `NotFound` for the current object retires all versions, even on an attribute refresh.
+    - A failed `If-Match` with one strong ETag retires the rejected ETag.
+      Extra whitespace around the tag forces retirement of all versions.
     - `NotModified` with `If-None-Match` preserves a compatible verified entry,
       while a single `If-None-Match` ETag retires all other versions.
     - Without `If-None-Match`, a timestamp-only `304` removes even verified
       metadata and retires every version: a timestamp cutoff can also match an
       older replacement.
+
+    Without a strong ETag, `get_ranges` pins each span to the snapshot version
+    if the store supplied one. A `NotFound` response to an unversioned request
+    retires all versions of the path. Any other span failure removes only the
+    original snapshot if it is still current.
+
+    If a condition fails or the pinned version disappears, the adapter
+    requests current metadata before it retries the entire read.
+    A caller that names a historical version in `get_opts` leaves current
+    metadata and blocks intact.
 
     `Attributes` include the content type and user metadata. They live in
     memory only. A `HEAD` or `GET` response supplies them.
