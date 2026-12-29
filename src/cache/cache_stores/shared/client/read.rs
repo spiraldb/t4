@@ -49,14 +49,15 @@ impl<'c> ClientRead<'c> {
             return Ok(None);
         }
         let output_len = ReadOutput::padded_len(&range).ok();
-        let Some((number, [started, finish])) =
+        let Some((read, output, [started, finish])) =
             owner.send_start_read(output_len, |call, read, output| {
                 ClientFrame::encode_start(call, read, (path, e_tag), size, &range, intent, output)
             })?
         else {
             return Ok(None);
         };
-        match started.for_read(number.number(), reads).await? {
+        let number = ReadNumber::new(owner, read, output);
+        match started.for_read(read, reads).await? {
             OwnerFrame::Started { version, next, .. } => {
                 let read = Self {
                     number: std::sync::Arc::new(number),

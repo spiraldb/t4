@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 
-use super::frame_socket::Outbound;
+use super::frame_socket::{Header, Outbound};
 use super::region::SpanName;
 use crate::cache::policy::{BlockSource, IoPhase, PlannedGet, ReadIntent, ReadPlan};
 use crate::cache::storage::{FileVersion, LocatedRun};
@@ -604,47 +604,6 @@ impl OwnerFrame {
         };
         frame.finish()?;
         Ok(decoded)
-    }
-}
-
-// LandStaged and a warm Started reply each need 38 bytes with the length prefix.
-pub(super) enum Header {
-    Inline {
-        bytes: [u8; Self::INLINE_BYTES],
-        len: u8,
-    },
-    Heap(Vec<u8>),
-}
-
-impl Header {
-    const INLINE_BYTES: usize = 38;
-
-    pub(super) fn as_slice(&self) -> &[u8] {
-        match self {
-            Self::Inline { bytes, len } => &bytes[..usize::from(*len)],
-            Self::Heap(bytes) => bytes,
-        }
-    }
-
-    fn into_vec(self) -> Vec<u8> {
-        match self {
-            Self::Heap(bytes) => bytes,
-            Self::Inline { .. } => self.as_slice().to_vec(),
-        }
-    }
-
-    fn reserve(&mut self, additional: usize) {
-        match self {
-            Self::Inline { bytes, len } => {
-                let needed = usize::from(*len) + additional;
-                if needed > bytes.len() {
-                    let mut heap = Vec::with_capacity(needed.max(64));
-                    heap.extend_from_slice(self.as_slice());
-                    *self = Self::Heap(heap);
-                }
-            }
-            Self::Heap(bytes) => bytes.reserve(additional),
-        }
     }
 }
 

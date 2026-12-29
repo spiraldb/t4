@@ -1261,7 +1261,7 @@ fn receipt_binding_rejects_stale_connections_disconnects_and_confirms_every_star
                 .unwrap()
                 .record_path(b"before-start", PathRetirement::All)
                 .unwrap();
-            let (read, [started, _finish]) = std::sync::Arc::new(conn)
+            let (read, output, [started, _finish]) = conn
                 .send_start_read(None, |call, read, output| {
                     ClientFrame::encode_start(
                         call,
@@ -1304,7 +1304,9 @@ fn receipt_binding_rejects_stale_connections_disconnects_and_confirms_every_star
                 outbox.lock().unwrap().is_empty(),
                 "StartRead reply variant {kind} must confirm attached retirement receipt"
             );
-            drop((read, peer));
+            assert!(output.is_none());
+            conn.release_read(read);
+            drop((conn, peer));
         }
     });
 }

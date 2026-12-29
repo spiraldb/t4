@@ -1,5 +1,4 @@
 //! Frame parsing and ordered sending, shared by Unix and modeled sockets.
-use super::frames::Header;
 use crate::io::io_task::TaskCompletion;
 use crate::io::sync::{
     Arc as SyncArc, Condvar, Mutex, MutexGuard,
@@ -68,6 +67,47 @@ impl FrameSocket {
             head_offset,
             |slices| self.send_all_slices(slices),
         )
+    }
+}
+
+// LandStaged and a warm Started reply each need 38 bytes with the length prefix.
+pub(super) enum Header {
+    Inline {
+        bytes: [u8; Self::INLINE_BYTES],
+        len: u8,
+    },
+    Heap(Vec<u8>),
+}
+
+impl Header {
+    pub(super) const INLINE_BYTES: usize = 38;
+
+    pub(super) fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Inline { bytes, len } => &bytes[..usize::from(*len)],
+            Self::Heap(bytes) => bytes,
+        }
+    }
+
+    pub(super) fn into_vec(self) -> Vec<u8> {
+        match self {
+            Self::Heap(bytes) => bytes,
+            Self::Inline { .. } => self.as_slice().to_vec(),
+        }
+    }
+
+    pub(super) fn reserve(&mut self, additional: usize) {
+        match self {
+            Self::Inline { bytes, len } => {
+                let needed = usize::from(*len) + additional;
+                if needed > bytes.len() {
+                    let mut heap = Vec::with_capacity(needed.max(64));
+                    heap.extend_from_slice(self.as_slice());
+                    *self = Self::Heap(heap);
+                }
+            }
+            Self::Heap(bytes) => bytes.reserve(additional),
+        }
     }
 }
 

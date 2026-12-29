@@ -19,7 +19,6 @@ use bytes::Bytes;
 
 #[cfg(feature = "object-store")]
 use super::super::{ClientRetirements, RetirementReceipt};
-use super::read_number::ReadNumber;
 use crate::cache::cache_stores::VersionIdSource;
 use crate::cache::cache_stores::shared::protocol::{
     ClientFrame, ClientRegion, FrameReader, FrameReceiver, FrameSender, FrameSocket, Hello,
@@ -42,6 +41,9 @@ pub(in crate::cache) struct OwnerConnection {
     outgoing: std::sync::Arc<FrameSender>,
     reader: Option<JoinHandle<()>>,
 }
+
+/// The read number, its output span, and the StartRead and Finish calls in wire order.
+type ReadAdmission = (u64, Option<RegionSpan>, [WaitingCall; 2]);
 
 impl OwnerConnection {
     pub(in crate::cache::cache_stores::shared) fn disconnect(&self) {
@@ -240,10 +242,10 @@ impl OwnerConnection {
     }
 
     pub(super) fn send_start_read(
-        self: std::sync::Arc<Self>,
+        &self,
         output_len: Option<u64>,
         start: impl FnOnce(u64, u64, Option<SpanName>) -> Vec<u8>,
-    ) -> Result<Option<(ReadNumber, [WaitingCall; 2])>> {
+    ) -> Result<Option<ReadAdmission>> {
         let Some((read, [started, finish])) = self.calls.start_read()? else {
             return Ok(None);
         };
@@ -263,10 +265,7 @@ impl OwnerConnection {
             (self.traffic.sent).fetch_add(frame.len() as u64, Ordering::Relaxed);
         }
         self.outgoing.send(frames);
-        Ok(Some((
-            ReadNumber::new(self, read, output),
-            [started, finish],
-        )))
+        Ok(Some((read, output, [started, finish])))
     }
 
     pub(super) fn tell(&self, frame: ClientFrame) {
