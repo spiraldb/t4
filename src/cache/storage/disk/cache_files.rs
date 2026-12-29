@@ -356,11 +356,23 @@ impl CacheFiles {
         }
     }
 
-    pub(in crate::cache::storage) fn compact_log_if_needed(&self, paths: &PathTable) {
-        if let Some(log) = &self.log
-            && log.compact_if_needed(paths).is_err()
-        {
-            self.chunks.close();
+    /// Both a new base and a failed log can drop version registrations.
+    pub(in crate::cache::storage) fn compact_log_if_needed(&self, paths: &PathTable) -> bool {
+        let Some(log) = &self.log else { return false };
+        self.log_change(log.compact_if_needed(paths))
+            .unwrap_or(true)
+    }
+
+    /// A closed tier already lost its registrations. Only the first failure
+    /// needs a scan for blocks that only the log named.
+    fn log_change(&self, result: std::io::Result<bool>) -> Result<bool> {
+        match result {
+            Ok(changed) => Ok(changed),
+            Err(_) if self.is_closed() => Ok(false),
+            Err(error) => {
+                self.chunks.close();
+                Err(error.into())
+            }
         }
     }
 
@@ -385,14 +397,8 @@ impl CacheFiles {
         log: &mut LogChanges<'_>,
         paths: &PathTable,
         retired: &[FileVersionId],
-    ) -> bool {
-        match log.retire_versions(paths, retired) {
-            Ok(needs_compaction) => needs_compaction,
-            Err(_) => {
-                self.chunks.close();
-                false
-            }
-        }
+    ) -> Result<bool> {
+        self.log_change(log.retire_versions(paths, retired))
     }
 
     pub(in crate::cache::storage) fn can_persist_version(
@@ -405,6 +411,10 @@ impl CacheFiles {
                 .log
                 .as_ref()
                 .is_some_and(|log| log.knows_version(version))
+    }
+
+    pub(in crate::cache::storage) fn has_log(&self) -> bool {
+        self.log.is_some()
     }
 
     pub(in crate::cache::storage) fn log_changes(&self) -> Option<LogChanges<'_>> {

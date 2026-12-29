@@ -58,6 +58,29 @@ impl BlockTable {
         entries
     }
 
+    /// A log reset can strand versions that left the path table.
+    /// The caller checks these candidates again under the log lock.
+    pub(in crate::cache::storage) fn untracked_versions(
+        &self,
+        paths: &super::PathTable,
+    ) -> Vec<FileVersionId> {
+        // Pair with the post-install fence in publish_block, as in remove_version_with.
+        fence(Ordering::SeqCst);
+        let mut previous = None;
+        let mut ids = Vec::new();
+        self.blocks.scan::<u64, ()>(.., |key, _| {
+            let id = BlockKey::from_packed(*key).file_version();
+            if previous != Some(id) {
+                previous = Some(id);
+                if !paths.contains_id(id) {
+                    ids.push(id);
+                }
+            }
+            ControlFlow::Continue(())
+        });
+        ids
+    }
+
     /// A new block needs an empty slot. A move needs the original location.
     pub(in crate::cache::storage) fn install(
         &self,
@@ -103,14 +126,20 @@ impl BlockTable {
         cooperative_yield();
         let range =
             BlockKey::new(id, 0).packed()..=BlockKey::new(id, BlockKey::INDEX_LIMIT - 1).packed();
-        let mut keys = Vec::new();
+        let mut first = None;
+        let mut overflow = Vec::new();
         self.blocks.scan(range, |key, _| {
-            keys.push(*key);
+            let block = BlockKey::from_packed(*key);
+            if first.is_none() {
+                first = Some(block);
+            } else {
+                overflow.push(block);
+            }
             ControlFlow::<()>::Continue(())
         });
-        for packed in keys {
-            if let Some(location) = self.blocks.remove(&packed) {
-                on_removed(BlockKey::from_packed(packed), location);
+        for block in first.into_iter().chain(overflow) {
+            if let Some(location) = self.blocks.remove(&block.packed()) {
+                on_removed(block, location);
             }
         }
     }

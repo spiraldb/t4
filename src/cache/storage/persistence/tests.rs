@@ -437,10 +437,11 @@ fn compaction_preserves_foreground_changes_and_cancels_on_unwind() {
     let foreground = || {
         assert!(!log.compact_if_needed(&paths).unwrap());
         let mut changes = log.changes();
-        let adopted = changes
+        let (adopted, evicted) = changes
             .adopt_matching(&paths, b"digest/a.vortex", "e3", 2 * MIB)
             .unwrap();
         assert_eq!(adopted.id(), a);
+        assert_eq!(evicted, None);
         changes.free(a, ChunkId::new(0));
         changes.free(b, ChunkId::new(2));
         assert!(!changes.retire_versions(&paths, &[b]).unwrap());

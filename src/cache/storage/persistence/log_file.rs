@@ -614,13 +614,13 @@ impl LogChanges<'_> {
         path: &[u8],
         tag: &str,
         size: u64,
-    ) -> Option<FileVersion> {
+    ) -> Option<(FileVersion, Option<FileVersionId>)> {
         let (version, persisted_tag) = self.persisted(path)?;
         if persisted_tag != tag || version.size() != size {
             return None;
         }
         if paths.contains_id(version.id()) {
-            paths.find(path, tag, size)
+            paths.find(path, tag, size).map(|found| (found, None))
         } else {
             paths.adopt(path, tag, version)
         }

@@ -20,7 +20,7 @@ impl Tiers {
     ) {
         let files = &self.disk().files;
         if batch.is_empty() {
-            files.compact_log_if_needed(&self.paths);
+            self.compact_log();
             return;
         }
         let mut headroom = files.begin_disk_batch();
@@ -62,6 +62,10 @@ impl Tiers {
             headroom.reserve_selected_chunk(writer.chunk(), len);
             moves.push((moving, writer, buf, len));
         }
+        // A closed tier already discarded these writes and retired lost versions.
+        if moves.is_empty() && deferred.is_empty() && files.is_closed() {
+            return;
+        }
         let discard_all = |moves: Vec<(DiskMove<'_>, DiskChunkWriter<'_>, AlignedBuf, u32)>| {
             for (moving, writer, buf, _) in moves {
                 drop(buf);
@@ -83,6 +87,7 @@ impl Tiers {
             for victim in deferred {
                 victim.evict();
             }
+            self.retire_unreachable();
             return;
         }
         let (moves, writes): (Vec<_>, Vec<_>) = moves
@@ -110,13 +115,19 @@ impl Tiers {
             }
             self.publish_disk_moves(moves);
         }
-        files.compact_log_if_needed(&self.paths);
+        self.compact_log();
         for victim in deferred {
             if write_ok {
                 victim.keep_in_memory();
             } else {
                 victim.evict();
             }
+        }
+    }
+
+    fn compact_log(&self) {
+        if self.disk().files.compact_log_if_needed(&self.paths) {
+            self.retire_unreachable();
         }
     }
 

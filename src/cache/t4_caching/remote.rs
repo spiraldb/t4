@@ -77,18 +77,18 @@ impl RemoteCache {
     /// and versions up to 1024 bytes are cached. Longer paths or versions
     /// bypass the cache and read straight from [`RemoteStorage`].
     pub fn open(&self, path: impl Into<String>, version: Option<String>, size: u64) -> RemoteFile {
-        let path = path.into();
-        let immutable_key = version
-            .is_none()
-            .then(|| CachePath::encode_immutable(&path));
+        self.file(
+            RemoteIdentity::new(path.into(), version, size),
+            VersionHint::new(),
+        )
+    }
+
+    fn file(&self, identity: RemoteIdentity, version_hint: VersionHint) -> RemoteFile {
         RemoteFile {
             direct_local_cache: self.inner.direct_local_cache(),
             cache: self.clone(),
-            path,
-            version,
-            size,
-            immutable_key,
-            version_hint: VersionHint::new(),
+            identity: Arc::new(identity),
+            version_hint,
         }
     }
 
@@ -156,31 +156,25 @@ impl RemoteCache {
         version: Option<String>,
         pieces: impl IntoIterator<Item = Bytes>,
     ) -> RemoteFile {
-        let mut file = self.open(path, version, 0);
-        let (total_bytes, admitted) = {
-            let (key_path, tag) = file.key();
-            AdmittedPieces::collect(key_path, tag, pieces)
-        };
-        file.size = total_bytes;
-        if let Some(admitted) = admitted
+        let mut identity = RemoteIdentity::new(path.into(), version, 0);
+        let (key_path, tag) = identity.key();
+        let (size, admitted) = AdmittedPieces::collect(key_path, tag, pieces);
+        let hint = if let Some(admitted) = admitted
             && let Some(cache) = self.inner.local_cache()
         {
-            let (key_path, tag) = file.key();
-            let version = match admitted {
-                AdmittedPieces::MetadataOnly => {
-                    cache.admit_written_metadata(key_path, tag, file.size())
-                }
+            match admitted {
+                AdmittedPieces::MetadataOnly => cache.admit_written_metadata(key_path, tag, size),
                 AdmittedPieces::Payload(payload) => {
                     cache
-                        .admit_written(key_path, tag, file.size(), payload.as_slice())
+                        .admit_written(key_path, tag, size, payload.as_slice())
                         .await
                 }
-            };
-            if let Some(version) = version {
-                file.version_hint.store(version);
             }
-        }
-        file
+        } else {
+            None
+        };
+        identity.size = size;
+        self.file(identity, hint.unwrap_or_else(VersionHint::new))
     }
 }
 
@@ -273,19 +267,47 @@ impl PayloadPieces {
 pub struct RemoteFile {
     direct_local_cache: Option<Arc<ObjectCache>>,
     cache: RemoteCache,
+    identity: Arc<RemoteIdentity>,
+    version_hint: VersionHint,
+}
+
+struct RemoteIdentity {
     path: String,
     version: Option<String>,
     size: u64,
     immutable_key: Option<Vec<u8>>,
-    version_hint: VersionHint,
+}
+
+impl RemoteIdentity {
+    fn new(path: String, version: Option<String>, size: u64) -> Self {
+        let immutable_key = version
+            .is_none()
+            .then(|| CachePath::encode_immutable(&path));
+        Self {
+            path,
+            version,
+            size,
+            immutable_key,
+        }
+    }
+
+    #[inline]
+    fn key(&self) -> (&[u8], &str) {
+        (
+            self.immutable_key
+                .as_deref()
+                .unwrap_or(self.path.as_bytes()),
+            self.version.as_deref().unwrap_or_default(),
+        )
+    }
 }
 
 impl fmt::Debug for RemoteFile {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("RemoteFile")
-            .field("path", &self.path)
-            .field("version", &self.version)
-            .field("size", &self.size)
+            .field("path", &self.identity.path)
+            .field("version", &self.identity.version)
+            .field("size", &self.identity.size)
             .finish_non_exhaustive()
     }
 }
@@ -299,30 +321,20 @@ impl RemoteFile {
     }
 
     pub fn path(&self) -> &str {
-        &self.path
+        &self.identity.path
     }
 
     pub fn version(&self) -> Option<&str> {
-        self.version.as_deref()
+        self.identity.version.as_deref()
     }
 
     pub fn size(&self) -> u64 {
-        self.size
-    }
-
-    #[inline]
-    fn key(&self) -> (&[u8], &str) {
-        (
-            self.immutable_key
-                .as_deref()
-                .unwrap_or(self.path.as_bytes()),
-            self.version.as_deref().unwrap_or_default(),
-        )
+        self.identity.size
     }
 
     #[inline]
     fn bounded(&self, range: Range<u64>) -> crate::Result<Range<u64>> {
-        let end = range.end.min(self.size);
+        let end = range.end.min(self.identity.size);
         if range.start >= end {
             return Err(crate::Error::RangeOutOfBounds);
         }
@@ -334,8 +346,14 @@ impl RemoteFile {
     pub fn try_read_memory(&self, range: Range<u64>) -> Option<Bytes> {
         let range = self.bounded(range).ok()?;
         let cache = self.local_cache()?;
-        let (path, tag) = self.key();
-        cache.try_read_memory(path, tag, self.size, range, Some(&self.version_hint))
+        let (path, tag) = self.identity.key();
+        cache.try_read_memory(
+            path,
+            tag,
+            self.identity.size,
+            range,
+            Some(&self.version_hint),
+        )
     }
 
     /// Read a nonempty range, clamped to the file size. The bytes' address agrees with their file
@@ -343,11 +361,11 @@ impl RemoteFile {
     pub async fn read(&self, range: Range<u64>, intent: Option<ReadIntent>) -> RemoteResult<Bytes> {
         let range = self.bounded(range)?;
         if let Some(cache) = self.local_cache() {
-            let (path, tag) = self.key();
+            let (path, tag) = self.identity.key();
             if let Some(bytes) = cache.try_read_resident_block(
                 path,
                 tag,
-                self.size,
+                self.identity.size,
                 range.clone(),
                 intent,
                 Some(&self.version_hint),
@@ -372,11 +390,11 @@ impl RemoteFile {
         range: Range<u64>,
         intent: Option<ReadIntent>,
     ) -> RemoteResult<Bytes> {
-        let (path, tag) = self.key();
+        let (path, tag) = self.identity.key();
         match self
             .cache
             .inner
-            .read_through_slow(self, path, tag, self.size, range.clone(), intent)
+            .read_through_slow(self, path, tag, self.identity.size, range.clone(), intent)
             .await?
         {
             Some(bytes) => Ok(bytes),
@@ -390,14 +408,14 @@ impl RangeReader for RemoteFile {
     type Body<'a> = RemoteByteStream;
 
     fn path(&self) -> &str {
-        &self.path
+        &self.identity.path
     }
 
     async fn get(&self, range: Range<u64>) -> RemoteResult<RemoteByteStream> {
         self.cache
             .inner
             .storage
-            .get(&self.path, self.version.as_deref(), range)
+            .get(&self.identity.path, self.identity.version.as_deref(), range)
             .await
     }
 
@@ -407,6 +425,21 @@ impl RangeReader for RemoteFile {
 
     fn wrong_length(message: String) -> RemoteError {
         message.into()
+    }
+}
+
+#[cfg(all(test, not(feature = "shuttle")))]
+#[test]
+fn clones_share_immutable_and_versioned_identities() {
+    let cache = RemoteCache::builder(tests::TestStorage::bytes(Bytes::new()))
+        .with_memory_capacity(crate::cache::BLOCK_SIZE_U64)
+        .build()
+        .unwrap();
+    for version in [None, Some(String::from("v1"))] {
+        let file = cache.open("path", version, 64);
+        let copy = file.clone();
+        assert!(Arc::ptr_eq(&copy.identity, &file.identity));
+        assert_eq!(copy.identity.key(), file.identity.key());
     }
 }
 

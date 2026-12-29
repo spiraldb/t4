@@ -10,7 +10,7 @@ use super::in_flight::InFlight;
 use super::in_flight::WaitDeadline;
 use super::index::{
     BlockTable, FileVersion, Location, PathRetirement, PathTable, PlannedBlock, ReadPlan,
-    RetiredVersions, UncacheableObject,
+    RetiredVersions, UncacheableObject, VersionHint,
 };
 use super::memory::MemoryPool;
 #[cfg(all(unix, test, feature = "object-store", not(feature = "shuttle")))]
@@ -287,7 +287,9 @@ impl ObjectCache {
             return Ok(());
         };
         writer.shutdown().await?;
-        self.tiers.disk().files.seal()
+        let result = self.tiers.disk().files.seal();
+        self.tiers.retire_unreachable();
+        result
     }
 
     pub(in crate::cache) fn default_tracked_paths(
@@ -332,11 +334,8 @@ impl ObjectCache {
         if let Some(version) = self.tiers.paths.find(path, e_tag, size) {
             return Ok((CacheableFile { path, version }, None));
         }
-        let changes = self.tiers.changes_guard();
-        if let Some(version) = changes
-            .log()
-            .and_then(|log| log.adopt_matching(&self.tiers.paths, path, e_tag, size))
-        {
+        let mut changes = self.tiers.changes_guard();
+        if let Some(version) = self.tiers.adopt_matching(&mut changes, path, e_tag, size) {
             return Ok((CacheableFile { path, version }, None));
         }
         let (version, staged) = self.tiers.paths.stage_read(path, e_tag, size)?;
@@ -573,21 +572,53 @@ impl Tiers {
         self.disk.as_ref().and_then(|disk| disk.files.log_changes())
     }
 
+    fn adopt_matching(
+        &self,
+        changes: &mut ChangesGuard<'_>,
+        path: &[u8],
+        e_tag: &str,
+        size: u64,
+    ) -> Option<FileVersion> {
+        let (version, evicted) = changes
+            .log()?
+            .adopt_matching(&self.paths, path, e_tag, size)?;
+        if let Some(id) = evicted {
+            self.retire_if_unlogged(id, changes);
+        }
+        Some(version)
+    }
+
+    #[cfg(all(test, feature = "shuttle"))]
     pub(super) fn resolve_for_write(
         &self,
         path: &[u8],
         e_tag: &str,
         size: u64,
     ) -> std::result::Result<(FileVersion, bool), UncacheableObject> {
+        self.resolve_write_with_hint(path, e_tag, size)
+            .map(|(version, fresh, _)| (version, fresh))
+    }
+
+    fn resolve_write_with_hint(
+        &self,
+        path: &[u8],
+        e_tag: &str,
+        size: u64,
+    ) -> std::result::Result<(FileVersion, bool, VersionHint), UncacheableObject> {
         let e_tag = PathTable::cacheable(path, Some(e_tag), size)?;
-        let changes = self.changes_lock();
-        if let Some(log) = changes.log() {
-            log.adopt_matching(&self.paths, path, e_tag, size);
-        }
+        let mut changes = self.changes_lock();
+        self.adopt_matching(&mut changes, path, e_tag, size);
         let (outcome, retired) = self.paths.name_for_write(path, e_tag, size);
         let keep = outcome.ok().map(|(version, _)| version.id());
+        let resolved = outcome.map(|(version, naming)| {
+            (
+                version,
+                naming.has_fresh_id(),
+                self.paths.write_hint(version),
+            )
+        });
         self.retire_path_locked(path, PathRetirement::All, keep, retired, changes);
-        outcome.map(|(version, naming)| (version, naming.has_fresh_id()))
+        resolved
     }
 
     #[cfg(any(unix, feature = "object-store"))]
@@ -635,7 +666,7 @@ impl Tiers {
         scope: PathRetirement<'_>,
         keep: Option<FileVersionId>,
         mut retired: RetiredVersions,
-        changes: ChangesGuard<'_>,
+        mut changes: ChangesGuard<'_>,
     ) {
         if let Some(log) = changes.log() {
             log.collect_path_with(path, scope, |id| {
@@ -644,20 +675,32 @@ impl Tiers {
                 }
             });
         }
-        self.retire_displaced(retired, changes);
-    }
-
-    fn retire_displaced(&self, mut retired: RetiredVersions, changes: ChangesGuard<'_>) {
-        // Without a persistence log, no future miss or disk spill can recover an evicted path ID.
-        // Log-backed caches keep evicted blocks in their tiers so queued RAM victims can still
-        // flush to `<log>` and future misses can re-adopt persisted versions.
-        if changes.log().is_none()
-            && let Some(id) = retired.evicted()
-        {
-            retired.push_unique(id);
+        if let Some(id) = retired.evicted() {
+            self.retire_if_unlogged(id, &mut changes);
         }
         if !retired.as_slice().is_empty() {
             self.retire_versions_locked(retired.as_slice(), changes);
+        }
+    }
+
+    /// A log reset can remove the last name of an earlier capacity victim.
+    /// Check both indexes under the same lock as adoption and publication.
+    fn retire_unreachable(&self) {
+        if !self.disk().files.has_log() {
+            return;
+        }
+        let ids = self.blocks.untracked_versions(&self.paths);
+        let mut changes = self.changes_guard();
+        for id in ids {
+            if !self.paths.contains_id(id) {
+                self.retire_if_unlogged(id, &mut changes);
+            }
+        }
+    }
+
+    fn retire_if_unlogged(&self, id: FileVersionId, changes: &mut ChangesGuard<'_>) {
+        if !changes.log().is_some_and(|log| log.knows_version(id)) {
+            self.retire_blocks_locked(id, changes);
         }
     }
 
@@ -665,36 +708,45 @@ impl Tiers {
     /// The simulator can run the writer only after the lock release.
     fn retire_versions_locked(&self, retired: &[FileVersionId], mut changes: ChangesGuard<'_>) {
         for &id in retired {
-            self.blocks.remove_version_with(id, |block, location| {
-                // Under Shuttle PCT, each yield demotes this thread so a concurrent stale
-                // reader can evict and refill `chunk` between `remove_version_with`'s unindex
-                // and our pin below (memory refill needs >= 3 demotions; disk needs >= 6).
-                #[cfg(all(test, feature = "shuttle"))]
-                for _ in 0..8 {
-                    crate::io::sync::cooperative_yield();
-                }
-                // Route through reader eviction so closing a refilled chunk removes its
-                // re-inserted `BlockTable` entry while the pin still prevents reuse.
-                match location {
-                    Location::Memory(chunk) => {
-                        if let Some(held) = self.memory.read_from_table(chunk, block) {
-                            self.evict_memory_reader(held);
-                        }
-                    }
-                    Location::Disk(chunk) => {
-                        if let Some(held) = self.disk().files.read_chunk_handle(chunk, block) {
-                            self.evict_disk_reader_locked(held, &mut changes);
-                        }
-                    }
-                }
-            });
+            self.retire_blocks_locked(id, &mut changes);
         }
         if let Some(disk) = &self.disk
             && let Some(log) = changes.log_mut()
-            && disk.files.retire_logged_versions(log, &self.paths, retired)
         {
-            disk.request_compaction(changes);
+            match disk.files.retire_logged_versions(log, &self.paths, retired) {
+                Ok(true) => disk.request_compaction(changes),
+                Ok(false) => {}
+                Err(_) => {
+                    drop(changes);
+                    self.retire_unreachable();
+                }
+            }
         }
+    }
+
+    fn retire_blocks_locked(&self, id: FileVersionId, changes: &mut ChangesGuard<'_>) {
+        self.blocks.remove_version_with(id, |block, location| {
+            // Each Shuttle PCT yield demotes this thread. A stale reader can refill
+            // the chunk before we pin it. RAM needs three demotions and disk needs six.
+            #[cfg(all(test, feature = "shuttle"))]
+            for _ in 0..8 {
+                crate::io::sync::cooperative_yield();
+            }
+            // Route through reader eviction so closing a refilled chunk removes its
+            // re-inserted `BlockTable` entry while the pin still prevents reuse.
+            match location {
+                Location::Memory(chunk) => {
+                    if let Some(held) = self.memory.read_from_table(chunk, block) {
+                        self.evict_memory_reader(held);
+                    }
+                }
+                Location::Disk(chunk) => {
+                    if let Some(held) = self.disk().files.read_chunk_handle(chunk, block) {
+                        self.evict_disk_reader_locked(held, changes);
+                    }
+                }
+            }
+        });
     }
 
     fn commit_provisional(&self, path: &[u8], e_tag: &str, version: FileVersion) {
