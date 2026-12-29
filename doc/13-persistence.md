@@ -181,7 +181,7 @@ If the process dies in this interval, the next build rejects the mismatched owne
    - `appended_bytes >= max_log_bytes.max(base_bytes)` (`max_log_bytes`
      defaults to `64 MiB`, `CacheBuilder::DEFAULT_MAX_LOG_BYTES`). Taking
      `max(base_bytes)` amortizes base rewrites against appended records.
-   - `flushed_versions >= flushed_version_threshold` bounds accumulated
+   - `registered_versions >= registered_version_threshold` bounds accumulated
      post-base version metadata.
    - `logged_paths.len() > logged_paths_limit` bounds `logged_paths` memory
      to `O(base_paths.len() + max_tracked_paths)` using contiguous sorted
@@ -205,12 +205,21 @@ If the process dies in this interval, the next build rejects the mismatched owne
    Only versions with disk blocks enter the base. Compaction preserves
    `PathTable` and provisional reads. A later disk write can register an omitted ID again.
 
-   The writer permits one retry per base if a `<log>.tmp` operation or the rename fails.
-   A transient `stat` error on the live log uses the same retry.
-   The retry starts after another `max(1 MiB, max_log_bytes / 8)` bytes.
-   A retirement flush or either metadata limit can trigger the retry sooner.
-   If the retry fails, the writer invalidates the log and closes disk writes.
-   The cache retires blocks whose versions no longer appear in `PathTable`.
+   A failure of `<log>.tmp` or the rename leaves the live log active.
+   A transient `stat` error on the live log has the same effect.
+   The writer retries after another `max(1 MiB, max_log_bytes / 8)` bytes or 64 new registrations.
+   A retirement flush can trigger one early retry per base.
+
+   During a deferral, any of these limits stops new registrations.
+
+   - The count of distinct paths reaches twice `logged_paths_limit`.
+   - The version count reaches twice `registered_version_threshold`.
+   - Appended bytes reach the byte threshold plus the larger of that threshold and 1 MiB.
+
+   Each batch at the limit counts as one registration toward the next retry.
+   A successful rotation permits new registrations again.
+   The writer still accepts blocks for registered versions and records their removal.
+   Shutdown can seal the live log for warm recovery.
 
    Live log damage, removal of `<log>`, or a change to the destination identity
    invalidates the log and closes disk writes. In all three cases, the writer

@@ -484,40 +484,57 @@ fn temporary_log_enospc_preserves_disk_writes_and_retries_after_retirement() {
 }
 
 #[test]
-fn persistent_temporary_log_failure_bounds_paths_and_releases_unreachable_blocks() {
+fn persistent_temporary_log_failure_bounds_churn_and_preserves_warm_blocks() {
     crate::io::test_schedule::TestSchedule::once(|| {
         let mut fixture = TruncationFixture::new(4);
-        fixture.max_paths = NonZeroUsize::new(2);
-        let (cache, policy) = fixture.open_drives(&["cache"]);
+        fixture.max_paths = Some(NonZeroUsize::MIN);
+        let (cache, _) = fixture.open_drives(&["cache"]);
         let files = &cache.tiers.disk().files;
-        fixture
-            .file_system
-            .fail_writes_to(Path::new("cache.log.tmp"));
-        for step in 0..160 {
-            let name = format!("churn-{step}");
-            let file = cache.resolve(name.as_bytes(), Some("v1"), 8).unwrap();
-            let data = [step as u8; 8];
-            assert_eq!(read_through(&cache, &file, &data, 0..8).0, data);
-            assert!(cache.tiers.paths.len() <= 2);
-            if files.is_closed() {
-                break;
+        let tmp = Path::new("cache.log.tmp");
+        fixture.file_system.fail_writes_to(tmp);
+        let churn = |range: Range<u64>| {
+            for step in range {
+                let name = format!("churn-{step}");
+                let file = cache.resolve(name.as_bytes(), Some("v1"), 8).unwrap();
+                let data = step.to_le_bytes();
+                assert_eq!(read_through(&cache, &file, &data, 0..8).0, data);
+                assert_eq!(cache.tiers.paths.len(), 1);
             }
-        }
-        assert!(files.is_closed());
-        assert_eq!(fixture.size("cache.log"), 0);
-        assert!(files.replay_log().is_none());
-        assert!(files.free_chunk_count() >= 2);
-        policy.set_admit(Admit::Memory);
-        for step in 0..8 {
-            let name = format!("after-{step}");
-            let file = cache.resolve(name.as_bytes(), Some("v1"), 8).unwrap();
-            read_through(&cache, &file, b"abcdefgh", 0..8);
-            memory_chunk(&cache, &file, 0);
-            assert_eq!(cache.tiers.paths.len(), 2);
-        }
-        assert_eq!(files.free_chunk_count(), 4);
-        assert_eq!(fixture.size("cache.log"), 0);
+        };
+        let counts = || files.log_changes().unwrap().registration_counts();
+        churn(0..256);
+        files.flush_log();
+        assert_eq!(counts(), (128, 128));
+        let size = fixture.size("cache.log");
+        let retained = files.replay_log().unwrap();
+        assert_eq!(retained.versions().len(), 4);
+        churn(256..2048);
+        files.flush_log();
+        assert_eq!(counts(), (128, 128));
+        assert!(!files.is_closed());
+        assert_eq!(fixture.size("cache.log"), size);
+        assert_eq!(files.replay_log().unwrap(), retained);
         cache.check_at_rest().unwrap();
+        block_on(cache.shutdown()).unwrap();
+        drop(cache);
+
+        fixture.file_system.allow_writes_to(tmp);
+        let (warm, policy) = fixture.open_drives(&["cache"]);
+        policy.set_disk_hit(DiskHit::Stay);
+        for version in retained.versions() {
+            let name = std::str::from_utf8(version.path()).unwrap();
+            let step: u64 = name.strip_prefix("churn-").unwrap().parse().unwrap();
+            let file = warm.resolve(version.path(), Some("v1"), 8).unwrap();
+            let data = step.to_le_bytes();
+            assert_eq!(
+                read_through(&warm, &file, &data, 0..8),
+                (data.to_vec(), vec![])
+            );
+        }
+        let fresh = warm.resolve(b"fresh", Some("v1"), 8).unwrap();
+        read_through(&warm, &fresh, b"abcdefgh", 0..8);
+        disk_chunk(&warm, &fresh, 0);
+        warm.check_at_rest().unwrap();
     });
 }
 

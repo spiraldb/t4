@@ -83,35 +83,54 @@ fn a_read_waits_for_a_block_another_is_fetching() {
 }
 
 #[test]
-fn a_closed_disk_entry_cannot_redirect_waiters_before_or_during_a_memory_fill() {
+fn a_closed_entry_cannot_redirect_waiters_before_or_during_a_fill() {
     crate::io::test_schedule::TestSchedule::once(|| {
-        for started in [false, true] {
-            let (cache, _policy) = cache(1, 1);
+        for (admit, split, stop_writer) in [
+            (Admit::Memory, 0, false),
+            (Admit::Memory, 4, false),
+            (Admit::Disk, 4, false),
+            (Admit::Disk, 4, true),
+        ] {
+            let (cache, policy) = cache(1, 1);
+            policy.set_admit(admit);
             let reads = FetchRuns::default();
             let file = cache.resolve(b"race", Some("v1"), 8).unwrap();
             let mut owner = block_on(cache.read(&file, 0..2, None, &reads)).unwrap();
             assert_eq!(owner.fetches(), [0..8]);
             let (mut waiter, work) = cache.start_planned_read(&file, 2..8, None, &reads).unwrap();
             let mut fetch = cache.receive(&mut owner, 0..8).unwrap();
-            let split = if started { 4 } else { 0 };
             block_on(fetch.land(&b"abcdefgh"[..split])).unwrap();
+            if stop_writer {
+                block_on(cache.shutdown()).unwrap();
+            }
 
-            // A second producer wins the index, then eviction closes its disk chunk.
+            // A second producer wins the index, then eviction closes its chunk.
             let key = key(&file, 0);
-            let pin = cache
-                .tiers
-                .disk()
-                .files
-                .allocate_chunk()
-                .unwrap()
-                .publish(key);
-            let location = Location::Disk(pin.chunk());
-            assert!(cache.tiers.blocks.install(key, None, location));
-            assert!(pin.unpublish());
-            block_on(fetch.land(&b"abcdefgh"[split..])).unwrap();
-            block_on(fetch.finish()).unwrap();
-            cache.tiers.blocks.remove_if(key, location);
-            drop(pin);
+            let finish = |location| {
+                block_on(fetch.land(&b"abcdefgh"[split..])).unwrap();
+                block_on(fetch.finish()).unwrap();
+                cache.wait_for_disk_writes();
+                cache.tiers.blocks.remove_if(key, location);
+            };
+            if admit == Admit::Disk {
+                let pin = cache.tiers.memory.allocate().unwrap().publish(key);
+                let location = Location::Memory(pin.chunk());
+                assert!(cache.tiers.blocks.install(key, None, location));
+                assert!(pin.unpublish());
+                finish(location);
+            } else {
+                let pin = cache
+                    .tiers
+                    .disk()
+                    .files
+                    .allocate_chunk()
+                    .unwrap()
+                    .publish(key);
+                let location = Location::Disk(pin.chunk());
+                assert!(cache.tiers.blocks.install(key, None, location));
+                assert!(pin.unpublish());
+                finish(location);
+            }
 
             assert!(block_on(work.finish(&mut waiter, None)).unwrap().is_empty());
             assert!(waiter.fetches().is_empty());

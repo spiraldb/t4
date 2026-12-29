@@ -6,10 +6,9 @@ use bytes::{Buf, Bytes};
 
 use crate::cache::policy::Admit;
 use crate::cache::read_output::ReadOutput;
-use crate::cache::storage::chunks::ChunkTier;
 use crate::cache::storage::in_flight::FetchClaim;
-use crate::cache::storage::index::{FileVersion, Location};
-use crate::cache::storage::memory::{LentMemoryChunk, MemoryChunkReader};
+use crate::cache::storage::index::FileVersion;
+use crate::cache::storage::memory::LentMemoryChunk;
 use crate::cache::{BLOCK_SIZE_U64, BlockKey, FileVersionId};
 use crate::io::aligned_buf::AlignedBuf;
 use crate::io::error::{Error, Result};
@@ -88,19 +87,6 @@ impl Tiers {
             Admit::Discard => Landing::Passing(Passing::new(len)),
             Admit::Bypass => Landing::Nowhere,
         }
-    }
-
-    /// Eviction closes a chunk before it removes the index entry. The producer
-    /// already holds its own chunk, but a different location needs a fresh pin.
-    fn published_location(&self, reader: &MemoryChunkReader<'_>) -> Option<Location> {
-        let key = reader.block();
-        self.blocks.get(key).filter(|&location| match location {
-            Location::Memory(chunk) if chunk == reader.chunk() => {
-                self.memory.chunk_table().has_published_block(chunk, key)
-            }
-            Location::Memory(chunk) => self.memory.read(chunk, key).is_some(),
-            Location::Disk(chunk) => self.disk().files.read_chunk_handle(chunk, key).is_some(),
-        })
     }
 
     fn disk_landing_or_passing(&self, len: usize) -> Landing<'_> {
@@ -251,7 +237,7 @@ impl FetchedBlocks<'_> {
                 let reader = lent.publish(chunk, key);
                 self.tiers.publish_memory(&reader, None);
                 if let Some(claim) = claim {
-                    match self.tiers.published_location(&reader) {
+                    match self.tiers.published_location(key, Some(&reader)) {
                         Some(location) => claim.ended(Some(location)),
                         None => claim.pass_if_shared(&reader.bytes()[..self.block_len(index)]),
                     }
@@ -594,6 +580,7 @@ mod tests {
     #[cfg(feature = "shuttle")]
     #[test]
     fn eviction_on_admission_preserves_the_block_for_waiters() {
+        use crate::cache::storage::index::Location;
         use shuttle::future::block_on;
 
         crate::io::test_schedule::TestSchedule::once(|| {

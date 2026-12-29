@@ -4,6 +4,7 @@ use std::num::{NonZeroU32, NonZeroUsize};
 use std::ops::Range;
 use std::time::Duration;
 
+use super::chunks::ChunkTier;
 use super::disk::CacheFiles;
 use super::in_flight::InFlight;
 #[cfg(unix)]
@@ -12,7 +13,7 @@ use super::index::{
     BlockTable, FileVersion, Location, PathRetirement, PathTable, PlannedBlock, ReadPlan,
     RetiredVersions, UncacheableObject, VersionHint,
 };
-use super::memory::MemoryPool;
+use super::memory::{MemoryChunkReader, MemoryPool};
 #[cfg(all(unix, test, feature = "object-store", not(feature = "shuttle")))]
 use super::persistence::LogBase;
 use super::persistence::VersionOnDisk;
@@ -561,6 +562,22 @@ impl Tiers {
                 self.placement.on_admit(Tier::Disk, chunk, key);
             }
         }
+    }
+
+    /// Eviction closes a chunk before it removes the index entry. The producer
+    /// already holds its own chunk, but a different location needs a fresh pin.
+    fn published_location(
+        &self,
+        key: BlockKey,
+        producer: Option<&MemoryChunkReader<'_>>,
+    ) -> Option<Location> {
+        self.blocks.get(key).filter(|&location| match location {
+            Location::Memory(chunk) if producer.is_some_and(|reader| chunk == reader.chunk()) => {
+                self.memory.chunk_table().has_published_block(chunk, key)
+            }
+            Location::Memory(chunk) => self.memory.read(chunk, key).is_some(),
+            Location::Disk(chunk) => self.disk().files.read_chunk_handle(chunk, key).is_some(),
+        })
     }
 
     /// Only disk locations, restored entries, and the disk writer can take this path.

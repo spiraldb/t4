@@ -402,37 +402,79 @@ fn temporary_write_failure_defers_compaction_without_damage() {
 }
 
 #[test]
-fn a_second_temporary_file_failure_at_the_byte_limit_disables_appends() {
-    let dir = tempfile::tempdir().unwrap();
-    let files = opened(dir.path(), &["cache"]);
-    let log = PersistenceLog::at(&FileSystem::default(), &dir.path().join("log"), &files, 4)
-        .unwrap()
-        .unwrap()
-        .with_max_log_bytes(std::num::NonZeroU64::MIN);
-    log.rebase(None).unwrap();
-    std::fs::create_dir(dir.path().join("log.tmp")).unwrap();
+fn deferred_compaction_limits_new_versions_and_resumes_after_repair() {
+    for (distinct, tag_len) in [(true, 4), (false, 4), (true, 1024)] {
+        let dir = tempfile::tempdir().unwrap();
+        let files = opened(dir.path(), &["cache"]);
+        let log = PersistenceLog::at(&FileSystem::default(), &dir.path().join("log"), &files, 4)
+            .unwrap()
+            .unwrap()
+            .with_max_log_bytes(std::num::NonZeroU64::MIN);
+        log.rebase(None).unwrap();
+        let tmp = dir.path().join("log.tmp");
+        std::fs::create_dir(&tmp).unwrap();
 
-    let paths = PathTable::new();
-    let tag = "x".repeat(1024);
-    let append = |range| {
-        let mut changes = log.changes();
-        for i in range {
-            let name = format!("path-{i}");
-            let (version, _) = paths.name(name.as_bytes(), &tag, MIB);
-            changes.path(name.as_bytes(), &tag, version);
+        // Isolate the byte limit from the path and version limits.
+        let paths = if tag_len == 1024 {
+            PathTable::new()
+        } else {
+            PathTable::with_capacity(std::num::NonZeroUsize::MIN)
+        };
+        let mut admitted = 0;
+        let mut stopped_at = None;
+        let mut attempts = Vec::new();
+        for i in 0..4096 {
+            let name = format!("path-{}", if distinct { i } else { 0 });
+            let tag = format!("{i:0tag_len$}");
+            let (v, _) = paths.name(name.as_bytes(), &tag, MIB);
+            let mut changes = log.changes();
+            if changes.ensure_path(&paths, v.id()) {
+                assert!(stopped_at.is_none());
+                admitted += 1;
+            } else {
+                stopped_at.get_or_insert_with(|| std::fs::metadata(log.path()).unwrap().len());
+            }
+            changes.flush().unwrap();
+            drop(changes);
+            assert!(
+                !log.compact_if_needed_with_hooks(&paths, || attempts.push(i), || unreachable!())
+                    .unwrap()
+            );
         }
+        assert!(attempts.len() > 1);
+        assert!(attempts.windows(2).all(|pair| pair[1] - pair[0] == 64));
+        let size = stopped_at.expect("registrations must stop");
+        assert_eq!(std::fs::metadata(log.path()).unwrap().len(), size);
+        assert_eq!(log.pending_metadata_counts(), (0, admitted));
+        if tag_len == 1024 {
+            assert!((MIB..MIB + 2048).contains(&size));
+        } else if distinct {
+            assert_eq!(admitted, 128);
+        } else {
+            assert!((129..160).contains(&admitted));
+        }
+
+        // The live log still accepts blocks for a registered version and records frees.
+        let id = FileVersionId::new(admitted as u64 - 1);
+        let chunk = ChunkId::new(0);
+        let mut changes = log.changes();
+        assert!(changes.ensure_path(&paths, id));
+        changes.add(crate::cache::BlockKey::new(id, 0), chunk);
         changes.flush().unwrap();
-    };
-    append(0..1);
-    assert!(!log.compact_if_needed(&paths).unwrap());
-    assert!(log.replay().is_some());
-    // Cross the 1 MiB retry interval well below the metadata limits.
-    append(1..1025);
-    assert!(log.compact_if_needed(&paths).is_err());
-    assert!(log.changes().is_failed());
-    assert_eq!(log.pending_metadata_counts(), (0, 0));
-    assert_eq!(std::fs::metadata(log.path()).unwrap().len(), 0);
-    assert!(log.changes().flush().is_err());
+        changes.free(id, chunk);
+        assert!(!changes.retire_versions(&paths, &[id]).unwrap());
+        drop(changes);
+        assert!(log.replay().unwrap().versions().is_empty());
+
+        std::fs::remove_dir(tmp).unwrap();
+        let (fresh, _) = paths.name(b"after", "repair", MIB);
+        assert!((0..64).any(|_| {
+            assert!(!log.changes().ensure_path(&paths, fresh.id()));
+            log.compact_if_needed(&paths).unwrap()
+        }));
+        assert!(log.changes().ensure_path(&paths, fresh.id()));
+        log.finish_and_seal().unwrap();
+    }
 }
 
 #[test]
@@ -915,7 +957,7 @@ fn write_pending_splits_entries_across_multiple_records_within_body_cap() {
 }
 
 #[test]
-fn large_multiblock_base_preserves_byte_amortization_while_bounding_flushed_versions() {
+fn large_multiblock_base_preserves_byte_amortization_while_bounding_registered_versions() {
     use std::num::NonZeroU64;
 
     let dir = tempfile::tempdir().unwrap();
@@ -954,8 +996,8 @@ fn large_multiblock_base_preserves_byte_amortization_while_bounding_flushed_vers
         }
     }
 
-    // 2. Small base + huge `max_log_bytes` (1 GiB) + capacity 2: flushed version bound still
-    // compacts logged versions once `flushed_versions` crosses the base-proportional threshold.
+    // 2. Small base + huge `max_log_bytes` (1 GiB) + capacity 2: registered version bound still
+    // compacts logged versions once `registered_versions` crosses the base-proportional threshold.
     {
         let files = opened(dir.path(), &["huge_cap_cache"]);
         let file = dir.path().join("huge_cap.log");
@@ -986,7 +1028,7 @@ fn large_multiblock_base_preserves_byte_amortization_while_bounding_flushed_vers
         }
         assert!(
             compacted_at.is_some(),
-            "flushed version bound must compact even when max_log_bytes is 1 GiB"
+            "registered version bound must compact even when max_log_bytes is 1 GiB"
         );
         assert_eq!(log.pending_metadata_counts(), (0, 1));
     }

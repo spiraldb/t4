@@ -23,6 +23,11 @@ impl Tiers {
             self.compact_log();
             return;
         }
+        // Refuse new paths before eviction. The writer alone can register a path,
+        // and ensure_path checks the limit again for each member of this batch.
+        let registered_only = files
+            .log_changes()
+            .is_some_and(|mut log| !log.try_new_paths(&self.paths));
         let mut headroom = files.begin_disk_batch();
         let mut moves = Vec::new();
         for write in batch {
@@ -35,14 +40,20 @@ impl Tiers {
                     DiskMove::Victim { reader, victim }
                 }
                 PendingWrite::Landed(landed) if self.blocks.get(landed.block()).is_some() => {
-                    self.leave_uncached(landed);
+                    self.finish_landed(landed);
                     continue;
                 }
                 PendingWrite::Landed(landed) => DiskMove::Landed(landed),
             };
-            if !files.can_persist_version(&self.paths, moving.block().file_version())
-                || files.is_closed()
-            {
+            let version = moving.block().file_version();
+            let eligible = if registered_only {
+                files
+                    .log_changes()
+                    .is_some_and(|log| log.accepts_version(version))
+            } else {
+                files.can_persist_version(&self.paths, version)
+            };
+            if !eligible || files.is_closed() {
                 self.discard_unwritten(moving);
                 continue;
             }
@@ -216,9 +227,14 @@ impl Tiers {
         }
         drop(changes);
         for landed in landed_to_finish {
-            self.leave_uncached(landed);
+            self.finish_landed(landed);
         }
         admitted.finish(&*self.placement);
+    }
+
+    fn finish_landed(&self, landed: LandedBlock) {
+        let location = self.published_location(landed.block(), None);
+        landed.finish_at_published(location);
     }
 
     fn discard_unwritten(&self, moving: DiskMove<'_>) {
@@ -227,7 +243,7 @@ impl Tiers {
                 self.evict_memory_reader(reader);
                 victim.resolved();
             }
-            DiskMove::Landed(landed) => self.leave_uncached(landed),
+            DiskMove::Landed(landed) => self.finish_landed(landed),
         }
     }
 }
