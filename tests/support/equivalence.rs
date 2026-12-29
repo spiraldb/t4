@@ -437,6 +437,8 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
     /// - `GetAtOnce`, `RaceWriteAndObserve`, `GiveUp`, and `GiveUpWrite` depend on the schedule.
     /// - `Restart` and `Kill` can change the owner.
     #[cfg(all(test, unix))]
+    // With `--all-targets`, `fuzz/src/lib.rs` includes this file via `#[path]` but its tests never call `run_shared`.
+    #[allow(dead_code)]
     pub(super) async fn run_shared(scenario: &Scenario, operations: &[Op]) {
         let mut harness = Self::unbuilt(scenario);
         let dir = harness.dir.as_ref().unwrap().path();

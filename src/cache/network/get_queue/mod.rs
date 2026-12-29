@@ -78,7 +78,7 @@ impl GetQueue {
     }
 
     #[cfg(test)]
-    pub(super) async fn turn(
+    async fn turn(
         self: &Arc<Self>,
         file: FileVersionKey,
         bytes: Range<u64>,
@@ -275,8 +275,8 @@ impl GetQueue {
         let mut span = bytes.clone();
         let mut group = VecDeque::from([number]);
         loop {
-            let fits = |member: u64| {
-                state.waiting[&member]
+            let fits = |member: &u64| {
+                state.waiting[member]
                     .cost
                     .saturating_add(span.end - span.start)
                     <= most
@@ -285,14 +285,14 @@ impl GetQueue {
             if let Some(below) = state
                 .by_end
                 .get(&(*key, span.start))
-                .and_then(|ids| ids.iter().copied().find(|&member| fits(member)))
+                .and_then(|ids| ids.first_fit(fits))
             {
                 span.start = bytes_of(below).start;
                 group.push_front(below);
             } else if let Some(above) = state
                 .by_start
                 .get(&(*key, span.end))
-                .and_then(|ids| ids.iter().copied().find(|&member| fits(member)))
+                .and_then(|ids| ids.first_fit(fits))
             {
                 span.end = bytes_of(above).end;
                 group.push_back(above);
@@ -393,7 +393,7 @@ impl GetQueue {
     }
 
     #[cfg(test)]
-    pub(super) fn order_len(&self) -> usize {
+    fn order_len(&self) -> usize {
         self.state().order.len()
     }
 
@@ -501,6 +501,49 @@ struct MergeKey {
     has_late_race: bool,
 }
 
+/// Most endpoints have one waiter. Only collisions need a heap allocation.
+enum EndpointWaiters {
+    One(u64),
+    Many(Vec<u64>),
+}
+
+impl EndpointWaiters {
+    fn first_fit(&self, fits: impl Fn(&u64) -> bool) -> Option<u64> {
+        match self {
+            Self::One(id) => fits(id).then_some(*id),
+            Self::Many(ids) => ids.iter().copied().find(fits),
+        }
+    }
+
+    fn push(&mut self, id: u64) {
+        match self {
+            Self::One(first) => *self = Self::Many(vec![*first, id]),
+            Self::Many(ids) => ids.push(id),
+        }
+    }
+
+    /// Preserve arrival order so the first neighbor that fits wins the merge.
+    fn remove(entry: Entry<'_, (MergeKey, u64), Self>, id: u64) {
+        let Entry::Occupied(mut entry) = entry else {
+            return;
+        };
+        match entry.get_mut() {
+            Self::One(only) => {
+                debug_assert_eq!(*only, id);
+                if *only == id {
+                    entry.remove();
+                }
+            }
+            Self::Many(ids) => {
+                ids.retain(|&other| other != id);
+                if let [only] = ids.as_slice() {
+                    *entry.get_mut() = Self::One(*only);
+                }
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 struct QueueState {
     // Several oversized GETs can resume together. Keep the exact sum until release.
@@ -511,8 +554,8 @@ struct QueueState {
     /// A GET that left stays here until it reaches the front.
     order: VecDeque<u64>,
     waiting: HashMap<u64, WaitingGet>,
-    by_start: HashMap<(MergeKey, u64), Vec<u64>>,
-    by_end: HashMap<(MergeKey, u64), Vec<u64>>,
+    by_start: HashMap<(MergeKey, u64), EndpointWaiters>,
+    by_end: HashMap<(MergeKey, u64), EndpointWaiters>,
 }
 
 impl QueueState {
@@ -554,6 +597,17 @@ impl QueueState {
         self.unfrozen == 0 || self.unfrozen + u128::from(bytes) <= u128::from(most)
     }
 
+    fn endpoints(
+        &mut self,
+        key: MergeKey,
+        bytes: &Range<u64>,
+    ) -> [Entry<'_, (MergeKey, u64), EndpointWaiters>; 2] {
+        [
+            self.by_start.entry((key, bytes.start)),
+            self.by_end.entry((key, bytes.end)),
+        ]
+    }
+
     fn wait(&mut self, waiting: WaitingGet) -> u64 {
         if self.waiting.is_empty() {
             self.start_stall_window();
@@ -561,14 +615,11 @@ impl QueueState {
         let number = self.next;
         self.next += 1;
         if let Some((key, bytes)) = &waiting.merges {
-            self.by_start
-                .entry((*key, bytes.start))
-                .or_default()
-                .push(number);
-            self.by_end
-                .entry((*key, bytes.end))
-                .or_default()
-                .push(number);
+            for entry in self.endpoints(*key, bytes) {
+                entry
+                    .and_modify(|ids| ids.push(number))
+                    .or_insert(EndpointWaiters::One(number));
+            }
         }
         self.order.push_back(number);
         self.waiting.insert(number, waiting);
@@ -578,16 +629,8 @@ impl QueueState {
     fn take(&mut self, number: u64) -> Option<WaitingGet> {
         let waiting = self.waiting.remove(&number)?;
         if let Some((key, bytes)) = &waiting.merges {
-            for (index, at) in [
-                (&mut self.by_start, bytes.start),
-                (&mut self.by_end, bytes.end),
-            ] {
-                if let Entry::Occupied(mut entry) = index.entry((*key, at)) {
-                    entry.get_mut().retain(|&id| id != number);
-                    if entry.get().is_empty() {
-                        entry.remove();
-                    }
-                }
+            for entry in self.endpoints(*key, bytes) {
+                EndpointWaiters::remove(entry, number);
             }
         }
         Some(waiting)
