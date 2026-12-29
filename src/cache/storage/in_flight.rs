@@ -24,11 +24,7 @@ pub(in crate::cache::storage) struct WakerSlots {
 impl WakerSlots {
     /// Inserts or updates `slot`, returning any displaced `Waker` so callers drop it outside the
     /// enclosing mutex.
-    pub(in crate::cache::storage) fn register(
-        &mut self,
-        slot: &mut Option<u64>,
-        waker: Waker,
-    ) -> Option<Waker> {
+    fn register(&mut self, slot: &mut Option<u64>, waker: Waker) -> Option<Waker> {
         if let Some(id) = *slot
             && let Some((_, existing)) = self
                 .entries
@@ -44,7 +40,7 @@ impl WakerSlots {
         None
     }
 
-    pub(in crate::cache::storage) fn remove(&mut self, id: u64) -> Option<Waker> {
+    fn remove(&mut self, id: u64) -> Option<Waker> {
         self.entries
             .iter()
             .position(|(entry_id, _)| *entry_id == id)
@@ -246,8 +242,7 @@ impl InFlight {
     }
 
     /// A retry can replace an ended or stalled fetch.
-    fn remove(&self, fetch: &Arc<BlockFetch>) {
-        let mut fetches = self.shard(fetch.key).lock();
+    fn remove(fetches: &mut HashMap<u64, Arc<BlockFetch>>, fetch: &Arc<BlockFetch>) {
         if fetches
             .get(&fetch.key.packed())
             .is_some_and(|in_flight| Arc::ptr_eq(in_flight, fetch))
@@ -336,10 +331,14 @@ impl BlockFetch {
 
     /// Let retries claim the key. Only producers settle the fetch for other waiters.
     fn abandon_if_stalled(self: &Arc<Self>, in_flight: &InFlight) -> FetchEnd {
-        if let Some(end) = self.state().ready_end() {
+        // Match the shard-before-state lock order in InFlight::live. Settlement
+        // cannot change the result between the check and removal.
+        let mut fetches = in_flight.shard(self.key).lock();
+        let state = self.state();
+        if let Some(end) = state.ready_end() {
             return end;
         }
-        in_flight.remove(self);
+        InFlight::remove(&mut fetches, self);
         FetchEnd::Abandoned
     }
 
@@ -356,7 +355,12 @@ impl BlockFetch {
         WakerSlots::clear_locked(slot, || self.state(), |state| &mut state.waiters);
     }
 
-    fn end_requests(self: &Arc<Self>, in_flight: &InFlight, requests: u32, had: Option<FetchEnd>) {
+    fn end_requests(
+        self: &Arc<Self>,
+        in_flight: Option<&InFlight>,
+        requests: u32,
+        had: Option<FetchEnd>,
+    ) {
         let waiters = {
             let mut state = self.state();
             state.requests -= requests;
@@ -371,7 +375,9 @@ impl BlockFetch {
             state.ended = Some(ended);
             state.waiters.take_all()
         };
-        in_flight.remove(self);
+        if let Some(in_flight) = in_flight {
+            InFlight::remove(&mut in_flight.shard(self.key).lock(), self);
+        }
         WakerSlots::wake_all(waiters);
     }
 
@@ -646,6 +652,19 @@ impl FetchClaim {
         self.end(location.map(FetchEnd::Cached));
     }
 
+    pub(super) fn pass_if_shared(mut self, bytes: &[u8]) {
+        // Detach before the count so no new reader can join. Even an unpolled
+        // waiter owns an Arc, and a timeout can already have removed the map entry.
+        InFlight::remove(
+            &mut self.in_flight.shard(self.fetch.key).lock(),
+            &self.fetch,
+        );
+        let passed = (Arc::strong_count(&self.fetch) > 1)
+            .then(|| FetchEnd::Passed(Bytes::copy_from_slice(bytes)));
+        self.fetch
+            .end_requests(None, std::mem::take(&mut self.requests), passed);
+    }
+
     pub(in crate::cache) fn passed(mut self, mut pieces: Vec<Bytes>) {
         let block = if pieces.len() == 1 {
             FetchEnd::Passed(pieces.pop().unwrap())
@@ -671,7 +690,8 @@ impl FetchClaim {
     fn end(&mut self, had: Option<FetchEnd>) {
         let requests = std::mem::take(&mut self.requests);
         if requests > 0 {
-            self.fetch.end_requests(&self.in_flight, requests, had);
+            self.fetch
+                .end_requests(Some(&self.in_flight), requests, had);
         }
     }
 }
@@ -982,6 +1002,25 @@ mod tests {
             ));
             drop(replacement);
             assert!(in_flight.is_empty());
+        });
+    }
+
+    #[test]
+    fn timeout_sees_bytes_that_land_before_shard_removal() {
+        crate::io::test_schedule::TestSchedule::iterations(32, || {
+            let in_flight = Arc::new(InFlight::default());
+            let claim = in_flight.claim(key(0), Admit::Disk).unwrap();
+            let fetch = in_flight.get(key(0)).unwrap();
+            let shard = in_flight.shard(key(0)).lock();
+            let registry = Arc::clone(&in_flight);
+            let timeout =
+                crate::io::sync::thread::spawn(move || fetch.abandon_if_stalled(&registry));
+            // The timeout can start, but it cannot detach this fetch yet.
+            let bytes = Bytes::from_static(b"landed");
+            claim.landed(bytes.clone());
+            drop(shard);
+            assert_eq!(timeout.join().unwrap(), FetchEnd::Passed(bytes));
+            assert!(in_flight.get(key(0)).is_some());
         });
     }
 
