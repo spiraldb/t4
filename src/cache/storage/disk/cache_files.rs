@@ -359,21 +359,10 @@ impl CacheFiles {
     /// Both a new base and a failed log can drop version registrations.
     pub(in crate::cache::storage) fn compact_log_if_needed(&self, paths: &PathTable) -> bool {
         let Some(log) = &self.log else { return false };
-        self.log_change(log.compact_if_needed(paths))
-            .unwrap_or(true)
-    }
-
-    /// A closed tier already lost its registrations. Only the first failure
-    /// needs a scan for blocks that only the log named.
-    fn log_change(&self, result: std::io::Result<bool>) -> Result<bool> {
-        match result {
-            Ok(changed) => Ok(changed),
-            Err(_) if self.is_closed() => Ok(false),
-            Err(error) => {
-                self.chunks.close();
-                Err(error.into())
-            }
-        }
+        log.compact_if_needed(paths).unwrap_or_else(|_| {
+            self.chunks.close();
+            true
+        })
     }
 
     pub(in crate::cache::storage) fn flush_batch_paths(
@@ -398,7 +387,14 @@ impl CacheFiles {
         paths: &PathTable,
         retired: &[FileVersionId],
     ) -> Result<bool> {
-        self.log_change(log.retire_versions(paths, retired))
+        // A clean seal closes the chunks too. Only a previous failure already
+        // triggered the scan for blocks that lost their last log reference.
+        if log.is_failed() && self.is_closed() {
+            return Ok(false);
+        }
+        log.retire_versions(paths, retired)
+            .inspect_err(|_| self.chunks.close())
+            .map_err(Into::into)
     }
 
     pub(in crate::cache::storage) fn can_persist_version(
@@ -452,7 +448,7 @@ impl CacheFiles {
 
     #[cfg(all(test, feature = "shuttle"))]
     pub(in crate::cache::storage) fn log_knows_version(&self, id: FileVersionId) -> bool {
-        self.log.as_ref().unwrap().knows_version(id)
+        self.log_changes().unwrap().retains_version(id)
     }
 
     #[cfg(all(test, feature = "shuttle"))]

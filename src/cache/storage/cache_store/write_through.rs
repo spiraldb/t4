@@ -295,43 +295,73 @@ mod shuttle_tests {
         });
     }
 
-    #[test]
-    fn logged_cache_retires_ram_victims_on_commit_write_and_adoption() {
+    fn logged_single_path_cache() -> ObjectCache {
         use crate::cache::storage::DiskFile;
         use crate::cache::storage::cache_store::test_policy::TestPolicy;
         use crate::io::file_system::FileSystem;
         use std::num::NonZeroUsize;
         use std::path::Path;
 
+        let disk = CacheFiles::open(
+            &FileSystem::default(),
+            &[DiskFile::new("cache".into(), 2 * BLOCK_SIZE_U64)],
+            Some(Path::new("cache.log")),
+            NonZeroU32::new(4).unwrap(),
+            true,
+        )
+        .unwrap()
+        .keeping_free(0);
+        let policy = Arc::new(TestPolicy::new());
+        policy.set_admit(Admit::Disk);
+        ObjectCache::open(
+            NonZeroU32::new(2).unwrap(),
+            Some(disk),
+            policy,
+            Some(NonZeroUsize::MIN),
+            crate::io::time::Clock::default(),
+            #[cfg(feature = "simulation")]
+            None,
+        )
+        .unwrap()
+    }
+
+    fn persist_block(cache: &ObjectCache, path: &[u8]) -> BlockKey {
+        let persisted = cache.resolve(path, Some("v"), 64).unwrap();
+        let mut read =
+            block_on(cache.read(&persisted, 0..64, None, &FetchRuns::default())).unwrap();
+        block_on(cache.take_fetched(&mut read, 0..64, &[7; 64])).unwrap();
+        drop(read);
+        cache.wait_for_disk_writes();
+        BlockKey::new(persisted.version().id(), 0)
+    }
+
+    #[test]
+    fn sealed_log_keeps_evicted_blocks_until_a_persisted_version_retires() {
         TestSchedule::once(|| {
-            let disk = CacheFiles::open(
-                &FileSystem::default(),
-                &[DiskFile::new("cache".into(), 2 * BLOCK_SIZE_U64)],
-                Some(Path::new("cache.log")),
-                NonZeroU32::new(4).unwrap(),
-                true,
-            )
-            .unwrap()
-            .keeping_free(0);
-            let policy = Arc::new(TestPolicy::new());
-            policy.set_admit(Admit::Disk);
-            let cache = ObjectCache::open(
-                NonZeroU32::new(2).unwrap(),
-                Some(disk),
-                policy,
-                Some(NonZeroUsize::MIN),
-                crate::io::time::Clock::default(),
-                #[cfg(feature = "simulation")]
-                None,
-            )
-            .unwrap();
-            let persisted = cache.resolve(b"disk", Some("v"), 64).unwrap();
-            let mut read =
-                block_on(cache.read(&persisted, 0..64, None, &FetchRuns::default())).unwrap();
-            block_on(cache.take_fetched(&mut read, 0..64, &[7; 64])).unwrap();
-            drop(read);
-            cache.wait_for_disk_writes();
-            let disk_key = BlockKey::new(persisted.version().id(), 0);
+            let cache = logged_single_path_cache();
+            let first = persist_block(&cache, b"first");
+            let second = persist_block(&cache, b"second");
+            assert!(!cache.tiers.paths.contains_id(first.file_version()));
+            block_on(cache.shutdown()).unwrap();
+            assert_eq!(cache.check_at_rest().unwrap().len(), 2);
+            let (readopted, lease) = cache.resolve_provisional(b"first", Some("v"), 64).unwrap();
+            assert!(lease.is_none());
+            assert_eq!(readopted.version().id(), first.file_version());
+            assert!(!cache.tiers.paths.contains_id(second.file_version()));
+            assert_eq!(cache.check_at_rest().unwrap().len(), 2);
+
+            // A replacement invalidates the sealed log. The second block loses its last name.
+            cache.admit_written_metadata(b"first", "new", 64).unwrap();
+            assert!(cache.tiers.blocks.get(second).is_none());
+            assert!(cache.check_at_rest().unwrap().is_empty());
+        });
+    }
+
+    #[test]
+    fn logged_cache_retires_ram_victims_on_commit_write_and_adoption() {
+        TestSchedule::once(|| {
+            let cache = logged_single_path_cache();
+            let disk_key = persist_block(&cache, b"disk");
             let files = &cache.tiers.disk().files;
             assert!(files.log_knows_version(disk_key.file_version()));
             for path in [b"cold".as_slice(), b"disk"] {

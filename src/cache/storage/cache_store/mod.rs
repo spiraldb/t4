@@ -287,9 +287,11 @@ impl ObjectCache {
             return Ok(());
         };
         writer.shutdown().await?;
-        let result = self.tiers.disk().files.seal();
-        self.tiers.retire_unreachable();
-        result
+        self.tiers
+            .disk()
+            .files
+            .seal()
+            .inspect_err(|_| self.tiers.retire_unreachable())
     }
 
     pub(in crate::cache) fn default_tracked_paths(
@@ -699,7 +701,7 @@ impl Tiers {
     }
 
     fn retire_if_unlogged(&self, id: FileVersionId, changes: &mut ChangesGuard<'_>) {
-        if !changes.log().is_some_and(|log| log.knows_version(id)) {
+        if !changes.log().is_some_and(|log| log.retains_version(id)) {
             self.retire_blocks_locked(id, changes);
         }
     }

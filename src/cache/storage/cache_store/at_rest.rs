@@ -161,7 +161,7 @@ impl ObjectCache {
         for (block, location) in self.tiers.blocks.entries() {
             let id = block.file_version();
             if !self.tiers.paths.contains_id(id)
-                && !log.as_ref().is_some_and(|log| log.knows_version(id))
+                && !log.as_ref().is_some_and(|log| log.retains_version(id))
             {
                 return Err(AtRestError::Invariant(format!(
                     "Neither the path table nor the log names the version of {block:?} at {location:?}"

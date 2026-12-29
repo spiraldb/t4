@@ -199,9 +199,7 @@ impl PersistenceLog {
     }
 
     pub(in crate::cache::storage) fn knows_version(&self, version: FileVersionId) -> bool {
-        self.append.lock().unwrap().as_ref().is_some_and(|append| {
-            append.accepts_entries() && append.known_versions.contains(&version.get())
-        })
+        self.changes().knows_version(version)
     }
 
     /// Atomically rebases the log in place once appended records reach
@@ -551,6 +549,20 @@ impl LogChanges<'_> {
         self.knows_version(id)
     }
 
+    pub(in crate::cache::storage) fn is_failed(&self) -> bool {
+        self.append
+            .as_ref()
+            .is_some_and(|append| append.state == AppendState::Failed)
+    }
+
+    /// A sealed log still names its versions, but rejects new blocks.
+    pub(in crate::cache::storage) fn retains_version(&self, version: FileVersionId) -> bool {
+        self.append.as_ref().is_some_and(|append| {
+            append.state != AppendState::Failed && append.known_versions.contains(&version.get())
+        })
+    }
+
+    /// The writer can publish a block only while the log accepts entries for its version.
     pub(in crate::cache::storage) fn knows_version(&self, version: FileVersionId) -> bool {
         self.append.as_ref().is_some_and(|append| {
             append.accepts_entries() && append.known_versions.contains(&version.get())
@@ -602,10 +614,7 @@ impl LogChanges<'_> {
             .get(path)
             .map(|stamp| (stamp.version, stamp.e_tag.as_ref()))
             .or_else(|| append.base_paths.get(path))?;
-        append
-            .known_versions
-            .contains(&version.id().get())
-            .then_some((version, tag))
+        self.retains_version(version.id()).then_some((version, tag))
     }
 
     pub(in crate::cache::storage) fn adopt_matching(
@@ -1394,6 +1403,8 @@ mod tests {
         let (ram_only, staged) = paths.stage_read(b"ram-only", "v1", 64).unwrap();
         assert!(staged && ram_only.id().get() == 1);
         let mut changes = log.changes();
+        assert!(changes.retains_version(persisted.id()));
+        assert!(!changes.ensure_path(&paths, persisted.id()));
         let mut retired = paths.forget(b"ram-only", PathRetirement::All);
         changes.collect_path_with(b"ram-only", PathRetirement::All, |id| {
             retired.push_unique(id);
