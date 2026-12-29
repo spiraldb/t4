@@ -387,7 +387,7 @@ impl ClientSession {
                 && let Err(error) = self.socket.send_parts(&outgoing, 0)
             {
                 frames.fill_queued(Self::MOST_CLIENT_FRAME_BYTES);
-                let _ = Self::drain_closing_retirements(frames, &mut reads, &mut context);
+                let _ = Self::drain_closing_retirements(frames, &mut reads);
                 return Err(error.into());
             }
             let accept_incoming = !reads.is_inbox_backpressured();
@@ -406,13 +406,13 @@ impl ClientSession {
                 match frames.fill() {
                     Ok(true) => {}
                     Ok(false) => {
-                        return Self::drain_closing_retirements(frames, &mut reads, &mut context);
+                        return Self::drain_closing_retirements(frames, &mut reads);
                     }
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                         frames.check_incomplete_frame(Self::MOST_CLIENT_FRAME_BYTES)?;
                     }
                     Err(error) => {
-                        let _ = Self::drain_closing_retirements(frames, &mut reads, &mut context);
+                        let _ = Self::drain_closing_retirements(frames, &mut reads);
                         return Err(error.into());
                     }
                 }
@@ -428,10 +428,9 @@ impl ClientSession {
     fn drain_closing_retirements(
         frames: &mut FrameReceiver,
         reads: &mut ClientReads<'_>,
-        context: &mut Context<'_>,
     ) -> Result<()> {
-        // A full inbox can delay a retirement until the peer closes; a data frame
-        // its read's inbox refuses must not suppress later retirements.
+        // A full inbox can delay retirements until close. Apply them in wire order.
+        // The empty KnownSize barrier needs no reply once the peer disconnects.
         while let Some(body) = frames.next_frame(Self::MOST_CLIENT_FRAME_BYTES)? {
             let frame = ClientFrame::decode(body)?;
             if matches!(
@@ -439,11 +438,8 @@ impl ClientSession {
                 ClientFrame::ForgetPath { .. } | ClientFrame::ForgetAllPaths
             ) {
                 reads.take(frame)?;
-            } else {
-                let _ = reads.take(frame);
             }
         }
-        reads.run(context);
         Ok(())
     }
 }
