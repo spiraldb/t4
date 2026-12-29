@@ -301,6 +301,9 @@ impl<'c> TierWork<'c> {
         read: &mut PartialRead,
         wait_timer: Option<WaitTimer<'_>>,
     ) -> Result<BlocksToFetch> {
+        if self.waits.is_empty() && self.page_reads.is_empty() && self.promotions.is_empty() {
+            return Ok(BlocksToFetch(self.blocks[self.next..].to_vec()));
+        }
         let waits = std::mem::take(&mut self.waits);
         let ended =
             self.in_flight
@@ -344,7 +347,8 @@ impl<'c> TierWork<'c> {
         if placement.is_err() || self.promotions.is_empty() {
             return page_reads.await.and(placement);
         }
-        let (pages, promotions) = join(page_reads, self.finish_promotions(read)).await;
+        // Box the promotion future so other rounds do not reserve its full size.
+        let (pages, promotions) = join(page_reads, self.finish_promotions(read).boxed()).await;
         pages.and(promotions)
     }
 
