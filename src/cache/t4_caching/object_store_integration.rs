@@ -261,9 +261,13 @@ impl T4Caching {
         known.remember_answer(path, answer, &known.before(path));
     }
 
+    fn bounded_crosses_eof(range: &Range<u64>, size: u64) -> bool {
+        !range.is_empty() && range.end > size
+    }
+
     fn range_crosses_eof(range: &GetRange, size: u64) -> bool {
         match range {
-            GetRange::Bounded(r) => r.start < r.end && (r.start >= size || r.end > size),
+            GetRange::Bounded(range) => Self::bounded_crosses_eof(range, size),
             GetRange::Offset(off) => *off >= size,
             GetRange::Suffix(_) => false,
         }
@@ -327,10 +331,7 @@ impl T4Caching {
     /// As `get_range` reads, without fetching attributes that `get_range` discards.
     async fn read_bytes(&self, location: &Path, range: Range<u64>) -> object_store::Result<Bytes> {
         let (mut file, cached) = self.known_file(location).await?;
-        if cached
-            && range.start < range.end
-            && (range.start >= file.meta().size || range.end > file.meta().size)
-        {
+        if cached && Self::bounded_crosses_eof(&range, file.meta().size) {
             file = self.ask_store(location).await?;
         }
         if file.meta().e_tag.is_some()
@@ -670,9 +671,9 @@ impl ObjectStore for T4Caching {
         let (mut file, mut cached) = self.known_file(location).await?;
         for attempt in 0..MAX_ATTEMPTS {
             if cached
-                && ranges.iter().any(|range| {
-                    Self::range_crosses_eof(&GetRange::Bounded(range.clone()), file.meta().size)
-                })
+                && ranges
+                    .iter()
+                    .any(|range| Self::bounded_crosses_eof(range, file.meta().size))
             {
                 file = self.ask_store(location).await?;
             }
