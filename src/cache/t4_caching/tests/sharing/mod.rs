@@ -28,7 +28,7 @@ fn listed(store: &CountingStore, path: &Path) -> ObjectMeta {
 
 fn read_listed(cache: &T4Caching, meta: &ObjectMeta, range: Range<u64>) -> Bytes {
     let bytes = block_on(cache.open_listed(meta.clone()).read(range, None)).unwrap();
-    if let Some(cache) = cache.cache_store().owned() {
+    if let Some(cache) = cache.cache_store().local_cache() {
         cache.wait_for_disk_writes();
     }
     bytes
@@ -108,7 +108,7 @@ fn reads_of_one_block_across_owner_and_client_fetch_it_once() {
             || {
                 observed_owner
                     .cache_store()
-                    .owned()
+                    .local_cache()
                     .unwrap()
                     .waiting_reads()
                     == 1
@@ -298,7 +298,7 @@ fn a_clients_read_waiting_on_another_when_the_owner_goes_reads_from_its_store() 
         );
         let waited = read_on_thread(waiting, waitings_meta, 0..MIB);
         wait_until(
-            || owner.cache_store().owned().unwrap().waiting_reads() == 1,
+            || owner.cache_store().local_cache().unwrap().waiting_reads() == 1,
             "the other session registered its wait",
         );
         assert!(waited.try_recv().is_err());
@@ -337,7 +337,7 @@ fn direct_reads_share_the_client_budget_after_owner_disconnect() {
         let second =
             thread::spawn(move || block_on(client.get_ranges(&path, &[64..96, 96..128])).unwrap());
         wait_until(
-            || owner.cache_store().owned().unwrap().waiting_reads() == 1,
+            || owner.cache_store().local_cache().unwrap().waiting_reads() == 1,
             "the pinned read waits for the same block",
         );
 
@@ -364,7 +364,7 @@ fn direct_reads_share_the_client_budget_after_owner_disconnect() {
 }
 
 fn owns(cache: &T4Caching) -> bool {
-    cache.cache_store().owned().is_some()
+    cache.cache_store().local_cache().is_some()
 }
 
 fn reads_through_an_owner(cache: &T4Caching) -> bool {
@@ -982,7 +982,7 @@ fn late_client_provisional_commit_does_not_regress_newer_published_version() {
         v1_gate.open();
         assert_eq!(handle_a.join().unwrap(), v1);
         let owner_store = owner.cache_store();
-        let owned = owner_store.owned().unwrap();
+        let owned = owner_store.local_cache().unwrap();
         owned.wait_for_disk_writes();
 
         assert_eq!(

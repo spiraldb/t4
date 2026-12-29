@@ -137,7 +137,7 @@ fn shared_client_write_protection_survives_head_eviction_and_owner_takeover() {
             b.build().unwrap()
         };
         let (owner, client) = (build(4), build(2));
-        assert!(owner.cache_store().owned().is_some());
+        assert!(owner.cache_store().local_cache().is_some());
         assert!(client.cache_store().owner_connection().is_some());
 
         let (pa, pb, pc, pkeep) = (
@@ -188,7 +188,7 @@ fn shared_client_write_protection_survives_head_eviction_and_owner_takeover() {
         wait_until(
             || {
                 let _ = block_on(client.known_size(&pkeep));
-                client.cache_store().owned().is_some()
+                client.cache_store().local_cache().is_some()
             },
             "client takes over ownership after owner drops",
         );
@@ -237,7 +237,7 @@ fn shared_client_not_modified_and_late_not_found_block_stale_owner_blocks() {
             b.build().unwrap()
         };
         let (owner, client) = (build(), build());
-        assert!(owner.cache_store().owned().is_some());
+        assert!(owner.cache_store().local_cache().is_some());
         assert!(client.cache_store().owner_connection().is_some());
 
         let (p1, p2, pevict) = (
@@ -314,7 +314,7 @@ fn mc28_client_write_racing_takeover_and_compatible_304_preserve_coherence() {
             b.build().unwrap()
         };
         let (owner, client) = (build(4, true), build(2, false));
-        assert!(owner.cache_store().owned().is_some());
+        assert!(owner.cache_store().local_cache().is_some());
         assert!(client.cache_store().owner_connection().is_some());
 
         let (pa, pkeep, pevict1, pevict2) = (
@@ -405,7 +405,7 @@ fn mc28_client_write_racing_takeover_and_compatible_304_preserve_coherence() {
                 #[cfg(feature = "shuttle")]
                 transport.advance_clock(Duration::from_millis(10));
                 let _ = block_on(client.known_size(&pkeep));
-                client.cache_store().owned().is_some()
+                client.cache_store().local_cache().is_some()
             },
             "client takes over ownership",
         );

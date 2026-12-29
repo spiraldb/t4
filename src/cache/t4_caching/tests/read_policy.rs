@@ -45,7 +45,7 @@ fn a_get_merged_over_a_hit_drops_its_bytes() {
         assert_eq!(inner.take_asked(), Vec::<Asked>::new());
         store
             .cache_store()
-            .owned()
+            .local_cache()
             .unwrap()
             .check_at_rest()
             .unwrap();

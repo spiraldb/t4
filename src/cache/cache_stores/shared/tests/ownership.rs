@@ -11,7 +11,7 @@ fn a_cache_built_for_sharing_on_owned_files_is_their_owners_client() {
         block_on(inner.put(&path, data.clone().into())).unwrap();
 
         let owner = shared(&inner, &dir).build().unwrap();
-        assert!(owner.cache_store().owned().is_some());
+        assert!(owner.cache_store().local_cache().is_some());
         let client = shared(&inner, &dir).build().unwrap();
         assert!(!owner_gone(&client));
         let clients_store = client.cache_store();
@@ -55,7 +55,7 @@ fn an_owner_whose_address_is_held_still_owns_its_cache() {
     let _holder = address.listen().unwrap();
 
     let owner = shared(&inner, &dir).build().unwrap();
-    assert!(owner.cache_store().owned().is_some());
+    assert!(owner.cache_store().local_cache().is_some());
     let read = block_on(owner.get_range(&meta.location, 0..MIB)).unwrap();
     assert_eq!(read, data.slice(..MIB as usize));
 }

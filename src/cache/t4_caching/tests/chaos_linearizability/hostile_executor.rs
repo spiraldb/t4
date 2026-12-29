@@ -144,7 +144,7 @@ fn hostile_executor_waker_lock_and_last_handle_drop_sweep() {
         );
         disk_store
             .cache_store()
-            .owned()
+            .local_cache()
             .unwrap()
             .wait_for_disk_writes();
         chaos.take_requests();
@@ -249,7 +249,7 @@ fn hostile_executor_waker_lock_and_last_handle_drop_sweep() {
 
         let owner = build_shared();
         let client = build_shared();
-        assert!(owner.cache_store().owned().is_some());
+        assert!(owner.cache_store().local_cache().is_some());
         assert!(client.cache_store().owner_connection().is_some());
 
         let p_shared = Path::from("hostile/shared-rpc.bin");
@@ -263,7 +263,11 @@ fn hostile_executor_waker_lock_and_last_handle_drop_sweep() {
             exec.drive(owner.get_range(&p_shared, 0..MIB)).unwrap(),
             shared_bytes
         );
-        owner.cache_store().owned().unwrap().wait_for_disk_writes();
+        owner
+            .cache_store()
+            .local_cache()
+            .unwrap()
+            .wait_for_disk_writes();
         let _ = exec.drive(client.head(&p_shared)).unwrap();
         let _ = exec.drive(owner.head(&p_inflight)).unwrap();
         let _ = exec.drive(client.head(&p_inflight)).unwrap();
@@ -297,7 +301,11 @@ fn hostile_executor_waker_lock_and_last_handle_drop_sweep() {
         );
         let _ = inf_release_tx.send(());
         assert_eq!(owner_fetch_job.join().unwrap().unwrap(), shared_bytes);
-        owner.cache_store().owned().unwrap().wait_for_disk_writes();
+        owner
+            .cache_store()
+            .local_cache()
+            .unwrap()
+            .wait_for_disk_writes();
 
         // 3a. Drop the FINAL `client` handle (`OwnerConnection::drop`) inside `arm_on_wake` while
         //     `HostileExecutor` holds the task lock!
@@ -336,7 +344,7 @@ fn hostile_executor_waker_lock_and_last_handle_drop_sweep() {
         });
         wait_until(
             || {
-                owner.cache_store().owned().unwrap().waiting_reads() == 1
+                owner.cache_store().local_cache().unwrap().waiting_reads() == 1
                     && !in_poll.load(Ordering::Acquire)
             },
             "client read parked on owner in-flight claim after WaitingCall spin",
@@ -375,7 +383,7 @@ fn hostile_executor_waker_lock_and_last_handle_drop_sweep() {
         let _ = exec.drive(reopened_owner.head(&p_shared)).unwrap();
         let pause = reopened_owner
             .cache_store()
-            .owned()
+            .local_cache()
             .unwrap()
             .pausing_next_read();
         let weak_reopened = Arc::downgrade(&reopened_owner.cache_store());

@@ -1266,7 +1266,9 @@ struct AtRestCheck;
 impl AtRestCheck {
     fn verify(store: &T4Caching) {
         let cache_store = store.cache_store();
-        let owned = cache_store.owned().expect("active store owns the cache");
+        let owned = cache_store
+            .local_cache()
+            .expect("active store owns the cache");
         #[cfg(not(any(feature = "shuttle", feature = "__fuzz")))]
         owned.wait_for_disk_writes();
         #[cfg(feature = "shuttle")]

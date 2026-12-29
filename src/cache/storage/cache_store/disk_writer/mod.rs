@@ -1633,7 +1633,7 @@ mod restart_tests {
             panic!("disk admission failed");
         });
         let store = cache.cache_store();
-        let owner = store.owned().unwrap();
+        let owner = store.local_cache().unwrap();
         let tiers = &owner.tiers;
         let file = owner.resolve(b"memory", Some("v1"), 64).unwrap();
         let block = BlockKey::new(file.version().id(), 0);
@@ -1679,7 +1679,15 @@ mod restart_tests {
                 assert!(!panic_after_drop, "panic after final drop");
             }
         });
-        let pending = Arc::clone(&cache.cache_store().owned().unwrap().tiers.disk().pending);
+        let pending = Arc::clone(
+            &cache
+                .cache_store()
+                .local_cache()
+                .unwrap()
+                .tiers
+                .disk()
+                .pending,
+        );
         block_on(cache.get_range(&path, 0..MIB)).unwrap();
         block_on(cache.get_range(&path, MIB..2 * MIB)).unwrap();
         assert_eq!(pending.queue.lock().unwrap().blocks.len(), 1);
@@ -1715,7 +1723,11 @@ mod restart_tests {
             assert!(first.swap(false, Ordering::Relaxed), "writer panic");
         });
         block_on(cache.get_range(&path, 0..3)).unwrap();
-        cache.cache_store().owned().unwrap().wait_for_disk_writes();
+        cache
+            .cache_store()
+            .local_cache()
+            .unwrap()
+            .wait_for_disk_writes();
         block_on(cache.get_range(&other, 0..3)).unwrap();
         assert!(block_on(cache.shutdown()).is_err());
         block_on(cache.put(&path, Bytes::from_static(b"new").into())).unwrap();

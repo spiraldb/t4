@@ -538,7 +538,7 @@ fn put(store: &dyn ObjectStore, path: &Path, bytes: &Bytes) {
 
 fn get_range(store: &T4Caching, path: &Path, range: Range<u64>) -> Bytes {
     let bytes = block_on(store.get_range(path, range)).unwrap();
-    if let Some(cache) = store.cache_store().owned() {
+    if let Some(cache) = store.cache_store().local_cache() {
         cache.wait_for_disk_writes();
     }
     bytes

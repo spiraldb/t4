@@ -228,7 +228,7 @@ fn read_listed(
     range: Range<u64>,
 ) -> object_store::Result<Bytes> {
     let result = block_on(store.open_listed(meta.clone()).read(range, None));
-    if let Some(cache) = store.cache_store().owned() {
+    if let Some(cache) = store.cache_store().local_cache() {
         cache.wait_for_disk_writes();
     }
     result

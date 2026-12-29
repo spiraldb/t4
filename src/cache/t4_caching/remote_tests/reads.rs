@@ -156,7 +156,7 @@ fn shared_cache_preserves_immutable_keys_across_restart() {
         }
         assert!(connection.socket_bytes().0 > 0);
         let store = owner.inner.cache_store();
-        let cache = store.owned().unwrap();
+        let cache = store.local_cache().unwrap();
         cache.wait_for_disk_writes();
         assert_eq!(cache.waiting_reads(), 0);
     }
@@ -382,7 +382,7 @@ fn discarded_multi_piece_waiter_receives_aligned_bytes_from_single_get() {
         std::thread::spawn(move || block_on(waiter_file.read(waiter_range_for_thread, None)));
 
     let store = cache.inner.cache_store();
-    let owned = store.owned().unwrap();
+    let owned = store.local_cache().unwrap();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     while owned.waiting_reads() == 0 {
         assert!(
@@ -440,7 +440,7 @@ fn bounded_remote_cache_validates_zero_and_caps_tracked_paths() {
         default_cache
             .inner
             .cache_store()
-            .owned()
+            .local_cache()
             .unwrap()
             .tracked_paths_capacity(),
         CacheBuilder::<RemoteCache>::DEFAULT_MIN_TRACKED_PATHS
@@ -452,7 +452,7 @@ fn bounded_remote_cache_validates_zero_and_caps_tracked_paths() {
         .build()
         .unwrap();
     let store = cache.inner.cache_store();
-    let owned = store.owned().unwrap();
+    let owned = store.local_cache().unwrap();
     assert_eq!(owned.tracked_paths_capacity(), 3);
 
     for i in 0..20 {

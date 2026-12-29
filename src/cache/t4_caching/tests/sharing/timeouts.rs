@@ -54,7 +54,7 @@ fn client_only_timeout_waits_under_unbounded_owner_then_governs_after_takeover()
         });
 
         let owner_store = owner.cache_store();
-        let owned = owner_store.owned().unwrap();
+        let owned = owner_store.local_cache().unwrap();
         wait_until(
             || owned.waiting_reads() == 1,
             "the client registered on the unbounded owner's claim",
@@ -127,7 +127,7 @@ fn client_only_timeout_waits_under_unbounded_owner_then_governs_after_takeover()
         });
 
         let new_owner_store = client.cache_store();
-        let new_owned = new_owner_store.owned().unwrap();
+        let new_owned = new_owner_store.local_cache().unwrap();
         wait_until(
             || new_owned.waiting_reads() == 1,
             "the second client registered on the new owner's stalled claim",

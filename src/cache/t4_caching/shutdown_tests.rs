@@ -238,7 +238,7 @@ impl GatedDiskEvict {
         cache
             .inner
             .cache_store()
-            .owned()
+            .local_cache()
             .unwrap()
             .wait_for_disk_writes();
 
@@ -585,7 +585,7 @@ fn threaded_os_writer_panic_unblocks_waiting_read_shutdown_and_drop() {
         cache
             .inner
             .cache_store()
-            .owned()
+            .local_cache()
             .unwrap()
             .wait_for_disk_writes();
 
@@ -646,7 +646,7 @@ fn threaded_os_writer_panic_unblocks_waiting_read_shutdown_and_drop() {
             cache
                 .inner
                 .cache_store()
-                .owned()
+                .local_cache()
                 .unwrap()
                 .pending_log_metadata_counts(),
             (0, 0)
@@ -758,7 +758,7 @@ fn threaded_os_writer_panic_unblocks_waiting_read_shutdown_and_drop() {
         cache
             .inner
             .cache_store()
-            .owned()
+            .local_cache()
             .unwrap()
             .wait_for_disk_writes();
 
@@ -772,7 +772,7 @@ fn threaded_os_writer_panic_unblocks_waiting_read_shutdown_and_drop() {
         cache
             .inner
             .cache_store()
-            .owned()
+            .local_cache()
             .unwrap()
             .wait_for_disk_writes();
         let log_after_panic = std::fs::read(&sync_log_path).unwrap();
@@ -848,7 +848,7 @@ fn disk_writer_panic_returns_memory_victims_to_policy_without_double_panic() {
             cache
                 .inner
                 .cache_store()
-                .owned()
+                .local_cache()
                 .unwrap()
                 .wait_for_disk_writes();
         }
@@ -960,7 +960,7 @@ fn post_shutdown_reads_serve_hits_without_growing_sealed_persistence_log() {
     cache
         .inner
         .cache_store()
-        .owned()
+        .local_cache()
         .unwrap()
         .wait_for_disk_writes();
 
@@ -1074,14 +1074,22 @@ fn post_shutdown_mutation_after_fifo_eviction_invalidates_sealed_log_across_larg
             block_on(store.get_range(&path_a, 0..4096)).unwrap(),
             data_a.slice(0..4096)
         );
-        store.cache_store().owned().unwrap().wait_for_disk_writes();
+        store
+            .cache_store()
+            .local_cache()
+            .unwrap()
+            .wait_for_disk_writes();
         // Reading `path_b` with `max_tracked_paths = 1` FIFO-evicts `path_a` from `PathTable`
         // while `path_a`'s `Add` record remains in `<log>`.
         assert_eq!(
             block_on(store.get_range(&path_b, 0..4096)).unwrap(),
             data_b.slice(0..4096)
         );
-        store.cache_store().owned().unwrap().wait_for_disk_writes();
+        store
+            .cache_store()
+            .local_cache()
+            .unwrap()
+            .wait_for_disk_writes();
         block_on(store.shutdown()).unwrap();
         assert!(std::fs::metadata(&log_path).unwrap().len() > 0);
 
@@ -1136,7 +1144,11 @@ fn post_shutdown_uncached_object_store_reads_preserve_sealed_log_and_idempotency
             block_on(store.get_range(&cached_path, 0..4096)).unwrap(),
             data_a.slice(0..4096)
         );
-        store.cache_store().owned().unwrap().wait_for_disk_writes();
+        store
+            .cache_store()
+            .local_cache()
+            .unwrap()
+            .wait_for_disk_writes();
         block_on(store.shutdown()).unwrap();
         let bytes_before = std::fs::read(&log_path).unwrap();
         assert!(!bytes_before.is_empty());

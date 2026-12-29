@@ -223,7 +223,10 @@ fn get_range_issues_zero_heads_after_list_and_write_through() {
             let s = build();
             block_on(s.put_opts(&path, data.clone().into(), attrs.into())).unwrap();
             block_on(s.list(None).try_collect::<Vec<_>>()).unwrap();
-            s.cache_store().owned().unwrap().wait_for_disk_writes();
+            s.cache_store()
+                .local_cache()
+                .unwrap()
+                .wait_for_disk_writes();
             inner.take_asked();
             assert_eq!(
                 block_on(s.get_range(&path, 0..128)).unwrap(),

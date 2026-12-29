@@ -8,7 +8,11 @@ fn on_disk(inner: &Arc<CountingStore>, dir: &CacheDirectory) -> T4CachingBuilder
 
 fn read_whole(cache: &T4Caching, meta: &ObjectMeta) -> Bytes {
     let bytes = block_on(cache.open_listed(meta.clone()).read(0..meta.size, None)).unwrap();
-    cache.cache_store().owned().unwrap().wait_for_disk_writes();
+    cache
+        .cache_store()
+        .local_cache()
+        .unwrap()
+        .wait_for_disk_writes();
     bytes
 }
 
@@ -34,7 +38,7 @@ fn a_cache_built_again_serves_the_disk_tier_its_files_held() {
         assert_eq!(inner.take_asked(), [], "served from disk");
         again
             .cache_store()
-            .owned()
+            .local_cache()
             .unwrap()
             .check_at_rest()
             .unwrap();
@@ -222,7 +226,11 @@ fn a_log_whose_files_another_cache_wrote_keeps_nothing() {
             for start in (0..meta.size).step_by(MIB as usize) {
                 let range = start..meta.size.min(start + MIB);
                 out.extend(block_on(cache.open_listed(meta.clone()).read(range, None)).unwrap());
-                cache.cache_store().owned().unwrap().wait_for_disk_writes();
+                cache
+                    .cache_store()
+                    .local_cache()
+                    .unwrap()
+                    .wait_for_disk_writes();
             }
             out
         };

@@ -496,7 +496,7 @@ fn admit_committed_to_disk_and_spillover_persist_across_restart() {
             cache
                 .inner
                 .cache_store()
-                .owned()
+                .local_cache()
                 .unwrap()
                 .wait_for_disk_writes();
         }
@@ -533,7 +533,7 @@ fn admit_committed_to_disk_and_spillover_persist_across_restart() {
             cache
                 .inner
                 .cache_store()
-                .owned()
+                .local_cache()
                 .unwrap()
                 .wait_for_disk_writes();
             // Verify all 3 blocks are readable before restart with zero GETs.
@@ -550,7 +550,7 @@ fn admit_committed_to_disk_and_spillover_persist_across_restart() {
             cache
                 .inner
                 .cache_store()
-                .owned()
+                .local_cache()
                 .unwrap()
                 .wait_for_disk_writes();
         }
@@ -589,7 +589,7 @@ fn admit_committed_to_disk_and_spillover_persist_across_restart() {
             cache
                 .inner
                 .cache_store()
-                .owned()
+                .local_cache()
                 .unwrap()
                 .wait_for_disk_writes();
             block_on(cache.shutdown()).unwrap();
