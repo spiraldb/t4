@@ -530,7 +530,9 @@ impl EndpointWaiters {
         match entry.get_mut() {
             Self::One(only) => {
                 debug_assert_eq!(*only, id);
-                entry.remove();
+                if *only == id {
+                    entry.remove();
+                }
             }
             Self::Many(ids) => {
                 ids.retain(|&other| other != id);

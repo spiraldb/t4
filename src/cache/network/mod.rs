@@ -50,10 +50,6 @@ impl Network {
         }
     }
 
-    pub(super) fn read_policy(&self) -> &dyn ReadPolicy {
-        self.reads.as_ref()
-    }
-
     #[cfg(all(test, not(feature = "shuttle")))]
     pub(super) fn bytes_in_flight(&self) -> u64 {
         self.gets.in_flight()

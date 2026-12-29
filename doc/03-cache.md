@@ -117,7 +117,9 @@ table.
    with `version: None`, `t4` reserves 1 leading byte (`0xff`) for the
    immutable key prefix. The path limit is 1,023 bytes.
 
-   Each leaf in `PathTable` holds the version ID and size inline.
+   Each leaf in `PathTable` stores a pointer-sized `Arc<FileEntry>`.
+   The shared `FileEntry` holds the version ID and size.
+
    `PathTable` uses second-chance FIFO. The path and ID indexes share one
    buffer for the path and ETag and one `referenced` bit per entry.
    A read through either index can set that bit. Eviction clears the bit
@@ -188,7 +190,7 @@ table.
    - If the queue is full and the disk can accept a block, `t4` returns the victim.
    - If no disk chunk is available but a device remains eligible, the victim waits for the batch result.
      A successful batch returns the victim to CLOCK (`13-persistence.md`, decision 13).
-   - If no device remains eligible and no extent fits, `t4` evicts the victim from memory.
+   - If no disk chunk is available and no device remains eligible, `t4` evicts the victim from memory.
      A closed queue or disk also causes eviction.
      If a write or log flush fails, `t4` unpublishes and evicts all memory
      victims in the batch, even those without a disk chunk.

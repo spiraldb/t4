@@ -45,6 +45,7 @@ struct Cache {
     direct_local_cache: Option<Arc<ObjectCache>>,
     cache_store: Arc<CacheStore>,
     network: Network,
+    reads: Arc<dyn ReadPolicy>,
 }
 
 struct CacheResources {
@@ -445,7 +446,7 @@ impl<T> CacheBuilder<T> {
         #[cfg(not(unix))]
         let cache_store = CacheStore::InProcess(InProcessCacheStore::open(&mut tiers)?);
         let network = Network::new(
-            reads,
+            Arc::clone(&reads),
             bytes_in_flight,
             self.merged_up_to,
             self.sleep,
@@ -458,6 +459,7 @@ impl<T> CacheBuilder<T> {
                 direct_local_cache,
                 cache_store: Arc::new(cache_store),
                 network,
+                reads,
             },
             #[cfg(feature = "object-store")]
             known_files_capacity,
@@ -559,7 +561,7 @@ impl Cache {
         async move {
             let started = self
                 .cache_store
-                .start_read(path, e_tag, size, range, intent, self.network.read_policy())
+                .start_read(path, e_tag, size, range, intent, &*self.reads)
                 .await;
             let Ok(Some(mut round)) = started else {
                 return Ok(None);
