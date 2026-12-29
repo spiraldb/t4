@@ -310,11 +310,13 @@ mod late_race {
         fn late_race(&self) -> Option<Duration> {
             self.0.late_race()
         }
-        async fn land(&mut self, _: Bytes) -> crate::Result<()> {
-            unreachable!()
+        async fn land(&mut self, bytes: Bytes) -> crate::Result<()> {
+            let range = self.range();
+            assert_eq!(bytes.len() as u64, range.end - range.start);
+            Ok(())
         }
         async fn finish(self) -> crate::Result<()> {
-            unreachable!()
+            Ok(())
         }
     }
 
@@ -397,6 +399,96 @@ mod late_race {
                 check_pair(low.clone().with_late_race(soon), high.clone(), timed);
                 check_pair(low.clone(), high.clone().with_late_race(soon), timed);
             }
+        });
+    }
+
+    #[cfg(all(unix, feature = "shuttle"))]
+    #[test]
+    fn repeated_hedge_wins_exclude_the_primary_delay_from_the_next_trigger() {
+        use crate::io::time::Clock;
+        use futures_util::stream::{self, BoxStream};
+
+        const SIZE: u64 = 4 * MIB;
+        const TTFB: Duration = Duration::from_millis(10);
+        const BODY: Duration = Duration::from_millis(20);
+
+        struct StalledPrimary {
+            clock: Clock,
+            requests: AtomicUsize,
+            data: Bytes,
+        }
+
+        impl RangeReader for StalledPrimary {
+            type Error = crate::Error;
+            type Body<'a> = BoxStream<'a, crate::Result<Bytes>>;
+
+            fn path(&self) -> &str {
+                "f"
+            }
+
+            async fn get(&self, range: Range<u64>) -> crate::Result<Self::Body<'_>> {
+                assert_eq!(range, 0..SIZE);
+                self.clock.advance(TTFB);
+                let request = self.requests.fetch_add(1, Ordering::Relaxed);
+                if request.is_multiple_of(2) {
+                    return Ok(Box::pin(stream::pending()));
+                }
+                Ok(Box::pin(stream::once(async {
+                    self.clock.advance(BODY);
+                    Ok(self.data.clone())
+                })))
+            }
+
+            fn cache_error(error: crate::Error) -> crate::Error {
+                error
+            }
+
+            fn wrong_length(message: String) -> crate::Error {
+                panic!("{message}")
+            }
+        }
+
+        crate::io::test_schedule::TestSchedule::once(|| {
+            let reader = StalledPrimary {
+                clock: Clock::default(),
+                requests: AtomicUsize::new(0),
+                data: Bytes::from(vec![3; SIZE as usize]),
+            };
+            let timer = reader.clock.clone();
+            let policy = Arc::new(RaceStragglers::default());
+            let network = Network::new(
+                policy.clone(),
+                NonZeroU64::new(SIZE).unwrap(),
+                SIZE,
+                Some(Arc::new(move |delay| {
+                    timer.advance(delay);
+                    std::future::ready(()).boxed()
+                })),
+                None,
+                reader.clock.clone(),
+            );
+            let read = LocatedRead::new(b"f", SIZE, 0..SIZE, None, 0, &[BlockSource::Remote; 4]);
+            for i in 0..2 * RaceStragglers::HEARD {
+                let get = policy.plan(&read).gets()[0].clone();
+                let start = reader.clock.now();
+                network
+                    .fetch(&reader, Fetch(get))
+                    .now_or_never()
+                    .unwrap()
+                    .unwrap();
+                let trigger = reader.clock.now() - start - TTFB - BODY;
+                let expected = if i < RaceStragglers::HEARD {
+                    RaceStragglers::START
+                } else {
+                    TTFB + BODY
+                };
+                assert_eq!(trigger, expected, "hedge {i}");
+            }
+            assert_eq!(
+                reader.requests.load(Ordering::Relaxed),
+                4 * RaceStragglers::HEARD
+            );
+            assert_eq!(policy.trigger_for(0), TTFB);
         });
     }
 
