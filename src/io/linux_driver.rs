@@ -72,6 +72,13 @@ impl IoDriver for LinuxIoDriver {
         }
     }
 
+    fn submit_or_wait(&mut self, request_rx: &Receiver<WorkerRequest>) -> Result<()> {
+        match self {
+            Self::Uring(driver) => driver.submit_or_wait(request_rx),
+            Self::Generic(driver) => driver.submit(),
+        }
+    }
+
     fn unsubmitted(&mut self) -> usize {
         match self {
             Self::Uring(driver) => driver.unsubmitted(),
@@ -86,7 +93,7 @@ impl IoDriver for LinuxIoDriver {
         }
     }
 
-    fn wait_for_progress(&mut self, request_rx: Option<&Receiver<WorkerRequest>>) {
+    fn wait_for_progress(&mut self, request_rx: Option<&Receiver<WorkerRequest>>) -> Result<()> {
         match self {
             Self::Uring(driver) => driver.wait_for_progress(request_rx),
             Self::Generic(driver) => driver.wait_for_progress(request_rx),
