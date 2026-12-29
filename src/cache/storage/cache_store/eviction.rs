@@ -142,12 +142,12 @@ impl Tiers {
                         victim.resolved();
                         continue;
                     }
-                    VictimEnqueue::Full => {
+                    VictimEnqueue::Full if disk.files.takes_a_block(len) => {
                         returned_full = true;
                         victim.keep_in_memory();
                         continue;
                     }
-                    VictimEnqueue::Closed => {}
+                    VictimEnqueue::Full | VictimEnqueue::Closed => {}
                 }
             }
             unpublished_any |= self.evict_memory_reader(held);
