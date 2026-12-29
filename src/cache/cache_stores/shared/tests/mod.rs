@@ -72,7 +72,7 @@ struct RawClient {
 
 impl RawClient {
     fn admitted(dir: &TestDirectory) -> Self {
-        Self::admitted_with(dir, None)
+        Self::admitted_with_region(dir).0
     }
 
     fn admitted_with_region(dir: &TestDirectory) -> (Self, std::sync::Arc<ClientRegion>) {
@@ -80,7 +80,7 @@ impl RawClient {
         (Self::admitted_with(dir, Some(&region)), region)
     }
 
-    fn admitted_with(dir: &TestDirectory, region: Option<&std::sync::Arc<ClientRegion>>) -> Self {
+    fn admitted_with(dir: &TestDirectory, region: Option<&ClientRegion>) -> Self {
         let cache_file = (dir.file_system)
             .open_existing(&dir.path().join("cache"), true)
             .unwrap();
@@ -91,14 +91,7 @@ impl RawClient {
         )
         .unwrap();
         let socket = FrameSocket::new(address.connect(geteuid()).unwrap()).unwrap();
-        let mut hello = Hello::new(PROTOCOL_VERSION, cache_file);
-        if let Some(region) = region {
-            #[cfg(not(feature = "shuttle"))]
-            let descriptor = region.descriptor().try_clone_to_owned().unwrap();
-            #[cfg(feature = "shuttle")]
-            let descriptor = region.descriptor();
-            hello = hello.with_region(descriptor);
-        }
+        let hello = Hello::for_client(cache_file, region).unwrap();
         hello.send(&socket).unwrap();
         let mut client = Self {
             frames: FrameReceiver::new(socket.try_clone().unwrap()),

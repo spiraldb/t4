@@ -1,4 +1,4 @@
-use super::region::RegionDescriptor;
+use super::region::{ClientRegion, RegionDescriptor};
 #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
 use std::fs::File;
 #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
@@ -42,6 +42,21 @@ impl Hello {
             cache_file,
             region: None,
         }
+    }
+
+    pub(in crate::cache::cache_stores::shared) fn for_client(
+        cache_file: OpenFile,
+        region: Option<&ClientRegion>,
+    ) -> std::io::Result<Self> {
+        let hello = Self::new(PROTOCOL_VERSION, cache_file);
+        let Some(region) = region else {
+            return Ok(hello);
+        };
+        #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
+        let descriptor = region.descriptor().try_clone_to_owned()?;
+        #[cfg(all(feature = "shuttle", any(test, t4_simulated)))]
+        let descriptor = region.descriptor();
+        Ok(hello.with_region(descriptor))
     }
 
     #[must_use]

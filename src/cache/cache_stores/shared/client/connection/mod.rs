@@ -22,7 +22,7 @@ use super::super::{ClientRetirements, RetirementReceipt};
 use crate::cache::cache_stores::VersionIdSource;
 use crate::cache::cache_stores::shared::protocol::{
     ClientFrame, ClientRegion, FrameReader, FrameReceiver, FrameSender, FrameSocket, Hello,
-    MAX_OPEN_READS, OwnerAddress, OwnerFrame, PROTOCOL_VERSION, RegionSpan, SpanName,
+    MAX_OPEN_READS, OwnerAddress, OwnerFrame, PROTOCOL_VERSION, RegionSpan,
 };
 use crate::cache::cache_stores::shared::spin_wait::SpinWait;
 use crate::cache::policy::{Io, IoEvent, ReadPolicy};
@@ -42,9 +42,6 @@ pub(in crate::cache) struct OwnerConnection {
     reader: Option<JoinHandle<()>>,
 }
 
-/// The read number, its output span, and the StartRead and Finish calls in wire order.
-type ReadAdmission = (u64, Option<RegionSpan>, [WaitingCall; 2]);
-
 impl OwnerConnection {
     pub(in crate::cache::cache_stores::shared) fn disconnect(&self) {
         self.outgoing.close();
@@ -62,12 +59,14 @@ impl OwnerConnection {
         first_file: &Path,
         #[cfg(feature = "object-store")] retirements: Arc<Mutex<ClientRetirements>>,
         number: u64,
+        include_region: bool,
         #[cfg(all(feature = "shuttle", any(test, t4_simulated)))]
         transport: &super::super::protocol::Transport,
     ) -> Result<Option<Self>> {
         match Self::admitted(
             file_system,
             first_file,
+            include_region,
             #[cfg(all(feature = "shuttle", any(test, t4_simulated)))]
             transport,
         ) {
@@ -84,10 +83,11 @@ impl OwnerConnection {
         }
     }
 
-    /// A client that can't make a region goes without: its reads' bytes go in the frames.
+    /// A session without a region can still retire paths and query sizes.
     fn admitted(
         file_system: &FileSystem,
         first_file: &Path,
+        include_region: bool,
         #[cfg(all(feature = "shuttle", any(test, t4_simulated)))]
         transport: &super::super::protocol::Transport,
     ) -> Result<(
@@ -103,21 +103,18 @@ impl OwnerConnection {
         )?;
         let socket = FrameSocket::new(address.connect(rustix::process::geteuid())?)?;
         socket.set_read_timeout(Some(Hello::WAIT))?;
-        #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
-        let region = ClientRegion::make().ok();
-        #[cfg(all(feature = "shuttle", any(test, t4_simulated)))]
-        let region = transport
-            .region_bytes()
-            .map_or_else(ClientRegion::make, ClientRegion::with_bytes)
-            .ok();
-        let mut hello = Hello::new(PROTOCOL_VERSION, cache_file);
-        if let Some(region) = &region {
+        let region = if include_region {
             #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
-            let descriptor = region.descriptor().try_clone_to_owned()?;
+            let region = ClientRegion::make();
             #[cfg(all(feature = "shuttle", any(test, t4_simulated)))]
-            let descriptor = region.descriptor();
-            hello = hello.with_region(descriptor);
-        }
+            let region = transport
+                .region_bytes()
+                .map_or_else(ClientRegion::make, ClientRegion::with_bytes);
+            region.ok()
+        } else {
+            None
+        };
+        let hello = Hello::for_client(cache_file, region.as_deref())?;
         #[cfg(all(feature = "shuttle", any(test, t4_simulated)))]
         transport.await_handshake();
         hello.send(&socket)?;
@@ -141,7 +138,7 @@ impl OwnerConnection {
         Ok((socket, frames, region.filter(|_| mapped)))
     }
 
-    fn owner_absent(error: &io::Error) -> bool {
+    pub(in crate::cache::cache_stores::shared) fn owner_absent(error: &io::Error) -> bool {
         use io::ErrorKind::{
             BrokenPipe, ConnectionRefused, ConnectionReset, NotFound, TimedOut, UnexpectedEof,
             WouldBlock,
@@ -241,17 +238,18 @@ impl OwnerConnection {
         Ok(waiting)
     }
 
-    pub(super) fn send_start_read(
+    pub(super) fn admit_read(&self) -> Result<Option<(u64, [WaitingCall; 2])>> {
+        self.calls.start_read()
+    }
+
+    pub(super) fn send_read_pair(
         &self,
-        output_len: Option<u64>,
-        start: impl FnOnce(u64, u64, Option<SpanName>) -> Vec<u8>,
-    ) -> Result<Option<ReadAdmission>> {
-        let Some((read, [started, finish])) = self.calls.start_read()? else {
-            return Ok(None);
-        };
-        let output = output_len.and_then(|len| self.span(len));
+        read: u64,
+        [started, finish]: &[WaitingCall; 2],
+        start: impl FnOnce(u64) -> Vec<u8>,
+    ) {
         let frames = [
-            start(started.number, read, output.as_ref().map(RegionSpan::name)).into(),
+            start(started.number).into(),
             ClientFrame::Finish {
                 call: finish.number,
                 read,
@@ -265,7 +263,6 @@ impl OwnerConnection {
             (self.traffic.sent).fetch_add(frame.len() as u64, Ordering::Relaxed);
         }
         self.outgoing.send(frames);
-        Ok(Some((read, output, [started, finish])))
     }
 
     pub(super) fn tell(&self, frame: ClientFrame) {
