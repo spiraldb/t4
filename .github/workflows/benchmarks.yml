@@ -18,7 +18,7 @@ run-name: >-
 # Manual and historical runs use `workflow_dispatch`.
 on:
   pull_request:
-    types: [opened, labeled, synchronize, reopened]
+    types: [opened, labeled, unlabeled, synchronize, reopened]
   merge_group:
     types: [checks_requested]
   workflow_dispatch:
@@ -345,11 +345,16 @@ jobs:
           mkdir -p "$RUNNER_TEMP/results/base" "$RUNNER_TEMP/results/head" "$RUNNER_TEMP/results/anchor"
 
       # Build on all cores BEFORE setup-metal.sh pins background processes to HOUSEKEEPING_CPUS.
-      - name: Build head benchmark binaries
+      # Build HEAD last so rust-cache saves its artifacts on main.
+      - name: Build anchor benchmark binaries (cumulative drift)
+        if: steps.resolve.outputs.run_separate_anchor == 'true'
         env:
+          ANCHOR_SHA: ${{ steps.resolve.outputs.anchor_sha }}
+          HEAD_SHA: ${{ needs.plan.outputs.head_sha }}
           INCLUDE_COMPETITORS: ${{ inputs.include_competitors && 'true' || 'false' }}
         run: |
           set -Eeuo pipefail
+          trap 'git checkout --force "$HEAD_SHA"' EXIT
           if command -v sccache >/dev/null 2>&1; then
             export RUSTC_WRAPPER=sccache CC="sccache cc" CXX="sccache c++"
           else
@@ -359,9 +364,10 @@ jobs:
           if [[ "$INCLUDE_COMPETITORS" == "true" ]]; then
             extra+=(--include-competitors)
           fi
+          git checkout --force "$ANCHOR_SHA"
           python3 "$RUNNER_TEMP/bench-ci/run-suite.py" build \
             --repo-root "$GITHUB_WORKSPACE" \
-            --out-dir "$RUNNER_TEMP/bins-head" \
+            --out-dir "$RUNNER_TEMP/bins-anchor" \
             "${extra[@]}"
           if command -v sccache >/dev/null 2>&1; then
             sccache --show-stats || true
@@ -394,15 +400,11 @@ jobs:
             sccache --show-stats || true
           fi
 
-      - name: Build anchor benchmark binaries (cumulative drift)
-        if: steps.resolve.outputs.run_separate_anchor == 'true'
+      - name: Build head benchmark binaries
         env:
-          ANCHOR_SHA: ${{ steps.resolve.outputs.anchor_sha }}
-          HEAD_SHA: ${{ needs.plan.outputs.head_sha }}
           INCLUDE_COMPETITORS: ${{ inputs.include_competitors && 'true' || 'false' }}
         run: |
           set -Eeuo pipefail
-          trap 'git checkout --force "$HEAD_SHA"' EXIT
           if command -v sccache >/dev/null 2>&1; then
             export RUSTC_WRAPPER=sccache CC="sccache cc" CXX="sccache c++"
           else
@@ -412,10 +414,9 @@ jobs:
           if [[ "$INCLUDE_COMPETITORS" == "true" ]]; then
             extra+=(--include-competitors)
           fi
-          git checkout --force "$ANCHOR_SHA"
           python3 "$RUNNER_TEMP/bench-ci/run-suite.py" build \
             --repo-root "$GITHUB_WORKSPACE" \
-            --out-dir "$RUNNER_TEMP/bins-anchor" \
+            --out-dir "$RUNNER_TEMP/bins-head" \
             "${extra[@]}"
           if command -v sccache >/dev/null 2>&1; then
             sccache --show-stats || true
@@ -615,6 +616,7 @@ jobs:
           BASE_LABEL: ${{ steps.resolve.outputs.base_label }}
           BASE_SHA: ${{ steps.resolve.outputs.base_sha }}
           HEAD_SHA: ${{ needs.plan.outputs.head_sha }}
+          SUITE: ${{ inputs.suite || 'all' }}
           THRESHOLD: ${{ inputs.regression_threshold }}
           FAIL_ON_REGRESSION: ${{ needs.plan.outputs.fail_on_regression }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
@@ -632,6 +634,7 @@ jobs:
             --out-md "$RUNNER_TEMP/results/comparison.md" \
             --out-json "$RUNNER_TEMP/results/comparison.json" \
             --base-sha "$base_display" \
+            --expected-suite "$SUITE" \
             --head-sha "$HEAD_SHA" \
             --run-url "$RUN_URL" \
             "${extra[@]}" || rc=$?
@@ -652,6 +655,7 @@ jobs:
           ANCHOR_SHA: ${{ steps.resolve.outputs.anchor_sha }}
           SEPARATE_ANCHOR: ${{ steps.resolve.outputs.run_separate_anchor }}
           HEAD_SHA: ${{ needs.plan.outputs.head_sha }}
+          SUITE: ${{ inputs.suite || 'all' }}
           THRESHOLD: ${{ inputs.regression_threshold }}
           FAIL_ON_REGRESSION: ${{ needs.plan.outputs.fail_on_regression }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
@@ -676,6 +680,7 @@ jobs:
             --out-md "$RUNNER_TEMP/results/anchor-drift.md" \
             --out-json "$RUNNER_TEMP/results/anchor-drift.json" \
             --base-sha "$anchor_display" \
+            --expected-suite "$SUITE" \
             --head-sha "$HEAD_SHA" \
             --run-url "$RUN_URL" \
             "${extra[@]}" || rc=$?
@@ -777,7 +782,7 @@ jobs:
     name: Comment benchmark comparison on PR
     needs: [plan, benchmark]
     if: >-
-      always() &&
+      !cancelled() &&
       github.event_name == 'pull_request' &&
       needs.plan.outputs.should_run == 'true' &&
       needs.plan.outputs.paired == 'true' &&
@@ -796,18 +801,22 @@ jobs:
           name: t4-benchmarks-${{ needs.plan.outputs.head_sha }}
           path: ${{ runner.temp }}/results/
 
-      - name: Check comparison report exists
+      - name: Check comparison report and current PR head
         id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ needs.plan.outputs.head_sha }}
         run: |
           set -Eeuo pipefail
-          if [[ -f "$RUNNER_TEMP/results/comparison.md" ]]; then
-            echo "exists=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "exists=false" >> "$GITHUB_OUTPUT"
+          [[ -f "$RUNNER_TEMP/results/comparison.md" ]] || exit 0
+          current_sha="$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" --jq '.head.sha')"
+          if [[ "$current_sha" == "$HEAD_SHA" ]]; then
+            echo "current=true" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Comment paired comparison on pull request
-        if: steps.check.outputs.exists == 'true'
+        if: steps.check.outputs.current == 'true'
         uses: thollander/actions-comment-pull-request@24bffb9b452ba05a4f3f77933840a6a841d1b32b # v3.0.1
         with:
           file-path: ${{ runner.temp }}/results/comparison.md
