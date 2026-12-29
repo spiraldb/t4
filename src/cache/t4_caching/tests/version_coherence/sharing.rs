@@ -49,7 +49,7 @@ fn shared_client_open_listed_recovers_caching_after_write_overflow() {
 
 #[test]
 fn failed_stale_read_preserves_warm_v2_in_process_and_shared_owner() {
-    TestSchedule::once(|| {
+    TestSchedule::check(|| {
         let dir = CacheDirectory::new();
         let inner = Arc::new(CountingStore::default());
         let build = || {
@@ -221,7 +221,7 @@ fn shared_client_write_protection_survives_head_eviction_and_owner_takeover() {
 
 #[test]
 fn shared_client_not_modified_and_late_not_found_block_stale_owner_blocks() {
-    TestSchedule::once(|| {
+    TestSchedule::check(|| {
         let dir = CacheDirectory::new();
         let inner = Arc::new(CountingStore::default());
         #[cfg(feature = "shuttle")]
@@ -438,7 +438,7 @@ fn mc28_client_write_racing_takeover_and_compatible_304_preserve_coherence() {
 
 #[test]
 fn failed_updates_cannot_expose_stale_owner_bytes_after_overflow() {
-    TestSchedule::once(|| {
+    TestSchedule::check(|| {
         let (_dir, inner, owner, client) = shared_pair();
         let mut warm = Vec::new();
         for name in ["first", "second"] {
@@ -470,7 +470,7 @@ fn failed_updates_cannot_expose_stale_owner_bytes_after_overflow() {
 
 #[test]
 fn shared_head_retires_the_old_owner_version_before_metadata_eviction() {
-    TestSchedule::once(|| {
+    TestSchedule::check(|| {
         let (_dir, inner, owner, client) = shared_pair();
         let path = Path::from("changed");
         put(inner.as_ref(), &path, &file_bytes(64, 101));
@@ -500,7 +500,7 @@ fn shared_head_retires_the_old_owner_version_before_metadata_eviction() {
 
 #[test]
 fn oversized_known_size_sends_no_frame() {
-    TestSchedule::once(|| {
+    TestSchedule::check(|| {
         let (_dir, _inner, _owner, client) = shared_pair();
         let connection = client.cache_store().owner_connection().unwrap();
         let before = connection.socket_bytes().0;
@@ -516,7 +516,7 @@ fn oversized_known_size_sends_no_frame() {
 #[cfg(feature = "shuttle")]
 #[test]
 fn warm_head_confirms_a_cancelled_probes_retirement() {
-    TestSchedule::once(|| {
+    TestSchedule::check(|| {
         let dir = CacheDirectory::new();
         let inner = Arc::new(CountingStore::default());
         let transport = crate::cache::cache_stores::TestTransport::default();

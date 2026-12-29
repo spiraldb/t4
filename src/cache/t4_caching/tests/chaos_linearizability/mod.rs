@@ -258,6 +258,7 @@ struct VersionRecord {
 struct PathHistory {
     latest_seq: u64,
     active_steps: usize,
+    step_entries: u64,
     contended: bool,
     last_get_seq: Option<u64>,
     current_seq: Option<u64>,
@@ -455,6 +456,7 @@ impl LinearizabilityOracle {
         let mut history = self.lock_path(idx);
         history.contended = history.active_steps != 0;
         history.active_steps += 1;
+        history.step_entries += 1;
     }
 
     fn leave_step(&self, idx: usize) {
@@ -471,8 +473,14 @@ impl LinearizabilityOracle {
         !history.contended && history.last_get_seq == Some(seq)
     }
 
-    fn is_sole_active_step(&self, idx: usize) -> bool {
-        self.lock_path(idx).active_steps == 1
+    fn uncontended_token(&self, idx: usize) -> Option<u64> {
+        let history = self.lock_path(idx);
+        (history.active_steps == 1).then_some(history.step_entries)
+    }
+
+    fn remained_uncontended(&self, idx: usize, token: u64) -> bool {
+        let history = self.lock_path(idx);
+        history.active_steps == 1 && history.step_entries == token
     }
 
     fn verify_answer(&self, idx: usize, answer: &GetResult, floor: u64, allow_empty: bool) {

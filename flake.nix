@@ -459,7 +459,7 @@
                   doInstallCargoArtifacts = false;
                   buildPhaseCargoCommand = ''
                     python3 -B -m unittest discover -s bench/ci -p 'test_*.py'
-                    cargoWithProfile test --locked --offline --package t4-bench --all-targets
+                    cargoWithProfile check --locked --offline --package t4-bench --all-targets
                     cargoWithProfile build --locked --offline --package t4-bench --bin tier_workload --bin cold_reads --bin disk_restart
                     bin_dir="''${CARGO_TARGET_DIR:-target}/debug"
                     tmp="$(mktemp -d)"

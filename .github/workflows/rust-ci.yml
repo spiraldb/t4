@@ -122,6 +122,9 @@ jobs:
       - name: Run Simulation DST tests
         if: matrix.suite == 'tests'
         run: cargo test --locked -p t4 --features simulation,__fuzz --test simulation_dst
+      - name: Run property tests (simulation + __fuzz)
+        if: matrix.suite == 'tests'
+        run: cargo test --locked -p t4 --features simulation,__fuzz --test properties
       - name: Run Shuttle tests
         if: matrix.suite == 'shuttle'
         run: cargo test --locked -p t4 --features shuttle --lib
@@ -331,6 +334,8 @@ jobs:
           restore-keys: fuzz-corpus-Linux-shared_mode-
 
       - name: Replay native and simulated corpora
+        env:
+          T4_REQUIRE_NONEMPTY_CORPUS: "1"
         run: |
           nix develop .#ci -c cargo test --locked --release -p t4-fuzz --test corpus_replay -- --nocapture
           RUSTFLAGS="--cfg t4_simulated" nix develop .#ci -c cargo test --locked --release -p t4-fuzz --test corpus_replay -- --nocapture

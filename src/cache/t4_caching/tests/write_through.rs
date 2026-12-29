@@ -1095,7 +1095,7 @@ fn mc29_external_revert_to_matching_etag_during_write_admission_revokes_ticket()
 #[test]
 fn reconnect_before_barrier_replays_forgets_to_the_new_owner() {
     use super::super::known_files::KnownFiles;
-    TestSchedule::once(|| {
+    TestSchedule::check(|| {
         let directory = Arc::new(CacheDirectory::new());
         let dir = Arc::clone(&directory);
         let inner = Arc::new(CountingStore::default());

@@ -46,6 +46,29 @@ impl CorpusReplayTarget {
         }
         Ok(count)
     }
+
+    fn require_nonempty_from_env() -> bool {
+        std::env::var_os("T4_REQUIRE_NONEMPTY_CORPUS")
+            .is_some_and(|val| !val.is_empty() && val != "0")
+    }
+
+    fn replay_all(root: &Path, require_nonempty: bool) -> io::Result<()> {
+        for target in Self::ACTIVE {
+            let count = target.replay_corpus(root)?;
+            eprintln!("{} replayed {count} files", target.name);
+            if require_nonempty && count == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!(
+                        "T4_REQUIRE_NONEMPTY_CORPUS is set, but target '{}' replayed 0 corpus files under '{}'",
+                        target.name,
+                        root.display()
+                    ),
+                ));
+            }
+        }
+        Ok(())
+    }
 }
 
 #[test]
@@ -53,24 +76,34 @@ fn replay_restored_corpora() -> io::Result<()> {
     let root = std::env::var_os("T4_FUZZ_CORPUS_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("corpus"));
-    for target in CorpusReplayTarget::ACTIVE {
-        let count = target.replay_corpus(&root)?;
-        eprintln!("{} replayed {count} files", target.name);
-    }
-    Ok(())
+    CorpusReplayTarget::replay_all(&root, CorpusReplayTarget::require_nonempty_from_env())
 }
 
 #[test]
 fn replay_synthetic_corpora() -> io::Result<()> {
     let root = tempfile::tempdir()?;
+    assert_eq!(
+        CorpusReplayTarget::replay_all(root.path(), true)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::NotFound
+    );
+    CorpusReplayTarget::replay_all(root.path(), false)?;
     for target in CorpusReplayTarget::ACTIVE {
         assert_eq!(target.replay_corpus(root.path())?, 0);
         let dir = root.path().join(target.name);
         fs::create_dir(&dir)?;
+        assert_eq!(
+            CorpusReplayTarget::replay_all(root.path(), true)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::NotFound
+        );
         fs::write(dir.join("empty"), [])?;
         fs::write(dir.join("zeros"), [0; 64])?;
         fs::write(dir.join("ones"), [1; 64])?;
         assert_eq!(target.replay_corpus(root.path())?, 3);
     }
+    CorpusReplayTarget::replay_all(root.path(), true)?;
     Ok(())
 }

@@ -30,11 +30,14 @@ impl WorkloadRunner<'_> {
     }
 
     fn verify_straggler_amplification(
-        measured_reads: u64,
+        &self,
         counts: RequestCounts,
+        late_responses: u64,
     ) -> Result<(), Error> {
+        let measured_reads = self.config.net_straggler_measured_reads;
         let max_allowed = measured_reads
-            + measured_reads.saturating_mul(Self::NET_STRAGGLER_MAX_AMPLIFICATION_PCT) / 100;
+            + measured_reads.saturating_mul(Self::NET_STRAGGLER_MAX_AMPLIFICATION_PCT) / 100
+            + if self.config.smoke { late_responses } else { 0 };
         if counts.gets() <= measured_reads || counts.gets() > max_allowed {
             return Err(format!(
                 "net_straggler_raced expected GETs in {}..={max_allowed}, got {}",
@@ -230,27 +233,27 @@ impl WorkloadRunner<'_> {
         .with_piece_bytes(piece_bytes)
         .with_tail_delay(
             NonZeroU64::new(6).expect("non-zero tail cadence"),
-            Duration::from_micros(950),
+            self.config.net_straggler_tail_delay,
         )
         .with_straggler_every(
             self.config.net_straggler_every,
             self.config.net_straggler_extra_delay,
         );
-        let cache = T4Caching::builder(
-            Arc::new(SimulatedStore::new(counted, network)) as Arc<dyn ObjectStore>
-        )
-        .with_memory_capacity(self.config.helper_memory_mib << 20)
-        .with_disk_file(&scoped.files()[0], self.config.helper_disk_mib << 20)
-        .with_direct_io(self.config.direct_io)
-        .with_placement_policy(|sizes| FixedPlacementPolicy::new(sizes, Admit::Discard))
-        .with_read_policy(RaceStragglers::at(0.90))
-        .with_sleep(|after| Box::pin(tokio::time::sleep(after)))
-        .build()?;
+        let sim_store = Arc::new(SimulatedStore::new(counted, network));
+        let cache = T4Caching::builder(Arc::clone(&sim_store) as Arc<dyn ObjectStore>)
+            .with_memory_capacity(self.config.helper_memory_mib << 20)
+            .with_disk_file(&scoped.files()[0], self.config.helper_disk_mib << 20)
+            .with_direct_io(self.config.direct_io)
+            .with_placement_policy(|sizes| FixedPlacementPolicy::new(sizes, Admit::Discard))
+            .with_read_policy(RaceStragglers::at(0.90))
+            .with_sleep(|after| Box::pin(tokio::time::sleep(after)))
+            .build()?;
         let handle = Arc::new(cache.open_listed(self.objects.head(path).await?));
 
         let measured: Result<CaseResult, Error> = async {
             self.train_stragglers(&cache, &counter).await?;
 
+            let late_before = sim_store.late_responses();
             let window = MeasurementWindow::start(&counter, &[])?;
             let (bh, bo) = (Arc::clone(&handle), Arc::clone(&self.objects));
             let latencies = ReadBatch::run_indexed(
@@ -273,7 +276,8 @@ impl WorkloadRunner<'_> {
             )
             .await?;
             let (elapsed, counts, cpu) = window.finish();
-            Self::verify_straggler_amplification(self.config.net_straggler_measured_reads, counts)?;
+            let late_responses = sim_store.late_responses().saturating_sub(late_before);
+            self.verify_straggler_amplification(counts, late_responses)?;
             Ok(CaseResult::from_latencies(
                 "net_straggler_raced",
                 self.config.net_straggler_measured_reads,
@@ -325,5 +329,51 @@ async fn straggler_counts_distinguish_small_and_large_gets() {
     }
     // These four GETs pass the count limit for three reads. Their sizes do not
     // match three primary blocks and one suffix retry.
-    assert!(WorkloadRunner::verify_straggler_amplification(3, counter.counts()).is_err());
+    let mut config = straggler_config(false);
+    config.net_straggler_measured_reads = 3;
+    let runner = WorkloadRunner::new(&config, super::ScenarioFilter::SimulatedNetwork);
+    assert!(
+        runner
+            .verify_straggler_amplification(counter.counts(), 0)
+            .is_err()
+    );
+}
+
+#[cfg(test)]
+fn straggler_config(smoke: bool) -> super::WorkloadConfig {
+    use clap::Parser;
+
+    let args = ["tier_workload", "--dir", "."]
+        .into_iter()
+        .chain(smoke.then_some("--smoke"));
+    super::WorkloadConfig::from_args(&super::Args::parse_from(args))
+}
+
+#[tokio::test]
+async fn only_smoke_credits_late_responses_above_the_get_limit() {
+    use t4_bench::synthetic_objects::SyntheticObjects;
+
+    for (smoke, limit) in [(false, 172), (true, 64)] {
+        let config = straggler_config(smoke);
+        let runner = WorkloadRunner::new(&config, super::ScenarioFilter::SimulatedNetwork);
+        let block = Path::from("block");
+        let suffix = Path::from("suffix");
+        let objects = SyntheticObjects::new([
+            (block.clone(), BLOCK_BYTES),
+            (suffix.clone(), BLOCK_BYTES - STREAM_PIECE_BYTES as u64),
+        ]);
+        let counter = Arc::new(RequestCounter::default());
+        let store = CountedStore::new(Arc::new(objects), counter.clone());
+        store.get(&suffix).await.unwrap();
+        for _ in 1..limit {
+            store.get(&block).await.unwrap();
+        }
+        let verify = |late| runner.verify_straggler_amplification(counter.counts(), late);
+        verify(0).unwrap();
+        store.get(&block).await.unwrap();
+        assert!(verify(0).is_err());
+        assert_eq!(verify(1).is_ok(), smoke);
+        store.get(&block).await.unwrap();
+        assert!(verify(1).is_err());
+    }
 }

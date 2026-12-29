@@ -83,7 +83,7 @@ impl<T> Future for DroppableFutureSlot<T> {
 
 #[test]
 fn hostile_executor_waker_lock_and_last_handle_drop_sweep() {
-    TestSchedule::once(|| {
+    TestSchedule::check(|| {
         // 1. Cold miss, warm RAM hit, warm disk hit, DiskWriter queue backpressure (`queue_depth=1`),
         //    and `shutdown().await` all driven under `HostileExecutor`'s held task lock.
         let dir = CacheDirectory::new();
@@ -327,32 +327,15 @@ fn hostile_executor_waker_lock_and_last_handle_drop_sweep() {
         let client_wake_arm = client_wake_exec.clone();
         // Move the sole remaining `client` clone into `DroppableFutureSlot` so `slot_state.drop_now()`
         // inside `arm_on_wake` drops the last reference to `client`!
-        let in_poll = Arc::new(AtomicBool::new(false));
-        let in_poll_bg = Arc::clone(&in_poll);
         let (mut client_slot_fut, client_slot_state) =
             DroppableFutureSlot::new(Box::pin(async move {
                 client.get_range(&p_client_drop, 0..MIB).await
             }));
         assert!(weak_client_store.upgrade().is_some());
-        let client_drive_job = thread::spawn(move || {
-            client_wake_exec.drive(poll_fn(|cx| {
-                in_poll_bg.store(true, Ordering::Release);
-                let poll = Pin::new(&mut client_slot_fut).poll(cx);
-                in_poll_bg.store(false, Ordering::Release);
-                poll
-            }))
-        });
-        wait_until(
-            || {
-                owner.cache_store().local_cache().unwrap().waiting_reads() == 1
-                    && !in_poll.load(Ordering::Acquire)
-            },
-            "client read parked on owner in-flight claim after WaitingCall spin",
-        );
         {
-            // Arm `on_wake` once `client` has completed `StartRead`/`TakeGets` and is parked on
-            // `Finish`, so the `OwnerFrame::Served` wakeup on `t4-client-reader` drops the final
-            // `client` handle (`OwnerConnection::drop`) under the held task lock.
+            // Arm `on_wake` before spawning `client_drive_job` so whichever `t4-client-reader`
+            // frame wakeup fires first drops the final `client` handle (`OwnerConnection::drop`)
+            // under `HostileExecutor`'s held task lock.
             let weak_check = weak_client_store.clone();
             let flag = Arc::clone(&client_dropped_in_wake);
             client_wake_arm.arm_on_wake(move || {
@@ -360,6 +343,16 @@ fn hostile_executor_waker_lock_and_last_handle_drop_sweep() {
                 flag.store(weak_check.upgrade().is_none(), Ordering::Release);
             });
         }
+        let client_drive_job =
+            thread::spawn(move || client_wake_exec.drive(Pin::new(&mut client_slot_fut)));
+        wait_until(
+            || {
+                client_dropped_in_wake.load(Ordering::Acquire)
+                    || (owner.cache_store().local_cache().unwrap().waiting_reads() == 1
+                        && client_wake_arm.is_parked())
+            },
+            "client read parked on owner in-flight claim or dropped on wakeup",
+        );
         let _ = c_release_tx.send(());
         assert_eq!(owner_gate_job.join().unwrap().unwrap(), shared_bytes);
         assert!(

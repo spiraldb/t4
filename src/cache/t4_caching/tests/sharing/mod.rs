@@ -940,7 +940,7 @@ fn a_clients_bypass_read_fetches_exact_range_and_uses_owner_hits() {
 
 #[test]
 fn late_client_provisional_commit_does_not_regress_newer_published_version() {
-    crate::io::test_schedule::TestSchedule::once(|| {
+    crate::io::test_schedule::TestSchedule::check(|| {
         let dir = CacheDirectory::new();
         let transport = crate::cache::cache_stores::TestTransport::default();
         let inner = Arc::new(CountingStore::default());
@@ -1133,7 +1133,7 @@ fn a_ready_delete_batch_confirms_retirements_once_before_the_first_result() {
     use super::super::known_files::{InFlightDeletes, KnownFiles};
     use crate::cache::storage::PathRetirement;
 
-    crate::io::test_schedule::TestSchedule::once(|| {
+    crate::io::test_schedule::TestSchedule::check(|| {
         let dir = CacheDirectory::new();
         let transport = crate::cache::cache_stores::TestTransport::default();
         let inner = Arc::new(CountingStore::default());
@@ -1171,7 +1171,7 @@ fn a_ready_delete_batch_confirms_retirements_once_before_the_first_result() {
 
 #[test]
 fn standalone_heads_and_forwarded_reads_confirm_only_superseded_versions() {
-    crate::io::test_schedule::TestSchedule::once(|| {
+    crate::io::test_schedule::TestSchedule::check(|| {
         let dir = CacheDirectory::new();
         let transport = crate::cache::cache_stores::TestTransport::default();
         let inner = Arc::new(CountingStore::default());
@@ -1234,7 +1234,7 @@ fn interrupt_head(client: &T4Caching, inner: &CountingStore, path: &Path) {
 
 #[test]
 fn interrupted_reads_replay_overflow_once_after_reconnect() {
-    crate::io::test_schedule::TestSchedule::once(|| {
+    crate::io::test_schedule::TestSchedule::check(|| {
         let dir = CacheDirectory::new();
         let transport = crate::cache::cache_stores::TestTransport::default();
         let inner = Arc::new(CountingStore::default());
@@ -1263,7 +1263,7 @@ fn interrupted_reads_replay_overflow_once_after_reconnect() {
 
 #[test]
 fn a_size_probe_replays_other_paths_after_reconnect() {
-    crate::io::test_schedule::TestSchedule::once(|| {
+    crate::io::test_schedule::TestSchedule::check(|| {
         let dir = CacheDirectory::new();
         let transport = crate::cache::cache_stores::TestTransport::default();
         let inner = Arc::new(CountingStore::default());
@@ -1293,7 +1293,7 @@ fn a_size_probe_replays_other_paths_after_reconnect() {
 
 #[test]
 fn first_size_probe_after_takeover_waits_for_local_retirement() {
-    crate::io::test_schedule::TestSchedule::once(|| {
+    crate::io::test_schedule::TestSchedule::check(|| {
         let dir = CacheDirectory::new();
         let transport = crate::cache::cache_stores::TestTransport::default();
         let inner = Arc::new(CountingStore::default());
@@ -1377,7 +1377,7 @@ fn a_list_retires_the_old_version_before_it_returns_the_new_metadata() {
 fn large_list_drains_confirmed_retirements_and_preserves_warm_cache_across_reconnect() {
     use futures_util::TryStreamExt;
 
-    crate::io::test_schedule::TestSchedule::once(|| {
+    crate::io::test_schedule::TestSchedule::check(|| {
         let dir = CacheDirectory::new();
         let transport = crate::cache::cache_stores::TestTransport::default();
         let inner = Arc::new(CountingStore::default());
@@ -1457,7 +1457,7 @@ fn client_invalidation_revokes_owners_delayed_write_through_admission() {
     use std::pin::pin;
     use std::task::{Context, Waker};
 
-    crate::io::test_schedule::TestSchedule::once(|| {
+    crate::io::test_schedule::TestSchedule::check(|| {
         let dir = CacheDirectory::new();
         let transport = crate::cache::cache_stores::TestTransport::default();
         let inner = Arc::new(CountingStore::default());

@@ -100,6 +100,7 @@ struct Args {
 }
 
 struct WorkloadConfig {
+    smoke: bool,
     dirs: Vec<PathBuf>,
     direct_io: bool,
     keep_page_cache: bool,
@@ -133,6 +134,7 @@ struct WorkloadConfig {
     net_straggler_warmup_in_flight: usize,
     net_straggler_in_flight: usize,
     net_straggler_first_byte: Duration,
+    net_straggler_tail_delay: Duration,
     net_straggler_extra_delay: Duration,
     net_straggler_every: NonZeroU64,
     compaction_memory_mib: u64,
@@ -151,6 +153,7 @@ impl WorkloadConfig {
         let pick_usize = |smoke_v: usize, full_v: usize| if s { smoke_v } else { full_v };
         let clock_ram_mib = pick_u64(8, 64);
         Self {
+            smoke: args.smoke,
             dirs: args.dir.clone(),
             direct_io: !args.no_direct_io,
             keep_page_cache: args.keep_page_cache,
@@ -181,10 +184,11 @@ impl WorkloadConfig {
             net_coalesce_reads_per_reader: 4,
             net_coalesce_first_byte: Duration::from_millis(4),
             net_straggler_measured_reads: pick_u64(48, 128),
-            net_straggler_warmup_in_flight: 32,
+            net_straggler_warmup_in_flight: pick_usize(8, 32),
             net_straggler_in_flight: 8,
-            net_straggler_first_byte: Duration::from_millis(2),
-            net_straggler_extra_delay: Duration::from_millis(pick_u64(16, 40)),
+            net_straggler_first_byte: Duration::from_millis(pick_u64(20, 2)),
+            net_straggler_tail_delay: Duration::from_micros(pick_u64(10_000, 950)),
+            net_straggler_extra_delay: Duration::from_millis(pick_u64(160, 40)),
             net_straggler_every: NonZeroU64::new(16).expect("non-zero cadence"),
             compaction_memory_mib: pick_u64(4, 16),
             compaction_disk_blocks: pick_u64(16, 64),
