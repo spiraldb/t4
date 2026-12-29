@@ -312,6 +312,11 @@ impl ProcessStore {
         self.gate.lock().unwrap().holding = true;
     }
 
+    #[cfg(test)]
+    pub(super) fn has_held_get(&self) -> bool {
+        !self.gate.lock().unwrap().waiting.is_empty()
+    }
+
     pub(super) fn release(&self) {
         let waiting = {
             let mut gate = self.gate.lock().unwrap();

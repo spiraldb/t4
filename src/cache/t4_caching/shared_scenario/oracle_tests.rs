@@ -484,6 +484,107 @@ fn repeated_copy_reusing_content_resolves_witnessed_step_by_exact_etag() {
 }
 
 #[test]
+fn initial_precondition_is_an_unexpected_read_error() {
+    let error = object_store::Error::Precondition {
+        path: Remote::path(0).to_string(),
+        source: "initial GET failed".into(),
+    };
+    assert_eq!(ScenarioRead::classify_error(&error), Answer::Other);
+}
+
+#[test]
+fn stream_precondition_requires_a_superseded_tag_and_a_second_window() {
+    let window = 32 * BLOCK_SIZE_U64;
+    let size = window + 2;
+    let pinned = |range| Answer::StreamPrecondition {
+        size,
+        range,
+        e_tag: Some("pin".into()),
+    };
+    let full = pinned(0..size);
+    let mut model = Model::default();
+    model.write(0, 1, Some(size));
+    assert_eq!(model.witnessed_step(0, 0, 0, 1, None, &full, Some(1)), None);
+
+    // Both versions fit the headers. Only the first ETag lost its match.
+    model.copy_from(0, 0, 2).unwrap();
+    assert_eq!(
+        model.witnessed_step(0, 0, 0, 1, None, &full, Some(1)),
+        Some(1)
+    );
+    assert_eq!(model.witnessed_step(0, 0, 0, 1, None, &full, Some(2)), None);
+    assert!(!model.allows(0, 0, 2, 2, None, &full, Some(1)));
+    let crossing = GetRange::Suffix(size + 1);
+    assert!(!model.allows(0, 0, 0, 2, Some(&crossing), &full, Some(1)));
+    for start in 1..=3 {
+        let asked = GetRange::Offset(start);
+        let answer = pinned(start..size);
+        assert_eq!(
+            model.witnessed_step(0, 0, 0, 1, Some(&asked), &answer, Some(1)),
+            (start == 1).then_some(1)
+        );
+        assert!(!model.allows(0, 0, 0, 1, Some(&asked), &full, Some(1)));
+    }
+    let wrong_size = Answer::StreamPrecondition {
+        size: size + 1,
+        range: 0..size,
+        e_tag: Some("pin".into()),
+    };
+    assert!(!model.allows(0, 0, 0, 1, None, &wrong_size, Some(1)));
+    let no_tag = Answer::StreamPrecondition {
+        size,
+        range: 0..size,
+        e_tag: None,
+    };
+    assert!(!model.allows(0, 0, 0, 1, None, &no_tag, None));
+    model.write(0, 3, None);
+    assert_eq!(
+        model.witnessed_step(0, 0, 0, 2, None, &full, Some(2)),
+        Some(2)
+    );
+    model.write_untagged(0, 4, size);
+    model.write(0, 5, None);
+    assert!(!model.allows(0, 4, 0, 4, None, &no_tag, None));
+    assert!(!model.allows(0, 4, 0, 4, None, &full, Some(4)));
+}
+
+#[test]
+fn spawned_read_witnesses_the_first_window_before_a_stream_precondition() {
+    use SharedOperation::*;
+    TestSchedule::iterations(4, || {
+        let settings = SharedSettings::new(2)
+            .with_tiers(40, 40)
+            .with_network_blocks(64);
+        let mut run = ScenarioRun::start(&settings);
+        let write = |size| WriteBehind {
+            file: 0,
+            size: Some(size),
+        };
+        run.apply(1, &write(34 * BLOCK_SIZE_U64));
+
+        // Warm only the first window. The spawned read must supply the first witness.
+        let window = 32 * BLOCK_SIZE_U64;
+        block_on(run.process_cache(1).get_range(&Remote::path(0), 0..window)).unwrap();
+        assert_eq!(run.fetch_counts(), [1; 32]);
+        assert_eq!(run.witnessed(1, 0), 0);
+        run.apply(2, &HoldGets { process: 1 });
+        run.apply(
+            3,
+            &Spawn {
+                process: 1,
+                action: SpawnAction::Read(ScenarioRead::new(0, None)),
+            },
+        );
+        run.wait_for_held_get(1);
+        run.apply(4, &write(4096));
+        run.apply(5, &Join);
+        assert_eq!(run.witnessed(1, 0), 1);
+        assert_eq!(run.known_size(0, 0), None);
+        run.finish(6);
+    });
+}
+
+#[test]
 fn shared_multi_window_streaming_above_32_mib_never_mixes_mid_stream_overwrites() {
     use SharedOperation::*;
     TestSchedule::iterations(4, || {

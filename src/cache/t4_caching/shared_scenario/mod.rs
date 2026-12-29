@@ -450,6 +450,9 @@ impl ScenarioRead {
                 bytes,
                 e_tag,
             },
+            Err(object_store::Error::Precondition { .. }) => {
+                Answer::StreamPrecondition { size, range, e_tag }
+            }
             Err(error) => Self::classify_error(&error),
         }
     }

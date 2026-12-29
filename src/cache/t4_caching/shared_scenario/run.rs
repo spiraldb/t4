@@ -302,6 +302,18 @@ impl<'s> ScenarioRun<'s> {
     }
 
     #[cfg(test)]
+    pub(super) fn wait_for_held_get(&self, process: usize) {
+        let store = &self.slots[self.slot(process)].store;
+        for _ in 0..Self::SETTLE_ROUNDS {
+            if store.has_held_get() {
+                return;
+            }
+            thread::yield_now();
+        }
+        panic!("process {process} never reached the GET gate");
+    }
+
+    #[cfg(test)]
     pub(super) fn floor(&self, file: usize) -> usize {
         self.model.floor(file)
     }
@@ -975,9 +987,15 @@ impl<'s> ScenarioRun<'s> {
                     self.model
                 )
             });
+        // A failed pinned GET can retire the path even if the client exits before Join.
+        let retired = matches!(answer, Answer::StreamPrecondition { .. });
+        if retired {
+            self.note_owner_retirement();
+        }
         if let Some(proc) = &mut self.slots[slot].process
             && proc.built == built
         {
+            proc.unsynced |= retired;
             proc.witnessed[file] = proc.witnessed[file].max(step);
         }
     }

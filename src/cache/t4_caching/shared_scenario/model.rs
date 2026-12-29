@@ -1,7 +1,6 @@
-//! What a read may answer. A process's cache trusts the first version of a path it heard, so a
-//! read may answer any version current since the process was built (`doc/03-cache.md`,
-//! decision 11); a path's absence is never remembered, so only a read that ran while the file was
-//! gone may fail.
+//! A process can answer with any version current since its build (`doc/03-cache.md`, decision 11).
+//! The cache never remembers absence. Only a read that overlaps an absence can return NotFound.
+//! A later window can fail if a mutation invalidates the pinned ETag.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -71,6 +70,11 @@ pub(super) enum Answer {
         bytes: Bytes,
         e_tag: Option<String>,
     },
+    StreamPrecondition {
+        size: u64,
+        range: Range<u64>,
+        e_tag: Option<String>,
+    },
     NotFound,
     InvalidRange,
     Other,
@@ -79,13 +83,13 @@ pub(super) enum Answer {
 impl Answer {
     pub(super) fn e_tag(&self) -> Option<&str> {
         match self {
-            Self::Bytes { e_tag, .. } => e_tag.as_deref(),
+            Self::Bytes { e_tag, .. } | Self::StreamPrecondition { e_tag, .. } => e_tag.as_deref(),
             _ => None,
         }
     }
 
     /// Whether `version` read over `asked` answers this.
-    fn is_of(&self, version: &Version, asked: Option<&GetRange>) -> bool {
+    fn is_of(&self, version: &Version, tagged: bool, asked: Option<&GetRange>) -> bool {
         let size = version.content.size;
         let range = match asked {
             None => Ok(0..size),
@@ -97,13 +101,27 @@ impl Answer {
                     size: reported,
                     range,
                     bytes,
-                    ..
+                    e_tag,
                 },
                 Ok(expected),
             ) => {
-                *reported == size
+                e_tag.is_some() == tagged
+                    && *reported == size
                     && *range == expected
                     && version.bytes[range.start as usize..range.end as usize] == bytes[..]
+            }
+            (
+                Self::StreamPrecondition {
+                    size: reported,
+                    range,
+                    e_tag: Some(_),
+                },
+                Ok(expected),
+            ) => {
+                tagged
+                    && *reported == size
+                    && *range == expected
+                    && range.end - range.start > 32 * BLOCK_SIZE_U64
             }
             (Self::InvalidRange, Err(_)) => true,
             _ => false,
@@ -125,6 +143,12 @@ impl fmt::Debug for Answer {
                 .field("range", range)
                 .field("e_tag", e_tag)
                 .field("head", &&bytes[..bytes.len().min(16)])
+                .finish(),
+            Self::StreamPrecondition { size, range, e_tag } => f
+                .debug_struct("StreamPrecondition")
+                .field("size", size)
+                .field("range", range)
+                .field("e_tag", e_tag)
                 .finish(),
             Self::NotFound => f.write_str("NotFound"),
             Self::InvalidRange => f.write_str("InvalidRange"),
@@ -339,7 +363,9 @@ impl Model {
             .enumerate()
             .skip(since_floor)
             .find(|&(index, written)| {
-                written.matches_read(index, at_start, asked, answer, observed_step)
+                // Only a later write or delete can invalidate the first window's ETag.
+                (!matches!(answer, Answer::StreamPrecondition { .. }) || index + 1 < versions.len())
+                    && written.matches_read(index, at_start, asked, answer, observed_step)
             })
             .map(|(_, written)| written.step)
     }
@@ -378,12 +404,9 @@ impl Written {
         let Some(version) = &self.version else {
             return false;
         };
-        if matches!(answer, Answer::Bytes { .. }) && answer.e_tag().is_some() != self.tagged {
-            return false;
-        }
         let needs_refresh = !self.tagged || Model::needs_refresh(asked, version.content.size);
         (!needs_refresh || index >= at_start.unwrap_or(0))
             && observed_step.is_none_or(|step| self.step == step)
-            && answer.is_of(version, asked)
+            && answer.is_of(version, self.tagged, asked)
     }
 }
