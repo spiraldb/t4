@@ -205,10 +205,13 @@ If the process dies in this interval, the next build rejects the mismatched owne
    Only versions with disk blocks enter the base. Compaction preserves
    `PathTable` and provisional reads. A later disk write can register an omitted ID again.
 
-   If a temporary write, a transient `stat` on `<log>`, or the rename fails,
-   the live log stays active.
-   After an error such as `ENOSPC`, the writer retries after another
-   `max(1 MiB, max_log_bytes / 8)` bytes or a retirement flush.
+   The writer permits one retry per base if a `<log>.tmp` operation or the rename fails.
+   A transient `stat` error on the live log uses the same retry.
+   The retry starts after another `max(1 MiB, max_log_bytes / 8)` bytes.
+   A retirement flush or either metadata limit can trigger the retry sooner.
+   If the retry fails, the writer invalidates the log and closes disk writes.
+   The cache retires blocks whose versions no longer appear in `PathTable`.
+
    Live log damage, removal of `<log>`, or a change to the destination identity
    invalidates the log and closes disk writes. In all three cases, the writer
    clears the owner stamps.
@@ -310,11 +313,9 @@ If the process dies in this interval, the next build rejects the mismatched owne
       `not_full` counts slots that need more space for a full write.
       Pins can still prevent reuse of every slot.
 
-      If the writer cannot place a memory victim, device eligibility determines the result.
-      With no eligible device, the writer evicts the victim immediately.
-      Otherwise, the writer defers the victim until the batch ends.
-      A successful batch returns the victim to the memory policy.
-      A failed batch evicts it.
+      For capacity replacement, the writer closes a disk chunk only if it holds the sole pin.
+      A skipped chunk keeps its index entry and its log record.
+      If the writer finds no slot, it evicts the memory victim to free space for new blocks.
 
 14. **Persistence is opt-in and accepts any log path.** Persistence runs only
     when the caller sets `CacheBuilder::with_log_file(path)`. Without it,

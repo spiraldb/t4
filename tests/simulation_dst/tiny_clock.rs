@@ -917,16 +917,16 @@ impl BatchFault {
 }
 
 /// Readers pin three or four of the four disk chunks while the writer takes two RAM victims.
-/// A victim without a chunk stays in RAM if its batch succeeds and leaves RAM if it fails.
+/// The writer evicts both RAM victims but can replace only a disk chunk without readers.
 #[test]
-fn clock_deferred_victims_follow_the_outcome_of_their_batch() {
+fn clock_skips_pinned_disk_chunks_and_releases_excess_ram_victims() {
     let on_disk: Vec<_> = (0..4).map(|index| format!("disk-{index}")).collect();
     let victims: Vec<_> = (0..2).map(|index| format!("victim-{index}")).collect();
     let misses: Vec<_> = (0..2).map(|index| format!("miss-{index}")).collect();
     for pinned in [3, 4] {
         for fault in BatchFault::ALL {
-            // With every chunk pinned the batch writes nothing, so no write can fail.
-            if pinned == 4 && matches!(fault, BatchFault::WriteError | BatchFault::ZeroWrite) {
+            // With every chunk pinned, neither a log append nor a data write can fail.
+            if pinned == 4 && fault != BatchFault::None {
                 continue;
             }
             let context = format!("pinned={pinned}, fault={fault:?}");
@@ -957,7 +957,11 @@ fn clock_deferred_victims_follow_the_outcome_of_their_batch() {
             let before = sim.io_stats();
             fault.inject(sim, 0);
             assert!(sim.step());
-            assert!(sim.io_stats().log_appends() > before.log_appends());
+            assert_eq!(
+                sim.io_stats().log_appends() > before.log_appends(),
+                pinned < 4,
+                "{context}"
+            );
             tiers.exec.drive_all(readers);
             tiers.drain(&cache);
 
@@ -968,14 +972,22 @@ fn clock_deferred_victims_follow_the_outcome_of_their_batch() {
                 writes as u64,
                 "{context}"
             );
-            let kept = if fault == BatchFault::None {
-                victims.len() - placed
-            } else {
-                0
-            };
-            assert_eq!(tiers.count_in_memory(&cache, &victims), kept, "{context}");
+            assert_eq!(tiers.count_in_memory(&cache, &victims), 0, "{context}");
             let shutdown = tiers.exec.drive(cache.shutdown());
             assert_eq!(shutdown.is_err(), fault.hits_log(), "{context}");
+            drop(cache);
+
+            // Replay must still name every pinned block, even after a data write error.
+            if !fault.hits_log() {
+                let warm = tiers.open_cache(false);
+                let gets = tiers.store.gets();
+                for path in &on_disk[..pinned] {
+                    tiers.read(&warm, path);
+                }
+                assert_eq!(tiers.store.gets(), gets, "{context}");
+                tiers.drain(&warm);
+                tiers.exec.drive(warm.shutdown()).unwrap();
+            }
         }
     }
 }

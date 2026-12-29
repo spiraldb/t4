@@ -571,11 +571,11 @@ fn stripe_counter_saturation_falls_back_cleanly_without_wrapping_control_bits() 
             STRIPE_ENABLED | STRIPE_COUNT_MASK
         );
 
-        // A stale low probe takes the fast path even at saturation.
-        let overflow = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            pins.acquire_enabled_for_test(stripe as usize, chunk, key, |_, _| true, |_| {});
-        }));
-        assert!(overflow.is_err());
+        // A stale low probe must also fall back without a carry or a panic.
+        assert_eq!(
+            pins.acquire_enabled_for_test(stripe as usize, chunk, key, |_, _| true, |_| {}),
+            None
+        );
         assert_eq!(
             word.load(Ordering::Acquire),
             STRIPE_ENABLED | STRIPE_COUNT_MASK

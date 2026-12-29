@@ -484,6 +484,44 @@ fn temporary_log_enospc_preserves_disk_writes_and_retries_after_retirement() {
 }
 
 #[test]
+fn persistent_temporary_log_failure_bounds_paths_and_releases_unreachable_blocks() {
+    crate::io::test_schedule::TestSchedule::once(|| {
+        let mut fixture = TruncationFixture::new(4);
+        fixture.max_paths = NonZeroUsize::new(2);
+        let (cache, policy) = fixture.open_drives(&["cache"]);
+        let files = &cache.tiers.disk().files;
+        fixture
+            .file_system
+            .fail_writes_to(Path::new("cache.log.tmp"));
+        for step in 0..160 {
+            let name = format!("churn-{step}");
+            let file = cache.resolve(name.as_bytes(), Some("v1"), 8).unwrap();
+            let data = [step as u8; 8];
+            assert_eq!(read_through(&cache, &file, &data, 0..8).0, data);
+            assert!(cache.tiers.paths.len() <= 2);
+            if files.is_closed() {
+                break;
+            }
+        }
+        assert!(files.is_closed());
+        assert_eq!(fixture.size("cache.log"), 0);
+        assert!(files.replay_log().is_none());
+        assert!(files.free_chunk_count() >= 2);
+        policy.set_admit(Admit::Memory);
+        for step in 0..8 {
+            let name = format!("after-{step}");
+            let file = cache.resolve(name.as_bytes(), Some("v1"), 8).unwrap();
+            read_through(&cache, &file, b"abcdefgh", 0..8);
+            memory_chunk(&cache, &file, 0);
+            assert_eq!(cache.tiers.paths.len(), 2);
+        }
+        assert_eq!(files.free_chunk_count(), 4);
+        assert_eq!(fixture.size("cache.log"), 0);
+        cache.check_at_rest().unwrap();
+    });
+}
+
+#[test]
 fn consecutive_failed_data_writes_still_trigger_online_compaction() {
     let block_data = vec![0x64u8; MIB as usize];
     crate::io::test_schedule::TestSchedule::once(move || {

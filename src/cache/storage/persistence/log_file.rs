@@ -289,23 +289,33 @@ impl PersistenceLog {
                     "the persistence log pathname was removed before publication",
                 ));
             }
-            Err(_) => return Ok(self.defer_compaction(append)),
+            Err(error) => return self.defer_compaction(append, error),
             Ok(_) => {}
         }
         let result = result.and_then(|replacement| {
             self.file_system.rename(&attempt.temporary, &self.path)?;
             Ok(replacement)
         });
-        let Ok(replacement) = result else {
-            return Ok(self.defer_compaction(append));
-        };
-        Ok(Some(std::mem::replace(append, replacement)))
+        match result {
+            Ok(replacement) => Ok(Some(std::mem::replace(append, replacement))),
+            Err(error) => self.defer_compaction(append, error),
+        }
     }
 
-    fn defer_compaction(&self, append: &mut LogAppend) -> Option<LogAppend> {
+    fn defer_compaction(
+        &self,
+        append: &mut LogAppend,
+        error: io::Error,
+    ) -> io::Result<Option<LogAppend>> {
+        // Only a new base restores the retry budget. Otherwise churn can grow
+        // the log and its version index without limit.
+        if append.retry_at.is_some() {
+            append.mark_failed(&self.cache_files);
+            return Err(error);
+        }
         let step = (self.max_log_bytes.get() / 8).max(1 << 20);
-        append.retry_at = append.appended_bytes.saturating_add(step);
-        None
+        append.retry_at = Some(append.appended_bytes.saturating_add(step));
+        Ok(None)
     }
 
     fn begin_compaction(&self, paths: &PathTable) -> io::Result<Option<Compaction<'_>>> {
@@ -704,7 +714,7 @@ impl LogChanges<'_> {
         }
         if append.has_pending_frees {
             append.write_pending(cache_files)?;
-            append.retry_at = 0;
+            append.retry_at = append.retry_at.map(|_| 0);
         }
         Ok(append.needs_compaction(log.max_log_bytes.get(), paths_cap))
     }
@@ -848,7 +858,7 @@ struct LogAppend {
     logged_paths: HashMap<Box<[u8]>, PathStamp>,
     state: AppendState,
     compaction: Option<CompactionDelta>,
-    retry_at: u64,
+    retry_at: Option<u64>,
 }
 
 impl LogAppend {
@@ -875,7 +885,7 @@ impl LogAppend {
             logged_paths: HashMap::new(),
             state: AppendState::Active,
             compaction: None,
-            retry_at: 0,
+            retry_at: None,
         }
     }
 
@@ -921,10 +931,13 @@ impl LogAppend {
     }
 
     fn needs_compaction(&self, max_log_bytes: u64, paths_capacity: usize) -> bool {
+        // The byte delay must never suppress the metadata limits.
+        let byte_trigger = max_log_bytes
+            .max(self.base_bytes)
+            .max(self.retry_at.unwrap_or(0));
         self.state == AppendState::Active
             && self.compaction.is_none()
-            && self.appended_bytes >= self.retry_at
-            && (self.appended_bytes >= max_log_bytes.max(self.base_bytes)
+            && (self.appended_bytes >= byte_trigger
                 || self.flushed_versions >= self.flushed_version_threshold(paths_capacity)
                 || self.logged_paths.len() > self.logged_paths_limit(paths_capacity))
     }

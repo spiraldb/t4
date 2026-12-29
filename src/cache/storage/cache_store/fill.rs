@@ -6,9 +6,10 @@ use bytes::{Buf, Bytes};
 
 use crate::cache::policy::Admit;
 use crate::cache::read_output::ReadOutput;
+use crate::cache::storage::chunks::ChunkTier;
 use crate::cache::storage::in_flight::FetchClaim;
-use crate::cache::storage::index::FileVersion;
-use crate::cache::storage::memory::LentMemoryChunk;
+use crate::cache::storage::index::{FileVersion, Location};
+use crate::cache::storage::memory::{LentMemoryChunk, MemoryChunkReader};
 use crate::cache::{BLOCK_SIZE_U64, BlockKey, FileVersionId};
 use crate::io::aligned_buf::AlignedBuf;
 use crate::io::error::{Error, Result};
@@ -59,7 +60,8 @@ impl Tiers {
     /// are passed directly to all concurrent `InFlight` waiters via `Landing::Passing`.
     fn landing(&self, key: BlockKey, admit: Admit, len: usize) -> Landing<'_> {
         if self.blocks.get(key).is_some() {
-            return Landing::Nowhere;
+            // A racing fill can lose its chunk before this fetch ends.
+            return Landing::Passing(Passing::new(len));
         }
         let admit = match admit {
             Admit::Disk if self.disk.is_none() => Admit::Discard,
@@ -86,6 +88,19 @@ impl Tiers {
             Admit::Discard => Landing::Passing(Passing::new(len)),
             Admit::Bypass => Landing::Nowhere,
         }
+    }
+
+    /// Eviction closes a chunk before it removes the index entry. The producer
+    /// already holds its own chunk, but a different location needs a fresh pin.
+    fn published_location(&self, reader: &MemoryChunkReader<'_>) -> Option<Location> {
+        let key = reader.block();
+        self.blocks.get(key).filter(|&location| match location {
+            Location::Memory(chunk) if chunk == reader.chunk() => {
+                self.memory.chunk_table().has_published_block(chunk, key)
+            }
+            Location::Memory(chunk) => self.memory.read(chunk, key).is_some(),
+            Location::Disk(chunk) => self.disk().files.read_chunk_handle(chunk, key).is_some(),
+        })
     }
 
     fn disk_landing_or_passing(&self, len: usize) -> Landing<'_> {
@@ -236,7 +251,7 @@ impl FetchedBlocks<'_> {
                 let reader = lent.publish(chunk, key);
                 self.tiers.publish_memory(&reader, None);
                 if let Some(claim) = claim {
-                    match self.tiers.blocks.get(key) {
+                    match self.tiers.published_location(&reader) {
                         Some(location) => claim.ended(Some(location)),
                         None => claim.pass_if_shared(&reader.bytes()[..self.block_len(index)]),
                     }
@@ -244,7 +259,7 @@ impl FetchedBlocks<'_> {
             }
             Landing::Due(_) | Landing::Nowhere => {
                 if let Some(claim) = claim {
-                    claim.ended(self.tiers.blocks.get(key));
+                    claim.ended(None);
                 }
             }
         }
@@ -582,21 +597,38 @@ mod tests {
         use shuttle::future::block_on;
 
         crate::io::test_schedule::TestSchedule::once(|| {
-            let cache = Arc::<ObjectCache>::new_cyclic(|weak| {
-                let cache = weak.clone();
-                one_chunk_cache(move |chunk| {
-                    // Admission follows index installation and precedes fetch settlement.
-                    assert!(cache.upgrade().unwrap().tiers.evict_from_memory(chunk));
-                })
-            });
-            let reads = FetchRuns::default();
-            let file = cache.resolve(b"evict", Some("v1"), 8).unwrap();
-            let mut owner = block_on(cache.read(&file, 0..2, None, &reads)).unwrap();
-            let (mut waiter, work) = cache.start_planned_read(&file, 4..8, None, &reads).unwrap();
-            block_on(cache.take_fetched(&mut owner, 0..8, b"abcdefgh")).unwrap();
-            assert!(block_on(work.finish(&mut waiter, None)).unwrap().is_empty());
-            assert_eq!(waiter.into_bytes().unwrap(), &b"efgh"[..]);
-            cache.check_at_rest().unwrap();
+            for still_indexed in [false, true] {
+                let cache = Arc::<ObjectCache>::new_cyclic(|weak| {
+                    let cache = weak.clone();
+                    one_chunk_cache(move |chunk| {
+                        let cache = cache.upgrade().unwrap();
+                        if still_indexed {
+                            // Stop eviction between the close and the index removal.
+                            let pin = cache.tiers.memory.pin_for_eviction(chunk).unwrap();
+                            assert!(pin.unpublish());
+                        } else {
+                            assert!(cache.tiers.evict_from_memory(chunk));
+                        }
+                    })
+                });
+                let reads = FetchRuns::default();
+                let file = cache.resolve(b"evict", Some("v1"), 8).unwrap();
+                let mut owner = block_on(cache.read(&file, 0..2, None, &reads)).unwrap();
+                let fetches = owner.fetches();
+                let (mut waiter, work) =
+                    cache.start_planned_read(&file, 4..8, None, &reads).unwrap();
+                block_on(cache.take_fetched(&mut owner, 0..8, b"abcdefgh")).unwrap();
+                if still_indexed {
+                    let key = BlockKey::new(file.version.id(), 0);
+                    let location = Location::Memory(crate::cache::ChunkId::new(0));
+                    assert_eq!(cache.tiers.blocks.get(key), Some(location));
+                    cache.tiers.blocks.remove_if(key, location);
+                }
+                assert!(block_on(work.finish(&mut waiter, None)).unwrap().is_empty());
+                assert_eq!(fetches.len() + waiter.fetches().len(), 1);
+                assert_eq!(waiter.into_bytes().unwrap(), &b"efgh"[..]);
+                cache.check_at_rest().unwrap();
+            }
         });
     }
 

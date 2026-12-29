@@ -402,6 +402,40 @@ fn temporary_write_failure_defers_compaction_without_damage() {
 }
 
 #[test]
+fn a_second_temporary_file_failure_at_the_byte_limit_disables_appends() {
+    let dir = tempfile::tempdir().unwrap();
+    let files = opened(dir.path(), &["cache"]);
+    let log = PersistenceLog::at(&FileSystem::default(), &dir.path().join("log"), &files, 4)
+        .unwrap()
+        .unwrap()
+        .with_max_log_bytes(std::num::NonZeroU64::MIN);
+    log.rebase(None).unwrap();
+    std::fs::create_dir(dir.path().join("log.tmp")).unwrap();
+
+    let paths = PathTable::new();
+    let tag = "x".repeat(1024);
+    let append = |range| {
+        let mut changes = log.changes();
+        for i in range {
+            let name = format!("path-{i}");
+            let (version, _) = paths.name(name.as_bytes(), &tag, MIB);
+            changes.path(name.as_bytes(), &tag, version);
+        }
+        changes.flush().unwrap();
+    };
+    append(0..1);
+    assert!(!log.compact_if_needed(&paths).unwrap());
+    assert!(log.replay().is_some());
+    // Cross the 1 MiB retry interval well below the metadata limits.
+    append(1..1025);
+    assert!(log.compact_if_needed(&paths).is_err());
+    assert!(log.changes().is_failed());
+    assert_eq!(log.pending_metadata_counts(), (0, 0));
+    assert_eq!(std::fs::metadata(log.path()).unwrap().len(), 0);
+    assert!(log.changes().flush().is_err());
+}
+
+#[test]
 fn compaction_preserves_foreground_changes_and_cancels_on_unwind() {
     let dir = tempfile::tempdir().unwrap();
     let files = opened(dir.path(), &["cache0", "cache1"]);

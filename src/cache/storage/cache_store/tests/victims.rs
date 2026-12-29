@@ -99,31 +99,56 @@ fn a_full_disk_drops_its_victims_to_take_memorys() {
 }
 
 #[test]
-fn a_victim_kept_for_want_of_disk_goes_back_to_the_policy() {
+fn pinned_disk_victims_survive_capacity_pressure_without_blocking_ram() {
     crate::io::test_schedule::TestSchedule::once(|| {
-        let (cache, policy) = cache(1, 1);
-        let data = file_bytes(3 * MIB);
-        let file = cache.resolve(b"a", Some("v1"), 3 * MIB).unwrap();
+        let (cache, policy) = cache(1, 4);
+        let files = &cache.tiers.disk().files;
+        let data = file_bytes(4 * MIB);
+        let disk = cache.resolve(b"disk", Some("v1"), 4 * MIB).unwrap();
         policy.set_admit(Admit::Disk);
-        read_through(&cache, &file, &data, 0..MIB);
-        // A read in flight keeps the disk's one chunk, which eviction can't free.
-        let on_disk = disk_chunk(&cache, &file, 0);
-        let held = cache
-            .tiers
-            .disk()
-            .files
-            .read_chunk_handle(on_disk, key(&file, 0))
-            .unwrap();
-        policy.set_admit(Admit::Memory);
-        read_through(&cache, &file, &data, MIB..2 * MIB);
-        let in_memory = memory_chunk(&cache, &file, 1);
+        read_through(&cache, &disk, &data, 0..4 * MIB);
+        files.flush_log();
+        let held: Vec<_> = (0..4)
+            .map(|i| {
+                files
+                    .read_chunk_handle(disk_chunk(&cache, &disk, i), key(&disk, i))
+                    .unwrap()
+            })
+            .collect();
+        let before = files.replay_log().unwrap();
+        assert_eq!(before.versions()[0].blocks().len(), 4);
 
-        let (out, fetches) = read_through(&cache, &file, &data, 2 * MIB..3 * MIB);
-        assert_eq!(fetches, [2 * MIB..3 * MIB]);
-        assert_eq!(out, data[2 * MIB as usize..]);
-        assert_eq!(location(&cache, &file, 2), None, "no room for it");
-        assert_eq!(memory_chunk(&cache, &file, 1), in_memory);
-        assert_eq!(policy.queued(Tier::Memory), [in_memory]);
+        policy.set_admit(Admit::Memory);
+        for i in 0..2 {
+            let name = format!("ram-{i}");
+            let ram = cache.resolve(name.as_bytes(), Some("v1"), 8).unwrap();
+            read_through(&cache, &ram, b"abcdefgh", 0..8);
+            memory_chunk(&cache, &ram, 0);
+            drop(cache.tiers.allocate_memory());
+            cache.wait_for_disk_writes();
+            for pin in &held {
+                assert_eq!(
+                    cache.tiers.blocks.get(pin.block()),
+                    Some(Location::Disk(pin.chunk()))
+                );
+                assert!(pin.is_published());
+            }
+            files.flush_log();
+            let replay = files.replay_log().unwrap();
+            assert_eq!(replay, before);
+            assert_eq!(location(&cache, &ram, 0), None);
+            assert_eq!(cache.tiers.memory.free_count(), 1);
+            assert!(policy.queued(Tier::Memory).is_empty());
+        }
+
+        // The policy must find the only slot that a reader releases.
+        let mut held = held;
+        let released = held.pop().unwrap().chunk();
+        let writer = cache.tiers.allocate_disk().unwrap();
+        assert_eq!(writer.chunk(), released);
+        drop(writer);
+        files.flush_log();
+        assert_eq!(files.replay_log().unwrap().versions()[0].blocks().len(), 3);
         drop(held);
         cache.check_at_rest().unwrap();
     });
@@ -142,7 +167,7 @@ fn a_failed_batch_evicts_even_the_victim_that_found_no_disk_chunk() {
             for file in [&a, &b] {
                 read_through(&cache, file, &[42; 64], 0..64);
             }
-            // The first write holds the only disk chunk. The second must wait for its outcome.
+            // The first write holds the only disk chunk. The second victim has no slot.
             let victims = policy.pick_memory_victims(2);
             assert_eq!(victims.len(), 2);
             let batch = victims

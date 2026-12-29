@@ -25,7 +25,6 @@ impl Tiers {
         }
         let mut headroom = files.begin_disk_batch();
         let mut moves = Vec::new();
-        let mut deferred = Vec::new();
         for write in batch {
             let moving = match write {
                 PendingWrite::Victim(victim) => {
@@ -48,12 +47,9 @@ impl Tiers {
                 continue;
             }
             let len = moving.write_len();
-            let can_allocate = headroom.can_allocate();
             let Some(writer) = self.allocate_disk_chunk_for_write(files, &mut headroom, len) else {
-                match moving {
-                    DiskMove::Victim { victim, .. } if can_allocate => deferred.push(victim),
-                    other => self.discard_unwritten(other),
-                }
+                // A pinned disk tier must not send the same RAM victim back to the queue.
+                self.discard_unwritten(moving);
                 continue;
             };
             let hold = files.hold_chunk_for_write(&writer);
@@ -63,7 +59,7 @@ impl Tiers {
             moves.push((moving, writer, buf, len));
         }
         // A closed tier already discarded these writes and retired lost versions.
-        if moves.is_empty() && deferred.is_empty() && files.is_closed() {
+        if moves.is_empty() && files.is_closed() {
             return;
         }
         let discard_all = |moves: Vec<(DiskMove<'_>, DiskChunkWriter<'_>, AlignedBuf, u32)>| {
@@ -84,9 +80,6 @@ impl Tiers {
         if flushed.is_err() {
             drop(headroom);
             discard_all(moves);
-            for victim in deferred {
-                victim.evict();
-            }
             self.retire_unreachable();
             return;
         }
@@ -116,13 +109,6 @@ impl Tiers {
             self.publish_disk_moves(moves);
         }
         self.compact_log();
-        for victim in deferred {
-            if write_ok {
-                victim.keep_in_memory();
-            } else {
-                victim.evict();
-            }
-        }
     }
 
     fn compact_log(&self) {
@@ -179,8 +165,10 @@ impl Tiers {
             if !victims.is_empty() {
                 let mut changes = self.changes_guard();
                 for chunk in victims {
-                    if let Some(victim) = files.pin_chunk_for_eviction(chunk) {
-                        self.evict_disk_reader_locked(victim, &mut changes);
+                    if let Some(victim) = files.pin_chunk_for_eviction(chunk)
+                        && !self.replace_disk_victim(&victim, &mut changes)
+                    {
+                        skipped.pending.push_back(victim);
                     }
                 }
             }

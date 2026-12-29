@@ -264,6 +264,25 @@ impl ChunkTable {
         );
     }
 
+    /// Capacity replacement can reuse a slot only if the eviction pin stands alone.
+    fn unpublish_if_sole_holder(&self, chunk: ChunkId) -> bool {
+        let closed = self
+            .slot(chunk)
+            .state
+            .compare_exchange(
+                Self::ACTIVE | Self::PUBLISHED | 1,
+                Self::ACTIVE | 1,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            )
+            .is_ok();
+        if closed {
+            // Pair with the index publication fence, as in unpublish.
+            fence(Ordering::SeqCst);
+        }
+        closed
+    }
+
     fn unpublish(&self, chunk: ChunkId) -> bool {
         // AcqRel + SeqCst fence: pairs with `is_published` so `unpublish` -> `remove_if` and
         // `BlockTable::install` -> `is_published` establish Dekker ordering across `BlockTable`.
@@ -435,6 +454,10 @@ impl ChunkPin<'_> {
 
     pub(in crate::cache::storage) fn is_published(&self) -> bool {
         self.table.is_published(self.chunk)
+    }
+
+    pub(in crate::cache::storage) fn unpublish_if_sole_holder(&self) -> bool {
+        self.table.unpublish_if_sole_holder(self.chunk)
     }
 
     pub(in crate::cache::storage) fn unpublish(&self) -> bool {
@@ -609,6 +632,8 @@ mod tests {
         let chunk = table.allocate().unwrap().publish(block(1)).chunk();
         let pin = table.pin(chunk).unwrap();
         let hold = pin.hold_owned(&table);
+        assert!(!pin.unpublish_if_sole_holder());
+        assert!(pin.is_published());
         assert!(pin.unpublish());
         drop(pin);
         assert_eq!(table.free_count(), 0, "the read is still in flight");
@@ -879,7 +904,11 @@ mod loom_tests {
             let evictor_payload = Arc::clone(&payload);
             let evictor = thread::spawn(move || {
                 let pin = evictor_table.pin(chunk).unwrap();
-                assert!(pin.unpublish());
+                if !pin.unpublish_if_sole_holder() {
+                    // A concurrent reader blocks replacement. Retirement can still close the slot.
+                    assert!(pin.is_published());
+                    assert!(pin.unpublish());
+                }
                 drop(pin);
 
                 if let Some(reused) = evictor_table.allocate() {

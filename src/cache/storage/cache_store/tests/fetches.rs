@@ -83,6 +83,45 @@ fn a_read_waits_for_a_block_another_is_fetching() {
 }
 
 #[test]
+fn a_closed_disk_entry_cannot_redirect_waiters_before_or_during_a_memory_fill() {
+    crate::io::test_schedule::TestSchedule::once(|| {
+        for started in [false, true] {
+            let (cache, _policy) = cache(1, 1);
+            let reads = FetchRuns::default();
+            let file = cache.resolve(b"race", Some("v1"), 8).unwrap();
+            let mut owner = block_on(cache.read(&file, 0..2, None, &reads)).unwrap();
+            assert_eq!(owner.fetches(), [0..8]);
+            let (mut waiter, work) = cache.start_planned_read(&file, 2..8, None, &reads).unwrap();
+            let mut fetch = cache.receive(&mut owner, 0..8).unwrap();
+            let split = if started { 4 } else { 0 };
+            block_on(fetch.land(&b"abcdefgh"[..split])).unwrap();
+
+            // A second producer wins the index, then eviction closes its disk chunk.
+            let key = key(&file, 0);
+            let pin = cache
+                .tiers
+                .disk()
+                .files
+                .allocate_chunk()
+                .unwrap()
+                .publish(key);
+            let location = Location::Disk(pin.chunk());
+            assert!(cache.tiers.blocks.install(key, None, location));
+            assert!(pin.unpublish());
+            block_on(fetch.land(&b"abcdefgh"[split..])).unwrap();
+            block_on(fetch.finish()).unwrap();
+            cache.tiers.blocks.remove_if(key, location);
+            drop(pin);
+
+            assert!(block_on(work.finish(&mut waiter, None)).unwrap().is_empty());
+            assert!(waiter.fetches().is_empty());
+            assert_eq!(waiter.into_bytes().unwrap(), &b"cdefgh"[..]);
+            cache.check_at_rest().unwrap();
+        }
+    });
+}
+
+#[test]
 fn a_read_waiting_for_a_fetch_given_up_on_fetches_the_block_itself() {
     crate::io::test_schedule::TestSchedule::once(|| {
         let (cache, _policy) = cache(2, 1);
