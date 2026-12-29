@@ -543,9 +543,8 @@ fn stripe_counter_saturation_falls_back_cleanly_without_wrapping_control_bits() 
 
         // Fast-forward the active stripe counter to `STRIPE_COUNT_MASK - 1`.
         let bump = STRIPE_COUNT_MASK - 2;
-        pins.stripes[stripe as usize]
-            .word(chunk)
-            .fetch_add(bump, Ordering::AcqRel);
+        let word = pins.stripe_word(stripe as usize, chunk);
+        word.fetch_add(bump, Ordering::AcqRel);
 
         // Acquiring the final slot up to `STRIPE_COUNT_MASK` succeeds.
         assert_eq!(
@@ -553,9 +552,7 @@ fn stripe_counter_saturation_falls_back_cleanly_without_wrapping_control_bits() 
             Some(stripe)
         );
         assert_eq!(
-            pins.stripes[stripe as usize]
-                .word(chunk)
-                .load(Ordering::Acquire),
+            word.load(Ordering::Acquire),
             STRIPE_ENABLED | STRIPE_COUNT_MASK
         );
 
@@ -570,16 +567,22 @@ fn stripe_counter_saturation_falls_back_cleanly_without_wrapping_control_bits() 
             PromoteOutcome::Exhausted
         ));
         assert_eq!(
-            pins.stripes[stripe as usize]
-                .word(chunk)
-                .load(Ordering::Acquire),
+            word.load(Ordering::Acquire),
+            STRIPE_ENABLED | STRIPE_COUNT_MASK
+        );
+
+        // A stale low probe takes the fast path even at saturation.
+        let overflow = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            pins.acquire_enabled_for_test(stripe as usize, chunk, key, |_, _| true, |_| {});
+        }));
+        assert!(overflow.is_err());
+        assert_eq!(
+            word.load(Ordering::Acquire),
             STRIPE_ENABLED | STRIPE_COUNT_MASK
         );
 
         // Undo the synthetic `bump` and release the 2 real holds cleanly.
-        pins.stripes[stripe as usize]
-            .word(chunk)
-            .fetch_sub(bump, Ordering::AcqRel);
+        word.fetch_sub(bump, Ordering::AcqRel);
         release_for_test(&pins, stripe, chunk, &holds);
         release_for_test(&pins, stripe, chunk, &holds);
         pins.drain_chunk(chunk, |c| {
