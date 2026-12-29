@@ -6,11 +6,11 @@ use crate::cache::storage::disk::VersionBytes;
 use std::time::{Duration, Instant};
 
 use super::ObjectCache;
-use crate::PAGE_SIZE;
 use crate::cache::policy::Tier;
 use crate::cache::storage::chunks::ChunkAtRestError;
 use crate::cache::storage::index::Location;
-use crate::cache::{BLOCK_SIZE, ChunkId};
+use crate::cache::{BLOCK_SIZE, BLOCK_SIZE_U64, ChunkId};
+use crate::{PAGE_SIZE, PAGE_SIZE_U64};
 
 #[derive(Debug, PartialEq, Eq)]
 pub(in crate::cache) enum AtRestError {
@@ -160,11 +160,21 @@ impl ObjectCache {
         let log = self.tiers.log_changes();
         for (block, location) in self.tiers.blocks.entries() {
             let id = block.file_version();
-            if !self.tiers.paths.contains_id(id)
-                && !log.as_ref().is_some_and(|log| log.retains_version(id))
-            {
+            let file_size = self
+                .tiers
+                .paths
+                .version_meta(id)
+                .map(|entry| entry.metadata().2.size())
+                .or_else(|| log.as_ref().and_then(|log| log.retained_version_size(id)));
+            let Some(file_size) = file_size else {
                 return Err(AtRestError::Invariant(format!(
                     "Neither the path table nor the log names the version of {block:?} at {location:?}"
+                )));
+            };
+            let block_offset = u64::from(block.index()) * BLOCK_SIZE_U64;
+            if block_offset >= file_size {
+                return Err(AtRestError::Invariant(format!(
+                    "{block:?} at {location:?} starts at offset {block_offset} >= file size {file_size}"
                 )));
             }
             let (chunks, tier, chunk) = match location {
@@ -181,8 +191,11 @@ impl ObjectCache {
                     "{block:?} is at {location:?}, which holds {held:?}"
                 )));
             }
-            // A memory fill can stop at the last whole page. Disk publication and
-            // restore both set the length in the chunk table to a full block.
+            // A memory fill initializes at least the block's page-aligned file extent. Disk
+            // publication and restore both set the length in the chunk table to a full block.
+            let min_memory_len = (file_size - block_offset)
+                .min(BLOCK_SIZE_U64)
+                .next_multiple_of(PAGE_SIZE_U64) as usize;
             let len = match location {
                 Location::Memory(chunk) => self
                     .tiers
@@ -197,12 +210,14 @@ impl ObjectCache {
                     .map(|reader| reader.initialized_len() as usize),
             };
             let valid = len.is_some_and(|len| match tier {
-                Tier::Memory => (1..=BLOCK_SIZE).contains(&len) && len.is_multiple_of(PAGE_SIZE),
+                Tier::Memory => {
+                    (min_memory_len..=BLOCK_SIZE).contains(&len) && len.is_multiple_of(PAGE_SIZE)
+                }
                 Tier::Disk => len == BLOCK_SIZE,
             });
             if !valid {
                 return Err(AtRestError::Invariant(format!(
-                    "{block:?} at {location:?} has invalid initialized length {len:?}"
+                    "{block:?} at {location:?} has invalid initialized length {len:?} (min {min_memory_len})"
                 )));
             }
         }
@@ -269,5 +284,69 @@ impl ObjectCache {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::num::NonZeroU32;
+
+    use super::*;
+    use crate::cache::BlockKey;
+    use crate::cache::policy::ClockPolicy;
+    use crate::io::sync::Arc;
+    use crate::io::time::Clock;
+
+    #[test]
+    fn check_at_rest_rejects_blocks_past_eof_and_under_initialized_memory_chunks() {
+        crate::io::test_schedule::TestSchedule::once(|| {
+            let make_cache = || {
+                let mem = NonZeroU32::new(4).unwrap();
+                ObjectCache::open(
+                    mem,
+                    None,
+                    Arc::new(ClockPolicy::new(mem, None)),
+                    None,
+                    Clock::default(),
+                    #[cfg(feature = "simulation")]
+                    None,
+                )
+                .unwrap()
+            };
+
+            // 1. Register a 3-page (9 KiB) file version, then publish a memory chunk initialized
+            //    to only 1 page (4 KiB < 12 KiB minimum page-aligned extent).
+            let cache = make_cache();
+            let file = cache.resolve(b"short-ram", Some("v1"), 9000).unwrap();
+            let block0 = BlockKey::new(file.version.id(), 0);
+            let writer = cache.tiers.memory.allocate().unwrap();
+            let (buf0, lent0) =
+                writer.lend_for_read(&cache.tiers.memory, NonZeroU32::new(4096).unwrap());
+            let chunk0 = lent0.publish(buf0, block0).chunk();
+            let _ = cache.tiers.blocks.insert(block0, Location::Memory(chunk0));
+            let err = cache.check_at_rest().unwrap_err();
+            assert!(
+                matches!(&err, AtRestError::Invariant(msg) if msg.contains("invalid initialized length")),
+                "expected short RAM length invariant failure, got {err:?}"
+            );
+
+            // 2. Publish block index 1 (offset 1 MiB >= 9000-byte file size).
+            let cache = make_cache();
+            let file = cache.resolve(b"oob-block", Some("v1"), 9000).unwrap();
+            let oob_block = BlockKey::new(file.version.id(), 1);
+            let writer = cache.tiers.memory.allocate().unwrap();
+            let (buf1, lent1) =
+                writer.lend_for_read(&cache.tiers.memory, NonZeroU32::new(4096).unwrap());
+            let chunk1 = lent1.publish(buf1, oob_block).chunk();
+            let _ = cache
+                .tiers
+                .blocks
+                .insert(oob_block, Location::Memory(chunk1));
+            let err = cache.check_at_rest().unwrap_err();
+            assert!(
+                matches!(&err, AtRestError::Invariant(msg) if msg.contains(">= file size")),
+                "expected block_offset >= file_size invariant failure, got {err:?}"
+            );
+        });
     }
 }
