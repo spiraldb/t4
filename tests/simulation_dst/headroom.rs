@@ -299,3 +299,122 @@ fn multi_device_asymmetric_headroom_isolates_drives_and_recovers_when_freed() {
     assert_eq!(sim.device_free_space(1), Some(low));
     exec.drive(cache.shutdown()).unwrap();
 }
+
+#[test]
+fn cow_overwrites_allocate_blocks_enforces_live_headroom_and_enospc_on_populated_slots() {
+    const KEEP_FREE: u64 = (64 << 20) + 2 * BLOCK;
+
+    let sim = Simulation::manual(7070);
+    assert!(!sim.overwrites_allocate_blocks());
+    assert!(!sim.device_overwrites_allocate_blocks(0));
+    assert!(!sim.device_overwrites_allocate_blocks(1));
+    sim.set_overwrites_allocate_blocks(true);
+    assert!(sim.overwrites_allocate_blocks());
+    assert!(sim.device_overwrites_allocate_blocks(0));
+    assert!(!sim.device_overwrites_allocate_blocks(1));
+    sim.set_device_overwrites_allocate_blocks(1, true);
+    assert!(sim.device_overwrites_allocate_blocks(1));
+    sim.set_device_overwrites_allocate_blocks(1, false);
+    assert!(!sim.device_overwrites_allocate_blocks(1));
+
+    let entries: Vec<(String, Option<String>, Bytes)> = (0..5u64)
+        .map(|i| {
+            (
+                format!("cow-{i}"),
+                Some("v1".into()),
+                PatternBuilder::bytes(40 + i as u8, BLOCK as usize),
+            )
+        })
+        .collect();
+    let store = ReferenceStore::new(entries.clone());
+    let cache = RemoteCache::builder(store)
+        .with_memory_capacity(BLOCK)
+        .with_disk_file("cow.cache", 2 * BLOCK)
+        .with_placement_policy(|sizes| FixedPlacementPolicy::new(sizes, Admit::Disk))
+        .with_simulation(&sim)
+        .build()
+        .unwrap();
+    let exec = LocalExecutor::new(sim.clone());
+
+    // 1. Populate both 1 MiB slots while free space is comfortably above `KEEP_FREE`.
+    sim.set_free_space(Some(KEEP_FREE + 4 * BLOCK));
+    for (name, _, expected) in &entries[0..2] {
+        let f = cache.open(name.as_str(), Some("v1".into()), BLOCK);
+        assert_eq!(&exec.drive(f.read(0..BLOCK, None)).unwrap(), expected);
+        sim.run_until_idle();
+    }
+    assert_eq!(sim.io_stats().chunk_writes(), 2);
+
+    // 2. Drop below `KEEP_FREE`: unlike an in-place filesystem, CoW (`APFS`/`Btrfs`/`ZFS`) cannot
+    //    bypass live headroom even though both slots are already allocated on disk.
+    let low = KEEP_FREE - PAGE_SIZE as u64;
+    sim.set_free_space(Some(low));
+    let f2 = cache.open(entries[2].0.as_str(), Some("v1".into()), BLOCK);
+    assert_eq!(&exec.drive(f2.read(0..BLOCK, None)).unwrap(), &entries[2].2);
+    sim.run_until_idle();
+    assert_eq!(
+        sim.io_stats().chunk_writes(),
+        2,
+        "CoW filesystem must refuse overwriting populated slots below KEEP_FREE"
+    );
+    assert_eq!(sim.free_space(), Some(low));
+
+    // 3. Restore headroom above `KEEP_FREE`: overwriting a populated slot now succeeds, and if
+    //    free space drops below 1 MiB mid-flight before the queued CoW write executes, the
+    //    simulated disk rejects the transient CoW block allocation with `StorageFull` (`ENOSPC`).
+    sim.set_free_space(Some(KEEP_FREE + BLOCK));
+    let f3 = cache.open(entries[3].0.as_str(), Some("v1".into()), BLOCK);
+    assert_eq!(&exec.drive(f3.read(0..BLOCK, None)).unwrap(), &entries[3].2);
+    sim.run_until_idle();
+    assert_eq!(sim.io_stats().chunk_writes(), 3);
+
+    let f4 = cache.open(entries[4].0.as_str(), Some("v1".into()), BLOCK);
+    assert_eq!(&exec.drive(f4.read(0..BLOCK, None)).unwrap(), &entries[4].2);
+    assert!(sim.step());
+    assert!(sim.pending_io_count() > 0);
+    sim.set_free_space(Some(BLOCK / 2));
+    sim.run_until_idle();
+    assert_eq!(
+        sim.io_stats().failed_chunk_writes(),
+        1,
+        "CoW overwrite with < 1 MiB free space at write execution must hit StorageFull"
+    );
+    assert_eq!(sim.free_space(), Some(BLOCK / 2));
+    exec.drive(cache.shutdown()).unwrap();
+}
+
+#[test]
+fn cow_mode_changes_require_all_files_on_the_device_to_close() {
+    for device in [0, 1] {
+        let sim = Simulation::manual(7071);
+        sim.set_path_device("cow.cache", device);
+        let open = || {
+            RemoteCache::builder(ReferenceStore::new([]))
+                .with_memory_capacity(BLOCK)
+                .with_disk_file("cow.cache", 2 * BLOCK)
+                .with_simulation(&sim)
+                .build()
+                .unwrap()
+        };
+        let set_mode = |enabled| match device {
+            0 => sim.set_overwrites_allocate_blocks(enabled),
+            _ => sim.set_device_overwrites_allocate_blocks(device, enabled),
+        };
+        let exec = LocalExecutor::new(sim.clone());
+        let mut cache = open();
+        for enabled in [true, false] {
+            sim.set_device_overwrites_allocate_blocks(1 - device, enabled);
+            let result =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| set_mode(enabled)));
+            assert!(result.is_err());
+            assert_eq!(sim.device_overwrites_allocate_blocks(device), !enabled);
+            exec.drive(cache.shutdown()).unwrap();
+            drop(cache);
+
+            set_mode(enabled);
+            cache = open();
+            assert_eq!(sim.device_overwrites_allocate_blocks(device), enabled);
+        }
+        exec.drive(cache.shutdown()).unwrap();
+    }
+}

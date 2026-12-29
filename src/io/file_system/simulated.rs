@@ -4,9 +4,7 @@
 //! Backed by a `std::sync::Mutex` (never Shuttle's): each filesystem operation takes the disk
 //! whole, as a system call does, and adds no thread-switch point under Shuttle.
 
-use std::collections::BTreeMap;
-#[cfg(all(test, feature = "shuttle"))]
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -332,6 +330,7 @@ pub(crate) struct InMemoryDisk {
     path_devices: BTreeMap<PathBuf, u64>,
     #[cfg(feature = "simulation")]
     prefix_devices: BTreeMap<String, u64>,
+    cow_devices: BTreeSet<u64>,
     free_space_overrides: BTreeMap<u64, u64>,
     #[cfg(all(test, feature = "shuttle"))]
     paused_paths: BTreeMap<PathBuf, PausedWrite>,
@@ -369,6 +368,7 @@ impl InMemoryDisk {
             path_devices: BTreeMap::new(),
             #[cfg(feature = "simulation")]
             prefix_devices: BTreeMap::new(),
+            cow_devices: BTreeSet::new(),
             free_space_overrides: BTreeMap::new(),
             #[cfg(all(test, feature = "shuttle"))]
             paused_paths: BTreeMap::new(),
@@ -443,6 +443,36 @@ impl InMemoryDisk {
     #[cfg(feature = "simulation")]
     pub(crate) fn file_device(&self, path: &Path) -> io::Result<u64> {
         Ok(self.inode(self.named(path)?).device)
+    }
+
+    #[cfg(feature = "simulation")]
+    pub(crate) fn set_overwrites_allocate_blocks(&mut self, enabled: bool) {
+        self.set_device_overwrites_allocate_blocks(Self::DEFAULT_DEVICE, enabled);
+    }
+
+    #[cfg(feature = "simulation")]
+    pub(crate) fn overwrites_allocate_blocks(&self) -> bool {
+        self.is_cow_device(Self::DEFAULT_DEVICE)
+    }
+
+    #[cfg(feature = "simulation")]
+    pub(crate) fn set_device_overwrites_allocate_blocks(&mut self, device: u64, enabled: bool) {
+        assert!(
+            !self
+                .inodes
+                .values()
+                .any(|inode| inode.device == device && inode.opens > 0),
+            "cannot set the copy-on-write mode while a file is open on simulated device {device}"
+        );
+        if enabled {
+            self.cow_devices.insert(device);
+        } else {
+            self.cow_devices.remove(&device);
+        }
+    }
+
+    pub(crate) fn is_cow_device(&self, device: u64) -> bool {
+        self.cow_devices.contains(&device)
     }
 
     #[cfg(feature = "simulation")]
@@ -665,14 +695,15 @@ impl InMemoryDisk {
     fn write_inode_at(&mut self, inode_id: u64, bytes: &[u8], offset: u64) -> io::Result<()> {
         let inode = self.inode(inode_id);
         let device = inode.device;
+        let cow = self.is_cow_device(device);
         if let Some(&free) = self.free_space_overrides.get(&device) {
-            let needed = inode.data.new_allocation_bytes(bytes.len(), offset);
-            if needed > free {
+            let (required, net_new) = inode.data.write_allocation_bytes(bytes.len(), offset, cow);
+            if required > free {
                 return Err(io::Error::from_raw_os_error(Error::raw_os_error(
                     io::ErrorKind::StorageFull,
                 )));
             }
-            self.free_space_overrides.insert(device, free - needed);
+            self.free_space_overrides.insert(device, free - net_new);
         }
         self.inode_mut(inode_id).data.write_at(bytes, offset);
         Ok(())
@@ -798,7 +829,10 @@ impl OpenFile {
     }
 
     pub(crate) fn overwrites_allocate_blocks(&self) -> bool {
-        false
+        let Ok(disk) = self.active_disk() else {
+            return false;
+        };
+        disk.is_cow_device(disk.inode(self.0.inode).device)
     }
 
     pub(crate) fn free_bytes(&self) -> io::Result<u64> {
@@ -1107,16 +1141,23 @@ impl SparsePages {
         self.pages.len() as u64 * PAGE_SIZE_U64
     }
 
-    fn new_allocation_bytes(&self, len: usize, offset: u64) -> u64 {
+    fn write_allocation_bytes(&self, len: usize, offset: u64, cow: bool) -> (u64, u64) {
         if len == 0 {
-            return 0;
+            return (0, 0);
         }
         let first_page = offset / PAGE_SIZE_U64;
         let last_page = (offset + len as u64 - 1) / PAGE_SIZE_U64;
+        let total_pages = last_page - first_page + 1;
         let new_pages = (first_page..=last_page)
             .filter(|page| !self.pages.contains_key(page))
             .count() as u64;
-        new_pages.saturating_mul(PAGE_SIZE_U64)
+        let net_new = new_pages.saturating_mul(PAGE_SIZE_U64);
+        let required = if cow {
+            total_pages.saturating_mul(PAGE_SIZE_U64)
+        } else {
+            net_new
+        };
+        (required, net_new)
     }
 
     /// The page `at` falls in, where in it, and how many of `left` bytes fit before its end.

@@ -182,6 +182,40 @@ impl Simulation {
         self.core.disk().free_space_override()
     }
 
+    /// Sets the overwrite mode for the default device `0`.
+    /// With copy-on-write, an overwrite needs new blocks before the device can release the old blocks.
+    /// By default, the device overwrites the blocks in place.
+    ///
+    /// # Panics
+    ///
+    /// This method panics if a file is open on the default device.
+    pub fn set_overwrites_allocate_blocks(&self, enabled: bool) {
+        self.core.disk().set_overwrites_allocate_blocks(enabled);
+    }
+
+    /// Returns `true` if simulated files on the default device `0` are configured with
+    /// Copy-on-Write overwrite semantics.
+    pub fn overwrites_allocate_blocks(&self) -> bool {
+        self.core.disk().overwrites_allocate_blocks()
+    }
+
+    /// Sets the overwrite mode for `device` to copy-on-write (`true`) or in-place (`false`, the default).
+    ///
+    /// # Panics
+    ///
+    /// This method panics if a file is open on `device`.
+    pub fn set_device_overwrites_allocate_blocks(&self, device: u64, enabled: bool) {
+        self.core
+            .disk()
+            .set_device_overwrites_allocate_blocks(device, enabled);
+    }
+
+    /// Returns `true` if simulated files on filesystem `device` are configured with Copy-on-Write
+    /// overwrite semantics.
+    pub fn device_overwrites_allocate_blocks(&self, device: u64) -> bool {
+        self.core.disk().is_cow_device(device)
+    }
+
     /// Assigns an exact simulated file `path` to filesystem `device` (default `0`).
     ///
     /// # Panics
