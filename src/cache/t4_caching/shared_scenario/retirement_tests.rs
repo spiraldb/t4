@@ -298,23 +298,37 @@ fn adapter_reads_confirm_the_snapshot_before_return() {
 
         let mut answer = block_on(remote.get(&path)).unwrap();
         // No body poll or StartRead can confirm these metadata-only paths.
-        answer.meta.size = 33 * BLOCK_SIZE_U64;
+        let before = remote.observations();
+        answer.meta.e_tag = None;
         client.remember_without_sync(&path, &answer);
         assert_eq!(store.unconfirmed_retirements(), 1);
-        let stream = block_on(client.get(&path)).unwrap();
-        assert_eq!(stream.meta, answer.meta);
-        drop(stream);
+        assert_eq!(block_on(client.head(&path)).unwrap(), answer.meta);
         assert_eq!(store.unconfirmed_retirements(), 0);
+
         answer.meta = meta.clone();
         client.remember_without_sync(&path, &answer);
         assert_eq!(store.unconfirmed_retirements(), 1);
-        assert_eq!(block_on(client.open(&path)).unwrap().meta(), &meta);
+        let options = GetOptions::new()
+            .with_if_match(meta.e_tag.clone())
+            .with_range(Some(meta.size..meta.size + 1));
+        assert!(matches!(
+            block_on(client.get_opts(&path, options)),
+            Err(object_store::Error::Generic { .. })
+        ));
         assert_eq!(store.unconfirmed_retirements(), 0);
+
         answer.meta.e_tag = None;
+        client.remember_without_sync(&path, &answer);
+        assert_eq!(store.unconfirmed_retirements(), 1);
+        assert_eq!(block_on(client.open(&path)).unwrap().meta(), &answer.meta);
+        assert_eq!(store.unconfirmed_retirements(), 0);
+
+        answer.meta = meta;
         client.remember_without_sync(&path, &answer);
         assert_eq!(store.unconfirmed_retirements(), 1);
         assert!(block_on(client.get_ranges(&path, &[0..0, 1..2])).is_err());
         assert_eq!(store.unconfirmed_retirements(), 0);
+        assert_eq!(remote.observations(), before);
         assert!(store.shared_role().unwrap().client_closed());
         run.finish(3);
     });

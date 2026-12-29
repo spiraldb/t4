@@ -1,7 +1,6 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::hash::{DefaultHasher, Hasher};
-use std::mem::discriminant;
 use std::num::NonZeroUsize;
 use std::pin::Pin;
 use std::sync::{PoisonError, Weak};
@@ -72,7 +71,7 @@ impl KnownFile {
 
     #[inline]
     pub(super) fn needs_retirement_sync(&self, store: &CacheStore) -> bool {
-        if matches!(store, CacheStore::InProcess(_)) {
+        if matches!(store, CacheStore::InProcess(..)) {
             debug_assert_eq!(self.barrier_gen.load(Ordering::Relaxed), 0);
             return false;
         }
@@ -124,6 +123,25 @@ impl KnownFile {
             && (attributes.is_none() || self.attributes.as_ref() == attributes)
     }
 
+    /// A wrapper can rewrite the path. A missing version adds no evidence.
+    pub(super) fn matches_untagged(&self, meta: &ObjectMeta) -> bool {
+        self.meta.size == meta.size
+            && self.meta.last_modified == meta.last_modified
+            && self.meta.e_tag == meta.e_tag
+            && (self.meta.version.is_none()
+                || meta.version.is_none()
+                || self.meta.version == meta.version)
+    }
+
+    fn other_versions(meta: &ObjectMeta) -> PathRetirement<'_> {
+        meta.e_tag
+            .as_deref()
+            .map_or(PathRetirement::All, |e_tag| PathRetirement::ExceptVersion {
+                e_tag,
+                size: meta.size,
+            })
+    }
+
     /// Only a tag and a size can identify the same bytes.
     pub(super) fn has_bytes_of(&self, meta: &ObjectMeta) -> bool {
         meta.e_tag.is_some() && self.meta.e_tag == meta.e_tag && self.meta.size == meta.size
@@ -163,6 +181,12 @@ enum KnownEntry {
 const _: () = assert!(size_of::<KnownEntry>() == 16);
 
 impl KnownEntry {
+    /// A 304 supports the requested tag. A 412 rules out the requested tag.
+    fn on_conditional_error(&self, retirement: PathRetirement<'_>) -> bool {
+        KnownFiles::single_etag(self.e_tag())
+            .is_some_and(|tag| !retirement.matches_meta(tag, self.file().meta.size))
+    }
+
     fn duplicate(
         &self,
         meta: &ObjectMeta,
@@ -491,6 +515,7 @@ impl KnownFiles {
         location: &Path,
         expected_e_tag: &str,
     ) -> Option<(Arc<KnownFile>, bool)> {
+        let expected_e_tag = Self::single_etag(Some(expected_e_tag))?;
         let key = Self::key(location);
         self.metas
             .read(key, |entry| {
@@ -629,13 +654,7 @@ impl KnownFiles {
             .map(|(_, entry)| entry)
             .filter(|entry| entry.file().has_bytes_of(meta));
         let barrier_gen = if !matches!(&compatible, Some(KnownEntry::Verified { .. })) {
-            let scope = meta.e_tag.as_deref().map_or(PathRetirement::All, |e_tag| {
-                PathRetirement::ExceptVersion {
-                    e_tag,
-                    size: meta.size,
-                }
-            });
-            self.retire_cache_paths(Some((key, scope)))
+            self.retire_cache_paths(Some((key, KnownFile::other_versions(meta))))
         } else {
             0
         };
@@ -794,15 +813,19 @@ impl KnownFiles {
     }
 
     pub(super) fn single_etag(raw: Option<&str>) -> Option<&str> {
-        raw.map(str::trim)
-            .filter(|tag| *tag != "*" && !tag.contains(','))
+        raw.map(str::trim).filter(|tag| {
+            !tag.is_empty() && *tag != "*" && !tag.contains(',') && !tag.starts_with("W/")
+        })
     }
 
-    /// Forgets an entry that shows to be of another version than the store's: of it, a read under
-    /// `conditions` wouldn't have failed with `error`. Even when `KnownFiles` already holds a
-    /// compatible `Verified` version, advances its observation generation so older in-flight
-    /// `HEAD`/`GET` responses cannot install a contradicted version, and retires any rejected
-    /// `If-Match` ETag from `PathTable`. Returns `true` if a cache retirement was issued.
+    /// A malformed response contradicts the pin. A different verified version can remain.
+    pub(super) fn forget_rejected_read(&self, pinned: &ObjectMeta) {
+        self.invalidate_except(&pinned.location, PathRetirement::All, |entry| {
+            matches!(entry, KnownEntry::Verified { file, .. } if !file.has_bytes_of(pinned))
+        });
+    }
+
+    /// Only a single strong condition can narrow retirement to specific tags.
     pub(super) fn forget_on_error(
         &self,
         location: &Path,
@@ -810,69 +833,51 @@ impl KnownFiles {
         error: &object_store::Error,
     ) -> bool {
         use object_store::Error::{NotFound, NotModified, Precondition};
-        if !matches!(
-            error,
-            NotFound { .. } | NotModified { .. } | Precondition { .. }
-        ) {
-            return false;
-        }
-        if matches!(error, NotFound { .. }) {
-            self.forget_path(location);
-            return true;
-        }
-        let single_if_match = (conditions.if_unmodified_since.is_none()
-            && conditions.if_none_match.is_none()
-            && conditions.if_modified_since.is_none())
-        .then(|| Self::single_etag(conditions.if_match.as_deref()))
-        .flatten();
-        let single_if_none_match = (conditions.if_unmodified_since.is_none()
-            && conditions.if_match.is_none()
-            && conditions.if_modified_since.is_none())
-        .then(|| Self::single_etag(conditions.if_none_match.as_deref()))
-        .flatten();
-        // A timestamp-only 304 provides no ETag evidence and admits rollback to another ETag.
-        if matches!(error, NotModified { .. }) && conditions.if_none_match.is_none() {
-            self.forget_path(location);
-            return true;
-        }
+
         let retirement = match error {
-            Precondition { .. } => {
-                single_if_match.map_or(PathRetirement::All, PathRetirement::OnlyETag)
+            Precondition { .. } if conditions.if_none_match.is_none() => {
+                Self::single_etag(conditions.if_match.as_deref()).map(PathRetirement::OnlyETag)
             }
-            NotModified { .. } => {
-                single_if_none_match.map_or(PathRetirement::All, PathRetirement::ExceptETag)
+            NotModified { .. } if conditions.if_match.is_none() => {
+                Self::single_etag(conditions.if_none_match.as_deref())
+                    .map(PathRetirement::ExceptETag)
             }
-            _ => PathRetirement::All,
+            NotFound { .. } | NotModified { .. } | Precondition { .. } => None,
+            _ => return false,
         };
+        if let Some(scope) = retirement
+            && conditions.if_modified_since.is_none()
+            && conditions.if_unmodified_since.is_none()
+        {
+            self.invalidate_except(location, scope, |entry| entry.on_conditional_error(scope));
+        } else {
+            self.forget_path(location);
+        }
+        true
+    }
+
+    /// Advance the observation even for a compatible entry to fence earlier probes.
+    fn invalidate_except(
+        &self,
+        location: &Path,
+        retirement: PathRetirement<'_>,
+        keep: impl FnOnce(&KnownEntry) -> bool,
+    ) {
         let key = Self::key(location);
         let mut writes = self.stripe_for(key).writes.lock();
-        let kept_state = self.metas.read(key, |entry| {
-            let failed = conditions.check_preconditions(&entry.file().meta).err();
-            let stale = failed.map(|failed| discriminant(&failed)) != Some(discriminant(error));
-            let is_verified = matches!(entry, KnownEntry::Verified { .. });
-            (stale, is_verified, entry.file().meta.e_tag.clone())
-        });
-        let (metas_action, scope) = match kept_state.as_ref() {
-            Some((false, is_verified, entry_tag)) => {
-                let scope = if *is_verified {
-                    entry_tag
-                        .as_deref()
-                        .map_or(PathRetirement::All, PathRetirement::ExceptETag)
-                } else {
-                    retirement
-                };
-                (
-                    MetasMutation::BumpCompatibleObservation {
-                        verified: *is_verified,
-                    },
-                    scope,
-                )
-            }
-            Some((true, _, _)) | None => (MetasMutation::Remove, retirement),
+        let compatible = self.metas.read(key, Clone::clone).filter(keep);
+        let (action, scope) = match &compatible {
+            Some(KnownEntry::Verified { file, .. }) => (
+                MetasMutation::BumpCompatibleObservation { verified: true },
+                KnownFile::other_versions(&file.meta),
+            ),
+            Some(KnownEntry::Listed(_)) => (
+                MetasMutation::BumpCompatibleObservation { verified: false },
+                retirement,
+            ),
+            None => (MetasMutation::Remove, retirement),
         };
-        self.apply_path_invalidation(&mut writes, key, metas_action, Some(scope));
-
-        true
+        self.apply_path_invalidation(&mut writes, key, action, Some(scope));
     }
 
     pub(super) fn observe_answer_stream(

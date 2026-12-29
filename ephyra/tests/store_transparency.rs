@@ -939,18 +939,24 @@ impl CachedStore {
             } else if let Some(kind) = event.error_kind {
                 let tag = self.provenance.e_tag(name);
                 let current = self.stored(name).await;
-                let compatible = !(kind == StoreErrorKind::NotModified
-                    && event.options.if_none_match.is_none())
-                    && current
-                        .iter()
-                        .chain(self.superseded.get(&name))
-                        .any(|meta| {
-                            tag == meta.e_tag.as_deref()
-                                && event
-                                    .options
-                                    .check_preconditions(meta)
-                                    .is_err_and(|err| store_error_kind!(&err) == kind)
-                        });
+                // Each generated read has at most one condition. Only one strong tag
+                // can support the same error on the cached version.
+                let condition = match kind {
+                    StoreErrorKind::NotModified => event.options.if_none_match.as_deref(),
+                    StoreErrorKind::Precondition => event.options.if_match.as_deref(),
+                    _ => None,
+                };
+                let compatible = condition.map(str::trim).is_some_and(|tag| {
+                    !tag.is_empty() && tag != "*" && !tag.contains(',') && !tag.starts_with("W/")
+                }) && current.iter().chain(self.superseded.get(&name)).any(
+                    |meta| {
+                        tag == meta.e_tag.as_deref()
+                            && event
+                                .options
+                                .check_preconditions(meta)
+                                .is_err_and(|err| store_error_kind!(&err) == kind)
+                    },
+                );
                 if compatible {
                     self.provenance.bump_observation(name);
                 } else {
