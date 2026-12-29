@@ -373,15 +373,10 @@ impl T4Caching {
                 source: reason.into(),
             })
         };
-        let mut options = GetOptions::new().with_range(Some(merged.clone()));
-        let answer = if let Some(version) = &file.meta().version {
-            options.version = Some(version.to_owned());
-            let answer = self.backend.inner.get_opts(location, options).await?;
-            validate(&answer)?;
-            answer
-        } else {
-            self.forward_checked(location, options, validate).await?
-        };
+        let options = GetOptions::new()
+            .with_range(Some(merged.clone()))
+            .with_version(file.meta().version.clone());
+        let answer = self.forward_checked(location, options, validate).await?;
         let bytes = answer.bytes().await?;
         let expected_len = merged.end - merged.start;
         if bytes.len() as u64 != expected_len {
@@ -468,17 +463,23 @@ impl T4Caching {
         validate: impl FnOnce(&GetResult) -> object_store::Result<()>,
     ) -> object_store::Result<GetResult> {
         let known = &self.backend.known;
-        let before = known.before(location);
+        // A historical GET cannot establish the current version or prove its absence.
+        let before = options.version.is_none().then(|| known.before(location));
         let conditions = options.clone();
         let response = self.backend.inner.get_opts(location, options).await;
         let answer = match response.and_then(|answer| validate(&answer).map(|()| answer)) {
             Ok(answer) => answer,
             Err(error) => {
-                if known.forget_on_error(location, &conditions, &error) {
+                if (before.is_some() || matches!(error, object_store::Error::Precondition { .. }))
+                    && known.forget_on_error(location, &conditions, &error)
+                {
                     known.sync_forgets().await;
                 }
                 return Err(error);
             }
+        };
+        let Some(before) = before else {
+            return Ok(answer);
         };
         if !conditions.head
             && let Some(requested) = &conditions.range
@@ -626,11 +627,7 @@ impl ObjectStore for T4Caching {
             ..ObjectRead::new(&self.backend, &file, &options.extensions, None)
         };
         let first = range.start..first_end;
-        let read = if first_end < range.end {
-            reader.read_pinned(first).await.map(Some)
-        } else {
-            reader.read_cached(first).await
-        };
+        let read = reader.read_cached(first).await;
         let bytes = match read {
             Ok(Some(bytes)) => bytes,
             Ok(None) => return self.forward(location, options).await,

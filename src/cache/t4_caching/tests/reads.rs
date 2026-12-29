@@ -761,36 +761,49 @@ fn untagged_spans_ignore_the_backend_prefix_and_compare_version_evidence() {
 #[test]
 fn final_untagged_span_mismatch_retires_the_last_head() {
     crate::io::test_schedule::TestSchedule::once(|| {
-        let (_dir, store, inner) = t4_caching();
-        let path = Path::from("object");
-        put(inner.as_ref(), &path, &file_bytes(16, 0));
-        inner.on_get(|mem, path, opts| {
-            Box::pin(async move {
-                let head = opts.head;
-                let mut answer = mem.get_opts(path, opts).await?;
-                answer.meta.e_tag = None;
-                answer.meta.version = None;
-                if !head {
-                    answer.meta.size += 1;
-                }
-                Ok(answer)
-            })
-        });
-        assert!(matches!(
-            block_on(store.get_ranges(&path, &[0..1, 1..2])),
-            Err(object_store::Error::Precondition { .. })
-        ));
-        assert_eq!(inner.take_asked().len(), 6);
-        inner.clear_on_get();
-        assert!(block_on(store.head(&path)).unwrap().e_tag.is_some());
-        assert_eq!(inner.take_asked(), [Asked::Head]);
+        for pinned in [false, true] {
+            let (_dir, store, inner) = t4_caching();
+            let path = Path::from("object");
+            put(inner.as_ref(), &path, &file_bytes(16, 0));
+            inner.on_get(move |mem, path, mut opts| {
+                Box::pin(async move {
+                    let head = opts.head;
+                    if !head {
+                        assert_eq!(opts.version.take().as_deref(), pinned.then_some("v1"));
+                    }
+                    let mut answer = mem.get_opts(path, opts).await?;
+                    answer.meta.e_tag = None;
+                    answer.meta.version = pinned.then(|| if head { "v1" } else { "v2" }.into());
+                    if !head && !pinned {
+                        answer.meta.size += 1;
+                    }
+                    Ok(answer)
+                })
+            });
+            assert!(matches!(
+                block_on(store.get_ranges(&path, &[0..1, 1..2])),
+                Err(object_store::Error::Precondition { .. })
+            ));
+            assert_eq!(inner.take_asked().len(), 6);
+            inner.clear_on_get();
+            assert!(block_on(store.head(&path)).unwrap().e_tag.is_some());
+            assert_eq!(inner.take_asked(), [Asked::Head]);
+        }
     });
 }
 
 #[test]
 fn ambiguous_conditions_retire_warm_metadata_and_blocks() {
     crate::io::test_schedule::TestSchedule::once(|| {
-        for case in ["wildcard", "list", "weak-304", "weak-412", "timestamp"] {
+        for case in [
+            "wildcard",
+            "list",
+            "weak-304",
+            "weak-412",
+            "timestamp",
+            "empty",
+            "mixed",
+        ] {
             let (_dir, store, inner) = t4_caching();
             let path = Path::from(case);
             let old = file_bytes(32, 1);
@@ -817,6 +830,8 @@ fn ambiguous_conditions_retire_warm_metadata_and_blocks() {
             match case {
                 "wildcard" => options.if_none_match = Some("*".into()),
                 "list" => options.if_none_match = Some(format!("{old_tag}, {new_tag}")),
+                "empty" => options.if_match = Some(String::new()),
+                "mixed" => options.if_match = Some(r#""v1", W/"v2""#.into()),
                 "weak-304" => options.if_none_match = Some(old_tag),
                 "weak-412" => options.if_match = Some(r#" W/"other""#.into()),
                 "timestamp" => options.if_unmodified_since = Some(std::time::UNIX_EPOCH.into()),
@@ -838,21 +853,54 @@ fn ambiguous_conditions_retire_warm_metadata_and_blocks() {
 #[test]
 fn large_get_retries_an_overwrite_before_it_returns_headers() {
     crate::io::test_schedule::TestSchedule::once(|| {
+        let old = Bytes::from(vec![1; (37 * MIB) as usize]);
+        for range in [None, Some(GetRange::Offset(4 * MIB))] {
+            let (_dir, store, inner) = t4_caching();
+            let path = Path::from("overwrite");
+            put(inner.as_ref(), &path, &old);
+            let stale = block_on(store.head(&path)).unwrap();
+            let size = if range.is_some() { 38 * MIB } else { 64 };
+            let new = file_bytes(size, 2);
+            put(inner.as_ref(), &path, &new);
+            let fresh = block_on(inner.head(&path)).unwrap();
+            inner.take_asked();
+            let options = GetOptions::new().with_range(range.clone());
+            let answer = block_on(store.get_opts(&path, options)).unwrap();
+            let expected = range
+                .as_ref()
+                .map_or(0..size, |r| r.as_range(size).unwrap());
+            assert_ne!(stale.e_tag, fresh.e_tag);
+            assert_eq!(answer.meta, fresh);
+            assert_eq!(answer.range, expected);
+            assert_eq!(
+                block_on(answer.bytes()).unwrap(),
+                new.slice(expected.start as usize..)
+            );
+            assert_eq!(inner.take_asked().last(), Some(&Asked::Get(range)));
+        }
+    });
+}
+
+#[test]
+fn an_uncacheable_large_get_forwards_the_original_range_once() {
+    crate::io::test_schedule::TestSchedule::once(|| {
         let (_dir, store, inner) = t4_caching();
-        let path = Path::from("overwrite");
-        let old = Bytes::from(vec![1; (32 * MIB + 1) as usize]);
-        put(inner.as_ref(), &path, &old);
-        let stale = block_on(store.head(&path)).unwrap();
-        let new = file_bytes(64, 2);
-        put(inner.as_ref(), &path, &new);
-        let fresh = block_on(inner.head(&path)).unwrap();
+        let path = Path::from("x".repeat(PathTable::MAX_PATH_LEN + 1));
+        let data = Bytes::from(vec![3; (34 * MIB) as usize]);
+        put(inner.as_ref(), &path, &data);
+        let meta = block_on(store.head(&path)).unwrap();
         inner.take_asked();
-        let answer = block_on(store.get(&path)).unwrap();
-        assert_ne!(stale.e_tag, fresh.e_tag);
-        assert_eq!(answer.meta, fresh);
-        assert_eq!(answer.range, 0..64);
-        assert_eq!(block_on(answer.bytes()).unwrap(), new);
-        assert_eq!(inner.take_asked().last(), Some(&Asked::Get(None)));
+        let range = GetRange::Offset(MIB);
+        let options = GetOptions::new().with_range(Some(range.clone()));
+        let answer = block_on(store.get_opts(&path, options)).unwrap();
+        assert_eq!(answer.meta, meta);
+        assert_eq!(answer.range, MIB..34 * MIB);
+        assert_eq!(inner.take_asked(), [Asked::Get(Some(range))]);
+        assert_eq!(
+            block_on(answer.bytes()).unwrap(),
+            data.slice(MIB as usize..)
+        );
+        assert!(inner.take_asked().is_empty());
     });
 }
 
