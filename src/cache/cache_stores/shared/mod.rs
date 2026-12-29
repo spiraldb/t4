@@ -123,6 +123,19 @@ impl HandoffWait {
             slot: None,
         };
         std::future::poll_fn(|cx| {
+            if let Some(index) = registration.slot {
+                let state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+                if state.done {
+                    return Poll::Ready(());
+                }
+                if state.waiters[index]
+                    .as_ref()
+                    .is_some_and(|old| old.will_wake(cx.waker()))
+                {
+                    return Poll::Pending;
+                }
+            }
+            // A foreign clone can reenter the gate. Check completion again after it returns.
             let waker = cx.waker().clone();
             let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
             if state.done {

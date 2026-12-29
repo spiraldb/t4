@@ -137,7 +137,6 @@ impl<'c> ClientReads<'c> {
                 };
                 let slot = Rc::new(RefCell::new(ReadTaskSlot {
                     future: Some(served.serve().boxed_local()),
-                    waker: None,
                     inline_waker: None,
                 }));
                 self.tasks.push(ReadTask(Rc::clone(&slot)));
@@ -304,7 +303,6 @@ impl Drop for HeapOutputGuard {
 
 struct ReadTaskSlot<'c> {
     future: Option<LocalBoxFuture<'c, ()>>,
-    waker: Option<Waker>,
     inline_waker: Option<(Waker, Waker)>,
 }
 
@@ -315,41 +313,31 @@ impl Future for ReadTask<'_> {
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
         let mut slot = self.0.borrow_mut();
-        if slot.future.is_none() {
-            slot.waker = None;
-            slot.inline_waker = None;
+        let ReadTaskSlot {
+            future,
+            inline_waker,
+        } = &mut *slot;
+        let Some(task) = future else {
             return Poll::Ready(());
-        }
-        // Wrap `FuturesUnordered`'s child task waker as inline-safe so worker threads (`t4-io-worker`,
-        // `t4-disk-writer`, `t4-get-waker`) enqueue ready session tasks and ring `SessionWaker`
-        // directly without an extra foreign-waker relay thread hop.
-        let task_waker = match &slot.inline_waker {
-            Some((raw, wrapped)) if raw.will_wake(cx.waker()) => wrapped.clone(),
-            _ => {
-                let wrapped = WakerRelay::inline_safe_waker(cx.waker().clone());
-                slot.inline_waker = Some((cx.waker().clone(), wrapped.clone()));
-                wrapped
-            }
         };
-        let mut inner_cx = Context::from_waker(&task_waker);
-        let poll = slot
-            .future
-            .as_mut()
-            .expect("checked Some")
-            .as_mut()
-            .poll(&mut inner_cx);
-        match poll {
-            Poll::Ready(()) => {
-                slot.future = None;
-                slot.waker = None;
-                slot.inline_waker = None;
-                Poll::Ready(())
-            }
-            Poll::Pending => {
-                slot.waker = Some(cx.waker().clone());
-                Poll::Pending
-            }
+        // The raw waker also wakes an aborted task. Workers can use the wrapper
+        // to signal the session directly through the internal task queue.
+        if inline_waker
+            .as_ref()
+            .is_none_or(|(raw, _)| !raw.will_wake(cx.waker()))
+        {
+            *inline_waker = Some((
+                cx.waker().clone(),
+                WakerRelay::inline_safe_waker(cx.waker().clone()),
+            ));
         }
+        let (_, wrapped) = inline_waker.as_ref().expect("registered task waker");
+        let poll = task.as_mut().poll(&mut Context::from_waker(wrapped));
+        if poll.is_ready() {
+            *future = None;
+            *inline_waker = None;
+        }
+        poll
     }
 }
 
@@ -432,8 +420,10 @@ impl ReadInbox<'_> {
         };
         let (future, waker) = {
             let mut slot = task.borrow_mut();
-            slot.inline_waker = None;
-            (slot.future.take(), slot.waker.take())
+            (
+                slot.future.take(),
+                slot.inline_waker.take().map(|(raw, _)| raw),
+            )
         };
         drop(future);
         if let Some(waker) = waker {
@@ -866,7 +856,13 @@ impl<'c> ServedRead<'c> {
                     Poll::Ready(frame)
                 }
                 None => {
-                    frames.waker = Some(cx.waker().clone());
+                    if frames
+                        .waker
+                        .as_ref()
+                        .is_none_or(|old| !old.will_wake(cx.waker()))
+                    {
+                        frames.waker = Some(cx.waker().clone());
+                    }
                     Poll::Pending
                 }
             }

@@ -661,7 +661,7 @@ fn a_late_winner_reports_the_outcome_of_its_block_writes() {
         StallFinish,
     }
 
-    impl CacheStoreFetch<'static> for Stop {
+    impl CacheStoreFetch for Stop {
         fn range(&self) -> Range<u64> {
             0..4
         }
@@ -674,24 +674,20 @@ fn a_late_winner_reports_the_outcome_of_its_block_writes() {
         fn late_race(&self) -> Option<Duration> {
             Some(Duration::ZERO)
         }
-        fn land(&mut self, piece: Bytes) -> BoxFuture<'_, crate::Result<()>> {
+        async fn land(&mut self, piece: Bytes) -> crate::Result<()> {
             assert_eq!(piece, "abcd");
-            Box::pin(async move {
-                match self {
-                    Self::RejectPiece => Err(crate::Error::RangeOutOfBounds),
-                    Self::StallPiece => std::future::pending().await,
-                    _ => Ok(()),
-                }
-            })
+            match self {
+                Self::RejectPiece => Err(crate::Error::RangeOutOfBounds),
+                Self::StallPiece => std::future::pending().await,
+                _ => Ok(()),
+            }
         }
-        fn finish(self: Box<Self>) -> BoxFuture<'static, crate::Result<()>> {
-            Box::pin(async move {
-                match *self {
-                    Self::RejectFinish => Err(crate::Error::RangeOutOfBounds),
-                    Self::StallFinish => std::future::pending().await,
-                    _ => unreachable!(),
-                }
-            })
+        async fn finish(self) -> crate::Result<()> {
+            match self {
+                Self::RejectFinish => Err(crate::Error::RangeOutOfBounds),
+                Self::StallFinish => std::future::pending().await,
+                _ => unreachable!(),
+            }
         }
     }
 
@@ -710,7 +706,7 @@ fn a_late_winner_reports_the_outcome_of_its_block_writes() {
             .build()
             .unwrap();
         let file = cache.open("f", None, 4);
-        let mut fetch = Box::pin(cache.inner.network.fetch(&file, Box::new(stop)));
+        let mut fetch = Box::pin(cache.inner.network.fetch(&file, stop));
         let mut cx = std::task::Context::from_waker(futures_util::task::noop_waker_ref());
         let result = fetch.as_mut().poll(&mut cx);
         let stalls = matches!(stop, Stop::StallPiece | Stop::StallFinish);

@@ -563,7 +563,7 @@ mod tests {
             assert_eq!(ranges, [0..MIB, size - MIB..size]);
             for mut fetch in planned.fetches {
                 block_on(fetch.land(bytes::Bytes::from(vec![7; MIB as usize]))).unwrap();
-                block_on(fetch.finish_owned()).unwrap();
+                block_on(fetch.finish()).unwrap();
             }
             assert!(matches!(
                 block_on(planned.ended).unwrap(),

@@ -420,13 +420,15 @@ fn landed_bytes_are_the_frames_own() {
 
 #[test]
 fn empty_fetch_range_is_malformed() {
-    let mut frame = FrameWriter { frame: Vec::new() };
+    let mut frame = FrameWriter {
+        frame: Header::Heap(Vec::new()),
+    };
     frame.next_step(&NextStep::Fetch(vec![FetchSpec::new(
         7..7,
         NonZeroU8::MIN,
         None,
     )]));
-    let mut reader = FrameReader::new(&frame.frame);
+    let mut reader = FrameReader::new(frame.frame.as_slice());
     assert!(
         matches!(reader.next_step(), Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::InvalidData)
     );
@@ -451,8 +453,25 @@ fn outbound_parts_keep_the_payload_and_match_the_wire_format() {
         ] {
             assert_eq!(parts.payload.as_ptr(), payload.as_ptr());
             assert_eq!(parts.len(), expected.len());
-            assert_eq!(parts.header, expected[..expected.len() - len]);
+            assert_eq!(parts.header.as_slice(), &expected[..expected.len() - len]);
             assert_eq!(parts.payload, expected[expected.len() - len..]);
+        }
+    }
+}
+
+#[test]
+fn small_control_headers_stay_inline() {
+    let headers = client_frames()
+        .into_iter()
+        .map(|frame| frame.into_parts().header)
+        .chain(
+            owner_frames()
+                .into_iter()
+                .map(|frame| frame.into_parts().header),
+        );
+    for header in headers {
+        if header.as_slice().len() <= 38 {
+            assert!(matches!(header, Header::Inline { .. }));
         }
     }
 }

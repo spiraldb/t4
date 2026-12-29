@@ -22,7 +22,7 @@ use super::super::{ClientRetirements, RetirementReceipt};
 use crate::cache::cache_stores::VersionIdSource;
 use crate::cache::cache_stores::shared::protocol::{
     ClientFrame, ClientRegion, FrameReader, FrameReceiver, FrameSender, FrameSocket, Hello,
-    MAX_OPEN_READS, OwnerAddress, OwnerFrame, PROTOCOL_VERSION, RegionSpan,
+    MAX_OPEN_READS, OwnerAddress, OwnerFrame, PROTOCOL_VERSION, RegionSpan, SpanName,
 };
 use crate::cache::cache_stores::shared::spin_wait::SpinWait;
 use crate::cache::policy::{Io, IoEvent, ReadPolicy};
@@ -41,6 +41,9 @@ pub(in crate::cache) struct OwnerConnection {
     outgoing: std::sync::Arc<FrameSender>,
     reader: Option<JoinHandle<()>>,
 }
+
+/// The read number, its output span, and the StartRead and Finish calls in wire order.
+type ReadAdmission = (u64, Option<RegionSpan>, [WaitingCall; 2]);
 
 impl OwnerConnection {
     pub(in crate::cache::cache_stores::shared) fn disconnect(&self) {
@@ -222,54 +225,54 @@ impl OwnerConnection {
     }
 
     pub(super) async fn call(&self, call: impl FnOnce(u64) -> ClientFrame) -> Result<OwnerFrame> {
-        self.send_call(call)?.await
-    }
-
-    pub(super) fn send_call(&self, call: impl FnOnce(u64) -> ClientFrame) -> Result<WaitingCall> {
         let waiting = self.calls.wait()?;
         self.tell(call(waiting.number));
-        Ok(waiting)
+        waiting.await
     }
 
-    pub(super) fn send_deferred_call(
+    pub(super) fn send_read_call(
         &self,
+        read: u64,
+        armed: bool,
         call: impl FnOnce(u64) -> ClientFrame,
     ) -> Result<WaitingCall> {
-        let waiting = self.calls.wait_deferred()?;
+        let waiting = self.calls.wait_for_read(read, armed)?;
         self.tell(call(waiting.number));
         Ok(waiting)
     }
 
     pub(super) fn send_start_read(
         &self,
-        read: u64,
-        start: impl FnOnce(u64) -> Vec<u8>,
-    ) -> Result<(WaitingCall, WaitingCall)> {
-        let (started, finish) = self.calls.wait_pair()?;
+        output_len: Option<u64>,
+        start: impl FnOnce(u64, u64, Option<SpanName>) -> Vec<u8>,
+    ) -> Result<Option<ReadAdmission>> {
+        let Some((read, [started, finish])) = self.calls.start_read()? else {
+            return Ok(None);
+        };
+        let output = output_len.and_then(|len| self.span(len));
         let frames = [
-            start(started.number),
+            start(started.number, read, output.as_ref().map(RegionSpan::name)).into(),
             ClientFrame::Finish {
                 call: finish.number,
                 read,
             }
-            .encode(),
+            .into_parts(),
         ];
         #[cfg(feature = "object-store")]
         self.flush_and_attach_receipt(started.number, PendingRetirement::StartRead);
-        self.send_encoded(frames);
-        Ok((started, finish))
-    }
-
-    pub(super) fn tell(&self, frame: ClientFrame) {
-        self.send_encoded([frame.encode()]);
-    }
-
-    fn send_encoded<const N: usize>(&self, frames: [Vec<u8>; N]) {
         #[cfg(test)]
         for frame in &frames {
             (self.traffic.sent).fetch_add(frame.len() as u64, Ordering::Relaxed);
         }
         self.outgoing.send(frames);
+        Ok(Some((read, output, [started, finish])))
+    }
+
+    pub(super) fn tell(&self, frame: ClientFrame) {
+        let frame = frame.into_parts();
+        #[cfg(test)]
+        (self.traffic.sent).fetch_add(frame.len() as u64, Ordering::Relaxed);
+        self.outgoing.send([frame]);
     }
 
     #[cfg(feature = "object-store")]
@@ -283,7 +286,9 @@ impl OwnerConnection {
     #[cfg(feature = "object-store")]
     fn tell_encoded(&self, wire: Vec<u8>) {
         if !wire.is_empty() {
-            self.send_encoded([wire]);
+            #[cfg(test)]
+            (self.traffic.sent).fetch_add(wire.len() as u64, Ordering::Relaxed);
+            self.outgoing.send([wire]);
         }
     }
 
@@ -374,19 +379,6 @@ impl OwnerConnection {
             OwnerFrame::KnownSize { size, .. } => Ok(size),
             answer => Err(Self::unexpected(&answer)),
         }
-    }
-
-    /// Soft client-side admission check matching the owner's hard per-session cap so excess
-    /// concurrent reads fall back to remote storage without disconnecting healthy sibling reads.
-    pub(super) fn try_take_read_number(&self) -> Option<u64> {
-        let mut calls = self.calls.calls();
-        if calls.reads.len() >= MAX_OPEN_READS {
-            return None;
-        }
-        let read = calls.next_read;
-        calls.next_read += 1;
-        calls.reads.insert(read, ReadEvents::default());
-        Some(read)
     }
 
     pub(super) fn release_read(&self, read: u64) {
@@ -520,11 +512,17 @@ impl PendingRetirement {
     }
 }
 
+struct Reply {
+    frame: OwnerFrame,
+    events: Vec<IoEvent<'static>>,
+}
+
 struct CallEntry {
+    collect_for: Option<u64>,
     number: u64,
     #[cfg(feature = "object-store")]
     retirement: Option<PendingRetirement>,
-    completion: Arc<TaskCompletion<OwnerFrame>>,
+    completion: Arc<TaskCompletion<Reply>>,
     #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
     armed_at: Option<std::time::Instant>,
 }
@@ -542,6 +540,12 @@ struct CallState {
     next: u64,
     waiting: CallSlots,
     owner_gone: bool,
+}
+
+impl CallState {
+    fn events(&mut self, read: u64) -> &mut ReadEvents {
+        self.reads.get_mut(&read).expect("live read number")
+    }
 }
 
 // A deferred Finish can outlive many turns of the index. A session can
@@ -570,7 +574,6 @@ impl CallSlots {
         }
     }
 
-    #[cfg(feature = "object-store")]
     fn get_mut(&mut self, number: u64) -> Option<&mut CallEntry> {
         self.slots
             .get_mut((number & 0xff) as usize)
@@ -598,58 +601,58 @@ impl CallSlots {
 
 impl CallTable {
     fn wait(self: &std::sync::Arc<Self>) -> Result<WaitingCall> {
-        let [call] = self.register_many([true])?;
+        let [call] = self.register(&mut self.calls(), None, [true])?;
         Ok(call)
     }
 
-    fn wait_deferred(self: &std::sync::Arc<Self>) -> Result<WaitingCall> {
-        let [call] = self.register_many([false])?;
+    fn wait_for_read(self: &std::sync::Arc<Self>, read: u64, armed: bool) -> Result<WaitingCall> {
+        let [call] = self.register(&mut self.calls(), Some(read), [armed])?;
         Ok(call)
     }
 
-    fn wait_pair(self: &std::sync::Arc<Self>) -> Result<(WaitingCall, WaitingCall)> {
-        let [first, second] = self.register_many([true, false])?;
-        Ok((first, second))
+    /// Admit the read and both calls together. Excess reads bypass the shared owner.
+    fn start_read(self: &std::sync::Arc<Self>) -> Result<Option<(u64, [WaitingCall; 2])>> {
+        let mut calls = self.calls();
+        if calls.reads.len() >= MAX_OPEN_READS {
+            return Ok(None);
+        }
+        let read = calls.next_read;
+        let pair = self.register(&mut calls, Some(read), [true, false])?;
+        calls.next_read += 1;
+        calls.reads.insert(read, ReadEvents::default());
+        Ok(Some((read, pair)))
     }
 
-    fn register_many<const N: usize>(
+    fn register<const N: usize>(
         self: &std::sync::Arc<Self>,
+        calls: &mut CallState,
+        collect_for: Option<u64>,
         armed: [bool; N],
     ) -> Result<[WaitingCall; N]> {
-        #[cfg(all(feature = "shuttle", any(test, t4_simulated)))]
-        let _ = armed;
-        if self.owner_gone() {
+        if calls.owner_gone {
             return Err(Self::gone_error());
         }
-        let answers: [Arc<TaskCompletion<OwnerFrame>>; N] =
-            std::array::from_fn(|_| Arc::new(TaskCompletion::new()));
+        let base = calls.next;
+        calls.next = base.checked_add(N as u64).ok_or_else(Self::gone_error)?;
         #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
         let now = armed.iter().any(|&a| a).then(std::time::Instant::now);
-        let base = {
-            let mut calls = self.calls();
-            if calls.owner_gone {
-                return Err(Self::gone_error());
-            }
-            let base = calls.next;
-            calls.next = base.checked_add(N as u64).ok_or_else(Self::gone_error)?;
-            for (idx, answer) in answers.iter().enumerate() {
-                calls.waiting.insert(CallEntry {
-                    number: base + idx as u64,
-                    #[cfg(feature = "object-store")]
-                    retirement: None,
-                    completion: Arc::clone(answer),
-                    #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
-                    armed_at: if armed[idx] { now } else { None },
-                });
-            }
-            base
-        };
-        let mut iter = answers.into_iter().enumerate();
-        Ok(std::array::from_fn(|_| {
-            let (idx, answer) = iter.next().expect("exact length N");
+        #[cfg(all(feature = "shuttle", any(test, t4_simulated)))]
+        let _ = armed;
+        Ok(std::array::from_fn(|idx| {
+            let number = base + idx as u64;
+            let answer = Arc::new(TaskCompletion::new());
+            calls.waiting.insert(CallEntry {
+                number,
+                collect_for,
+                #[cfg(feature = "object-store")]
+                retirement: None,
+                completion: Arc::clone(&answer),
+                #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
+                armed_at: if armed[idx] { now } else { None },
+            });
             WaitingCall {
                 table: std::sync::Arc::clone(self),
-                number: base + idx as u64,
+                number,
                 answer,
                 allow_spin: true,
                 in_table: true,
@@ -687,7 +690,7 @@ impl CallTable {
             drop(calls);
             let sender = self.outgoing.upgrade().ok_or_else(Self::gone_error)?;
             let waiting = self.wait()?;
-            sender.send([ClientFrame::sync_barrier(waiting.number).encode()]);
+            sender.send([ClientFrame::sync_barrier(waiting.number).into_parts()]);
             *probe = Some(waiting);
         }
         Ok(())
@@ -720,15 +723,20 @@ impl CallTable {
         let Some(call) = answer.call() else {
             return Err(FrameReader::malformed("answer: of no call"));
         };
-        let waiting = {
+        let (waiting, events) = {
             let mut calls = self.calls();
             if call >= calls.next {
                 return Err(FrameReader::malformed("answer: to no call made"));
             }
-            calls.waiting.remove(call)
-        };
-        let Some(waiting) = waiting else {
-            return Ok(());
+            let Some(waiting) = calls.waiting.remove(call) else {
+                return Ok(());
+            };
+            let events = waiting
+                .collect_for
+                .and_then(|read| calls.reads.get_mut(&read))
+                .map(|events| std::mem::take(&mut events.queued))
+                .unwrap_or_default();
+            (waiting, events)
         };
         // The reply proves FIFO progress even if the caller never polls again.
         #[cfg(feature = "object-store")]
@@ -741,7 +749,10 @@ impl CallTable {
                 .unwrap_or_else(PoisonError::into_inner)
                 .confirm(receipt);
         }
-        if let Some(waker) = waiting.completion.complete_taking_waker(Ok(answer)) {
+        if let Some(waker) = waiting.completion.complete_taking_waker(Ok(Reply {
+            frame: answer,
+            events,
+        })) {
             self.relay.wake(waker);
         }
         Ok(())
@@ -795,7 +806,7 @@ impl CallTable {
 pub(super) struct WaitingCall {
     table: std::sync::Arc<CallTable>,
     number: u64,
-    answer: Arc<TaskCompletion<OwnerFrame>>,
+    answer: Arc<TaskCompletion<Reply>>,
     allow_spin: bool,
     in_table: bool,
 }
@@ -808,23 +819,35 @@ impl WaitingCall {
         read: u64,
         reads: &dyn ReadPolicy,
     ) -> Result<OwnerFrame> {
+        let mut subscribed = false;
         std::future::poll_fn(|cx| {
-            // Poll first so the batch includes every event before a ready reply.
-            let result = Pin::new(&mut self).poll(cx);
-            let waker = result.is_pending().then(|| cx.waker().clone());
-            let (batch, old) = {
+            let mut result = Pin::new(&mut self).poll_reply(cx);
+            let batch = if let Poll::Ready(Ok(reply)) = &mut result {
+                // An immediate reply needs no second lock. Only a prior poll can leave a waker.
+                if subscribed {
+                    let old = self.table.calls().events(read).waker.take();
+                    drop(old);
+                }
+                std::mem::take(&mut reply.events)
+            } else {
+                let waker = result.is_pending().then(|| cx.waker().clone());
                 let mut calls = self.table.calls();
-                let events = calls.reads.get_mut(&read).expect("live read number");
-                (
-                    std::mem::take(&mut events.queued),
-                    std::mem::replace(&mut events.waker, waker),
-                )
+                // A removed call owns its batch. Do not drain a later reply's events.
+                if result.is_pending() && calls.waiting.get_mut(self.number).is_none() {
+                    return Poll::Pending;
+                }
+                let events = calls.events(read);
+                subscribed = waker.is_some();
+                let batch = std::mem::take(&mut events.queued);
+                let old = std::mem::replace(&mut events.waker, waker);
+                drop(calls);
+                drop(old);
+                batch
             };
-            drop(old);
             for event in batch {
                 reads.on_io(&event);
             }
-            result
+            result.map_ok(|reply| reply.frame)
         })
         .await
     }
@@ -837,8 +860,8 @@ impl WaitingCall {
     fn poll_once(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
-        spin: impl FnOnce(&TaskCompletion<OwnerFrame>),
-    ) -> Poll<Result<OwnerFrame>> {
+        spin: impl FnOnce(&TaskCompletion<Reply>),
+    ) -> Poll<Result<Reply>> {
         let this = self.get_mut();
         if this.allow_spin {
             this.allow_spin = false;
@@ -853,17 +876,19 @@ impl WaitingCall {
         }
         poll
     }
+
+    fn poll_reply(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<Reply>> {
+        self.poll_once(cx, |answer| {
+            let _ = SpinWait::BEFORE_SLEEP.until(|| Ok::<_, Infallible>(answer.is_ready()));
+        })
+    }
 }
 
 impl Future for WaitingCall {
     type Output = Result<OwnerFrame>;
 
-    /// Spins once on the first poll before leaving the task to sleep: answered meanwhile, it
-    /// needs no wakeup, while subsequent re-polls do not spin again.
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        self.poll_once(cx, |answer| {
-            let _ = SpinWait::BEFORE_SLEEP.until(|| Ok::<_, Infallible>(answer.is_ready()));
-        })
+        self.poll_reply(cx).map_ok(|reply| reply.frame)
     }
 }
 

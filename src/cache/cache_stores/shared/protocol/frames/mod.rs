@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 
-use super::frame_socket::Outbound;
+use super::frame_socket::{Header, Outbound};
 use super::region::SpanName;
 use crate::cache::policy::{BlockSource, IoPhase, PlannedGet, ReadIntent, ReadPlan};
 use crate::cache::storage::{FileVersion, LocatedRun};
@@ -244,7 +244,7 @@ impl ClientFrame {
         frame.range(range);
         frame.intent(intent);
         frame.span(output);
-        frame.finish()
+        frame.finish().into_vec()
     }
 
     pub(in crate::cache::cache_stores::shared) fn into_parts(self) -> Outbound {
@@ -257,14 +257,14 @@ impl ClientFrame {
     }
 
     pub(in crate::cache::cache_stores::shared) fn encode(&self) -> Vec<u8> {
-        let mut wire = self.header();
+        let mut wire = self.header().into_vec();
         if let Self::Land { bytes, .. } = self {
             wire.extend_from_slice(bytes);
         }
         wire
     }
 
-    fn header(&self) -> Vec<u8> {
+    fn header(&self) -> Header {
         match self {
             Self::Hello { version, region } => {
                 let mut frame = FrameWriter::new(Self::HELLO);
@@ -282,7 +282,15 @@ impl ClientFrame {
                 range,
                 intent,
                 output,
-            } => Self::encode_start(*call, *read, (path, e_tag), *size, range, *intent, *output),
+            } => Header::Heap(Self::encode_start(
+                *call,
+                *read,
+                (path, e_tag),
+                *size,
+                range,
+                *intent,
+                *output,
+            )),
             Self::TakeGets { call, read, plan } => {
                 let mut frame =
                     FrameWriter::with_capacity(Self::TAKE_GETS, 29 + 18 * plan.gets().len());
@@ -455,7 +463,7 @@ impl OwnerFrame {
     }
 
     pub(in crate::cache::cache_stores::shared) fn encode(&self) -> Vec<u8> {
-        let mut wire = self.header();
+        let mut wire = self.header().into_vec();
         if let Self::Served {
             bytes: Some(bytes), ..
         } = self
@@ -465,7 +473,7 @@ impl OwnerFrame {
         wire
     }
 
-    fn header(&self) -> Vec<u8> {
+    fn header(&self) -> Header {
         match self {
             Self::Welcome { version, region } => {
                 let mut frame = FrameWriter::new(Self::WELCOME);
@@ -600,45 +608,65 @@ impl OwnerFrame {
 }
 
 pub(in crate::cache::cache_stores::shared) struct FrameWriter {
-    frame: Vec<u8>,
+    frame: Header,
 }
 
 impl FrameWriter {
     const LENGTH_BYTES: usize = size_of::<u64>();
 
     fn new(tag: u8) -> Self {
-        Self::with_capacity(tag, 64)
+        let mut bytes = [0; Header::INLINE_BYTES];
+        bytes[Self::LENGTH_BYTES] = tag;
+        Self {
+            frame: Header::Inline {
+                bytes,
+                len: (Self::LENGTH_BYTES + 1) as u8,
+            },
+        }
     }
 
     fn with_capacity(tag: u8, capacity: usize) -> Self {
-        let mut frame = Vec::with_capacity(capacity);
-        frame.extend_from_slice(&[0; Self::LENGTH_BYTES]);
-        frame.push(tag);
-        Self { frame }
+        let mut frame = Self::new(tag);
+        frame
+            .frame
+            .reserve(capacity.saturating_sub(Self::LENGTH_BYTES + 1));
+        frame
     }
 
-    fn numbered(tag: u8, number: u64) -> Vec<u8> {
+    fn numbered(tag: u8, number: u64) -> Header {
         let mut frame = Self::new(tag);
         frame.u64(number);
         frame.finish()
     }
 
-    fn finish(self) -> Vec<u8> {
+    fn finish(self) -> Header {
         self.finish_with(0)
     }
 
-    fn finish_with(mut self, payload: usize) -> Vec<u8> {
-        let body = (self.frame.len() - Self::LENGTH_BYTES + payload) as u64;
-        self.frame[..Self::LENGTH_BYTES].copy_from_slice(&body.to_le_bytes());
+    fn finish_with(mut self, payload: usize) -> Header {
+        let body = (self.frame.as_slice().len() - Self::LENGTH_BYTES + payload) as u64;
+        let bytes: &mut [u8] = match &mut self.frame {
+            Header::Inline { bytes, .. } => bytes,
+            Header::Heap(bytes) => bytes,
+        };
+        bytes[..Self::LENGTH_BYTES].copy_from_slice(&body.to_le_bytes());
         self.frame
     }
 
-    fn raw(&mut self, bytes: &[u8]) {
-        self.frame.extend_from_slice(bytes);
+    fn raw(&mut self, data: &[u8]) {
+        self.frame.reserve(data.len());
+        match &mut self.frame {
+            Header::Inline { bytes, len } => {
+                let start = usize::from(*len);
+                bytes[start..start + data.len()].copy_from_slice(data);
+                *len += data.len() as u8;
+            }
+            Header::Heap(bytes) => bytes.extend_from_slice(data),
+        }
     }
 
     fn u8(&mut self, value: u8) {
-        self.frame.push(value);
+        self.raw(&[value]);
     }
 
     fn flag(&mut self, value: bool) {

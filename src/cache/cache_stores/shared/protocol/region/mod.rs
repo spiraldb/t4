@@ -214,15 +214,25 @@ pub(in crate::cache::cache_stores::shared) struct ClientRegion {
     reserve_pages: u64,
 }
 
+#[cfg(all(
+    any(target_os = "linux", test),
+    not(all(feature = "shuttle", any(test, t4_simulated)))
+))]
+impl ClientRegion {
+    // First fit reuses the low pages. Keep the first 8 MiB hot across large reads.
+    pub(in crate::cache::cache_stores::shared) const HOT_BYTES: u64 = 8 << 20;
+
+    fn punch_range(first_page: u64, pages: u64) -> Option<Range<u64>> {
+        let start = first_page * PAGE_SIZE_U64;
+        let len = pages * PAGE_SIZE_U64;
+        let end = start + len;
+        (len >= 2 << 20 && end > Self::HOT_BYTES).then_some(start.max(Self::HOT_BYTES)..end)
+    }
+}
+
 impl ClientRegion {
     /// Pages take memory only once touched.
     pub(in crate::cache::cache_stores::shared) const BYTES: u64 = 1 << 30;
-
-    #[cfg(all(
-        target_os = "linux",
-        not(all(feature = "shuttle", any(test, t4_simulated)))
-    ))]
-    const PUNCHED_FROM: u64 = 2 << 20;
 
     #[cfg(all(
         not(target_os = "linux"),
@@ -364,22 +374,22 @@ impl ClientRegion {
         })
     }
 
-    /// Punches the memory first, before another span may take the pages.
+    /// Release cold pages before another span can take them.
     fn give_back(&self, first_page: u64, pages: u64) {
         #[cfg(all(
             target_os = "linux",
             not(all(feature = "shuttle", any(test, t4_simulated)))
         ))]
         if let RegionBacking::SharedMemory(memory) = &self.backing
-            && pages * PAGE_SIZE_U64 >= Self::PUNCHED_FROM
+            && let Some(range) = Self::punch_range(first_page, pages)
         {
             use rustix::fs::FallocateFlags;
             // Unpunched, the memory stays taken; the next span overwrites the bytes.
             let _ = rustix::fs::fallocate(
                 memory,
                 FallocateFlags::PUNCH_HOLE | FallocateFlags::KEEP_SIZE,
-                first_page * PAGE_SIZE_U64,
-                pages * PAGE_SIZE_U64,
+                range.start,
+                range.end - range.start,
             );
         }
         let mut free = self.free();
@@ -583,9 +593,11 @@ impl BorrowedOwnerSpan<'_> {
         if left == 0 {
             return None;
         }
-        let len = left.min(16 << 10);
+        // Reserve the full chunk even if the first piece is a short tail.
+        const CHUNK: usize = 16 << 10;
+        let len = left.min(CHUNK);
         out.clear();
-        out.reserve(len);
+        out.reserve(CHUNK);
         // SAFETY: enter_span checked the full range. The guard keeps the
         // mapping alive. The volatile copy initializes len reserved bytes.
         unsafe {

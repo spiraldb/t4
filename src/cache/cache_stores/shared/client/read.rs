@@ -48,18 +48,15 @@ impl<'c> ClientRead<'c> {
         {
             return Ok(None);
         }
-        let Some(number) = ReadNumber::try_take(std::sync::Arc::clone(&owner)) else {
+        let output_len = ReadOutput::padded_len(&range).ok();
+        let Some((read, output, [started, finish])) =
+            owner.send_start_read(output_len, |call, read, output| {
+                ClientFrame::encode_start(call, read, (path, e_tag), size, &range, intent, output)
+            })?
+        else {
             return Ok(None);
         };
-        let output = ReadOutput::padded_len(&range)
-            .ok()
-            .and_then(|len| owner.span(len));
-        let output = number.lend_output(output);
-
-        let read = number.number();
-        let (started, finish) = owner.send_start_read(read, |call| {
-            ClientFrame::encode_start(call, read, (path, e_tag), size, &range, intent, output)
-        })?;
+        let number = ReadNumber::new(owner, read, output);
         match started.for_read(read, reads).await? {
             OwnerFrame::Started { version, next, .. } => {
                 let read = Self {
@@ -103,10 +100,7 @@ impl<'c> ClientRead<'c> {
         }
     }
 
-    async fn finish(
-        self,
-        finish: WaitingCall,
-    ) -> Result<RoundEnd<ClientRound<'c>, ClientOutput<'c>>> {
+    async fn finish(self, finish: WaitingCall) -> Result<RoundEnd<ClientRound<'c>, ClientOutput>> {
         match finish.for_read(self.number.number(), self.reads).await? {
             OwnerFrame::Retry { next, .. } => {
                 let finish = self.number.retry_finish()?;
@@ -123,8 +117,12 @@ impl<'c> ClientRead<'c> {
         }
     }
 
-    fn served(self, served: Served) -> RoundEnd<ClientRound<'c>, ClientOutput<'c>> {
-        RoundEnd::Served(ClientOutput { read: self, served })
+    fn served(self, served: Served) -> RoundEnd<ClientRound<'c>, ClientOutput> {
+        RoundEnd::Served(ClientOutput {
+            number: self.number,
+            asked: self.asked,
+            served,
+        })
     }
 }
 
@@ -146,8 +144,9 @@ impl ReadPolicy for ClientPolicy<'_> {
     }
 }
 
-pub(in crate::cache) struct ClientOutput<'c> {
-    read: ClientRead<'c>,
+pub(in crate::cache) struct ClientOutput {
+    number: std::sync::Arc<ReadNumber>,
+    asked: Range<u64>,
     served: Served,
 }
 
@@ -156,23 +155,22 @@ enum Served {
     InSpan(Range<u64>),
 }
 
-impl ClientOutput<'_> {
+impl ClientOutput {
     /// Their address agrees with their file offset mod 4 KiB, as an owner's read's does.
     pub(in crate::cache::cache_stores) fn into_bytes(self) -> Option<Bytes> {
-        let read = &self.read;
         match self.served {
             Served::InFrame(served) => {
                 let served = served?;
-                let start = read.asked.start;
+                let start = self.asked.start;
                 let mut output = ReadOutput::new(start..start + served.len() as u64).ok()?;
                 output.copy_in(start, &served);
                 output.into_bytes()
             }
             Served::InSpan(asked) => {
-                if asked.start < read.asked.start || asked.end > read.asked.end {
+                if asked.start < self.asked.start || asked.end > self.asked.end {
                     return None;
                 }
-                read.number.clone_output()?.into_output_bytes(asked)
+                self.number.clone_output()?.into_output_bytes(asked)
             }
         }
     }
@@ -183,7 +181,7 @@ impl<'c> ClientRound<'c> {
         self,
     ) -> Result<(
         impl Iterator<Item = ClientFetch>,
-        impl Future<Output = Result<RoundEnd<Self, ClientOutput<'c>>>>,
+        impl Future<Output = Result<RoundEnd<Self, ClientOutput>>>,
     )> {
         let Self {
             read,

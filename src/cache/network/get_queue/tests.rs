@@ -295,7 +295,7 @@ mod late_race {
 
     struct Fetch(PlannedGet);
 
-    impl CacheStoreFetch<'static> for Fetch {
+    impl CacheStoreFetch for Fetch {
         fn range(&self) -> Range<u64> {
             let blocks = self.0.blocks();
             u64::from(blocks.start) * MIB..u64::from(blocks.end) * MIB
@@ -310,10 +310,10 @@ mod late_race {
         fn late_race(&self) -> Option<Duration> {
             self.0.late_race()
         }
-        fn land(&mut self, _: Bytes) -> BoxFuture<'_, crate::Result<()>> {
+        async fn land(&mut self, _: Bytes) -> crate::Result<()> {
             unreachable!()
         }
-        fn finish(self: Box<Self>) -> BoxFuture<'static, crate::Result<()>> {
+        async fn finish(self) -> crate::Result<()> {
             unreachable!()
         }
     }
@@ -336,7 +336,7 @@ mod late_race {
             );
             let reader = PendingReader::default();
             let blocker = at_once(&network.gets, file(2), 0..2 * MIB);
-            let fetch = |get| network.fetch(&reader, Box::new(Fetch(get))).boxed();
+            let fetch = |get| network.fetch(&reader, Fetch(get)).boxed();
             let mut lower = fetch(low.clone());
             let mut upper = fetch(high.clone());
             let order = if high_first {
