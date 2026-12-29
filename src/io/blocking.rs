@@ -3,9 +3,8 @@ use crate::io::file_system::OpenFile;
 use crate::io::io_task::FilePosition;
 
 impl SubmissionEntry {
-    /// Performs a single `EINTR`-retried `pread`/`pwrite` transfer and reports as an `io_uring`
-    /// completion would: the byte count, or a negated errno. Partial transfers are resumed by
-    /// `BackendLoop`.
+    /// One transfer returns a byte count or a negated errno, as in `io_uring`.
+    /// Only `EINTR` retries here. `BackendLoop` resumes partial transfers.
     pub(crate) fn execute(&self, files: &[OpenFile]) -> CompletionEvent {
         let (user_data, result) = match *self {
             Self::Read {
@@ -27,14 +26,13 @@ impl SubmissionEntry {
                 buf_len,
                 at,
                 user_data,
-            } => {
-                // SAFETY: the backend loop keeps the buffer alive and unchanged until this completes.
-                let buf = unsafe { std::slice::from_raw_parts(buf_ptr, buf_len as usize) };
-                (
-                    user_data,
-                    Self::file(files, at).and_then(|file| Self::write_at(file, buf, at.offset())),
-                )
-            }
+            } => (
+                user_data,
+                Self::file(files, at).and_then(|file| {
+                    // SAFETY: The backend owns the readable pages until this transfer ends.
+                    unsafe { Self::write_at(file, buf_ptr, buf_len as usize, at.offset()) }
+                }),
+            ),
         };
         let result = match result {
             Ok(n) => n as i32,
@@ -56,24 +54,41 @@ impl SubmissionEntry {
         buf_len: usize,
         offset: u64,
     ) -> std::io::Result<usize> {
+        Self::transfer(file, offset, |fd, pos| {
+            // SAFETY: The caller supplies buf_len writable bytes. The file owns fd.
+            unsafe { libc::pread(fd, buf_ptr.cast(), buf_len, pos) }
+        })
+    }
+
+    unsafe fn write_at(
+        file: &OpenFile,
+        buf_ptr: *const u8,
+        buf_len: usize,
+        offset: u64,
+    ) -> std::io::Result<usize> {
+        Self::transfer(file, offset, |fd, pos| {
+            // SAFETY: The caller supplies buf_len readable bytes. The file owns fd.
+            unsafe { libc::pwrite(fd, buf_ptr.cast(), buf_len, pos) }
+        })
+    }
+
+    fn transfer(
+        file: &OpenFile,
+        offset: u64,
+        mut syscall: impl FnMut(std::os::fd::RawFd, libc::off_t) -> libc::ssize_t,
+    ) -> std::io::Result<usize> {
         use std::os::fd::{AsFd, AsRawFd};
         let fd = file.as_fd().as_raw_fd();
         let pos = libc::off_t::try_from(offset)
             .map_err(|_| std::io::Error::from_raw_os_error(libc::EINVAL))?;
         Self::retry_eintr(|| {
-            // SAFETY: caller guarantees `buf_ptr` is valid for `buf_len` writable bytes;
-            // `fd` is a live descriptor for the duration of this call.
-            let n = unsafe { libc::pread(fd, buf_ptr.cast(), buf_len, pos) };
+            let n = syscall(fd, pos);
             if n >= 0 {
                 Ok(n as usize)
             } else {
                 Err(std::io::Error::last_os_error())
             }
         })
-    }
-
-    fn write_at(file: &OpenFile, buf: &[u8], offset: u64) -> std::io::Result<usize> {
-        Self::retry_eintr(|| file.write_at(buf, offset))
     }
 
     fn retry_eintr(mut transfer: impl FnMut() -> std::io::Result<usize>) -> std::io::Result<usize> {
@@ -91,6 +106,24 @@ mod tests {
     use std::io;
 
     use super::*;
+
+    #[test]
+    fn transfer_returns_zero_and_short_counts_without_a_second_syscall() {
+        let file = OpenFile::from(tempfile::tempfile().unwrap());
+        for count in [0, 137] {
+            let mut result = Some(count);
+            let n = SubmissionEntry::transfer(&file, 4096, |_, pos| {
+                assert_eq!(pos, 4096);
+                result
+                    .take()
+                    .expect("only the backend can resume a transfer")
+            })
+            .unwrap();
+            assert_eq!(n, count as usize);
+        }
+        let err = SubmissionEntry::transfer(&file, u64::MAX, |_, _| unreachable!()).unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::EINVAL));
+    }
 
     #[test]
     fn retry_eintr_retries_interrupted_and_returns_single_transfer_result() {

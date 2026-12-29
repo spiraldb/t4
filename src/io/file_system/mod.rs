@@ -203,3 +203,40 @@ impl FileIdentity {
         self.inode
     }
 }
+
+/// The last worker handle and the worker thread share the file locks.
+/// A fatal drain retains this guard until process exit if a write lacks a completion.
+///
+/// An explicit unlock avoids a delay after close. Linux `io-wq` can publish a CQE
+/// before `fput`. A concurrent fork can also retain a descriptor until `CLOEXEC`.
+#[derive(Default)]
+pub(super) struct UnlockOnDrop {
+    #[cfg(all(unix, not(all(feature = "shuttle", any(test, t4_simulated)))))]
+    files: Vec<OpenFile>,
+}
+
+impl UnlockOnDrop {
+    #[cfg(any(unix, all(feature = "shuttle", any(test, t4_simulated))))]
+    pub(super) fn share(files: &[OpenFile]) -> std::io::Result<Self> {
+        #[cfg(all(unix, not(all(feature = "shuttle", any(test, t4_simulated)))))]
+        let files = files
+            .iter()
+            .map(OpenFile::try_clone)
+            .collect::<std::io::Result<Vec<_>>>()?;
+        #[cfg(not(all(unix, not(all(feature = "shuttle", any(test, t4_simulated))))))]
+        let _ = files;
+        Ok(Self {
+            #[cfg(all(unix, not(all(feature = "shuttle", any(test, t4_simulated)))))]
+            files,
+        })
+    }
+}
+
+impl Drop for UnlockOnDrop {
+    fn drop(&mut self) {
+        #[cfg(all(unix, not(all(feature = "shuttle", any(test, t4_simulated)))))]
+        for file in &self.files {
+            let _ = file.unlock();
+        }
+    }
+}

@@ -40,7 +40,7 @@ pub(crate) trait SimHost: Send + Sync {
         files: Vec<OpenFile>,
         queue_depth: usize,
         rx: mpsc::Receiver<WorkerRequest>,
-    ) -> (Box<dyn Send + Sync>, SimTaskHandle);
+    ) -> io::Result<(Box<dyn Send + Sync>, SimTaskHandle)>;
 }
 
 /// A handle to the simulated machine's file system. Clones share the same disk.

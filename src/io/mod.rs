@@ -27,7 +27,7 @@ pub(crate) mod file_system;
 )]
 pub(crate) mod io_task;
 pub(crate) mod io_worker;
-#[cfg(any(all(feature = "io-uring", target_os = "linux"), all(loom, test)))]
+#[cfg(any(all(feature = "io-uring", target_os = "linux"), test))]
 #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
 mod submission_bell;
 pub(crate) mod sync;
