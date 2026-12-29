@@ -251,13 +251,48 @@ impl OpenFile {
     /// Under `O_DIRECT`, a page-aligned buffer at a page-aligned offset.
     #[cfg(unix)]
     pub(crate) fn read_at(&self, buf: &mut [u8], offset: u64) -> io::Result<usize> {
-        self.file.read_at(buf, offset)
+        self.transfer(buf.len(), offset, |done, pos| {
+            self.file.read_at(&mut buf[done..], pos)
+        })
     }
 
     /// Under `O_DIRECT`, page-aligned bytes at a page-aligned offset.
     #[cfg(unix)]
     pub(crate) fn write_at(&self, bytes: &[u8], offset: u64) -> io::Result<usize> {
-        self.file.write_at(bytes, offset)
+        let done = self.transfer(bytes.len(), offset, |done, pos| {
+            self.file.write_at(&bytes[done..], pos)
+        })?;
+        if done != bytes.len() {
+            return Err(io::ErrorKind::WriteZero.into());
+        }
+        Ok(done)
+    }
+
+    #[cfg(unix)]
+    fn transfer(
+        &self,
+        len: usize,
+        offset: u64,
+        mut transfer: impl FnMut(usize, u64) -> io::Result<usize>,
+    ) -> io::Result<usize> {
+        let mut done = 0;
+        while done < len {
+            let pos = offset
+                .checked_add(done as u64)
+                .ok_or(io::ErrorKind::InvalidInput)?;
+            match transfer(done, pos) {
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err) => return Err(err),
+                Ok(0) => break,
+                Ok(n) => done += n,
+            }
+            // A short direct read at EOF can end inside a page. The next
+            // transfer requires an aligned address and offset.
+            if self.direct_io && !done.is_multiple_of(crate::PAGE_SIZE) {
+                break;
+            }
+        }
+        Ok(done)
     }
 
     /// On a file opened to append.
@@ -339,7 +374,33 @@ impl AsFd for OpenFile {
 mod tests {
     use std::os::unix::fs::symlink;
 
-    use super::FileSystem;
+    use super::{FileSystem, OpenFile, io};
+
+    #[test]
+    fn positioned_transfers_retry_interruptions_and_stop_at_eof() {
+        let file = OpenFile::from(tempfile::tempfile().unwrap());
+        let mut steps = [
+            Err(io::ErrorKind::Interrupted.into()),
+            Ok(2),
+            Err(io::ErrorKind::Interrupted.into()),
+            Ok(1),
+            Ok(0),
+        ]
+        .into_iter();
+        let mut offsets = Vec::new();
+        let done = file
+            .transfer(4, 7, |done, offset| {
+                offsets.push((done, offset));
+                steps.next().unwrap()
+            })
+            .unwrap();
+        assert_eq!(done, 3);
+        assert_eq!(offsets, [(0, 7), (0, 7), (2, 9), (2, 9), (3, 10)]);
+        assert_eq!(file.write_at(b"abc", 7).unwrap(), 3);
+        let mut buf = [0; 4];
+        assert_eq!(file.read_at(&mut buf, 7).unwrap(), 3);
+        assert_eq!(&buf, b"abc\0");
+    }
 
     #[test]
     fn write_and_open_read_append_unlinks_symlink_instead_of_following_target() {
