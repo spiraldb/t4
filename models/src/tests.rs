@@ -320,17 +320,30 @@ fn reference_store_retires_superseded_versions_after_witnessed_refresh() {
     assert!(store.allows_path_read(&full, &out_v2));
     assert!(store.allows_path_read(&full, &out_v3));
 
-    // Witnessing intermediate e2 retires strictly older e1 while preserving e2 and e3.
+    // Witnessing intermediate e2 retires strictly older e1 (including local blocks on the active
+    // log slot) while preserving e2 and e3.
+    let pin_v1 = ReadOutcome::of(Some(v1), &range);
+    let pin_v2 = ReadOutcome::of(Some(v2), &range);
+    let pin_v3 = ReadOutcome::of(Some(v3), &range);
     store.observe_refresh(f0, "e2");
     assert!(!store.allows_path_read(&full, &out_v1));
     assert!(!store.allows_head_size(f0, Some(64)));
     assert!(!store.allows_opened_etag(f0, "e1"));
+    assert!(!store.allows_pinned_read(f0, "e1", &range, &pin_v1));
+    assert!(store.allows_pinned_read(f0, "e1", &range, &ReadOutcome::precondition()));
+    assert!(!store.allows_pinned_memory_hit(f0, "e1", 4..20, Some(&v1.bytes(4..20))));
+    assert_eq!(
+        store.expected_version_bytes(b"file-0", "e1", 64, 4..20),
+        None
+    );
+    assert!(store.allows_pinned_read(f0, "e2", &range, &pin_v2));
     assert!(store.allows_path_read(&full, &out_v2));
     assert!(store.allows_path_read(&full, &out_v3));
     assert!(store.allows_opened_etag(f0, "e2"));
     assert!(store.allows_opened_etag(f0, "e3"));
 
-    // Witnessing current e3 retires e2 as well; only e3 remains readable on path reads.
+    // Witnessing current e3 retires e2 as well; only e3 remains readable on path reads and eligible
+    // in the active log slot.
     store.observe_refresh(f0, "e3");
     assert!(store.file(f0).stale().is_empty());
     assert!(!store.allows_path_read(&full, &out_v1));
@@ -341,16 +354,25 @@ fn reference_store_retires_superseded_versions_after_witnessed_refresh() {
     assert!(store.allows_head_size(f0, Some(128)));
     assert!(store.allows_opened_etag(f0, "e3"));
 
-    // Previously opened pinned V1 handle remains valid for cached V1 bytes or Precondition, never V3.
-    let pin_v1 = ReadOutcome::of(Some(v1), &range);
-    let pin_v3 = ReadOutcome::of(Some(v3), &range);
-    assert!(store.allows_pinned_read(f0, "e1", &range, &pin_v1));
+    // Previously opened pinned V1/V2 handles must fail with Precondition (never V1/V2 stale hits or V3).
+    assert!(!store.allows_pinned_read(f0, "e1", &range, &pin_v1));
+    assert!(!store.allows_pinned_read(f0, "e2", &range, &pin_v2));
     assert!(store.allows_pinned_read(f0, "e1", &range, &ReadOutcome::precondition()));
+    assert!(store.allows_pinned_read(f0, "e2", &range, &ReadOutcome::precondition()));
     assert!(!store.allows_pinned_read(f0, "e1", &range, &pin_v3));
-    assert!(store.allows_pinned_memory_hit(f0, "e1", 4..20, Some(&v1.bytes(4..20))));
+    assert!(!store.allows_pinned_memory_hit(f0, "e1", 4..20, Some(&v1.bytes(4..20))));
+    assert!(!store.allows_pinned_memory_hit(f0, "e2", 4..20, Some(&v2.bytes(4..20))));
     assert_eq!(
         store.expected_version_bytes(b"file-0", "e1", 64, 4..20),
-        Some(v1.bytes(4..20))
+        None
+    );
+    assert_eq!(
+        store.expected_version_bytes(b"file-0", "e2", 96, 4..20),
+        None
+    );
+    assert_eq!(
+        store.expected_version_bytes(b"file-0", "e3", 128, 4..20),
+        Some(v3.bytes(4..20))
     );
 
     // External overwrite with identical content is NOT retired by ambiguous read bytes,
@@ -751,4 +773,78 @@ fn rejected_tags_and_missing_sources_retire_blocks_only_on_the_active_log() {
             }
         }
     }
+}
+
+#[test]
+fn not_modified_refresh_retires_contradicted_tags_per_log_slot_even_after_restart() {
+    let file = FileName::new(0);
+    let path = file.path_str();
+    let range = ByteRange::Bounded(0..16);
+    let mut store = ReferenceStore::with_log_slot(0);
+
+    // Populate tag "A" on log slot 0, then restart on slot 0 and externally overwrite with "B".
+    let v_a = store.next_content(FileSize::new(64));
+    store.write_through(file, Some(v_a));
+    store.bind_current_etag(file, "A");
+    store.observe_refresh(file, "A");
+
+    // Populate "A" on slot 1 as well, then switch back to slot 0 and restart (clearing `stale`).
+    store.restart_on(1);
+    store.restart_on(0);
+    assert!(store.file(file).stale().is_empty());
+    assert_eq!(
+        store.expected_version_bytes(path.as_bytes(), "A", 64, 0..16),
+        Some(v_a.bytes(0..16))
+    );
+
+    let v_b = store.next_content(FileSize::new(96));
+    store.write_behind(file, Some(v_b));
+    store.bind_current_etag(file, "B");
+
+    // The 304 retires A on slot 0. Slot 1 retains its own blocks.
+    store.observe_not_modified(file, "B");
+    assert_eq!(
+        store.expected_version_bytes(path.as_bytes(), "A", 64, 0..16),
+        None
+    );
+    assert!(!store.allows_pinned_memory_hit(file, "A", 0..16, Some(&v_a.bytes(0..16))));
+    assert!(!store.allows_pinned_read(file, "A", &range, &ReadOutcome::of(Some(v_a), &range)));
+    assert!(store.allows_pinned_read(file, "A", &range, &ReadOutcome::precondition()));
+    assert_eq!(
+        store.expected_version_bytes(path.as_bytes(), "B", 96, 0..16),
+        Some(v_b.bytes(0..16))
+    );
+
+    store.restart_on(1);
+    assert_eq!(
+        store.expected_version_bytes(path.as_bytes(), "A", 64, 0..16),
+        Some(v_a.bytes(0..16))
+    );
+}
+
+#[test]
+fn not_modified_preserves_cached_metadata_without_installing_an_absent_version() {
+    let mut store = ReferenceStore::default();
+    let file = FileName::new(0);
+    let a = store.next_content(FileSize::new(64));
+    store.write_through(file, Some(a));
+    store.bind_current_etag(file, "A");
+    store.observe_refresh(file, "A");
+    store.observe_not_modified(file, "A");
+    assert!(store.file(file).is_observed_by_cache());
+
+    let b = store.next_content(FileSize::new(96));
+    store.write_behind(file, Some(b));
+    store.bind_current_etag(file, "B");
+    assert!(store.allows_opened_etag(file, "A"));
+    store.observe_not_modified(file, "B");
+    assert!(!store.allows_opened_etag(file, "A"));
+    assert!(!store.allows_pinned_memory_hit(file, "A", 0..16, Some(&a.bytes(0..16))));
+    assert!(!store.file(file).is_observed_by_cache());
+
+    let c = store.next_content(FileSize::new(128));
+    store.write_behind(file, Some(c));
+    store.bind_current_etag(file, "C");
+    assert!(!store.allows_opened_etag(file, "B"));
+    assert!(store.allows_opened_etag(file, "C"));
 }

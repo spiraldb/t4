@@ -75,10 +75,24 @@ impl CacheInspector for NoopCacheInspector {
     }
 }
 
-struct PathReadResult {
+pub(super) struct PathReadResult {
     outcome: ReadOutcome<Bytes>,
-    observed_etag: Option<String>,
-    observed_size: Option<u64>,
+    observed_meta: Option<ObjectMeta>,
+}
+
+impl PathReadResult {
+    pub(super) fn with_meta(outcome: ReadOutcome<Bytes>, meta: ObjectMeta) -> Self {
+        Self {
+            outcome,
+            observed_meta: Some(meta),
+        }
+    }
+
+    fn observed_etag(&self) -> Option<&str> {
+        self.observed_meta
+            .as_ref()
+            .and_then(|meta| meta.e_tag.as_deref())
+    }
 }
 
 /// A marked PUT and each multipart step suspend once before the store can commit.
@@ -229,23 +243,19 @@ impl StoreAdapter {
     fn failed_read(error: &object_store::Error) -> PathReadResult {
         PathReadResult {
             outcome: store_error_kind!(error).into(),
-            observed_etag: None,
-            observed_size: None,
+            observed_meta: None,
         }
     }
 
     async fn collect_get_result(result: object_store::Result<GetResult>) -> PathReadResult {
         match result {
             Ok(got) => {
-                let observed_etag = got.meta.e_tag.clone();
-                let observed_size = Some(got.meta.size);
+                let meta = got.meta.clone();
                 let range = got.range.clone();
                 match got.bytes().await {
-                    Ok(bytes) => PathReadResult {
-                        outcome: ReadOutcome::Bytes { range, bytes },
-                        observed_etag,
-                        observed_size,
-                    },
+                    Ok(bytes) => {
+                        PathReadResult::with_meta(ReadOutcome::Bytes { range, bytes }, meta)
+                    }
                     Err(error) => Self::failed_read(&error),
                 }
             }
@@ -267,8 +277,7 @@ impl StoreAdapter {
                             range: resolved,
                             bytes,
                         },
-                        observed_etag: None,
-                        observed_size: None,
+                        observed_meta: None,
                     }
                 }
                 Err(error) => Self::failed_read(&error),
@@ -402,7 +411,7 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
         Ok(())
     }
 
-    fn cache(&self) -> &T4Caching {
+    pub(super) fn cache(&self) -> &T4Caching {
         self.cache
             .as_ref()
             .expect("a cache, but while it is built again")
@@ -659,7 +668,7 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
                 } else if kind == StoreErrorKind::Precondition && if_match {
                     self.model.observe_precondition(file, &tag);
                 } else if kind == StoreErrorKind::NotModified {
-                    self.model.observe_refresh(file, &tag);
+                    self.model.observe_not_modified(file, &tag);
                 }
             }
         }
@@ -694,11 +703,11 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
                 Op::List { .. } => {
                     let listed: Vec<ObjectMeta> = cache.list(None).try_collect().await?;
                     let mut target = None;
-                    for meta in listed {
+                    for (index, meta) in listed.into_iter().enumerate() {
                         if meta.location == path {
                             assert!(target.replace(meta).is_none());
                         } else {
-                            siblings.push(meta);
+                            siblings.push((index, meta));
                         }
                     }
                     let meta = target.ok_or_else(|| object_store::Error::NotFound {
@@ -728,11 +737,10 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
             // The mutation races only its target. LIST also refreshes the other paths.
             let mut expected: Vec<_> = self.store.list(None).try_collect().await.unwrap();
             expected.retain(|meta| meta.location != path);
-            assert_eq!(siblings, expected);
-            for meta in siblings {
-                let sibling = FileName::from_path_str(meta.location.as_ref()).unwrap();
-                self.model
-                    .observe_refresh(sibling, meta.e_tag.as_deref().unwrap());
+            assert_eq!(siblings.len(), expected.len());
+            for ((index, meta), expected) in siblings.into_iter().zip(expected) {
+                assert_eq!(meta, expected);
+                self.observe_list_entry(index, &meta);
             }
         }
         match observed {
@@ -761,7 +769,7 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
         assert_eq!(head.size, content.size());
         let read = ReadRequest::new(file, ByteRange::Full);
         let answer = StoreAdapter::read(&read, self.cache()).await;
-        assert_eq!(answer.observed_etag.as_ref(), Some(&new_tag));
+        assert_eq!(answer.observed_etag(), Some(new_tag.as_str()));
         self.check_answer(&read, &answer);
         self.retire_after_read(&read, &answer);
     }
@@ -1068,10 +1076,8 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
                     .await
                     .unwrap();
                 assert_eq!(objects, expected);
-                for meta in objects {
-                    let file = FileName::from_path_str(meta.location.as_ref()).unwrap();
-                    self.model
-                        .observe_refresh(file, meta.e_tag.as_deref().unwrap());
+                for (index, meta) in objects.iter().enumerate() {
+                    self.observe_list_entry(index, meta);
                 }
             }
             Op::OpenListedHint { file, kind } => {
@@ -1213,35 +1219,88 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
         }
     }
 
-    fn check_answer(&self, read: &ReadRequest, result: &PathReadResult) {
+    fn observe_list_entry(&mut self, index: usize, meta: &ObjectMeta) {
+        let file = FileName::from_path_str(meta.location.as_ref()).unwrap();
+        self.model.observe_listed_refresh(
+            file,
+            meta.e_tag.as_deref().unwrap(),
+            self.list_retires_blocks(index),
+        );
+    }
+
+    // A LIST can update the FIFO head, then evict it. Only a later entry can hit the fence.
+    pub(super) fn list_retires_blocks(&self, index: usize) -> bool {
+        self.config
+            .max_tracked_paths()
+            .is_none_or(|cap| cap >= self.config.active_file_count() || (index < 2 && index < cap))
+    }
+
+    pub(super) fn check_answer(&self, read: &ReadRequest, result: &PathReadResult) {
+        self.check_answer_with_etag_requirement(read, result, true);
+    }
+
+    pub(super) fn check_answer_with_etag_requirement(
+        &self,
+        read: &ReadRequest,
+        result: &PathReadResult,
+        require_etag: bool,
+    ) {
         assert!(
             self.model.allows_path_read(read, &result.outcome),
             "{read:?} answered {:?}; the model: {:?}",
             result.outcome,
             self.model.file(read.file())
         );
-        if let Some(e_tag) = result.observed_etag.as_deref() {
+        if let Some(meta) = &result.observed_meta {
+            assert_eq!(
+                meta.location,
+                StoreAdapter::path(read.file()),
+                "{read:?} returned wrong meta.location {:?}",
+                meta.location
+            );
+            // Assert metadata size, resolved range, and payload parity against a single readable
+            // version even if `meta.e_tag` was stripped.
             assert!(
-                self.model.allows_opened_etag(read.file(), e_tag),
-                "{read:?} returned disallowed ETag {e_tag}; the model: {:?}",
+                self.model
+                    .file(read.file())
+                    .readable_for(read.range())
+                    .flatten()
+                    .any(|version| {
+                        version.size() == meta.size
+                            && result.outcome.matches(Some(version), read.range())
+                    }),
+                "{read:?} meta.size {} / outcome {:?} matches no readable version; model: {:?}",
+                meta.size,
+                result.outcome,
                 self.model.file(read.file())
             );
-            let version = self
-                .model
-                .version(&read.file().path_str(), e_tag)
-                .expect("allowed ETag must have a recorded version");
-            if let Some(size) = result.observed_size {
+            if let Some(e_tag) = meta.e_tag.as_deref() {
+                assert!(
+                    self.model.allows_opened_etag(read.file(), e_tag),
+                    "{read:?} returned disallowed ETag {e_tag}; the model: {:?}",
+                    self.model.file(read.file())
+                );
+                let version = self
+                    .model
+                    .version(&read.file().path_str(), e_tag)
+                    .expect("allowed ETag must have a recorded version");
                 assert_eq!(
-                    size,
+                    meta.size,
                     version.size(),
-                    "{read:?} meta.size {size} disagrees with returned ETag {e_tag} size {}",
+                    "{read:?} meta.size {} disagrees with returned ETag {e_tag} size {}",
+                    meta.size,
                     version.size()
                 );
+                assert!(
+                    result.outcome.matches(Some(version), read.range()),
+                    "{read:?} bytes disagree with returned ETag {e_tag}"
+                );
+            } else if require_etag {
+                panic!(
+                    "{read:?} stripped ETag from GetResult meta {meta:?}; model: {:?}",
+                    self.model.file(read.file())
+                );
             }
-            assert!(
-                result.outcome.matches(Some(version), read.range()),
-                "{read:?} bytes disagree with returned ETag {e_tag}"
-            );
         }
         // When no external write left a stale ETag in KnownFiles, `T4Caching::get*` never
         // falls back to `InMemory::get_opts`, so returned bytes must be 4 KiB offset-aligned.
@@ -1253,7 +1312,7 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
     }
 
     fn retire_after_read(&mut self, read: &ReadRequest, result: &PathReadResult) {
-        if let Some(e_tag) = result.observed_etag.as_deref() {
+        if let Some(e_tag) = result.observed_etag() {
             self.model.observe_refresh(read.file(), e_tag);
         } else if matches!(result.outcome, ReadOutcome::NotFound) {
             self.model.observe_not_found(read.file());
@@ -1315,7 +1374,7 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
 
             let listed: Vec<_> = self.cache().list(None).try_collect().await.unwrap();
             let mut listed_files = BTreeSet::new();
-            for meta in listed {
+            for (index, meta) in listed.into_iter().enumerate() {
                 if let Some(file) = FileName::from_path_str(meta.location.as_ref()) {
                     assert!(
                         listed_files.insert(file),
@@ -1342,7 +1401,11 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
                         self.model.allows_opened_etag(file, &e_tag),
                         "open_listed returned unexpected ETag {e_tag} for {file:?}"
                     );
-                    self.model.observe_refresh(file, &e_tag);
+                    self.model.observe_listed_refresh(
+                        file,
+                        &e_tag,
+                        self.list_retires_blocks(index),
+                    );
                     // Keep a handle for each file across a full FIFO sweep.
                     if self.pinned.len() >= self.config.active_file_count().max(4) {
                         self.pinned.remove(0);
