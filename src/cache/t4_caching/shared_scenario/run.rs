@@ -230,8 +230,15 @@ impl<'s> ScenarioRun<'s> {
         ) {
             self.release_handshakes();
         }
-        // A constrained drive or a closed log can reject each new admission.
-        if (self.file_system.space_constrained() || self.file_system.append_failed())
+        // Shutdown preserves disk hits but closes allocation. CLOCK can still admit to memory.
+        let owner_disk_closed = self.settings.on_disk
+            && (self.local_owner().is_some_and(|(slot, _)| {
+                self.process(slot)
+                    .is_some_and(|owner| owner.shutdown_started)
+            }) || self.spawned.iter().any(|task| task.start.barrier.is_some()));
+        if (self.file_system.space_constrained()
+            || self.file_system.append_failed()
+            || owner_disk_closed)
             && matches!(
                 operation,
                 SharedOperation::Read { .. }
@@ -332,6 +339,29 @@ impl<'s> ScenarioRun<'s> {
     #[cfg(test)]
     pub(super) fn fetched_blocks(&self) -> u32 {
         self.remote.fetched().1.values().sum()
+    }
+
+    #[cfg(test)]
+    pub(super) fn fetch_counts(&self) -> Vec<u32> {
+        self.remote.fetched().1.into_values().collect()
+    }
+
+    #[cfg(test)]
+    pub(super) fn flush_across(&mut self, slot: usize, takeover: impl FnOnce(&mut Self)) {
+        assert_eq!(self.local_owner(), None);
+        let sender = self.begin_flush(slot);
+        takeover(self);
+        let before = self.slots[slot].store.observations();
+        block_on(
+            self.process(slot)
+                .unwrap()
+                .cache
+                .cache_store()
+                .sync_forgets(),
+        );
+        self.note_peer_flush(sender);
+        assert_eq!(self.slots[slot].store.observations(), before);
+        assert_eq!(self.process(slot).unwrap().unconfirmed(), 0);
     }
 
     pub(super) fn finish(mut self, step: usize) {
@@ -436,7 +466,7 @@ impl<'s> ScenarioRun<'s> {
             | SharedOperation::Hold { process, ref read } => {
                 self.release_gets();
                 let slot = self.slot(process);
-                self.note_flush(slot);
+                let sender = self.begin_flush(slot);
                 let Some(proc) = self.slots[slot].process.as_ref() else {
                     return;
                 };
@@ -445,6 +475,7 @@ impl<'s> ScenarioRun<'s> {
                     && proc.cache.cache_store().owner_connection().is_some();
                 let before_observations = self.slots[slot].store.observations();
                 let answer = self.drive(slot, read.answer(&proc.cache));
+                self.note_peer_flush(sender);
                 self.check_answer(read, built, witnessed, step, &answer);
                 self.record_witnessed(slot, built, read, step, &answer);
                 if retain
@@ -490,7 +521,7 @@ impl<'s> ScenarioRun<'s> {
             SharedOperation::ReadAtOnce { process, ref reads } => {
                 self.release_gets();
                 let slot = self.slot(process);
-                self.note_flush(slot);
+                let sender = self.begin_flush(slot);
                 let Some(proc) = self.slots[slot].process.as_ref() else {
                     return;
                 };
@@ -500,6 +531,7 @@ impl<'s> ScenarioRun<'s> {
                     slot,
                     join_all(reads.iter().map(|read| read.answer(&proc.cache))),
                 );
+                self.note_peer_flush(sender);
                 for (read, answer) in reads.iter().zip(&answers) {
                     self.check_answer(read, built, before_witnessed[read.file()], step, answer);
                 }
@@ -574,7 +606,7 @@ impl<'s> ScenarioRun<'s> {
                     return;
                 }
                 let barrier = self.barrier(slot);
-                self.note_flush(slot);
+                let sender = self.begin_flush(slot);
                 let proc = self.slots[slot].process.as_mut().unwrap();
                 let cache = proc.cache.clone();
                 let mut shutdown = pin!(cache.shutdown());
@@ -589,6 +621,7 @@ impl<'s> ScenarioRun<'s> {
                 }
                 let is_owner = cache.cache_store().local_cache().is_some();
                 proc.shutdown_started |= is_owner;
+                self.note_peer_flush(sender);
                 if is_owner && !self.spawned.is_empty() && self.any_unconfirmed() {
                     self.note_owner_retirement();
                 }
@@ -612,7 +645,7 @@ impl<'s> ScenarioRun<'s> {
                 polls,
             } => {
                 let slot = self.slot(process);
-                self.note_flush(slot);
+                let sender = self.begin_flush(slot);
                 let Some((cache, built, witnessed)) = self.slots[slot]
                     .process
                     .as_ref()
@@ -621,7 +654,9 @@ impl<'s> ScenarioRun<'s> {
                     return;
                 };
                 let before_observations = self.slots[slot].store.observations();
-                if let Some(answer) = self.cancel(slot, read.answer(&cache), polls) {
+                let result = self.cancel(slot, read.answer(&cache), polls);
+                self.note_peer_flush(sender);
+                if let Some(answer) = result {
                     self.check_answer(read, built, witnessed, step, &answer);
                     self.record_witnessed(slot, built, read, step, &answer);
                 }
@@ -668,7 +703,7 @@ impl<'s> ScenarioRun<'s> {
                 polls,
             } => {
                 let slot = self.slot(process);
-                self.note_flush(slot);
+                let sender = self.begin_flush(slot);
                 let Some(process) = self.slots[slot].process.take() else {
                     return;
                 };
@@ -689,6 +724,7 @@ impl<'s> ScenarioRun<'s> {
                     result
                 });
                 let result = self.cancel(slot, poll, polls);
+                self.note_peer_flush(sender);
                 if self.slots[slot].store.observations() != before_observations {
                     // The client slot is empty, but its request can still reach the owner.
                     self.note_owner_retirement();
@@ -1109,19 +1145,39 @@ impl ScenarioRun<'_> {
             .any(|p| p.unconfirmed() != 0)
     }
 
-    fn note_flush(&mut self, slot: usize) {
-        if self.process(slot).is_some_and(|p| p.unconfirmed() != 0) {
+    fn begin_flush(&mut self, slot: usize) -> Option<(usize, usize)> {
+        let proc = self.process(slot)?;
+        let sender = (proc.unconfirmed() != 0).then_some((slot, proc.built));
+        self.note_peer_flush(sender);
+        sender
+    }
+
+    // A peer can take ownership and seal its log during the call. A local
+    // takeover always applies its own outbox before it seals the log.
+    fn note_peer_flush(&mut self, sender: Option<(usize, usize)>) {
+        if sender.is_some() && sender != self.local_owner() {
             self.note_owner_retirement();
         }
     }
 
-    fn barrier(&self, slot: usize) -> ShutdownBarrier {
-        let proc = self.process(slot).unwrap();
+    // An explicit barrier requires a delivery attempt. A successor can start
+    // before the last failed attempt's retry deadline.
+    fn prepare_barrier(&self, proc: &Process) -> Option<u64> {
         let store = proc.cache.cache_store();
         let role = store.shared_role().unwrap();
+        let target = role.unconfirmed_generation()?;
+        let delay = role.closed_retry_delay(target);
+        if !delay.is_zero() {
+            self.transport.advance_clock(delay);
+        }
+        Some(target)
+    }
+
+    fn barrier(&self, slot: usize) -> ShutdownBarrier {
+        let proc = self.process(slot).unwrap();
         ShutdownBarrier {
             built: proc.built,
-            target_generation: role.unconfirmed_generation(),
+            target_generation: self.prepare_barrier(proc),
             owner: self.local_owner(),
             pending: proc.pending,
             overlapped: self
@@ -1255,9 +1311,13 @@ impl ScenarioRun<'_> {
 
     fn sync(&mut self, process: usize) {
         let slot = self.slot(process);
-        self.note_flush(slot);
+        let sender = self.begin_flush(slot);
         if let Some(proc) = &self.slots[slot].process {
+            if sender.is_some() {
+                self.prepare_barrier(proc);
+            }
             block_on(proc.cache.cache_store().sync_forgets());
+            self.note_peer_flush(sender);
             self.confirm(slot);
         }
     }
@@ -1287,7 +1347,7 @@ impl ScenarioRun<'_> {
                 | SpawnAction::ForgetUnsynced { .. }
                 | SpawnAction::List { .. }
         );
-        self.note_flush(slot);
+        let sender = self.begin_flush(slot);
         let unconfirmed_elsewhere = !self.spawned.is_empty() && self.any_unconfirmed();
         let owner = self.local_owner();
         let held = &mut self.slots[slot];
@@ -1299,7 +1359,7 @@ impl ScenarioRun<'_> {
                 proc.retirement_after_shutdown = true;
             }
         }
-        let had_unconfirmed = proc.unconfirmed() != 0;
+        let had_unconfirmed = sender.is_some();
         let cache = proc.cache.clone();
         let current = self.model.current_steps();
         let mut version = None;
@@ -1369,12 +1429,8 @@ impl ScenarioRun<'_> {
     }
 
     fn complete(&mut self, start: ActionStart, outcome: Outcome) {
-        // A takeover applies its own outbox before it seals the local log.
-        let flushed = start.had_unconfirmed
-            && !(matches!(outcome, Outcome::Shutdown(..))
-                && self.local_owner() == Some((start.slot, start.built)));
-        if flushed
-            || start.observed_store(&self.slots)
+        self.note_peer_flush(start.had_unconfirmed.then_some((start.slot, start.built)));
+        if start.observed_store(&self.slots)
             || matches!(
                 outcome,
                 Outcome::Listed(Some(_)) | Outcome::Write(_) | Outcome::Forget(..)
@@ -1756,6 +1812,7 @@ fn closed_client_retries_compatible_conditional_retirements_on_warm_metadata() {
                 .unconfirmed_generation()
                 .unwrap();
             run.apply(4, &Restart { process: 0 });
+            run.transport.advance_clock(Ticker::TICK);
             let before = run.slots[1].store.observations();
             if not_modified {
                 assert_eq!(block_on(client.head(&path)).unwrap(), meta);

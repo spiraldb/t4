@@ -44,22 +44,22 @@ enum Probe {
     #[cfg(feature = "object-store")]
     Size,
     #[cfg(feature = "object-store")]
-    Barrier,
+    Barrier(u64),
 }
 
 impl Probe {
-    fn is_barrier(self) -> bool {
+    fn barrier_generation(self) -> Option<u64> {
         match self {
             #[cfg(feature = "object-store")]
-            Self::Barrier => true,
-            _ => false,
+            Self::Barrier(generation) => Some(generation),
+            _ => None,
         }
     }
 }
 
 enum ProbeWait {
-    Started(HandoffWait),
-    Joined(HandoffWait),
+    Final(HandoffWait),
+    Joined { done: HandoffWait, barriers: u64 },
 }
 
 /// Broadcasts handoff/disconnect completion to Shuttle-aware waiters without ever cloning,
@@ -144,8 +144,20 @@ impl HandoffWait {
 #[derive(Default)]
 struct HandoffState {
     active: Option<HandoffWait>,
+    // Count barrier starts so a late waiter can recognize an already finished retry.
+    barriers: u64,
+    closed_generation: u64,
     next_try: Duration,
     closed: bool,
+}
+
+impl HandoffState {
+    fn retry_at(&self, generation: Option<u64>) -> Duration {
+        match generation {
+            Some(target) if !self.closed || target > self.closed_generation => Duration::ZERO,
+            _ => self.next_try,
+        }
+    }
 }
 
 pub(in crate::cache) struct CacheRole {
@@ -256,27 +268,32 @@ impl CacheRole {
     }
 
     async fn server(self: &std::sync::Arc<Self>, probe: Probe) -> Server<'_> {
+        let mut joined_at = None;
         loop {
             match self.live() {
                 Server::NoOwner => {}
                 server => return server,
             }
-            match self.probe(probe) {
-                Some(ProbeWait::Joined(done)) => {
+            match self.probe(probe, joined_at) {
+                Some(ProbeWait::Joined { done, barriers }) => {
                     done.wait().await;
-                    // An earlier attempt can miss a new listener or a later retirement.
-                    if probe.is_barrier() {
-                        #[cfg(feature = "object-store")]
-                        if !self.has_unconfirmed_retirements() {
-                            return self.live();
-                        }
-                        continue;
+                    // A second non-barrier attempt suffices unless shutdown closed the
+                    // client in the meantime. A closed client only starts barriers.
+                    if joined_at.is_some() && !self.is_closed() {
+                        break;
                     }
+                    #[cfg(feature = "object-store")]
+                    if !self.has_unconfirmed_retirements() {
+                        break;
+                    }
+                    joined_at = Some(barriers);
                 }
-                Some(ProbeWait::Started(done)) => done.wait().await,
-                None => {}
+                Some(ProbeWait::Final(done)) => {
+                    done.wait().await;
+                    break;
+                }
+                None => break,
             }
-            break;
         }
         self.live()
     }
@@ -302,7 +319,11 @@ impl CacheRole {
 
     // Only the worker touches the tier settings. Pollers share its completion and never
     // hold the state lock across replay, a socket handshake, or a thread join.
-    fn probe(self: &std::sync::Arc<Self>, probe: Probe) -> Option<ProbeWait> {
+    fn probe(
+        self: &std::sync::Arc<Self>,
+        probe: Probe,
+        joined_at: Option<u64>,
+    ) -> Option<ProbeWait> {
         struct FinishHandoff {
             role: std::sync::Arc<CacheRole>,
             started: Duration,
@@ -333,17 +354,37 @@ impl CacheRole {
             }
         }
 
-        let force = probe.is_barrier();
+        let generation = probe.barrier_generation();
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if (state.closed && !force) || !matches!(self.live(), Server::NoOwner) {
+        if (state.closed && generation.is_none()) || !matches!(self.live(), Server::NoOwner) {
             return None;
+        }
+        // A barrier that started after the first join covers this caller. Share it
+        // even if the worker finished before this caller resumed.
+        if joined_at.is_some_and(|previous| previous != state.barriers) {
+            return state.active.clone().map(ProbeWait::Final);
         }
         if let Some(active) = &state.active {
-            return (probe != Probe::Read).then(|| ProbeWait::Joined(active.clone()));
+            return (probe != Probe::Read).then(|| {
+                if generation.is_some() {
+                    ProbeWait::Joined {
+                        done: active.clone(),
+                        barriers: state.barriers,
+                    }
+                } else {
+                    ProbeWait::Final(active.clone())
+                }
+            });
         }
         let now = self.clock.now();
-        if !force && now < state.next_try {
+        if now < state.retry_at(generation) {
             return None;
+        }
+        if let Some(target) = generation {
+            state.barriers += 1;
+            if state.closed {
+                state.closed_generation = state.closed_generation.max(target);
+            }
         }
         let role = std::sync::Arc::clone(self);
         let (signal, done) = HandoffSignal::pair();
@@ -375,7 +416,7 @@ impl CacheRole {
                     let mut hand_off = role.hand_off();
                     if role.is_closed() {
                         #[cfg(feature = "object-store")]
-                        if force && role.has_unconfirmed_retirements() {
+                        if generation.is_some() && role.has_unconfirmed_retirements() {
                             return role.deliver_once(&mut hand_off);
                         }
                         return Ok(false);
@@ -392,7 +433,7 @@ impl CacheRole {
             return None;
         }
         state.active = Some(done);
-        Some(ProbeWait::Started(ready))
+        Some(ProbeWait::Final(ready))
     }
 
     async fn shutdown(&self) -> Result<()> {
@@ -559,11 +600,7 @@ impl CacheRole {
 
     #[cfg(feature = "object-store")]
     fn has_unconfirmed_retirements(&self) -> bool {
-        !self
-            .retirements
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .is_empty()
+        self.unconfirmed_generation().is_some()
     }
 
     #[cfg(feature = "object-store")]
@@ -632,7 +669,6 @@ impl ClientRetirements {
         self.paths.len() + usize::from(self.overflowed_at_gen.is_some())
     }
 
-    #[cfg(all(feature = "shuttle", any(test, t4_simulated)))]
     fn unconfirmed_generation(&self) -> Option<u64> {
         (!self.is_empty()).then_some(self.generation)
     }
@@ -872,10 +908,10 @@ impl SharedCacheStore {
             }
             owner.disconnect();
         }
-        if self.role.local_store().is_some() || !self.role.has_unconfirmed_retirements() {
+        let Some(target) = self.role.unconfirmed_generation() else {
             return;
-        }
-        if let Server::Owner(owner) = self.role.server(Probe::Barrier).await
+        };
+        if let Server::Owner(owner) = self.role.server(Probe::Barrier(target)).await
             && owner.sync_barrier().await.is_err()
         {
             owner.disconnect();
@@ -912,7 +948,19 @@ impl CacheRole {
         self.is_closed() && self.local_store().is_none()
     }
 
-    #[cfg(all(any(test, t4_simulated), feature = "shuttle", feature = "object-store"))]
+    #[cfg(all(
+        feature = "shuttle",
+        feature = "object-store",
+        any(test, all(feature = "__fuzz", t4_simulated))
+    ))]
+    pub(in crate::cache) fn closed_retry_delay(&self, generation: u64) -> Duration {
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state
+            .retry_at(Some(generation))
+            .saturating_sub(self.clock.now())
+    }
+
+    #[cfg(feature = "object-store")]
     pub(in crate::cache) fn unconfirmed_generation(&self) -> Option<u64> {
         let ret = self
             .retirements

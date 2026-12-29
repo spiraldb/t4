@@ -1777,3 +1777,87 @@ fn closed_client_mutations_retire_old_bytes_on_the_live_owner() {
         });
     }
 }
+
+#[test]
+fn a_closed_client_can_retry_after_an_owner_restart_during_backoff() {
+    crate::io::test_schedule::TestSchedule::once(|| {
+        let settings = SharedSettings::new(2);
+        let mut run = ScenarioRun::start(&settings);
+        run.apply(1, &Shutdown { process: 1 });
+        run.apply(2, &Drop { process: 0 });
+        run.apply(
+            3,
+            &Write {
+                process: 1,
+                file: 0,
+                size: Some(64),
+            },
+        );
+        run.apply(4, &Restart { process: 0 });
+        run.apply(5, &Shutdown { process: 1 });
+        run.finish(6);
+    });
+}
+
+#[test]
+fn a_peer_can_seal_the_log_between_the_outbox_snapshot_and_delivery() {
+    crate::io::test_schedule::TestSchedule::once(|| {
+        let settings = SharedSettings::new(3).on_disk();
+        let mut run = ScenarioRun::start(&settings);
+        let forget = |process, file| ForgetUnsynced {
+            process,
+            file,
+            all: false,
+        };
+        run.apply(
+            1,
+            &WriteBehind {
+                file: 0,
+                size: Some(64),
+            },
+        );
+        run.apply(
+            2,
+            &Read {
+                process: 0,
+                read: ScenarioRead::new(0, None),
+            },
+        );
+        run.apply(3, &Shutdown { process: 2 });
+        run.apply(4, &Drop { process: 0 });
+        run.apply(5, &forget(1, 1));
+        run.apply(6, &forget(2, 0));
+
+        run.flush_across(2, |run| {
+            run.apply(7, &Shutdown { process: 1 });
+            assert_eq!(run.known_size(1, 0), Some(64));
+            assert!(!run.retirement_after_shutdown(1));
+        });
+        assert!(run.retirement_after_shutdown(1));
+        run.assert_log_closed(1);
+        run.finish(8);
+    });
+}
+
+#[test]
+fn disk_only_shutdown_keeps_old_hits_but_refetches_new_blocks() {
+    crate::io::test_schedule::TestSchedule::once(|| {
+        let settings = SharedSettings::new(2).with_tiers(16, 16).on_disk();
+        let mut run = ScenarioRun::start(&settings);
+        let read = |read| Read { process: 1, read };
+        run.apply(
+            1,
+            &WriteBehind {
+                file: 0,
+                size: Some(7 * MIB),
+            },
+        );
+        run.apply(2, &read(bounded(0, 3 * MIB..7 * MIB)));
+        run.apply(3, &Shutdown { process: 0 });
+        run.apply(4, &read(bounded(0, 0..3 * MIB)));
+        run.apply(5, &read(bounded(0, 0..3 * MIB)));
+        run.apply(6, &read(whole(0)));
+        assert_eq!(run.fetch_counts(), [3, 3, 3, 1, 1, 1, 1]);
+        run.finish(7);
+    });
+}
