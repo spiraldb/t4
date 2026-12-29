@@ -4,7 +4,7 @@ use std::ops::Range;
 use std::time::Duration;
 
 use futures_util::FutureExt;
-use futures_util::future::{BoxFuture, join_all, try_join};
+use futures_util::future::{BoxFuture, join, join_all, try_join};
 
 use crate::cache::BlockKey;
 use crate::cache::io_report::IoReport;
@@ -306,8 +306,12 @@ impl<'c> TierWork<'c> {
         let ended =
             self.in_flight
                 .wait_batch(waits, self.in_flight_wait_timeout, wait_timer, self.clock);
-        // A disk error cancels the remote wait after all local reads finish.
-        let ((), waited) = try_join(page_reads, ended.map(Ok)).await?;
+        // A disk error cancels the remote wait only after all local reads finish.
+        let local = async {
+            let (pages, promotions) = join(page_reads, self.finish_promotions(read)).await;
+            pages.and(promotions)
+        };
+        let ((), waited) = try_join(local, ended.map(Ok)).await?;
         let mut retry = Vec::new();
         let waited_placement = waited.into_iter().try_for_each(|(block, end)| {
             let held = match end {
@@ -335,6 +339,16 @@ impl<'c> TierWork<'c> {
         });
         Self::page_reads_done(self.tiers, std::mem::take(&mut self.page_reads)).await?;
         waited_placement?;
+        self.finish_promotions(read).await?;
+        // WaitBatch preserves input order. Every unvisited block follows the waited prefix.
+        retry.extend_from_slice(&self.blocks[self.next..]);
+        Ok(BlocksToFetch(retry))
+    }
+
+    async fn finish_promotions(&mut self, read: &mut PartialRead) -> Result<()> {
+        if self.promotions.is_empty() {
+            return Ok(());
+        }
         let promotions = std::mem::take(&mut self.promotions);
         let (tiers, reads, clock) = (self.tiers, self.reads, self.clock);
         let promoted = join_all(promotions.into_iter().map(|(on_disk, block)| async move {
@@ -349,10 +363,7 @@ impl<'c> TierWork<'c> {
             });
         // A later error must not cancel earlier reads or skip eviction of their failed chunks.
         Self::page_reads_done(self.tiers, std::mem::take(&mut self.page_reads)).await?;
-        placement?;
-        // WaitBatch preserves input order. Every unvisited block follows the waited prefix.
-        retry.extend_from_slice(&self.blocks[self.next..]);
-        Ok(BlocksToFetch(retry))
+        placement
     }
 
     /// Awaited together, so each reports its end as its bytes land, not after those before it.
@@ -465,7 +476,7 @@ mod tests {
             policy.set_admit(Admit::Disk);
             policy.set_disk_hit(DiskHit::Promote);
             let cache = ObjectCache::new(NonZeroU32::MIN, disk, policy).unwrap();
-            let file = cache.resolve(b"fallback", Some("v1"), size).unwrap();
+            let file = cache.resolve(b"fallback", Some("v1"), size + 1).unwrap();
             let data: Vec<_> = (0..size).map(|i| (i % 251) as u8).collect();
             let reads = FetchRuns::default();
             for i in 0..3 {
@@ -498,7 +509,13 @@ mod tests {
                 .unwrap()
                 .set_size(crate::PAGE_SIZE_U64 + MIB)
                 .unwrap();
-            let err = block_on(cache.read(&file, 0..size, None, &events)).unwrap_err();
+            // Block 3 stalls. Both failed fallback reads must finish before the wait ends.
+            let stalled = cache
+                .in_flight
+                .claim(BlockKey::new(file.version.id(), 3), Admit::Disk)
+                .unwrap();
+            let err = block_on(cache.read(&file, 0..size + 1, None, &reads)).unwrap_err();
+            drop(stalled);
             assert!(
                 matches!(err, crate::Error::Io(e) if e.kind() == std::io::ErrorKind::UnexpectedEof)
             );
@@ -507,6 +524,22 @@ mod tests {
             assert_eq!(location(1), None);
             assert_eq!(location(2), None);
             drop(reserved);
+
+            // A direct promotion must also report its error while another fetch stalls.
+            let stalled = cache
+                .in_flight
+                .claim(BlockKey::new(file.version.id(), 1), Admit::Disk)
+                .unwrap();
+            fs.open_existing(path, true)
+                .unwrap()
+                .set_size(crate::PAGE_SIZE_U64)
+                .unwrap();
+            let err = block_on(cache.read(&file, 0..2 * MIB, None, &reads)).unwrap_err();
+            assert!(
+                matches!(err, crate::Error::Io(e) if e.kind() == std::io::ErrorKind::UnexpectedEof)
+            );
+            assert_eq!(location(0), None);
+            drop(stalled);
             cache.check_at_rest().unwrap();
         });
     }

@@ -106,15 +106,6 @@ impl Tiers {
         };
         self.enqueue_landed(landed).await;
     }
-
-    fn cache_landed(&self, key: BlockKey, landing: Landing<'_>) {
-        match landing {
-            Landing::Memory { chunk, lent } => {
-                self.publish_memory(&lent.publish(chunk, key), None);
-            }
-            Landing::Due(_) | Landing::Disk(_) | Landing::Passing(_) | Landing::Nowhere => {}
-        }
-    }
 }
 
 pub(in crate::cache) struct FetchedBlocks<'c> {
@@ -241,9 +232,19 @@ impl FetchedBlocks<'_> {
                 }
             }
             Landing::Disk(pages) => self.tiers.write_landed(key, pages, claim).await,
-            landing => {
-                self.tiers.cache_landed(key, landing);
-                // Ends with wherever a tier holds the block, even if another fetch put it there.
+            Landing::Memory { chunk, lent } => {
+                let reader = lent.publish(chunk, key);
+                let published = self.tiers.publish_memory(&reader, None);
+                if let Some(claim) = claim {
+                    let location = self.tiers.blocks.get(key);
+                    if !published && location.is_none() {
+                        claim.pass_if_shared(&reader.bytes()[..self.block_len(index)]);
+                    } else {
+                        claim.ended(location);
+                    }
+                }
+            }
+            Landing::Due(_) | Landing::Nowhere => {
                 if let Some(claim) = claim {
                     claim.ended(self.tiers.blocks.get(key));
                 }
@@ -483,6 +484,59 @@ mod tests {
         assert_eq!(coalesced.len(), 1);
         let expected: Vec<u8> = (0..over_count).map(|i| (i % 251) as u8).collect();
         assert_eq!(coalesced[0].as_ref(), expected.as_slice());
+    }
+
+    #[cfg(all(feature = "shuttle", any(unix, feature = "object-store")))]
+    #[test]
+    fn retired_memory_miss_serves_all_waiters_from_one_fetch() {
+        use super::super::test_policy::TestPolicy;
+        use crate::cache::policy::FetchRuns;
+        use crate::cache::storage::index::PathRetirement;
+        use futures_util::FutureExt;
+        use shuttle::future::block_on;
+
+        crate::io::test_schedule::TestSchedule::once(|| {
+            for forget_all in [false, true] {
+                let cache =
+                    ObjectCache::new(NonZeroU32::MIN, None, Arc::new(TestPolicy::new())).unwrap();
+                let reads = FetchRuns::default();
+                let file = cache.resolve(b"cold", Some("v1"), 8).unwrap();
+                let mut owner = block_on(cache.read(&file, 2..4, None, &reads)).unwrap();
+                let fetches = owner.fetches();
+                assert_eq!(fetches, std::slice::from_ref(&(0..8)));
+                let mut fetched = cache.receive(&mut owner, 0..8).unwrap();
+                block_on(fetched.land(&b"abcd"[..])).unwrap();
+                assert!(matches!(fetched.blocks[0].landing, Landing::Memory { .. }));
+
+                // Both readers join. For path retirement neither registers a waker.
+                let (mut first, first_work) =
+                    cache.start_planned_read(&file, 0..2, None, &reads).unwrap();
+                let mut waiting = Box::pin(first_work.finish(&mut first, None));
+                let (mut late, work) = cache.start_planned_read(&file, 4..8, None, &reads).unwrap();
+                if forget_all {
+                    assert!(waiting.as_mut().now_or_never().is_none());
+                    cache.forget_all_paths();
+                } else {
+                    cache.forget_path(b"cold", PathRetirement::All);
+                }
+                block_on(fetched.land(&b"efgh"[..])).unwrap();
+                block_on(fetched.finish()).unwrap();
+                assert_eq!(owner.into_bytes().unwrap(), &b"cd"[..]);
+                assert_eq!(
+                    cache.tiers.blocks.get(BlockKey::new(file.version.id(), 0)),
+                    None
+                );
+                assert!(block_on(waiting).unwrap().is_empty());
+                assert!(block_on(work.finish(&mut late, None)).unwrap().is_empty());
+                assert_eq!(
+                    fetches.len() + first.fetches().len() + late.fetches().len(),
+                    1
+                );
+                assert_eq!(first.into_bytes().unwrap(), &b"ab"[..]);
+                assert_eq!(late.into_bytes().unwrap(), &b"efgh"[..]);
+                cache.check_at_rest().unwrap();
+            }
+        });
     }
 
     #[cfg(feature = "shuttle")]
