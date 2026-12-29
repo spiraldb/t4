@@ -356,12 +356,13 @@ impl CacheFiles {
         }
     }
 
-    pub(in crate::cache::storage) fn compact_log_if_needed(&self, paths: &PathTable) {
-        if let Some(log) = &self.log
-            && log.compact_if_needed(paths).is_err()
-        {
+    /// Both a new base and a failed log can drop version registrations.
+    pub(in crate::cache::storage) fn compact_log_if_needed(&self, paths: &PathTable) -> bool {
+        let Some(log) = &self.log else { return false };
+        log.compact_if_needed(paths).unwrap_or_else(|_| {
             self.chunks.close();
-        }
+            true
+        })
     }
 
     pub(in crate::cache::storage) fn flush_batch_paths(
@@ -385,14 +386,15 @@ impl CacheFiles {
         log: &mut LogChanges<'_>,
         paths: &PathTable,
         retired: &[FileVersionId],
-    ) -> bool {
-        match log.retire_versions(paths, retired) {
-            Ok(needs_compaction) => needs_compaction,
-            Err(_) => {
-                self.chunks.close();
-                false
-            }
+    ) -> Result<bool> {
+        // A clean seal closes the chunks too. Only a previous failure already
+        // triggered the scan for blocks that lost their last log reference.
+        if log.is_failed() && self.is_closed() {
+            return Ok(false);
         }
+        log.retire_versions(paths, retired)
+            .inspect_err(|_| self.chunks.close())
+            .map_err(Into::into)
     }
 
     pub(in crate::cache::storage) fn can_persist_version(
@@ -404,7 +406,11 @@ impl CacheFiles {
             || self
                 .log
                 .as_ref()
-                .is_some_and(|log| log.knows_version(version))
+                .is_some_and(|log| log.accepts_version(version))
+    }
+
+    pub(in crate::cache::storage) fn has_log(&self) -> bool {
+        self.log.is_some()
     }
 
     pub(in crate::cache::storage) fn log_changes(&self) -> Option<LogChanges<'_>> {
@@ -441,8 +447,8 @@ impl CacheFiles {
     }
 
     #[cfg(all(test, feature = "shuttle"))]
-    pub(in crate::cache::storage) fn log_knows_version(&self, id: FileVersionId) -> bool {
-        self.log.as_ref().unwrap().knows_version(id)
+    pub(in crate::cache::storage) fn log_retains_version(&self, id: FileVersionId) -> bool {
+        self.log_changes().unwrap().retains_version(id)
     }
 
     #[cfg(all(test, feature = "shuttle"))]

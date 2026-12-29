@@ -694,6 +694,7 @@ struct ClockTierFixture {
     store: Arc<ReferenceStore>,
     memory_blocks: u64,
     disk_blocks: u64,
+    tracked_paths: usize,
 }
 
 impl ClockTierFixture {
@@ -721,6 +722,7 @@ impl ClockTierFixture {
             store,
             memory_blocks,
             disk_blocks,
+            tracked_paths: 4,
         }
     }
 
@@ -731,7 +733,7 @@ impl ClockTierFixture {
             .with_log_file(Self::LOG)
             .with_queue_depth(Self::QUEUE_DEPTH as u32)
             .with_max_log_bytes(Self::MAX_LOG_BYTES)
-            .with_max_tracked_paths(4)
+            .with_max_tracked_paths(self.tracked_paths)
             .with_simulation(&self.sim);
         let builder = if on_disk_only {
             builder.with_placement_policy(|sizes| FixedPlacementPolicy::new(sizes, Admit::Disk))
@@ -980,8 +982,7 @@ fn clock_deferred_victims_follow_the_outcome_of_their_batch() {
 
 /// Sixteen memory chunks let CLOCK victims wait for a batch of `QUEUE_DEPTH` blocks.
 ///
-/// Four tracked paths are fewer than the blocks in RAM, and only a tracked or logged version may
-/// move to disk. So every block here starts on disk, which logs its version.
+/// The path table holds fewer entries than RAM. The log keeps the initial versions reachable.
 #[test]
 fn batched_clock_policy_partial_victim_compaction_and_faults() {
     const BATCH: usize = ClockTierFixture::QUEUE_DEPTH;
@@ -1003,7 +1004,10 @@ fn batched_clock_policy_partial_victim_compaction_and_faults() {
         let offset = rng.next_usize(8192) as u64;
         let sizes = (0..).map(|index| 1 + (offset + index * 1021) % 8192);
         let paths = logged.iter().chain(&fresh).cloned();
-        let tiers = ClockTierFixture::new(seed, 16, 20, paths.zip(sizes));
+        let mut tiers = ClockTierFixture::new(seed, 16, 20, paths.zip(sizes));
+        // Keep the fresh paths and the padded write until CLOCK selects the victims.
+        // Path eviction otherwise frees their RAM before the next spill.
+        tiers.tracked_paths = fresh.len() + 1 + BATCH;
         let sim = &tiers.sim;
         sim.set_completion_order(DstSeedRange::order(&mut rng));
         let cache = tiers.reopen_with_on_disk(&logged);

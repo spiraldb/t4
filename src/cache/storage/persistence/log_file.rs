@@ -198,10 +198,8 @@ impl PersistenceLog {
             })
     }
 
-    pub(in crate::cache::storage) fn knows_version(&self, version: FileVersionId) -> bool {
-        self.append.lock().unwrap().as_ref().is_some_and(|append| {
-            append.accepts_entries() && append.known_versions.contains(&version.get())
-        })
+    pub(in crate::cache::storage) fn accepts_version(&self, version: FileVersionId) -> bool {
+        self.changes().accepts_version(version)
     }
 
     /// Atomically rebases the log in place once appended records reach
@@ -540,7 +538,7 @@ impl LogChanges<'_> {
         paths: &PathTable,
         id: FileVersionId,
     ) -> bool {
-        if self.knows_version(id) {
+        if self.accepts_version(id) {
             return true;
         }
         let Some(entry) = paths.version_meta(id) else {
@@ -548,10 +546,24 @@ impl LogChanges<'_> {
         };
         let (path, tag, version) = entry.metadata();
         self.path(path, tag, version);
-        self.knows_version(id)
+        self.accepts_version(id)
     }
 
-    pub(in crate::cache::storage) fn knows_version(&self, version: FileVersionId) -> bool {
+    pub(in crate::cache::storage) fn is_failed(&self) -> bool {
+        self.append
+            .as_ref()
+            .is_some_and(|append| append.state == AppendState::Failed)
+    }
+
+    /// A sealed log still names its versions, but rejects new blocks.
+    pub(in crate::cache::storage) fn retains_version(&self, version: FileVersionId) -> bool {
+        self.append.as_ref().is_some_and(|append| {
+            append.state != AppendState::Failed && append.known_versions.contains(&version.get())
+        })
+    }
+
+    /// The writer can publish a block only while the log accepts entries for its version.
+    pub(in crate::cache::storage) fn accepts_version(&self, version: FileVersionId) -> bool {
         self.append.as_ref().is_some_and(|append| {
             append.accepts_entries() && append.known_versions.contains(&version.get())
         })
@@ -602,10 +614,7 @@ impl LogChanges<'_> {
             .get(path)
             .map(|stamp| (stamp.version, stamp.e_tag.as_ref()))
             .or_else(|| append.base_paths.get(path))?;
-        append
-            .known_versions
-            .contains(&version.id().get())
-            .then_some((version, tag))
+        self.retains_version(version.id()).then_some((version, tag))
     }
 
     pub(in crate::cache::storage) fn adopt_matching(
@@ -614,13 +623,13 @@ impl LogChanges<'_> {
         path: &[u8],
         tag: &str,
         size: u64,
-    ) -> Option<FileVersion> {
+    ) -> Option<(FileVersion, Option<FileVersionId>)> {
         let (version, persisted_tag) = self.persisted(path)?;
         if persisted_tag != tag || version.size() != size {
             return None;
         }
         if paths.contains_id(version.id()) {
-            paths.find(path, tag, size)
+            paths.find(path, tag, size).map(|found| (found, None))
         } else {
             paths.adopt(path, tag, version)
         }
@@ -1103,7 +1112,7 @@ mod tests {
         assert_eq!(retired, [base.id()]);
         changes.free(base.id(), chunk);
         assert!(!changes.retire_versions(&paths, &retired).unwrap());
-        assert!(!changes.knows_version(base.id()));
+        assert!(!changes.accepts_version(base.id()));
 
         // The first pending Path has an Add. The second only masks the first on replay.
         let next = FileVersion::named(FileVersionId::new(1), 64).unwrap();
@@ -1126,8 +1135,8 @@ mod tests {
         retired.clear();
         collect(&changes, PathRetirement::All, &mut retired);
         assert!(retired.is_empty());
-        assert!(!changes.knows_version(next.id()));
-        assert!(!changes.knows_version(last.id()));
+        assert!(!changes.accepts_version(next.id()));
+        assert!(!changes.accepts_version(last.id()));
         drop(changes);
         assert_eq!(log.replay(), Some(LogBase::new(3, Vec::new())));
     }
@@ -1331,10 +1340,10 @@ mod tests {
             assert!(log.compact_if_needed(&paths).unwrap());
             let mut changes = log.changes();
             assert_eq!(paths.find(b"a", "new", 64), new);
-            assert!(changes.knows_version(other.id()));
+            assert!(changes.accepts_version(other.id()));
             if let Some(version) = new {
                 changes.path(b"a", "new", version);
-                assert!(changes.knows_version(version.id()));
+                assert!(changes.accepts_version(version.id()));
                 changes.add(BlockKey::new(version.id(), 0), ChunkId::new(0));
                 changes.flush().unwrap();
             }
@@ -1394,6 +1403,8 @@ mod tests {
         let (ram_only, staged) = paths.stage_read(b"ram-only", "v1", 64).unwrap();
         assert!(staged && ram_only.id().get() == 1);
         let mut changes = log.changes();
+        assert!(changes.retains_version(persisted.id()));
+        assert!(!changes.ensure_path(&paths, persisted.id()));
         let mut retired = paths.forget(b"ram-only", PathRetirement::All);
         changes.collect_path_with(b"ram-only", PathRetirement::All, |id| {
             retired.push_unique(id);
