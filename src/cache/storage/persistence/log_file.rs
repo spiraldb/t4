@@ -243,7 +243,7 @@ impl PersistenceLog {
 
         let mut guard = self.append.lock().unwrap();
         let append = guard.as_mut().unwrap();
-        let result = self.publish_compaction(append, &attempt, prepared);
+        let result = self.publish_compaction(append, &attempt, prepared, paths.capacity().get());
         append.compaction = None;
         attempt.settled = true;
         if let Ok(Some(old)) = result {
@@ -263,6 +263,7 @@ impl PersistenceLog {
         append: &mut LogAppend,
         attempt: &Compaction<'_>,
         prepared: io::Result<LogAppend>,
+        paths_capacity: usize,
     ) -> io::Result<Option<LogAppend>> {
         if append.state.is_closed_cleanly() {
             return Ok(None);
@@ -289,7 +290,7 @@ impl PersistenceLog {
                     "the persistence log pathname was removed before publication",
                 ));
             }
-            Err(_) => return Ok(self.defer_compaction(append)),
+            Err(_) => return Ok(self.defer_compaction(append, paths_capacity)),
             Ok(_) => {}
         }
         let result = result.and_then(|replacement| {
@@ -298,17 +299,17 @@ impl PersistenceLog {
         });
         Ok(match result {
             Ok(replacement) => Some(std::mem::replace(append, replacement)),
-            Err(_) => self.defer_compaction(append),
+            Err(_) => self.defer_compaction(append, paths_capacity),
         })
     }
 
-    fn defer_compaction(&self, append: &mut LogAppend) -> Option<LogAppend> {
+    fn defer_compaction(&self, append: &mut LogAppend, paths_capacity: usize) -> Option<LogAppend> {
         // A failed rotation leaves the live log intact. Only the first
         // deferral per base permits an early retry after retirement.
         let step = (self.max_log_bytes.get() / 8).max(1 << 20);
         append.retry = Some(CompactionRetry {
             bytes: append.appended_bytes.saturating_add(step),
-            paths_left: 64,
+            paths_left: (paths_capacity / 8).max(64),
             on_retirement: append.retry.is_none(),
         });
         None

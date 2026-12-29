@@ -484,6 +484,38 @@ fn temporary_log_enospc_preserves_disk_writes_and_retries_after_retirement() {
 }
 
 #[test]
+fn shutdown_waits_for_a_late_rotation_and_preserves_the_sealed_log() {
+    use futures_util::FutureExt;
+
+    crate::io::test_schedule::TestSchedule::once(|| {
+        let fixture = TruncationFixture::new(1);
+        let (cache, _) = fixture.open_with_max_log_bytes(1, 256, Admit::Disk);
+        let fs = &fixture.file_system;
+        let live = Path::new("cache.log");
+        let original = fs.file_identity(live).unwrap();
+        let tmp = Path::new("cache.log.tmp");
+        fs.fail_writes_to(tmp);
+        let pause = fs.pausing_next_write_to(tmp);
+
+        let file = cache.resolve(b"late", Some(&"x".repeat(512)), 64).unwrap();
+        let mut read = block_on(cache.read(&file, 0..64, None, &FetchRuns::default())).unwrap();
+        block_on(cache.take_fetched(&mut read, 0..64, &[7; 64])).unwrap();
+        assert_eq!(&read.into_bytes().unwrap()[..], &[7; 64]);
+
+        let mut shutdown = std::pin::pin!(cache.shutdown());
+        assert!(shutdown.as_mut().now_or_never().is_none());
+        pause.wait_until_started();
+        pause.resume();
+        block_on(shutdown).unwrap();
+        fs.allow_writes_to(tmp);
+        block_on(cache.shutdown()).unwrap();
+        assert_eq!(fs.file_identity(live).unwrap(), original);
+        let base = cache.tiers.disk().files.replay_log().unwrap();
+        assert_eq!(base.versions()[0].version(), file.version());
+    });
+}
+
+#[test]
 fn persistent_temporary_log_failure_bounds_churn_and_preserves_warm_blocks() {
     crate::io::test_schedule::TestSchedule::once(|| {
         let mut fixture = TruncationFixture::new(4);

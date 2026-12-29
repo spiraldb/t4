@@ -207,7 +207,8 @@ If the process dies in this interval, the next build rejects the mismatched owne
 
    A failure of `<log>.tmp` or the rename leaves the live log active.
    A transient `stat` error on the live log has the same effect.
-   The writer retries after another `max(1 MiB, max_log_bytes / 8)` bytes or 64 new registrations.
+   The writer retries after another `max(1 MiB, max_log_bytes / 8)` bytes
+   or `max(64, max_tracked_paths / 8)` registration attempts.
    A retirement flush can trigger one early retry per base.
 
    During a deferral, any of these limits stops new registrations.

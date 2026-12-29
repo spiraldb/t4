@@ -159,10 +159,12 @@ async fn compaction_path_churn_and_replay_verification() {
     let floor = paths.iter().map(|p| p.as_ref().len() as u64).sum();
     let log_tmp = root.path().join("t4-compaction-churn.cache.log.tmp");
 
-    // Shutdown succeeds. Only the size check detects the deferred rotation.
+    // The last batch can retry rotation after the reads finish. Keep the
+    // obstruction until shutdown drains the writer and seals the log.
     let fixture = CompactionChurnFixture::open(&cfg, &runner.objects).unwrap();
     std::fs::create_dir(&log_tmp).unwrap();
     let measured = fixture.measure(&cfg, &runner.objects, &paths).await;
+    fixture.shutdown().await.unwrap();
     std::fs::remove_dir(&log_tmp).unwrap();
     let err = fixture
         .finish_and_verify_log(&cfg, &runner.objects, &paths, floor, measured)

@@ -110,6 +110,11 @@ impl CompactionChurnFixture {
         (cap / 2).max(1)
     }
 
+    #[cfg(test)]
+    pub(super) async fn shutdown(&self) -> t4::Result<()> {
+        self.cache.shutdown().await
+    }
+
     pub(super) async fn finish_and_verify_log(
         self,
         config: &WorkloadConfig,

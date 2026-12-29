@@ -403,7 +403,12 @@ fn temporary_write_failure_defers_compaction_without_damage() {
 
 #[test]
 fn deferred_compaction_limits_new_versions_and_resumes_after_repair() {
-    for (distinct, tag_len) in [(true, 4), (false, 4), (true, 1024)] {
+    for (distinct, tag_len, capacity, retry_interval) in [
+        (true, 4, 1, 64),
+        (false, 4, 1, 64),
+        (true, 1024, 512, 64),
+        (true, 1024, 65_536, 8_192),
+    ] {
         let dir = tempfile::tempdir().unwrap();
         let files = opened(dir.path(), &["cache"]);
         let log = PersistenceLog::at(&FileSystem::default(), &dir.path().join("log"), &files, 4)
@@ -414,16 +419,11 @@ fn deferred_compaction_limits_new_versions_and_resumes_after_repair() {
         let tmp = dir.path().join("log.tmp");
         std::fs::create_dir(&tmp).unwrap();
 
-        // Isolate the byte limit from the path and version limits.
-        let paths = if tag_len == 1024 {
-            PathTable::new()
-        } else {
-            PathTable::with_capacity(std::num::NonZeroUsize::MIN)
-        };
+        let paths = PathTable::with_capacity(std::num::NonZeroUsize::new(capacity).unwrap());
         let mut admitted = 0;
         let mut stopped_at = None;
         let mut attempts = Vec::new();
-        for i in 0..4096 {
+        for i in 0..(3 * retry_interval).max(4096) {
             let name = format!("path-{}", if distinct { i } else { 0 });
             let tag = format!("{i:0tag_len$}");
             let (v, _) = paths.name(name.as_bytes(), &tag, MIB);
@@ -436,13 +436,24 @@ fn deferred_compaction_limits_new_versions_and_resumes_after_repair() {
             }
             changes.flush().unwrap();
             drop(changes);
+            let record_attempt = || {
+                let bytes = std::fs::metadata(log.path()).unwrap().len();
+                attempts.push((i, bytes));
+            };
             assert!(
-                !log.compact_if_needed_with_hooks(&paths, || attempts.push(i), || unreachable!())
+                !log.compact_if_needed_with_hooks(&paths, record_attempt, || unreachable!())
                     .unwrap()
             );
         }
-        assert!(attempts.len() > 1);
-        assert!(attempts.windows(2).all(|pair| pair[1] - pair[0] == 64));
+        assert!(attempts.len() >= 3);
+        for pair in attempts.windows(2) {
+            let (start, before) = pair[0];
+            let (end, after) = pair[1];
+            // Only the byte threshold can trigger an earlier retry.
+            if after - before < MIB {
+                assert_eq!(end - start, retry_interval, "capacity {capacity}");
+            }
+        }
         let size = stopped_at.expect("registrations must stop");
         assert_eq!(std::fs::metadata(log.path()).unwrap().len(), size);
         assert_eq!(log.pending_metadata_counts(), (0, admitted));
@@ -468,7 +479,7 @@ fn deferred_compaction_limits_new_versions_and_resumes_after_repair() {
 
         std::fs::remove_dir(tmp).unwrap();
         let (fresh, _) = paths.name(b"after", "repair", MIB);
-        assert!((0..64).any(|_| {
+        assert!((0..retry_interval).any(|_| {
             assert!(!log.changes().ensure_path(&paths, fresh.id()));
             log.compact_if_needed(&paths).unwrap()
         }));
