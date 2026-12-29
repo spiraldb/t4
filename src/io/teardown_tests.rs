@@ -99,7 +99,10 @@ impl<F: FnOnce()> IoDriver for PanicOnSecondSubmitDriver<F> {
         self.completed.pop_front()
     }
 
-    fn wait_for_progress(&mut self, _request_rx: Option<&mpsc::Receiver<WorkerRequest>>) {
+    fn wait_for_progress(
+        &mut self,
+        _request_rx: Option<&mpsc::Receiver<WorkerRequest>>,
+    ) -> Result<()> {
         // During unwind (`BackendLoop::drop`), kernel-taken buffers must still be alive until
         // their completions are reaped.
         if self.submits >= 2 && !self.taken.is_empty() {
@@ -111,6 +114,7 @@ impl<F: FnOnce()> IoDriver for PanicOnSecondSubmitDriver<F> {
                 });
             }
         }
+        Ok(())
     }
 }
 
@@ -275,7 +279,7 @@ fn failed_submit_snapshots_channel_before_retrying_waker_runs() {
             None
         }
 
-        fn wait_for_progress(&mut self, _: Option<&mpsc::Receiver<WorkerRequest>>) {
+        fn wait_for_progress(&mut self, _: Option<&mpsc::Receiver<WorkerRequest>>) -> Result<()> {
             unreachable!()
         }
     }
@@ -390,13 +394,17 @@ fn panicking_waker_preserves_tracked_buffer_lifetimes_until_caller_drops() {
             self.completed.pop_front()
         }
 
-        fn wait_for_progress(&mut self, _request_rx: Option<&mpsc::Receiver<WorkerRequest>>) {
+        fn wait_for_progress(
+            &mut self,
+            _request_rx: Option<&mpsc::Receiver<WorkerRequest>>,
+        ) -> Result<()> {
             if let Some((user_data, buf_len)) = self.taken.pop_front() {
                 self.completed.push_back(CompletionEvent {
                     user_data,
                     result: i32::try_from(buf_len).unwrap(),
                 });
             }
+            Ok(())
         }
     }
 
@@ -541,7 +549,10 @@ impl IoDriver for GatedProgressDriver {
         self.completed.pop_front()
     }
 
-    fn wait_for_progress(&mut self, request_rx: Option<&mpsc::Receiver<WorkerRequest>>) {
+    fn wait_for_progress(
+        &mut self,
+        request_rx: Option<&mpsc::Receiver<WorkerRequest>>,
+    ) -> Result<()> {
         let _ = self.wait_tx.send(request_rx.is_some());
         #[cfg(not(feature = "shuttle"))]
         if let Some(rx) = request_rx {
@@ -552,11 +563,12 @@ impl IoDriver for GatedProgressDriver {
             if self.release_rx.try_recv().is_ok() {
                 self.complete_one();
             }
-            return;
+            return Ok(());
         }
         if self.release_rx.recv().is_ok() {
             self.complete_one();
         }
+        Ok(())
     }
 }
 
@@ -712,9 +724,9 @@ fn backend_loop_resumes_partial_reads_and_writes_and_handles_eof_and_write_zero(
         fn pop_completion(&mut self) -> Option<CompletionEvent> {
             self.completed.pop_front()
         }
-        fn wait_for_progress(&mut self, _: Option<&mpsc::Receiver<WorkerRequest>>) {
+        fn wait_for_progress(&mut self, _: Option<&mpsc::Receiver<WorkerRequest>>) -> Result<()> {
             let Some(entry) = self.inflight.pop_front() else {
-                return;
+                return Ok(());
             };
             let (user_data, result) = match entry {
                 SubmissionEntry::Read {
@@ -772,6 +784,7 @@ fn backend_loop_resumes_partial_reads_and_writes_and_handles_eof_and_write_zero(
             };
             self.completed
                 .push_back(CompletionEvent { user_data, result });
+            Ok(())
         }
     }
 
@@ -915,7 +928,9 @@ fn write_and_failed_read_buffers_drop_before_waker_runs_on_both_wake_paths() {
             self.0.pop_front()
         }
 
-        fn wait_for_progress(&mut self, _: Option<&mpsc::Receiver<WorkerRequest>>) {}
+        fn wait_for_progress(&mut self, _: Option<&mpsc::Receiver<WorkerRequest>>) -> Result<()> {
+            Ok(())
+        }
     }
 
     struct ObserveDroppedOnWake {

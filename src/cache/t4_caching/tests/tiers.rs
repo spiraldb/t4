@@ -19,7 +19,6 @@ fn a_builder_needs_memory_and_valid_tier_settings() {
                 .with_multiprocess_sharing(),
             store().with_memory_capacity(MIB).with_log_file(&path),
             dir.builder(&inner).with_queue_depth(0),
-            dir.builder(&inner).with_max_log_bytes(0),
             dir.builder(&inner)
                 .with_network_rate(0, Duration::from_secs(1)),
         ];

@@ -5,6 +5,9 @@ use std::sync::{OnceLock, PoisonError};
 use std::task::{Poll, Waker};
 use std::time::Duration;
 
+#[cfg(feature = "object-store")]
+use futures_util::future::BoxFuture;
+
 use super::{InProcessCacheStore, StoreRound, TierSettings};
 use crate::cache::policy::{ReadIntent, ReadPolicy};
 use crate::cache::storage::ObjectCache;
@@ -915,25 +918,32 @@ impl SharedCacheStore {
 
     #[cfg(feature = "object-store")]
     pub(super) async fn sync_forgets(&self) {
-        if self.role.local_store().is_some() || !self.role.has_unconfirmed_retirements() {
-            return;
+        if self.role.local_store().is_none() && self.role.has_unconfirmed_retirements() {
+            self.sync_pending_forgets().await;
         }
-        // Try an existing connection first; force at most one fresh barrier probe per call.
-        if let Server::Owner(owner) = self.role.live() {
-            if owner.sync_barrier().await.is_ok() {
-                return;
+    }
+
+    #[cfg(feature = "object-store")]
+    #[cold]
+    fn sync_pending_forgets(&self) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
+            // Try an existing connection first; force at most one fresh barrier probe per call.
+            if let Server::Owner(owner) = self.role.live() {
+                if owner.sync_barrier().await.is_ok() {
+                    return;
+                }
+                owner.disconnect();
             }
-            owner.disconnect();
-        }
-        let Some(target) = self.role.unconfirmed_generation() else {
-            return;
-        };
-        if let Server::Owner(owner) = self.role.server(Probe::Barrier(target)).await
-            && self.confirmed_generation() < target
-            && owner.sync_barrier().await.is_err()
-        {
-            owner.disconnect();
-        }
+            let Some(target) = self.role.unconfirmed_generation() else {
+                return;
+            };
+            if let Server::Owner(owner) = self.role.server(Probe::Barrier(target)).await
+                && self.confirmed_generation() < target
+                && owner.sync_barrier().await.is_err()
+            {
+                owner.disconnect();
+            }
+        })
     }
 
     pub(super) async fn shutdown(&self) -> Result<()> {

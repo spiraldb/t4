@@ -712,7 +712,12 @@ mod test {
                 None
             }
 
-            fn wait_for_progress(&mut self, _request_rx: Option<&mpsc::Receiver<WorkerRequest>>) {}
+            fn wait_for_progress(
+                &mut self,
+                _request_rx: Option<&mpsc::Receiver<WorkerRequest>>,
+            ) -> crate::Result<()> {
+                Ok(())
+            }
         }
 
         crate::io::test_schedule::TestSchedule::once(|| {
@@ -832,7 +837,10 @@ mod test {
             fn pop_completion(&mut self) -> Option<CompletionEvent> {
                 self.completed.take()
             }
-            fn wait_for_progress(&mut self, _: Option<&mpsc::Receiver<WorkerRequest>>) {
+            fn wait_for_progress(
+                &mut self,
+                _: Option<&mpsc::Receiver<WorkerRequest>>,
+            ) -> crate::Result<()> {
                 if self.release_rx.recv().is_ok()
                     && let Some((user_data, len)) = self.inflight.take()
                 {
@@ -841,6 +849,7 @@ mod test {
                         result: len as i32,
                     });
                 }
+                Ok(())
             }
         }
 

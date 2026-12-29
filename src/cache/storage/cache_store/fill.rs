@@ -106,15 +106,6 @@ impl Tiers {
         };
         self.enqueue_landed(landed).await;
     }
-
-    fn cache_landed(&self, key: BlockKey, landing: Landing<'_>) {
-        match landing {
-            Landing::Memory { chunk, lent } => {
-                self.publish_memory(&lent.publish(chunk, key), None);
-            }
-            Landing::Due(_) | Landing::Disk(_) | Landing::Passing(_) | Landing::Nowhere => {}
-        }
-    }
 }
 
 pub(in crate::cache) struct FetchedBlocks<'c> {
@@ -241,9 +232,17 @@ impl FetchedBlocks<'_> {
                 }
             }
             Landing::Disk(pages) => self.tiers.write_landed(key, pages, claim).await,
-            landing => {
-                self.tiers.cache_landed(key, landing);
-                // Ends with wherever a tier holds the block, even if another fetch put it there.
+            Landing::Memory { chunk, lent } => {
+                let reader = lent.publish(chunk, key);
+                self.tiers.publish_memory(&reader, None);
+                if let Some(claim) = claim {
+                    match self.tiers.blocks.get(key) {
+                        Some(location) => claim.ended(Some(location)),
+                        None => claim.pass_if_shared(&reader.bytes()[..self.block_len(index)]),
+                    }
+                }
+            }
+            Landing::Due(_) | Landing::Nowhere => {
                 if let Some(claim) = claim {
                     claim.ended(self.tiers.blocks.get(key));
                 }
@@ -462,6 +461,8 @@ impl Passing {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "shuttle")]
+    use crate::cache::policy::FetchRuns;
 
     #[test]
     fn passing_retains_up_to_limit_and_coalesces_beyond_it() {
@@ -485,18 +486,70 @@ mod tests {
         assert_eq!(coalesced[0].as_ref(), expected.as_slice());
     }
 
-    #[cfg(feature = "shuttle")]
+    #[cfg(all(feature = "shuttle", any(unix, feature = "object-store")))]
     #[test]
-    fn concurrent_eviction_during_cache_landed_leaves_no_stale_index_entry() {
+    fn retired_memory_miss_serves_all_waiters_from_one_fetch() {
+        use super::super::test_policy::TestPolicy;
+        use crate::cache::storage::index::PathRetirement;
+        use futures_util::FutureExt;
+        use shuttle::future::block_on;
+
+        crate::io::test_schedule::TestSchedule::once(|| {
+            for forget_all in [false, true] {
+                let cache =
+                    ObjectCache::new(NonZeroU32::MIN, None, Arc::new(TestPolicy::new())).unwrap();
+                let reads = FetchRuns::default();
+                let file = cache.resolve(b"cold", Some("v1"), 8).unwrap();
+                let mut owner = block_on(cache.read(&file, 2..4, None, &reads)).unwrap();
+                let fetches = owner.fetches();
+                assert_eq!(fetches, std::slice::from_ref(&(0..8)));
+                let mut fetched = cache.receive(&mut owner, 0..8).unwrap();
+                block_on(fetched.land(&b"abcd"[..])).unwrap();
+                assert!(matches!(fetched.blocks[0].landing, Landing::Memory { .. }));
+
+                // Both readers join. For path retirement neither registers a waker.
+                let (mut first, first_work) =
+                    cache.start_planned_read(&file, 0..2, None, &reads).unwrap();
+                let mut waiting = Box::pin(first_work.finish(&mut first, None));
+                let (mut late, work) = cache.start_planned_read(&file, 4..8, None, &reads).unwrap();
+                if forget_all {
+                    assert!(waiting.as_mut().now_or_never().is_none());
+                    cache.forget_all_paths();
+                } else {
+                    cache.forget_path(b"cold", PathRetirement::All);
+                }
+                block_on(fetched.land(&b"efgh"[..])).unwrap();
+                block_on(fetched.finish()).unwrap();
+                assert_eq!(owner.into_bytes().unwrap(), &b"cd"[..]);
+                assert_eq!(
+                    cache.tiers.blocks.get(BlockKey::new(file.version.id(), 0)),
+                    None
+                );
+                assert!(block_on(waiting).unwrap().is_empty());
+                assert!(block_on(work.finish(&mut late, None)).unwrap().is_empty());
+                assert_eq!(
+                    fetches.len() + first.fetches().len() + late.fetches().len(),
+                    1
+                );
+                assert_eq!(first.into_bytes().unwrap(), &b"ab"[..]);
+                assert_eq!(late.into_bytes().unwrap(), &b"efgh"[..]);
+                cache.check_at_rest().unwrap();
+            }
+        });
+    }
+
+    #[cfg(feature = "shuttle")]
+    fn one_chunk_cache(
+        on_admit: impl Fn(crate::cache::ChunkId) + Send + Sync + 'static,
+    ) -> ObjectCache {
         use crate::cache::ChunkId;
         use crate::cache::policy::{
-            BlockRead, DiskHit, FetchRuns, MemoryVictim, PlacementPolicy, Tier, VictimAction,
+            BlockRead, DiskHit, MemoryVictim, PlacementPolicy, Tier, VictimAction,
         };
-        use crate::io::sync::{Arc, thread};
 
-        struct AlwaysPickChunkZero;
+        struct AlwaysPickChunkZero<F>(F);
 
-        impl PlacementPolicy for AlwaysPickChunkZero {
+        impl<F: Fn(ChunkId) + Send + Sync> PlacementPolicy for AlwaysPickChunkZero<F> {
             fn on_memory_hit(&self, _: ChunkId, _: &BlockRead<'_>) {}
             fn on_disk_hit(&self, _: ChunkId, _: &BlockRead<'_>) -> DiskHit {
                 DiskHit::Stay
@@ -504,7 +557,9 @@ mod tests {
             fn on_remote_read(&self, _: &BlockRead<'_>) -> Admit {
                 Admit::Memory
             }
-            fn on_admit(&self, _: Tier, _: ChunkId, _: BlockKey) {}
+            fn on_admit(&self, _: Tier, chunk: ChunkId, _: BlockKey) {
+                (self.0)(chunk);
+            }
             fn pick_memory_victims(&self, _: usize) -> Vec<MemoryVictim> {
                 vec![MemoryVictim::new(ChunkId::new(0), VictimAction::Drop)]
             }
@@ -513,11 +568,46 @@ mod tests {
             }
         }
 
+        ObjectCache::new(
+            NonZeroU32::MIN,
+            None,
+            Arc::new(AlwaysPickChunkZero(on_admit)),
+        )
+        .unwrap()
+    }
+
+    #[cfg(feature = "shuttle")]
+    #[test]
+    fn eviction_on_admission_preserves_the_block_for_waiters() {
+        use shuttle::future::block_on;
+
+        crate::io::test_schedule::TestSchedule::once(|| {
+            let cache = Arc::<ObjectCache>::new_cyclic(|weak| {
+                let cache = weak.clone();
+                one_chunk_cache(move |chunk| {
+                    // Admission follows index installation and precedes fetch settlement.
+                    assert!(cache.upgrade().unwrap().tiers.evict_from_memory(chunk));
+                })
+            });
+            let reads = FetchRuns::default();
+            let file = cache.resolve(b"evict", Some("v1"), 8).unwrap();
+            let mut owner = block_on(cache.read(&file, 0..2, None, &reads)).unwrap();
+            let (mut waiter, work) = cache.start_planned_read(&file, 4..8, None, &reads).unwrap();
+            block_on(cache.take_fetched(&mut owner, 0..8, b"abcdefgh")).unwrap();
+            assert!(block_on(work.finish(&mut waiter, None)).unwrap().is_empty());
+            assert_eq!(waiter.into_bytes().unwrap(), &b"efgh"[..]);
+            cache.check_at_rest().unwrap();
+        });
+    }
+
+    #[cfg(feature = "shuttle")]
+    #[test]
+    fn concurrent_eviction_during_cache_landed_leaves_no_stale_index_entry() {
+        use crate::io::sync::thread;
+
         const SIZE: u64 = 64;
         crate::io::test_schedule::TestSchedule::iterations(128, move || {
-            let cache = Arc::new(
-                ObjectCache::new(NonZeroU32::MIN, None, Arc::new(AlwaysPickChunkZero)).unwrap(),
-            );
+            let cache = Arc::new(one_chunk_cache(|_| {}));
             let a = cache.resolve(b"evict-race-a", Some("v1"), SIZE).unwrap();
             let b = cache.resolve(b"evict-race-b", Some("v1"), SIZE).unwrap();
             let data_a = vec![0x11u8; SIZE as usize];

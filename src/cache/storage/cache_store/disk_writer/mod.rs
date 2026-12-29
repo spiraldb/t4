@@ -894,6 +894,7 @@ impl Tiers {
     fn writer_panicked(&self) {
         // Invalidate the log before waiters can observe an idle writer.
         self.disk().files.fail();
+        self.retire_unreachable();
         self.release_unwritten(self.disk().pending.take_abandoned_on_panic());
     }
 
