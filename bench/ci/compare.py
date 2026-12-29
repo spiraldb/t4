@@ -101,6 +101,14 @@ def _validate_results_payload(payload: Any, label: str) -> tuple[dict[str, Any],
         raise ValueError(f"{label} payload missing 'system' object")
     if not isinstance(system.get("nvme_backed"), bool):
         raise ValueError(f"{label} payload must include a boolean nvme_backed")
+    if "nvme_topology" in system:
+        topology = system["nvme_topology"]
+        if not isinstance(topology, str) or not topology.strip():
+            raise ValueError(f"{label} nvme_topology must be a nonempty string")
+    if "raw_nvme_count" in system:
+        count = system["raw_nvme_count"]
+        if type(count) is not int or count < 0:
+            raise ValueError(f"{label} raw_nvme_count must be a nonnegative integer")
     if "taskset_applied" in system and not isinstance(system["taskset_applied"], bool):
         raise ValueError(f"{label} taskset_applied must be a boolean")
     if not isinstance(results, list) or not results:
@@ -166,8 +174,14 @@ def compare_payloads(
         systems["paired_base"] = paired_base_system
         paired_base_map = {rec["id"]: rec for rec in paired_base_results}
 
-    for key in ("suite", "smoke", "include_competitors", "nvme_backed", "taskset_applied", "temp_dirs_retained"):
+    # Older baselines omit some fields. Compare all runs that report each field.
+    for key in (
+        "suite", "smoke", "include_competitors", "nvme_backed", "nvme_topology",
+        "raw_nvme_count", "taskset_applied", "temp_dirs_retained",
+    ):
         reported = {label: system[key] for label, system in systems.items() if key in system}
+        if key == "suite" and expected_suite is not None:
+            reported["expected"] = expected_suite
         values = list(reported.values())
         if any(value != values[0] for value in values[1:]):
             raise ValueError(f"cannot compare runs with mismatched {key}: {reported}")
