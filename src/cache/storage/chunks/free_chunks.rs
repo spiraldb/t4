@@ -477,6 +477,7 @@ impl FreeChunks {
             .or_else(|| self.find_masked(fallback, accept))
             .ok_or(self.free_count)?;
         self.take(chunk);
+        self.cursor = (chunk.index() as usize) / Self::WORD_BITS;
         Ok(chunk)
     }
 
@@ -577,8 +578,25 @@ mod tests {
             assert_eq!(result.map(ChunkId::index), expected.ok_or(count));
             if let Some(id) = expected {
                 self.chunks.remove(&id);
+                self.cursor = id as usize / 64;
             }
         }
+    }
+
+    #[test]
+    fn masked_allocation_resumes_at_the_selected_word_after_restore() {
+        let mut free = FreeChunks::new(CHUNKS);
+        free.take(ChunkId::new(128));
+        assert_eq!(free.cursor, 0);
+        let selected =
+            free.allocate_masked(None, (3, |i| u64::from(i == 1)), (0, |_| 0), |_| false);
+        assert_eq!(selected, Ok(ChunkId::new(64)));
+        assert_eq!(free.allocate(), Some(ChunkId::new(65)));
+        let fallback = free.allocate_masked(None, (0, |_| 0), (3, |_| u64::MAX), |chunk| {
+            chunk.index() >= 128
+        });
+        assert_eq!(fallback, Ok(ChunkId::new(129)));
+        assert_eq!(free.allocate(), Some(ChunkId::new(130)));
     }
 
     #[test]

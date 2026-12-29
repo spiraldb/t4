@@ -72,6 +72,9 @@ impl CacheBuilder<T4Caching> {
     /// zero body `GET`s while blocks remain resident. Concurrent writes to the same path can
     /// displace the mapping and require a `GET`. Subsequent reads issue zero `HEAD`s and zero
     /// `GET`s while metadata and blocks remain cached.
+    ///
+    /// Write-through populates the local cache or the cache in the shared owner process.
+    /// Connected shared clients skip payload staging and queue path retirement on the owner.
     pub fn with_write_through(self) -> Self {
         self.with_write_through_limit(Self::DEFAULT_WRITE_THROUGH_LIMIT)
     }
@@ -81,6 +84,9 @@ impl CacheBuilder<T4Caching> {
     ///
     /// Admission, piece limits, metadata invalidation, and best-effort semantics match
     /// [`Self::with_write_through`].
+    ///
+    /// Write-through populates the local cache or the cache in the shared owner process.
+    /// Connected shared clients skip payload staging and queue path retirement on the owner.
     pub fn with_write_through_limit(mut self, max_staged_bytes: u64) -> Self {
         self.write_through_limit = Some(max_staged_bytes);
         self
@@ -138,7 +144,7 @@ impl T4Caching {
         let ready = self.cached_ready_known_file(location);
         if let Some(file) = &ready
             && range.start < range.end
-            && !Self::range_crosses_eof(&GetRange::Bounded(range.clone()), file.meta().size)
+            && !Self::bounded_crosses_eof(&range, file.meta().size)
         {
             match self.backend.cached_block(file, range.clone(), None) {
                 CachedBlock::Hit(bytes) => return Ok(bytes),
@@ -266,9 +272,13 @@ impl T4Caching {
         known.remember_answer(path, answer, &known.before(path));
     }
 
+    fn bounded_crosses_eof(range: &Range<u64>, size: u64) -> bool {
+        !range.is_empty() && range.end > size
+    }
+
     fn range_crosses_eof(range: &GetRange, size: u64) -> bool {
         match range {
-            GetRange::Bounded(r) => r.start < r.end && (r.start >= size || r.end > size),
+            GetRange::Bounded(range) => Self::bounded_crosses_eof(range, size),
             GetRange::Offset(off) => *off >= size,
             GetRange::Suffix(_) => false,
         }
@@ -380,8 +390,7 @@ impl T4Caching {
                 Some(file) => (file, true),
                 None => self.resolve_known_file(location).await?,
             };
-            let refresh = cached
-                && Self::range_crosses_eof(&GetRange::Bounded(range.clone()), file.meta().size);
+            let refresh = cached && Self::bounded_crosses_eof(&range, file.meta().size);
             if refresh {
                 file = self.ask_store(location).await?;
             }
@@ -418,36 +427,35 @@ impl T4Caching {
             .await
     }
 
-    /// Fetches one coalesced span for an untagged object, validating the returned range,
-    /// caller-supplied metadata check, and body byte count so `get_ranges` can retry on
-    /// `Precondition` against fresh metadata.
+    /// Each untagged span must agree with the initial metadata and the other spans.
     async fn fetch_untagged_span(
         &self,
-        location: &Path,
+        file: &KnownFile,
         merged: Range<u64>,
-        pinned_version: Option<&str>,
-        check_meta: impl FnOnce(&ObjectMeta) -> Result<(), String>,
+        observed_version: &OnceLock<String>,
     ) -> object_store::Result<Bytes> {
+        let location = &file.meta().location;
         let validate = |answer: &GetResult| {
-            let result = if answer.range == merged {
-                check_meta(&answer.meta)
+            let reason = if answer.range != merged {
+                format!("expected range {merged:?}, got {:?}", answer.range)
+            } else if !file.matches_untagged(&answer.meta) {
+                "untagged object metadata changed during get_ranges".to_owned()
+            } else if let Some(version) = &answer.meta.version
+                && observed_version.get_or_init(|| version.clone()) != version
+            {
+                "untagged object version changed between spans".to_owned()
             } else {
-                Err(format!("expected range {merged:?}, got {:?}", answer.range))
+                return Ok(());
             };
-            result.map_err(|reason| object_store::Error::Precondition {
+            Err(object_store::Error::Precondition {
                 path: location.to_string(),
                 source: reason.into(),
             })
         };
-        let mut options = GetOptions::new().with_range(Some(merged.clone()));
-        let answer = if let Some(version) = pinned_version {
-            options.version = Some(version.to_owned());
-            let answer = self.backend.inner.get_opts(location, options).await?;
-            validate(&answer)?;
-            answer
-        } else {
-            self.forward_checked(location, options, validate).await?
-        };
+        let options = GetOptions::new()
+            .with_range(Some(merged.clone()))
+            .with_version(file.meta().version.clone());
+        let answer = self.forward_checked(location, options, validate).await?;
         let bytes = answer.bytes().await?;
         let expected_len = merged.end - merged.start;
         if bytes.len() as u64 != expected_len {
@@ -484,24 +492,33 @@ impl T4Caching {
 
     const WINDOW: u64 = 32 * BLOCK_SIZE_U64;
 
-    fn stream_file(&self, file: Arc<KnownFile>, extensions: Extensions) -> GetResult {
+    /// The first window supplies the headers. Each later poll reads at most one window.
+    fn stream_file(
+        &self,
+        file: Arc<KnownFile>,
+        range: Range<u64>,
+        first: Bytes,
+        extensions: Extensions,
+    ) -> GetResult {
+        let next = range.start + first.len() as u64;
         let meta = file.meta().clone();
         let attributes = file.attributes().cloned().unwrap_or_default();
-        let state = (self.clone(), file, extensions, 0);
-        let body = stream::try_unfold(state, |(store, file, extensions, start)| async move {
-            let size = file.meta().size;
-            if start == size {
+        let state = (self.clone(), file, extensions, next..range.end);
+        let rest = stream::try_unfold(state, |(store, file, extensions, remaining)| async move {
+            if remaining.is_empty() {
                 return Ok(None);
             }
-            let end = size.min(start.saturating_add(Self::WINDOW));
+            let end = remaining
+                .end
+                .min(remaining.start.saturating_add(Self::WINDOW));
             store.backend.sync_retirement(&file).await;
             let reader = ObjectRead::new(&store.backend, &file, &extensions, None);
-            let bytes = reader.read_pinned(start..end).await?;
-            Ok(Some((bytes, (store, file, extensions, end))))
+            let bytes = reader.read_pinned(remaining.start..end).await?;
+            Ok(Some((bytes, (store, file, extensions, end..remaining.end))))
         });
         GetResult {
-            payload: GetResultPayload::Stream(body.boxed()),
-            range: 0..meta.size,
+            payload: GetResultPayload::Stream(stream::once(ready(Ok(first))).chain(rest).boxed()),
+            range,
             meta,
             attributes,
             extensions: Extensions::new(),
@@ -526,18 +543,24 @@ impl T4Caching {
         validate: impl FnOnce(&GetResult) -> object_store::Result<()>,
     ) -> object_store::Result<GetResult> {
         let known = &self.backend.known;
-        let before = known.before(location);
+        // A historical GET cannot establish the current version or prove its absence.
+        let before = options.version.is_none().then(|| known.before(location));
         let conditions = options.clone();
-        let answer = match self.backend.inner.get_opts(location, options).await {
+        let response = self.backend.inner.get_opts(location, options).await;
+        let answer = match response.and_then(|answer| validate(&answer).map(|()| answer)) {
             Ok(answer) => answer,
             Err(error) => {
-                if known.forget_on_error(location, &conditions, &error) {
+                if (before.is_some() || matches!(error, object_store::Error::Precondition { .. }))
+                    && known.forget_on_error(location, &conditions, &error)
+                {
                     known.sync_forgets().await;
                 }
                 return Err(error);
             }
         };
-        validate(&answer)?;
+        let Some(before) = before else {
+            return Ok(answer);
+        };
         if !conditions.head
             && let Some(requested) = &conditions.range
         {
@@ -661,15 +684,6 @@ impl ObjectStore for T4Caching {
             }
             (file, false)
         };
-        if options.range.is_none() && file.meta().size > Self::WINDOW {
-            if !is_listed {
-                let told = self.with_attributes(&file).await?;
-                if told.has_bytes_of(file.meta()) {
-                    return Ok(self.stream_file(told, options.extensions));
-                }
-            }
-            return self.forward(location, options).await;
-        }
         let range = match &options.range {
             Some(range) => match ObjectRead::bytes_of(range, file.meta().size) {
                 Ok(range) => range,
@@ -681,32 +695,42 @@ impl ObjectStore for T4Caching {
             },
             None => 0..file.meta().size,
         };
-        if !is_listed || !range.is_empty() {
-            let reader = ObjectRead::new(&self.backend, &file, &options.extensions, None);
-            match reader.read_cached(range.clone()).await {
-                Ok(Some(bytes)) => {
-                    let told = match reader.resolved_file(is_listed) {
-                        Some(answer) => {
-                            self.backend.sync_retirement(&answer).await;
-                            answer
-                        }
-                        None => self.with_attributes(&file).await?,
-                    };
-                    if told.has_bytes_of(file.meta()) {
-                        return Ok(Self::answer(&told, range, bytes));
-                    }
-                }
-                Ok(None) => {}
-                Err(error @ object_store::Error::Precondition { .. })
-                    if options.if_match.is_some() =>
-                {
-                    return Err(error);
-                }
-                Err(object_store::Error::Precondition { .. }) => {}
-                Err(error) => return Err(error),
-            }
+        if is_listed && range.is_empty() {
+            return self.forward(location, options).await;
         }
-        self.forward(location, options).await
+
+        // Validate the first window before the caller sees the headers.
+        let first_end = range.end.min(range.start.saturating_add(Self::WINDOW));
+        let answer = OnceLock::new();
+        let reader = ObjectRead {
+            answer: Some(&answer),
+            ..ObjectRead::new(&self.backend, &file, &options.extensions, None)
+        };
+        let first = range.start..first_end;
+        let read = reader.read_cached(first).await;
+        let bytes = match read {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => return self.forward(location, options).await,
+            Err(object_store::Error::Precondition { .. }) if options.if_match.is_none() => {
+                return self.forward(location, options).await;
+            }
+            Err(error) => return Err(error),
+        };
+
+        let told = match answer.into_inner() {
+            Some(answer) => answer,
+            // A caller hint does not require a HEAD for attributes.
+            None if is_listed => self.backend.known.refreshed(&file),
+            None => self.with_attributes(&file).await?,
+        };
+        self.backend.sync_retirement(&told).await;
+        if !told.has_bytes_of(file.meta()) {
+            return self.forward(location, options).await;
+        }
+        if first_end < range.end {
+            return Ok(self.stream_file(told, range, bytes, options.extensions));
+        }
+        Ok(Self::answer(&told, range, bytes))
     }
 
     /// Merges ranges as the trait's default does, pinned to a single `KnownFile` version so
@@ -726,9 +750,9 @@ impl ObjectStore for T4Caching {
         let (mut file, mut cached) = self.known_file(location).await?;
         for attempt in 0..MAX_ATTEMPTS {
             if cached
-                && ranges.iter().any(|range| {
-                    Self::range_crosses_eof(&GetRange::Bounded(range.clone()), file.meta().size)
-                })
+                && ranges
+                    .iter()
+                    .any(|range| Self::bounded_crosses_eof(range, file.meta().size))
             {
                 file = self.refresh_metadata(location).await?;
             }
@@ -748,43 +772,11 @@ impl ObjectStore for T4Caching {
                     OBJECT_STORE_COALESCE_DEFAULT,
                 )
                 .await
-            } else if let Some(expected_version) = file.meta().version.as_deref() {
-                coalesce_ranges(
-                    &clamped,
-                    |merged| async move {
-                        self.fetch_untagged_span(
-                            location,
-                            merged,
-                            Some(expected_version),
-                            |meta| {
-                                if meta.version.as_deref() == Some(expected_version) {
-                                    Ok(())
-                                } else {
-                                    Err(format!(
-                                        "inner store response mismatched pinned version for {location}: expected version {expected_version:?}, got {:?}",
-                                        meta.version
-                                    ))
-                                }
-                            },
-                        )
-                        .await
-                    },
-                    OBJECT_STORE_COALESCE_DEFAULT,
-                )
-                .await
             } else {
-                let expected = file.meta();
+                let observed_version = OnceLock::new();
                 coalesce_ranges(
                     &clamped,
-                    |merged| {
-                        self.fetch_untagged_span(location, merged, None, |meta| {
-                            if meta == expected {
-                                Ok(())
-                            } else {
-                                Err("untagged object metadata changed during get_ranges".to_owned())
-                            }
-                        })
-                    },
+                    |merged| self.fetch_untagged_span(&file, merged, &observed_version),
                     OBJECT_STORE_COALESCE_DEFAULT,
                 )
                 .await
@@ -988,7 +980,7 @@ impl ObjectBackend {
 
 pub(super) struct ObjectRead<'a> {
     /// The first GET supplies metadata for this read even if the fence rejects it.
-    answer: OnceLock<Arc<KnownFile>>,
+    answer: Option<&'a OnceLock<Arc<KnownFile>>>,
     store: &'a ObjectBackend,
     file: &'a Arc<KnownFile>,
     extensions: &'a Extensions,
@@ -1031,7 +1023,7 @@ impl<'a> ObjectRead<'a> {
         intent: Option<ReadIntent>,
     ) -> Self {
         Self {
-            answer: OnceLock::new(),
+            answer: None,
             store,
             file,
             extensions,
@@ -1091,15 +1083,6 @@ impl<'a> ObjectRead<'a> {
     pub(super) async fn fetch_direct(&self, range: Range<u64>) -> object_store::Result<Bytes> {
         self.store.cache.fetch_direct(self, range).await
     }
-
-    /// Returns metadata already resolved by an in-flight GET or `open_listed`, or `None` when the
-    /// caller still needs to load object attributes from the store.
-    fn resolved_file(self, is_listed: bool) -> Option<Arc<KnownFile>> {
-        self.answer.into_inner().or_else(|| {
-            // A listed handle must not trigger an extra HEAD for attributes.
-            is_listed.then(|| self.store.known.refreshed(self.file))
-        })
-    }
 }
 
 impl RangeReader for ObjectRead<'_> {
@@ -1138,11 +1121,9 @@ impl RangeReader for ObjectRead<'_> {
                 return Err(error);
             }
         };
-        let snapshot = known.remember_answer(&meta.location, &answer, &before);
         self.file.clear_detached_hint();
-        self.store.sync_retirement(&snapshot).await;
-        let matches_bytes = snapshot.has_bytes_of(meta);
-        if meta.e_tag.is_some() && (!matches_bytes || answer.range != range) {
+        if meta.e_tag.is_some() && (!self.file.has_bytes_of(&answer.meta) || answer.range != range)
+        {
             let error = object_store::Error::Precondition {
                 path: meta.location.to_string(),
                 source: format!(
@@ -1157,16 +1138,14 @@ impl RangeReader for ObjectRead<'_> {
                 )
                 .into(),
             };
-            if answer.meta.e_tag != meta.e_tag {
-                let conditions = GetOptions::new().with_if_match(meta.e_tag.clone());
-                if known.forget_on_error(&meta.location, &conditions, &error) {
-                    known.sync_forgets().await;
-                }
-            }
+            known.forget_rejected_read(meta);
+            known.sync_forgets().await;
             return Err(error);
         }
-        if matches_bytes {
-            let _ = self.answer.set(snapshot);
+        let snapshot = known.remember_answer(&meta.location, &answer, &before);
+        self.store.sync_retirement(&snapshot).await;
+        if let Some(capture) = self.answer {
+            let _ = capture.set(snapshot);
         }
         Ok(known.observe_file_stream(self.file, answer.into_stream()))
     }
