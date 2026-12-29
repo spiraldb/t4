@@ -1,7 +1,7 @@
 //! The store every process reads, each through a view of its own that can hold its GETs, and
 //! that counts the blocks the caches fetch.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::future::poll_fn;
 use std::ops::Range;
@@ -9,16 +9,18 @@ use std::task::{Poll, Waker};
 
 use super::Condition;
 use crate::cache::T4Caching;
+use crate::cache::t4_caching::known_files::KnownFiles;
 use crate::io::sync::mpsc;
 use async_trait::async_trait;
 use bytes::Bytes;
-use futures_util::{StreamExt, stream::BoxStream};
+use futures_util::{StreamExt, TryStreamExt, stream::BoxStream};
 use object_store::memory::InMemory;
 use object_store::path::Path;
 use object_store::{
     CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
-    ObjectStoreExt, PutMultipartOptions, PutOptions, PutPayload, PutResult,
+    ObjectStoreExt, PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions,
 };
+use shuttle::future::block_on;
 
 use super::model::{Content, Model, Version};
 use crate::cache::BLOCK_SIZE_U64;
@@ -26,11 +28,32 @@ use crate::io::sync::{Arc, Mutex};
 
 type FetchCounts = Arc<Mutex<BTreeMap<(String, u64), u32>>>;
 
+// Only a forwarded answer retains the store's response extensions. Cache hits and
+// local answers that need a block fetch both construct a fresh response.
+#[derive(Clone)]
+struct RemoteAnswer;
+
+pub(super) enum ConditionalOutcome {
+    Matched {
+        e_tag: Option<String>,
+        forwarded: bool,
+    },
+    NotModified {
+        e_tag: String,
+    },
+    NotFound,
+    Precondition {
+        retired_all: bool,
+    },
+}
+
 #[derive(Debug, Default)]
 pub(super) struct Remote {
     store: InMemory,
     /// Each version put, by e-tag, with its file.
     versions: Mutex<BTreeMap<String, (usize, Version, ObjectMeta)>>,
+    untagged_etags: Arc<Mutex<HashSet<String>>>,
+    untagged_versions: Vec<(usize, Version, ObjectMeta)>,
     fetched: FetchCounts,
 }
 
@@ -42,6 +65,18 @@ impl Remote {
     pub(super) async fn write(&self, file: usize, version: Option<Version>) {
         Self::apply(&self.store, file, version.as_ref()).await;
         self.record(file, version).await;
+    }
+
+    pub(super) fn write_untagged(&mut self, file: usize, version: Version) {
+        // InMemory completes both calls inline. Readers check this set after the
+        // store releases its locks, so they cannot expose the new raw tag.
+        let mut tags = self.untagged_etags.lock().unwrap();
+        let mut meta = block_on(async {
+            Self::apply(&self.store, file, Some(&version)).await;
+            self.store.head(&Self::path(file)).await.unwrap()
+        });
+        tags.insert(meta.e_tag.take().unwrap());
+        self.untagged_versions.push((file, version, meta));
     }
 
     pub(super) async fn apply(store: &dyn ObjectStore, file: usize, version: Option<&Version>) {
@@ -85,11 +120,26 @@ impl Remote {
             .map(|(_, version, meta)| (version.clone(), meta.clone()))
     }
 
-    pub(super) fn listed_step(&self, meta: &ObjectMeta) -> (usize, usize) {
-        let versions = self.versions.lock().unwrap();
-        let (file, version, stored) = &versions[meta.e_tag.as_ref().unwrap()];
-        assert_eq!(stored, meta);
-        (*file, version.step())
+    pub(super) fn listed_step(
+        &self,
+        meta: &ObjectMeta,
+        current: &[usize; Model::FILES],
+    ) -> (usize, usize) {
+        if let Some(tag) = meta.e_tag.as_ref() {
+            let versions = self.versions.lock().unwrap();
+            let (file, version, stored) = &versions[tag];
+            assert_eq!(stored, meta);
+            (*file, version.step())
+        } else {
+            // Two writes can share a timestamp and size. Only the first match
+            // since LIST started sets a lower bound on the version it saw.
+            let (file, version, _) = self
+                .untagged_versions
+                .iter()
+                .find(|(file, version, stored)| version.step() >= current[*file] && stored == meta)
+                .expect("untagged listed metadata must match a recorded untagged version");
+            (*file, version.step())
+        }
     }
 
     pub(super) async fn conditional(
@@ -98,34 +148,50 @@ impl Remote {
         file: usize,
         kind: Condition,
         head: bool,
-    ) {
+    ) -> ConditionalOutcome {
         let path = Self::path(file);
-        let current = self.store.head(&path).await.ok();
+        let view = self.process_store();
+        let current = view.head(&path).await.ok();
         let tag = current
             .as_ref()
             .and_then(|meta| meta.e_tag.clone())
             .unwrap_or_default();
         let options = GetOptions::new().with_head(head);
         let options = match kind {
-            Condition::Match => options.with_if_match(Some(tag)),
+            Condition::Match => options.with_if_match(Some(tag.clone())),
             Condition::Mismatch => options.with_if_match(Some("absent")),
-            Condition::NoneMatch => options.with_if_none_match(Some(tag)),
+            Condition::NoneMatch => options.with_if_none_match(Some(tag.clone())),
             Condition::NoneMismatch => options.with_if_none_match(Some("absent")),
         };
         match (
-            self.store.get_opts(&path, options.clone()).await,
-            cache.get_opts(&path, options).await,
+            view.get_opts(&path, options.clone()).await,
+            cache.get_opts(&path, options.clone()).await,
         ) {
             (Ok(expected), Ok(got)) => {
                 assert_eq!(expected.meta, got.meta);
+                let forwarded = got.extensions.get::<RemoteAnswer>().is_some();
+                let e_tag = got.meta.e_tag.clone();
                 if !head {
                     assert_eq!(expected.bytes().await.unwrap(), got.bytes().await.unwrap());
                 }
+                ConditionalOutcome::Matched { e_tag, forwarded }
             }
-            (Err(expected), Err(got)) => assert_eq!(
-                std::mem::discriminant(&expected),
-                std::mem::discriminant(&got)
-            ),
+            (Err(expected), Err(got)) => {
+                assert_eq!(
+                    std::mem::discriminant(&expected),
+                    std::mem::discriminant(&got)
+                );
+                match got {
+                    object_store::Error::NotModified { .. } => {
+                        ConditionalOutcome::NotModified { e_tag: tag }
+                    }
+                    object_store::Error::NotFound { .. } => ConditionalOutcome::NotFound,
+                    object_store::Error::Precondition { .. } => ConditionalOutcome::Precondition {
+                        retired_all: KnownFiles::single_etag(options.if_match.as_deref()).is_none(),
+                    },
+                    other => panic!("unexpected conditional error: {other:?}"),
+                }
+            }
             (expected, got) => panic!("conditional {kind:?} expected {expected:?}, got {got:?}"),
         }
     }
@@ -151,9 +217,9 @@ impl Remote {
         head.ok().map(|meta| meta.size)
     }
 
-    /// How many fetches returned each block of each version: a cache's GETs carry `If-Match`, the
-    /// script's own reads none.
-    pub(super) fn fetched(&self) -> (usize, BTreeMap<(Content, u64), u32>) {
+    /// Each copy gets its own ETag and write step, even when two paths share content.
+    /// Only ranged `If-Match` requests fetch blocks for the cache.
+    pub(super) fn fetched(&self) -> (usize, BTreeMap<(Content, usize, u64), u32>) {
         // A concurrent GET can see a put before its caller records the ETag.
         // Resolve the tags only once all calls return.
         let versions = self.versions.lock().unwrap();
@@ -166,21 +232,22 @@ impl Remote {
             .map(|((tag, block), count)| {
                 let (file, version, _) = &versions[tag];
                 files[*file] = true;
-                ((version.content(), *block), *count)
+                ((version.content(), version.step(), *block), *count)
             })
             .collect();
         (files.into_iter().filter(|seen| *seen).count(), fetched)
     }
 
-    pub(super) fn content_of_etag(&self, file: usize, e_tag: &str) -> Option<Content> {
+    pub(super) fn step_of_etag(&self, file: usize, e_tag: &str) -> Option<usize> {
         let versions = self.versions.lock().unwrap();
         let (stored_file, version, _) = versions.get(e_tag)?;
-        (*stored_file == file).then(|| version.content())
+        (*stored_file == file).then(|| version.step())
     }
 
     pub(super) fn process_store(&self) -> ProcessStore {
         ProcessStore {
             store: self.store.clone(),
+            untagged_etags: Arc::clone(&self.untagged_etags),
             fetched: Arc::clone(&self.fetched),
             gate: Mutex::default(),
             applied: Default::default(),
@@ -192,6 +259,7 @@ impl Remote {
 #[derive(Debug)]
 pub(super) struct ProcessStore {
     store: InMemory,
+    untagged_etags: Arc<Mutex<HashSet<String>>>,
     fetched: FetchCounts,
     gate: Mutex<Gate>,
     applied: Mutex<Option<mpsc::Sender<()>>>,
@@ -211,6 +279,16 @@ impl ProcessStore {
         let (tx, rx) = mpsc::channel();
         *self.applied.lock().unwrap() = Some(tx);
         rx
+    }
+
+    fn strip_untagged(untagged: &Mutex<HashSet<String>>, meta: &mut ObjectMeta) {
+        if meta
+            .e_tag
+            .as_ref()
+            .is_some_and(|tag| untagged.lock().unwrap().contains(tag))
+        {
+            meta.e_tag = None;
+        }
     }
 
     fn count_fetch(&self, options: &GetOptions, got: &GetResult) {
@@ -292,14 +370,38 @@ impl ObjectStore for ProcessStore {
     async fn get_opts(
         &self,
         location: &Path,
-        options: GetOptions,
+        mut options: GetOptions,
     ) -> object_store::Result<GetResult> {
         if !options.head {
             self.pass().await;
         }
         self.gate.lock().unwrap().observations += 1;
-        let got = self.store.get_opts(location, options.clone()).await?;
-        self.count_fetch(&options, &got);
+        // An untagged version has `meta.e_tag == None`: `If-Match` against it fails Precondition,
+        // while `If-None-Match` against any specific ETag succeeds (`200 OK`).
+        if let Ok(head) = self.store.head(location).await
+            && head
+                .e_tag
+                .as_ref()
+                .is_some_and(|tag| self.untagged_etags.lock().unwrap().contains(tag))
+        {
+            if let Some(expected) = options.if_match.as_deref()
+                && expected != "*"
+            {
+                return Err(object_store::Error::Precondition {
+                    path: location.to_string(),
+                    source: "untagged object cannot satisfy specific If-Match".into(),
+                });
+            }
+            if options.if_none_match.as_deref().is_some_and(|t| t != "*") {
+                options.if_none_match = None;
+            }
+        }
+        let mut got = self.store.get_opts(location, options.clone()).await?;
+        got.extensions.insert(RemoteAnswer);
+        if options.range.is_some() {
+            self.count_fetch(&options, &got);
+        }
+        Self::strip_untagged(&self.untagged_etags, &mut got.meta);
         Ok(got)
     }
 
@@ -319,11 +421,22 @@ impl ObjectStore for ProcessStore {
     }
 
     fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
-        self.store.list(prefix)
+        let untagged = Arc::clone(&self.untagged_etags);
+        self.store
+            .list(prefix)
+            .map_ok(move |mut meta| {
+                Self::strip_untagged(&untagged, &mut meta);
+                meta
+            })
+            .boxed()
     }
 
     async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<ListResult> {
-        self.store.list_with_delimiter(prefix).await
+        let mut listed = self.store.list_with_delimiter(prefix).await?;
+        for meta in &mut listed.objects {
+            Self::strip_untagged(&self.untagged_etags, meta);
+        }
+        Ok(listed)
     }
 
     async fn copy_opts(
@@ -333,6 +446,15 @@ impl ObjectStore for ProcessStore {
         options: CopyOptions,
     ) -> object_store::Result<()> {
         self.store.copy_opts(from, to, options).await
+    }
+
+    async fn rename_opts(
+        &self,
+        from: &Path,
+        to: &Path,
+        options: RenameOptions,
+    ) -> object_store::Result<()> {
+        self.store.rename_opts(from, to, options).await
     }
 }
 
@@ -379,5 +501,43 @@ impl Remote {
             cancelled,
         };
         poll_fn(|cx| done.poll_result(cx)).await.unwrap();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::io::{sync::thread, test_schedule::TestSchedule};
+
+    #[test]
+    fn list_cannot_observe_an_untagged_put_before_its_tag_is_hidden() {
+        TestSchedule::dfs(|| {
+            let mut remote = Remote::default();
+            let view = remote.process_store();
+            let list = thread::spawn(move || block_on(view.list_with_delimiter(None)).unwrap());
+            let version = Model::default().write_untagged(0, 1, 64);
+            remote.write_untagged(0, version);
+            for meta in list.join().unwrap().objects {
+                assert_eq!(meta.e_tag, None);
+            }
+        });
+    }
+
+    #[test]
+    fn identical_untagged_metadata_uses_the_earliest_version_since_list_started() {
+        TestSchedule::once(|| {
+            let mut remote = Remote::default();
+            let mut model = Model::default();
+            for step in 1..=3 {
+                remote.write_untagged(1, model.write_untagged(1, step, 64));
+            }
+            let meta = remote.untagged_versions[0].2.clone();
+            for (_, _, stored) in &mut remote.untagged_versions {
+                stored.last_modified = meta.last_modified;
+            }
+            let mut current = [0; Model::FILES];
+            current[1] = 2;
+            assert_eq!(remote.listed_step(&meta, &current), (1, 2));
+        });
     }
 }

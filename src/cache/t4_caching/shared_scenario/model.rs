@@ -85,10 +85,7 @@ impl Answer {
     }
 
     /// Whether `version` read over `asked` answers this.
-    fn is_of(&self, version: Option<&Version>, asked: Option<&GetRange>) -> bool {
-        let Some(version) = version else {
-            return *self == Self::NotFound;
-        };
+    fn is_of(&self, version: &Version, asked: Option<&GetRange>) -> bool {
         let size = version.content.size;
         let range = match asked {
             None => Ok(0..size),
@@ -149,12 +146,28 @@ pub(super) struct Model {
 struct Written {
     step: usize,
     version: Option<Version>,
+    tagged: bool,
 }
 
 impl Model {
     pub(super) const FILES: usize = 4;
 
     pub(super) fn write(&mut self, file: usize, step: usize, size: Option<u64>) -> Option<Version> {
+        self.write_with_tag(file, step, size, true)
+    }
+
+    pub(super) fn write_untagged(&mut self, file: usize, step: usize, size: u64) -> Version {
+        self.write_with_tag(file, step, Some(size), false)
+            .expect("Some(size) produces a Version")
+    }
+
+    fn write_with_tag(
+        &mut self,
+        file: usize,
+        step: usize,
+        size: Option<u64>,
+        tagged: bool,
+    ) -> Option<Version> {
         let version = size.map(|size| {
             self.next_id += 1;
             Version::of(
@@ -168,9 +181,25 @@ impl Model {
         let written = Written {
             step,
             version: version.clone(),
+            tagged,
         };
         self.files[file].push(written);
         version
+    }
+
+    pub(super) fn copy_from(&mut self, from: usize, to: usize, step: usize) -> Option<Version> {
+        let source = self.files[from].last()?.version.as_ref()?;
+        let copied = Version {
+            step,
+            content: source.content,
+            bytes: source.bytes.clone(),
+        };
+        self.files[to].push(Written {
+            step,
+            version: Some(copied.clone()),
+            tagged: true,
+        });
+        Some(copied)
     }
 
     pub(super) fn current_steps(&self) -> [usize; Self::FILES] {
@@ -230,8 +259,16 @@ impl Model {
             .unwrap_or(0)
     }
 
-    /// What a read that started at `started`, by a process built at `built` that has already
-    /// witnessed version step `witnessed` for `file`, may answer.
+    fn needs_refresh(asked: Option<&GetRange>, size: u64) -> bool {
+        match asked {
+            Some(GetRange::Bounded(range)) => !range.is_empty() && range.end > size,
+            Some(GetRange::Offset(start)) => *start >= size,
+            Some(GetRange::Suffix(n)) => *n > size || size == 0,
+            None => false,
+        }
+    }
+
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(super) fn allows(
         &self,
@@ -241,62 +278,37 @@ impl Model {
         started: usize,
         asked: Option<&GetRange>,
         answer: &Answer,
-        observed_content: Option<Content>,
+        observed_step: Option<usize>,
     ) -> bool {
-        let versions = &self.files[file];
-        // The version current at a step is the last written by then: none before the first.
-        let current_at = |step: usize| versions.iter().rposition(|written| written.step <= step);
-        let floor_step = built.max(witnessed);
-        let since_floor = current_at(floor_step).unwrap_or(0);
-        // A range past a cached EOF forces a refresh. Only a version current
-        // during the read can justify a short result or a range error.
-        let at_start = current_at(started);
-        let known = versions
-            .iter()
-            .enumerate()
-            .skip(since_floor)
-            .any(|(index, written)| {
-                let Some(version) = &written.version else {
-                    return false;
-                };
-                let size = version.content.size;
-                let needs_refresh = match asked {
-                    Some(GetRange::Bounded(range)) => !range.is_empty() && range.end > size,
-                    Some(GetRange::Offset(start)) => *start >= size,
-                    _ => false,
-                };
-                (!needs_refresh || index >= at_start.unwrap_or(0))
-                    && observed_content.is_none_or(|content| content == version.content())
-                    && answer.is_of(Some(version), asked)
-            });
-        let gone = match at_start {
-            None => true,
-            Some(at) => versions[at..]
-                .iter()
-                .any(|written| written.version.is_none()),
-        };
-        known || (gone && answer.is_of(None, asked))
+        self.witnessed_step(
+            file,
+            built,
+            witnessed,
+            started,
+            asked,
+            answer,
+            observed_step,
+        )
+        .is_some()
     }
 
     /// Returns the minimum write step witnessed by a completed path read, if any.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn witnessed_step(
         &self,
         file: usize,
+        built: usize,
+        witnessed: usize,
         started: usize,
+        asked: Option<&GetRange>,
         answer: &Answer,
-        observed_content: Option<Content>,
+        observed_step: Option<usize>,
     ) -> Option<usize> {
         let versions = &self.files[file];
-        if let Some(content) = observed_content {
-            return versions
-                .iter()
-                .find(|written| written.content() == Some(content))
-                .map(|written| written.step);
-        }
+        let current_at = |step: usize| versions.iter().rposition(|written| written.step <= step);
+        let at_start = current_at(started);
         if *answer == Answer::NotFound {
-            let current_at =
-                |step: usize| versions.iter().rposition(|written| written.step <= step);
-            return match current_at(started) {
+            return match at_start {
                 None => Some(0),
                 Some(at) => versions[at..]
                     .iter()
@@ -304,16 +316,28 @@ impl Model {
                     .map(|written| written.step),
             };
         }
-        None
+        let since_floor = current_at(built.max(witnessed)).unwrap_or(0);
+        versions
+            .iter()
+            .enumerate()
+            .skip(since_floor)
+            .find(|&(index, written)| {
+                written.matches_read(index, at_start, asked, answer, observed_step)
+            })
+            .map(|(_, written)| written.step)
     }
 
-    /// When `content` was written, if its file was written that once: the owner holds a path's
-    /// one version, which a read of another version of the file replaces.
+    /// When `content` was written, if its file was written that once (and never copied to another
+    /// file): the owner holds a path's one version, which a read of another version replaces.
     pub(super) fn written_once(&self, content: Content) -> Option<usize> {
-        let file = (self.files.iter()).find(|file| {
+        let mut matching = self.files.iter().filter(|file| {
             file.iter()
                 .any(|written| written.content() == Some(content))
-        })?;
+        });
+        let file = matching.next()?;
+        if matching.next().is_some() {
+            return None;
+        }
         match file.as_slice() {
             [written] => Some(written.step),
             _ => None,
@@ -324,5 +348,25 @@ impl Model {
 impl Written {
     fn content(&self) -> Option<Content> {
         self.version.as_ref().map(Version::content)
+    }
+
+    fn matches_read(
+        &self,
+        index: usize,
+        at_start: Option<usize>,
+        asked: Option<&GetRange>,
+        answer: &Answer,
+        observed_step: Option<usize>,
+    ) -> bool {
+        let Some(version) = &self.version else {
+            return false;
+        };
+        if matches!(answer, Answer::Bytes { .. }) && answer.e_tag().is_some() != self.tagged {
+            return false;
+        }
+        let needs_refresh = !self.tagged || Model::needs_refresh(asked, version.content.size);
+        (!needs_refresh || index >= at_start.unwrap_or(0))
+            && observed_step.is_none_or(|step| self.step == step)
+            && answer.is_of(version, asked)
     }
 }

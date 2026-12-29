@@ -23,24 +23,23 @@ fn completed_read_advances_the_floor_before_join() {
         );
         run.carry_out(3, &write(128));
         let new = block_on(read.answer(&source));
-        run.check_answer(&read, 0, 0, 4, &new);
-        run.record_witnessed(0, 0, &read, 4, &new);
+        run.check_and_record_answer(0, &read, 0, 0, 4, &new);
 
         let floor = run.process(0).unwrap().witnessed[0];
         let regression = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            run.check_answer(&read, 0, floor, 5, &old);
+            run.check_and_record_answer(0, &read, 0, floor, 5, &old);
         }));
         assert!(regression.is_err());
         let earlier = &run.spawned[0].start;
         let (earlier_built, earlier_started) = (earlier.flush.built, earlier.started);
-        run.check_answer(
+        run.check_and_record_answer(
+            0,
             &read,
             earlier_built,
             earlier.witnessed,
             earlier_started,
             &old,
         );
-        run.record_witnessed(0, earlier_built, &read, earlier_started, &old);
         assert_eq!(run.process(0).unwrap().witnessed[0], 3);
         run.join_spawned();
         assert_eq!(run.process(0).unwrap().witnessed[0], 3);
@@ -376,5 +375,180 @@ fn a_stream_error_confirms_the_same_generation_as_a_warm_read() {
         assert_eq!(store.confirmed_generation(), later - 1);
         assert_eq!(store.unconfirmed_retirements(), 1);
         run.finish(2);
+    });
+}
+
+#[test]
+fn self_rename_leaves_no_live_version_at_the_retirement_floor() {
+    use SharedOperation::*;
+    crate::io::test_schedule::TestSchedule::once_panics(
+        "known size 64 of file 0 predates floor 2",
+        || {
+            let settings = SharedSettings::new(2);
+            let mut run = ScenarioRun::start(&settings);
+            run.apply(
+                1,
+                &WriteBehind {
+                    file: 0,
+                    size: Some(64),
+                },
+            );
+            run.apply(
+                2,
+                &Rename {
+                    process: 1,
+                    from: 0,
+                    to: 0,
+                    if_not_exists: false,
+                },
+            );
+            assert_eq!(run.floor(0), 2);
+            run.model.check_size(0, run.floor(0), 0, 64);
+        },
+    );
+}
+
+#[test]
+fn concurrent_forwarded_match_only_witnesses_the_returned_version() {
+    use super::super::Condition;
+    use SharedOperation::*;
+    crate::io::test_schedule::TestSchedule::check(|| {
+        let settings = SharedSettings::new(2);
+        let mut run = ScenarioRun::start(&settings);
+        let write = |size| WriteBehind {
+            file: 0,
+            size: Some(size),
+        };
+        run.apply(1, &write(64));
+        run.apply(2, &write(128));
+        run.apply(
+            3,
+            &Spawn {
+                process: 1,
+                action: SpawnAction::ReadListed {
+                    file: 0,
+                    stale: true,
+                    range: 0..64,
+                },
+            },
+        );
+        run.apply(
+            4,
+            &ConditionalRead {
+                process: 1,
+                file: 0,
+                kind: Condition::Match,
+                head: false,
+            },
+        );
+        assert_eq!(run.witnessed(1, 0), 2);
+        assert_eq!(run.process(1).unwrap().pending[0], 0);
+        run.apply(5, &Join);
+        run.sync(1);
+        assert_eq!(run.floor(0), 0);
+        run.finish(6);
+    });
+}
+
+#[test]
+fn aborted_uploads_and_create_conflicts_do_not_flush_a_disconnected_client() {
+    use SharedOperation::*;
+    crate::io::test_schedule::TestSchedule::check(|| {
+        let settings = SharedSettings::new(2).on_disk();
+        let mut run = ScenarioRun::start(&settings);
+        for file in 0..2 {
+            run.apply(
+                file + 1,
+                &WriteBehind {
+                    file,
+                    size: Some(64),
+                },
+            );
+        }
+        run.apply(3, &Drop { process: 0 });
+        run.apply(4, &Restart { process: 0 });
+        run.apply(
+            5,
+            &Read {
+                process: 0,
+                read: ScenarioRead::new(0, None),
+            },
+        );
+        run.apply(6, &Shutdown { process: 0 });
+        run.apply(
+            7,
+            &ForgetUnsynced {
+                process: 1,
+                file: 0,
+                all: false,
+            },
+        );
+        assert!(!run.process(1).unwrap().connected());
+        assert_ne!(run.process(1).unwrap().unconfirmed(), 0);
+        for (i, operation) in [
+            PutMultipart {
+                process: 1,
+                file: 0,
+                size: 64,
+                abort: true,
+            },
+            Copy {
+                process: 1,
+                from: 1,
+                to: 0,
+                if_not_exists: true,
+            },
+            Rename {
+                process: 1,
+                from: 1,
+                to: 0,
+                if_not_exists: true,
+            },
+        ]
+        .iter()
+        .enumerate()
+        {
+            run.apply(8 + i, operation);
+            assert!(!run.retirement_after_shutdown(0), "{operation:?}");
+            assert_ne!(run.process(1).unwrap().unconfirmed(), 0);
+        }
+        run.apply(11, &Drop { process: 1 });
+        run.finish(12);
+    });
+}
+
+#[test]
+fn spawned_forget_can_reach_the_owner_after_reconnection() {
+    use SharedOperation::*;
+    crate::io::test_schedule::TestSchedule::check(|| {
+        let settings = SharedSettings::new(2).on_disk();
+        let mut run = ScenarioRun::start(&settings);
+        run.apply(1, &Drop { process: 0 });
+        run.apply(2, &Restart { process: 0 });
+        assert!(!run.process(1).unwrap().connected());
+        run.apply(
+            3,
+            &Spawn {
+                process: 1,
+                action: SpawnAction::ForgetUnsynced {
+                    file: 0,
+                    all: false,
+                },
+            },
+        );
+        let owner = run.local_owner().unwrap();
+        assert!(!run.spawned_can_flush(owner));
+        run.apply(
+            4,
+            &KnownSize {
+                process: 1,
+                file: 0,
+            },
+        );
+        assert!(run.process(1).unwrap().connected());
+        run.apply(5, &Shutdown { process: 0 });
+        assert!(run.retirement_after_shutdown(0));
+        run.apply(6, &Join);
+        run.finish(7);
     });
 }

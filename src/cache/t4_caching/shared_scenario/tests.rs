@@ -797,22 +797,25 @@ fn witnessed_version_watermark_forbids_stale_regression_on_subsequent_reads() {
     };
 
     // Before witnessing v2 (`witnessed = 1`), both v1 and v2 are allowed.
-    assert!(model.allows(0, 0, 1, 4, None, &ans_v1, Some(v1.content())));
-    assert!(model.allows(0, 0, 1, 4, None, &ans_v2, Some(v2.content())));
+    assert!(model.allows(0, 0, 1, 4, None, &ans_v1, Some(v1.step())));
+    assert!(model.allows(0, 0, 1, 4, None, &ans_v2, Some(v2.step())));
 
     // Once the process completes a read observing v2 (`witnessed = 3`), a subsequent read
     // started strictly later (`started = 4`) must NOT regress to v1 (`step 1 < 3`).
     assert_eq!(
-        model.witnessed_step(0, 4, &ans_v2, Some(v2.content())),
+        model.witnessed_step(0, 0, 1, 4, None, &ans_v2, Some(v2.step())),
         Some(3)
     );
-    assert!(!model.allows(0, 0, 3, 4, None, &ans_v1, Some(v1.content())));
-    assert!(model.allows(0, 0, 3, 4, None, &ans_v2, Some(v2.content())));
+    assert!(!model.allows(0, 0, 3, 4, None, &ans_v1, Some(v1.step())));
+    assert!(model.allows(0, 0, 3, 4, None, &ans_v2, Some(v2.step())));
 
     // External delete at step 5 witnessed via NotFound at step 6 advances watermark to 5,
     // forbidding v2 (`step 3 < 5`) even after v3 is written at step 7.
     let _ = model.write(0, 5, None);
-    assert_eq!(model.witnessed_step(0, 6, &Answer::NotFound, None), Some(5));
+    assert_eq!(
+        model.witnessed_step(0, 0, 3, 6, None, &Answer::NotFound, None),
+        Some(5)
+    );
     let v3 = model.write(0, 7, Some(96)).unwrap();
     let ans_v3 = Answer::Bytes {
         size: v3.content().size(),
@@ -820,8 +823,8 @@ fn witnessed_version_watermark_forbids_stale_regression_on_subsequent_reads() {
         bytes: v3.bytes().clone(),
         e_tag: Some("e3".into()),
     };
-    assert!(!model.allows(0, 0, 5, 8, None, &ans_v2, Some(v2.content())));
-    assert!(model.allows(0, 0, 5, 8, None, &ans_v3, Some(v3.content())));
+    assert!(!model.allows(0, 0, 5, 8, None, &ans_v2, Some(v2.step())));
+    assert!(model.allows(0, 0, 5, 8, None, &ans_v3, Some(v3.step())));
 }
 
 /// A 2 MiB shared region cannot stage 3–6 MiB multi-block outputs or fetches, forcing clients onto
@@ -1280,6 +1283,33 @@ fn list_retires_kept_entries_under_bounded_tracked_paths() {
 }
 
 #[test]
+fn arbtest_pinned_shared_scenarios() {
+    for seed in [
+        // A client takes ownership inside shutdown before a peer retires a disk version.
+        0x856d_f655_0000_0080,
+        // A spawned shutdown closes the client before a second shutdown and Join.
+        0xbf36_17b6_0000_0080,
+        // A spawned forget races a host reboot.
+        0xc610_0c70_0000_0080,
+        // A read publishes a retirement after the shutdown barrier on the same client.
+        0x9e79_5942_0000_0080,
+    ] {
+        arbtest::arbtest(|u| {
+            let schedule = u.arbitrary()?;
+            let scenario = SharedScenario::decode(u, 42)?;
+            crate::io::test_schedule::TestSchedule::check_with_default_seeds(
+                &[schedule],
+                1,
+                move || scenario.play(),
+            );
+            Ok(())
+        })
+        .seed(seed)
+        .run();
+    }
+}
+
+#[test]
 fn arbtest_general_shared_scenarios() {
     let run_seed = |seed: u64, pct: bool| {
         arbtest::arbtest(|u| {
@@ -1306,13 +1336,6 @@ fn arbtest_general_shared_scenarios() {
             .expect("T4_SHUTTLE_SEED must be hexadecimal");
         (parsed as u32) ^ ((parsed >> 32) as u32)
     });
-    // A client can take ownership inside shutdown before another process retires a disk version.
-    run_seed(0x856d_f655_0000_0080, false);
-    // A spawned shutdown can close the client before a second shutdown and Join.
-    run_seed(0xbf36_17b6_0000_0080, false);
-    run_seed(0xc610_0c70_0000_0080, false);
-    // A read can publish a new retirement after the shutdown barrier on the same client.
-    run_seed(0x9e79_5942_0000_0080, false);
     let count = std::env::var("T4_SHARED_SCENARIOS").map_or(32, |s| s.parse::<u32>().unwrap());
     for count in 1..=count {
         let seed = u64::from(count.wrapping_mul(0x85eb_ca6b) ^ env_mix) << 32 | 128;
@@ -1355,16 +1378,16 @@ fn growth_requires_a_refresh_across_the_old_eof() {
         size: version.content().size(),
         range: 0..version.content().size(),
         bytes: version.bytes().clone(),
-        e_tag: None,
+        e_tag: Some(format!("e{}", version.step())),
     };
     let mixed = Answer::Bytes {
         size: old.content().size(),
         range: 0..4096,
         bytes: new.bytes().slice(..4096),
-        e_tag: None,
+        e_tag: Some(format!("e{}", new.step())),
     };
     let prefix = GetRange::Bounded(0..4096);
-    assert!(!model.allows(0, 0, 1, 4, Some(&prefix), &mixed, Some(new.content())));
+    assert!(!model.allows(0, 0, 1, 4, Some(&prefix), &mixed, Some(new.step())));
     let read = GetRange::Bounded(0..8192);
     assert!(!model.allows(0, 0, 1, 4, Some(&read), &answer(&old), None));
     assert!(model.allows(0, 0, 1, 4, Some(&read), &answer(&new), None));
