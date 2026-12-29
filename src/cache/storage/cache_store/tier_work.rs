@@ -302,16 +302,11 @@ impl<'c> TierWork<'c> {
         wait_timer: Option<WaitTimer<'_>>,
     ) -> Result<BlocksToFetch> {
         let waits = std::mem::take(&mut self.waits);
-        let page_reads = Self::page_reads_done(self.tiers, std::mem::take(&mut self.page_reads));
         let ended =
             self.in_flight
                 .wait_batch(waits, self.in_flight_wait_timeout, wait_timer, self.clock);
         // A disk error cancels the remote wait only after all local reads finish.
-        let local = async {
-            let (pages, promotions) = join(page_reads, self.finish_promotions(read)).await;
-            pages.and(promotions)
-        };
-        let ((), waited) = try_join(local, ended.map(Ok)).await?;
+        let ((), waited) = try_join(self.finish_local(read, Ok(())), ended.map(Ok)).await?;
         let mut retry = Vec::new();
         let waited_placement = waited.into_iter().try_for_each(|(block, end)| {
             let held = match end {
@@ -337,18 +332,23 @@ impl<'c> TierWork<'c> {
                 }
             }
         });
-        Self::page_reads_done(self.tiers, std::mem::take(&mut self.page_reads)).await?;
-        waited_placement?;
-        self.finish_promotions(read).await?;
+        self.finish_local(read, waited_placement).await?;
         // WaitBatch preserves input order. Every unvisited block follows the waited prefix.
         retry.extend_from_slice(&self.blocks[self.next..]);
         Ok(BlocksToFetch(retry))
     }
 
-    async fn finish_promotions(&mut self, read: &mut PartialRead) -> Result<()> {
-        if self.promotions.is_empty() {
-            return Ok(());
+    async fn finish_local(&mut self, read: &mut PartialRead, placement: Result<()>) -> Result<()> {
+        let page_reads = Self::page_reads_done(self.tiers, std::mem::take(&mut self.page_reads));
+        // Page reads already started. A placement error can still skip promotions.
+        if placement.is_err() || self.promotions.is_empty() {
+            return page_reads.await.and(placement);
         }
+        let (pages, promotions) = join(page_reads, self.finish_promotions(read)).await;
+        pages.and(promotions)
+    }
+
+    async fn finish_promotions(&mut self, read: &mut PartialRead) -> Result<()> {
         let promotions = std::mem::take(&mut self.promotions);
         let (tiers, reads, clock) = (self.tiers, self.reads, self.clock);
         let promoted = join_all(promotions.into_iter().map(|(on_disk, block)| async move {
