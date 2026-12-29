@@ -304,7 +304,7 @@ fn bounded_path_table_and_known_files_under_churn_and_discard_compaction() {
 
 #[test]
 fn warm_handle_misses_after_fifo_eviction_and_store_overwrite() {
-    crate::io::test_schedule::TestSchedule::once(|| {
+    crate::io::test_schedule::TestSchedule::check(|| {
         let dir = CacheDirectory::new();
         let inner = Arc::new(CountingStore::default());
         let store = dir
@@ -1179,7 +1179,7 @@ fn discarded_reads_leave_disk_metadata_unchanged_after_restart() {
 
 #[test]
 fn bounded_evicted_replacement_retires_spilling_older_memory_victim_across_restart() {
-    crate::io::test_schedule::TestSchedule::once(|| {
+    crate::io::test_schedule::TestSchedule::check(|| {
         let dir = CacheDirectory::new();
         let inner = Arc::new(CountingStore::default());
         let build = |cap: usize| {

@@ -1244,7 +1244,7 @@ mod tests {
 
     #[test]
     fn send_backpressured_waits_for_drain_without_closing_sender() {
-        crate::io::test_schedule::TestSchedule::once(|| {
+        crate::io::test_schedule::TestSchedule::check(|| {
             #[cfg(not(feature = "shuttle"))]
             let (sender_sock, mut receiver_sock) = {
                 let (a, b) = UnixStream::pair().unwrap();

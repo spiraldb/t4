@@ -158,10 +158,14 @@ jobs:
             exit 1
           fi
 
-  # Nightly runs use fresh seeds at eight times the PR budget.
+  # Nightly runs use fresh seeds at eight times the PR budget, compiled with optimizations and
+  # debug assertions for 5-10x higher seed throughput.
   shuttle-fresh-seeds:
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    env:
+      CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS: "true"
+      CARGO_PROFILE_RELEASE_OVERFLOW_CHECKS: "true"
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -170,7 +174,7 @@ jobs:
         uses: DeterminateSystems/nix-installer-action@3138316df39ed29be04236d7ffc686fa525866aa # v23
 
       - name: Build
-        run: nix develop -c cargo test --locked -p t4 --features shuttle --lib --no-run
+        run: nix develop -c cargo test --locked --release -p t4 --features shuttle --lib --no-run
 
       - name: Seeded shuttle tests on fresh seeds for 25 minutes
         run: |
@@ -181,18 +185,22 @@ jobs:
               seed=0x$(od -An -N8 -tx8 /dev/urandom | tr -d " ")
               echo "T4_SHUTTLE_SEED=$seed"
               if ! T4_SHUTTLE_SEED=$seed T4_SHUTTLE_BUDGET=8 \
-                cargo test --locked -p t4 --features shuttle --lib; then
+                cargo test --locked --release -p t4 --features shuttle --lib; then
                 echo "::error::shuttle failed on T4_SHUTTLE_SEED=$seed T4_SHUTTLE_BUDGET=8"
                 exit 1
               fi
               export T4_SHUTTLE_CONCURRENT_ONLY=1
             done'
 
-  # The PR gate runs one fixed seed for 20,000 cases; this runs a fresh one. ephyra prints the case
-  # that failed, and the seed is printed first in case the process dies.
+  # The PR gate runs one fixed seed for 20,000 cases; this runs a fresh one with optimizations and
+  # debug assertions enabled. ephyra prints the case that failed, and the seed is printed first in
+  # case the process dies.
   ephyra-fresh-seed:
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    env:
+      CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS: "true"
+      CARGO_PROFILE_RELEASE_OVERFLOW_CHECKS: "true"
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -201,7 +209,7 @@ jobs:
         uses: DeterminateSystems/nix-installer-action@3138316df39ed29be04236d7ffc686fa525866aa # v23
 
       - name: Build
-        run: nix develop -c cargo test --locked -p t4-ephyra --no-run
+        run: nix develop -c cargo test --locked --release -p t4-ephyra --no-run
 
       - name: Every ephyra test on a fresh seed for 25 minutes
         env:
@@ -212,7 +220,7 @@ jobs:
         run: |
           export EPHYRA_SEED=$(od -An -N8 -tu8 /dev/urandom | tr -d ' ')
           echo "EPHYRA_SEED=$EPHYRA_SEED"
-          nix develop -c cargo test --locked -p t4-ephyra
+          nix develop -c cargo test --locked --release -p t4-ephyra
 
       - name: Upload ephyra regressions
         if: failure()

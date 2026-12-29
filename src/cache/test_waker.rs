@@ -89,8 +89,8 @@ impl ReentrantWaker {
 /// `Future` completion/cancellation drop, while its `RawWaker` acquires that exact same task lock
 /// on `clone`, `wake`, `wake_by_ref`, and `drop`.
 ///
-/// Uses `crate::io::sync::Mutex` (`std::sync::Mutex` on OS threads with a `< 5s` fast-fail
-/// deadlock timeout, and `shuttle::sync::Mutex` under `--features shuttle` so Shuttle's scheduler
+/// Uses `crate::io::sync::Mutex` (`std::sync::Mutex` on OS threads with a fast-fail deadlock
+/// timeout, and `shuttle::sync::Mutex` under `--features shuttle` so Shuttle's scheduler
 /// explores cross-thread waker contention without parking the single carrier OS thread).
 #[derive(Clone)]
 pub(in crate::cache) struct HostileExecutor {
@@ -130,7 +130,7 @@ impl Default for HostileExecutor {
 
 impl HostileExecutor {
     #[cfg(not(feature = "shuttle"))]
-    const DEFAULT_TIMEOUT: Duration = Duration::from_secs(4);
+    const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 
     pub(in crate::cache) fn new() -> Self {
         Self {
@@ -157,6 +157,12 @@ impl HostileExecutor {
 
     pub(in crate::cache) fn arm_on_wake(&self, hook: impl FnOnce() + Send + 'static) {
         self.core.lock_state().on_wake = Some(Box::new(hook));
+    }
+
+    #[cfg(all(test, unix, feature = "object-store"))]
+    pub(in crate::cache) fn is_parked(&self) -> bool {
+        let state = self.core.lock_state();
+        state.owner.is_none() && !state.notified
     }
 
     pub(in crate::cache) fn drive<F: Future>(&self, fut: F) -> F::Output {

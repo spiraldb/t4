@@ -175,11 +175,6 @@ impl T4Caching {
         Arc::clone(&self.backend)
     }
 
-    #[cfg(all(unix, test, not(loom)))]
-    pub(super) fn can_read_cache(&self, meta: &ObjectMeta) -> bool {
-        self.backend.can_read_cache(meta)
-    }
-
     /// For the fuzz target, not part of the API.
     #[cfg(any(feature = "__fuzz", feature = "simulation"))]
     #[doc(hidden)]

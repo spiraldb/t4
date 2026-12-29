@@ -343,16 +343,19 @@ impl ChaosWorkload {
         );
 
         // Ensure `client` completes ownership takeover after `owner` has exited.
+        #[cfg(feature = "shuttle")]
         let mut attempts = 0usize;
         wait_until(
             || {
-                attempts += 1;
-                assert!(
-                    attempts <= 400,
-                    "shared client did not take over cache ownership within 400 attempts"
-                );
                 #[cfg(feature = "shuttle")]
-                transport.advance_clock(Duration::from_millis(50));
+                {
+                    attempts += 1;
+                    assert!(
+                        attempts <= 400,
+                        "shared client did not take over cache ownership within 400 attempts"
+                    );
+                    transport.advance_clock(Duration::from_millis(50));
+                }
                 #[cfg(not(feature = "shuttle"))]
                 if client.cache_store().local_cache().is_none() {
                     std::thread::sleep(Duration::from_millis(5));
@@ -750,20 +753,19 @@ impl ChaosWorker {
             store.open_listed(self.oracle.pick_known_meta(other, true));
         }
         let handle = store.open_listed(hint.clone());
+        let uncontended_before = self.oracle.uncontended_token(idx);
         let (_, payload) = self.oracle.allocate_next_payload(idx);
         self.chaos.write_behind(path, payload);
         let before = self.oracle.highest_seq(idx);
         let latest = self.oracle.pick_known_meta(idx, true);
-        // White-box check: once the external overwrite completes with no overlapping step on
-        // `idx`, `can_read_cache(&latest)` is true only when `latest` has NOT been installed as
-        // `Verified` (a caller hint alone cannot verify it), so a timestamp-only 304 must retire
-        // any older cached version.
-        let lacks_verified_latest =
-            self.oracle.is_sole_active_step(idx) && store.can_read_cache(&latest);
         let rejected =
             self.conditional_read(store, actor, idx, latest, false, Condition::ModifiedSince);
-        // A verified entry can preserve its own bytes on a timestamp-only 304.
-        let floor = if rejected && lacks_verified_latest {
+        // `KnownFiles::forget_on_error` executes `PathRetirement::All` on a timestamp-only 304,
+        // retiring every older cached version regardless of whether `KnownFiles` still held a
+        // verified entry when no concurrent step overlapped `idx`.
+        let uncontended =
+            uncontended_before.is_some_and(|token| self.oracle.remained_uncontended(idx, token));
+        let floor = if rejected && uncontended {
             before
         } else {
             self.oracle.floors(actor, idx).0

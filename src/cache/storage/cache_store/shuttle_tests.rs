@@ -182,7 +182,7 @@ fn concurrent_fetches_wait_for_the_shared_commit_to_retire_the_previous_version(
 
 #[test]
 fn retirement_rejects_late_memory_and_unlogged_disk_publications() {
-    TestSchedule::once(|| {
+    TestSchedule::check(|| {
         let (disk, pause) = paused_disk(1, 1);
         let policy = Arc::new(TestPolicy::new());
         policy.set_admit(Admit::Disk);
@@ -604,7 +604,7 @@ fn a_read_racing_eviction_from_disk_and_reuse_reads_its_bytes_or_reads_remote() 
 
 #[test]
 fn a_full_queue_returns_only_the_unqueued_victim_to_clock() {
-    TestSchedule::once(|| {
+    TestSchedule::check(|| {
         let (disk, pause) = paused_disk(1, 3);
         let chunks = NonZeroU32::new(3).unwrap();
         let policy = Arc::new(ClockPolicy::new(chunks, chunks));

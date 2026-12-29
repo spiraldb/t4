@@ -3,7 +3,7 @@ use crate::cache::t4_caching::known_files::KnownFiles;
 
 #[test]
 fn open_listed_write_through_fence_and_many_writes() {
-    TestSchedule::once(|| {
+    TestSchedule::check(|| {
         let dir = CacheDirectory::new();
         let inner = Arc::new(CountingStore::default());
         let (entered_tx, entered_rx) = mpsc::channel();
@@ -96,7 +96,7 @@ fn open_listed_write_through_fence_and_many_writes() {
 
 #[test]
 fn compatible_conditional_error_fences_cold_head_across_listed_and_fifo_eviction() {
-    TestSchedule::once(|| {
+    TestSchedule::check(|| {
         for evict in [false, true] {
             for if_match in [true, false] {
                 let dir = CacheDirectory::new();
@@ -149,7 +149,7 @@ fn compatible_conditional_error_fences_cold_head_across_listed_and_fifo_eviction
 
 #[test]
 fn fifo_generation_guard_blocks_cold_head_aba_and_allows_full_list() {
-    TestSchedule::once(|| {
+    TestSchedule::check(|| {
         let dir = CacheDirectory::new();
         let inner = Arc::new(CountingStore::default());
         let store = dir
@@ -206,7 +206,7 @@ fn fifo_generation_guard_blocks_cold_head_aba_and_allows_full_list() {
 
 #[test]
 fn get_range_issues_zero_heads_after_list_and_write_through() {
-    TestSchedule::once(|| {
+    TestSchedule::check(|| {
         let dir = CacheDirectory::new();
         let inner = Arc::new(CountingStore::default());
         let build = || {
@@ -249,7 +249,7 @@ fn get_range_issues_zero_heads_after_list_and_write_through() {
 
 #[test]
 fn in_place_replacement_advances_observation_generation_blocking_delayed_list() {
-    TestSchedule::once(|| {
+    TestSchedule::check(|| {
         let dir = CacheDirectory::new();
         let inner = Arc::new(CountingStore::default());
         let store = dir
@@ -308,7 +308,7 @@ fn in_place_replacement_advances_observation_generation_blocking_delayed_list() 
 
 #[test]
 fn retained_handle_etag_restoration_and_unrelated_admission_preserve_newest_verified() {
-    TestSchedule::once(|| {
+    TestSchedule::check(|| {
         let dir = CacheDirectory::new();
         let inner = Arc::new(CountingStore::default());
         let store = dir
@@ -426,7 +426,7 @@ fn retained_handle_etag_restoration_and_unrelated_admission_preserve_newest_veri
 
 #[test]
 fn astra_p1_2_compatible_precondition_bumps_observation_and_evicted_304_retires_stale() {
-    TestSchedule::once(|| {
+    TestSchedule::check(|| {
         let dir = CacheDirectory::new();
         let inner = Arc::new(CountingStore::default());
         let store = dir

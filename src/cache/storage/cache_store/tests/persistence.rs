@@ -6,7 +6,7 @@ use shuttle::rand::Rng;
 fn retirement_during_a_disk_write_prevents_publication_and_log_add() {
     use futures_util::FutureExt;
 
-    crate::io::test_schedule::TestSchedule::once(|| {
+    crate::io::test_schedule::TestSchedule::check(|| {
         let (cache, policy) = cache(1, 1);
         let file = cache.resolve(b"a", Some("v1"), 64).unwrap();
         let files = &cache.tiers.disk().files;
@@ -85,7 +85,7 @@ fn cold_restart_and_multi_drive_truncation_guards() {
 
 #[test]
 fn live_disk_read_eof_evicts_only_the_failed_chunk() {
-    crate::io::test_schedule::TestSchedule::once(|| {
+    crate::io::test_schedule::TestSchedule::check(|| {
         let data = file_bytes(2 * MIB);
         let fixture = TruncationFixture::new(2);
         let (cache, policy) = fixture.seed_blocks(b"a", &data, 2);
@@ -327,7 +327,7 @@ fn ram_versions_demote_and_spill_after_compaction_and_recover_warm() {
 
 #[test]
 fn fifo_miss_recovers_disk_id_and_ram_commit_retires_it_before_restart() {
-    crate::io::test_schedule::TestSchedule::once(|| {
+    crate::io::test_schedule::TestSchedule::check(|| {
         for &abandon in TruncationFixture::RESTART_MODES {
             let mut fixture = TruncationFixture::new(4);
             fixture.max_paths = Some(NonZeroUsize::MIN);
@@ -487,7 +487,7 @@ fn temporary_log_enospc_preserves_disk_writes_and_retries_after_retirement() {
 fn shutdown_waits_for_a_late_rotation_and_preserves_the_sealed_log() {
     use futures_util::FutureExt;
 
-    crate::io::test_schedule::TestSchedule::once(|| {
+    crate::io::test_schedule::TestSchedule::check(|| {
         let fixture = TruncationFixture::new(1);
         let (cache, _) = fixture.open_with_max_log_bytes(1, 256, Admit::Disk);
         let fs = &fixture.file_system;
@@ -620,7 +620,7 @@ fn retirement_modes_reach_fifo_evicted_persisted_versions_and_reject_size_mismat
         Mode::ProvisionalCommit,
     ];
 
-    crate::io::test_schedule::TestSchedule::once(|| {
+    crate::io::test_schedule::TestSchedule::check(|| {
         // 1. Size-mismatch guard on `adopt_matching` (M11): an evicted persisted `"a", "v1"` of
         //    size `MIB` must NOT be re-adopted when queried with `2 * MIB`.
         {
@@ -719,7 +719,7 @@ fn retirement_modes_reach_fifo_evicted_persisted_versions_and_reject_size_mismat
 
 #[test]
 fn chunk_close_stays_in_lockstep_with_seal_compact_failure_and_retire_failure() {
-    crate::io::test_schedule::TestSchedule::once(|| {
+    crate::io::test_schedule::TestSchedule::check(|| {
         // Clean `shutdown()` seals `<log>` and closes disk chunk allocation.
         {
             let (cache, _policy) = cache(1, 1);
@@ -774,7 +774,7 @@ fn chunk_close_stays_in_lockstep_with_seal_compact_failure_and_retire_failure() 
 
 #[test]
 fn fifo_evicted_persisted_version_still_demotes_remaining_memory_block_to_disk() {
-    crate::io::test_schedule::TestSchedule::once(|| {
+    crate::io::test_schedule::TestSchedule::check(|| {
         let mut fixture = TruncationFixture::new(2);
         fixture.max_paths = Some(NonZeroUsize::MIN);
         let data = file_bytes(2 * MIB);

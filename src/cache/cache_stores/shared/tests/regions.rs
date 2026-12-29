@@ -517,7 +517,7 @@ fn retained_warm_hits_reuse_the_transport_reserve_after_ended() {
 
 #[test]
 fn served_in_span_retains_output_span_until_both_bytes_drop_and_owner_sends_ended() {
-    crate::io::test_schedule::TestSchedule::once(|| {
+    crate::io::test_schedule::TestSchedule::check(|| {
         for owner_sends_ended in [true, false] {
             let dir = TestDirectory::new();
             let inner = Arc::new(InMemory::new());
