@@ -355,7 +355,12 @@ impl BlockFetch {
         WakerSlots::clear_locked(slot, || self.state(), |state| &mut state.waiters);
     }
 
-    fn end_requests(self: &Arc<Self>, in_flight: &InFlight, requests: u32, had: Option<FetchEnd>) {
+    fn end_requests(
+        self: &Arc<Self>,
+        in_flight: Option<&InFlight>,
+        requests: u32,
+        had: Option<FetchEnd>,
+    ) {
         let waiters = {
             let mut state = self.state();
             state.requests -= requests;
@@ -370,7 +375,9 @@ impl BlockFetch {
             state.ended = Some(ended);
             state.waiters.take_all()
         };
-        InFlight::remove(&mut in_flight.shard(self.key).lock(), self);
+        if let Some(in_flight) = in_flight {
+            InFlight::remove(&mut in_flight.shard(self.key).lock(), self);
+        }
         WakerSlots::wake_all(waiters);
     }
 
@@ -652,9 +659,10 @@ impl FetchClaim {
             &mut self.in_flight.shard(self.fetch.key).lock(),
             &self.fetch,
         );
-        if Arc::strong_count(&self.fetch) > 1 {
-            self.end(Some(FetchEnd::Passed(Bytes::copy_from_slice(bytes))));
-        }
+        let passed = (Arc::strong_count(&self.fetch) > 1)
+            .then(|| FetchEnd::Passed(Bytes::copy_from_slice(bytes)));
+        self.fetch
+            .end_requests(None, std::mem::take(&mut self.requests), passed);
     }
 
     pub(in crate::cache) fn passed(mut self, mut pieces: Vec<Bytes>) {
@@ -682,7 +690,8 @@ impl FetchClaim {
     fn end(&mut self, had: Option<FetchEnd>) {
         let requests = std::mem::take(&mut self.requests);
         if requests > 0 {
-            self.fetch.end_requests(&self.in_flight, requests, had);
+            self.fetch
+                .end_requests(Some(&self.in_flight), requests, had);
         }
     }
 }

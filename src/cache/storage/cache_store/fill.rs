@@ -234,13 +234,11 @@ impl FetchedBlocks<'_> {
             Landing::Disk(pages) => self.tiers.write_landed(key, pages, claim).await,
             Landing::Memory { chunk, lent } => {
                 let reader = lent.publish(chunk, key);
-                let published = self.tiers.publish_memory(&reader, None);
+                self.tiers.publish_memory(&reader, None);
                 if let Some(claim) = claim {
-                    let location = self.tiers.blocks.get(key);
-                    if !published && location.is_none() {
-                        claim.pass_if_shared(&reader.bytes()[..self.block_len(index)]);
-                    } else {
-                        claim.ended(location);
+                    match self.tiers.blocks.get(key) {
+                        Some(location) => claim.ended(Some(location)),
+                        None => claim.pass_if_shared(&reader.bytes()[..self.block_len(index)]),
                     }
                 }
             }
@@ -463,6 +461,8 @@ impl Passing {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "shuttle")]
+    use crate::cache::policy::FetchRuns;
 
     #[test]
     fn passing_retains_up_to_limit_and_coalesces_beyond_it() {
@@ -490,7 +490,6 @@ mod tests {
     #[test]
     fn retired_memory_miss_serves_all_waiters_from_one_fetch() {
         use super::super::test_policy::TestPolicy;
-        use crate::cache::policy::FetchRuns;
         use crate::cache::storage::index::PathRetirement;
         use futures_util::FutureExt;
         use shuttle::future::block_on;
@@ -540,17 +539,17 @@ mod tests {
     }
 
     #[cfg(feature = "shuttle")]
-    #[test]
-    fn concurrent_eviction_during_cache_landed_leaves_no_stale_index_entry() {
+    fn one_chunk_cache(
+        on_admit: impl Fn(crate::cache::ChunkId) + Send + Sync + 'static,
+    ) -> ObjectCache {
         use crate::cache::ChunkId;
         use crate::cache::policy::{
-            BlockRead, DiskHit, FetchRuns, MemoryVictim, PlacementPolicy, Tier, VictimAction,
+            BlockRead, DiskHit, MemoryVictim, PlacementPolicy, Tier, VictimAction,
         };
-        use crate::io::sync::{Arc, thread};
 
-        struct AlwaysPickChunkZero;
+        struct AlwaysPickChunkZero<F>(F);
 
-        impl PlacementPolicy for AlwaysPickChunkZero {
+        impl<F: Fn(ChunkId) + Send + Sync> PlacementPolicy for AlwaysPickChunkZero<F> {
             fn on_memory_hit(&self, _: ChunkId, _: &BlockRead<'_>) {}
             fn on_disk_hit(&self, _: ChunkId, _: &BlockRead<'_>) -> DiskHit {
                 DiskHit::Stay
@@ -558,7 +557,9 @@ mod tests {
             fn on_remote_read(&self, _: &BlockRead<'_>) -> Admit {
                 Admit::Memory
             }
-            fn on_admit(&self, _: Tier, _: ChunkId, _: BlockKey) {}
+            fn on_admit(&self, _: Tier, chunk: ChunkId, _: BlockKey) {
+                (self.0)(chunk);
+            }
             fn pick_memory_victims(&self, _: usize) -> Vec<MemoryVictim> {
                 vec![MemoryVictim::new(ChunkId::new(0), VictimAction::Drop)]
             }
@@ -567,11 +568,46 @@ mod tests {
             }
         }
 
+        ObjectCache::new(
+            NonZeroU32::MIN,
+            None,
+            Arc::new(AlwaysPickChunkZero(on_admit)),
+        )
+        .unwrap()
+    }
+
+    #[cfg(feature = "shuttle")]
+    #[test]
+    fn eviction_on_admission_preserves_the_block_for_waiters() {
+        use shuttle::future::block_on;
+
+        crate::io::test_schedule::TestSchedule::once(|| {
+            let cache = Arc::<ObjectCache>::new_cyclic(|weak| {
+                let cache = weak.clone();
+                one_chunk_cache(move |chunk| {
+                    // Admission follows index installation and precedes fetch settlement.
+                    assert!(cache.upgrade().unwrap().tiers.evict_from_memory(chunk));
+                })
+            });
+            let reads = FetchRuns::default();
+            let file = cache.resolve(b"evict", Some("v1"), 8).unwrap();
+            let mut owner = block_on(cache.read(&file, 0..2, None, &reads)).unwrap();
+            let (mut waiter, work) = cache.start_planned_read(&file, 4..8, None, &reads).unwrap();
+            block_on(cache.take_fetched(&mut owner, 0..8, b"abcdefgh")).unwrap();
+            assert!(block_on(work.finish(&mut waiter, None)).unwrap().is_empty());
+            assert_eq!(waiter.into_bytes().unwrap(), &b"efgh"[..]);
+            cache.check_at_rest().unwrap();
+        });
+    }
+
+    #[cfg(feature = "shuttle")]
+    #[test]
+    fn concurrent_eviction_during_cache_landed_leaves_no_stale_index_entry() {
+        use crate::io::sync::thread;
+
         const SIZE: u64 = 64;
         crate::io::test_schedule::TestSchedule::iterations(128, move || {
-            let cache = Arc::new(
-                ObjectCache::new(NonZeroU32::MIN, None, Arc::new(AlwaysPickChunkZero)).unwrap(),
-            );
+            let cache = Arc::new(one_chunk_cache(|_| {}));
             let a = cache.resolve(b"evict-race-a", Some("v1"), SIZE).unwrap();
             let b = cache.resolve(b"evict-race-b", Some("v1"), SIZE).unwrap();
             let data_a = vec![0x11u8; SIZE as usize];

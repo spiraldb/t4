@@ -279,6 +279,7 @@ impl CallerPins {
     #[inline]
     fn stripe_word(&self, stripe_idx: usize, chunk: ChunkId) -> &AtomicU32 {
         let index = chunk.index() as usize;
+        debug_assert!(index < self.ctrls.len());
         let block = stripe_idx * self.blocks_per_stripe + index / StripeWordBlock::WORDS;
         &self.stripes[block].0[index % StripeWordBlock::WORDS]
     }
@@ -493,21 +494,9 @@ impl CallerPins {
         // SAFETY: The hold keeps the word live until the successful CAS.
         // A different reader can free the pool immediately after that step.
         let word: *const AtomicU32 = unsafe { (*this).stripe_word(stripe as usize, chunk) };
-        let mut prev = unsafe { &*word }.load(Ordering::Relaxed);
-        loop {
-            debug_assert_ne!(prev & STRIPE_COUNT_MASK, 0);
-            // Clear the drain bit and the last hold in one step.
-            let next = StripeWord::release(prev);
-            match unsafe { &*word }.compare_exchange_weak(
-                prev,
-                next,
-                Ordering::AcqRel,
-                Ordering::Relaxed,
-            ) {
-                Ok(_) => break,
-                Err(actual) => prev = actual,
-            }
-        }
+        let prev =
+            unsafe { &*word }.update(Ordering::AcqRel, Ordering::Relaxed, StripeWord::release);
+        debug_assert_ne!(prev & STRIPE_COUNT_MASK, 0);
         if prev == (STRIPE_DRAINING | 1) {
             // SAFETY: Winning `STRIPE_DRAINING | 1 -> 0` transfers one `pending_drains` token to
             // this caller, keeping `PoolInner` alive until `pending_drains.fetch_sub` below.

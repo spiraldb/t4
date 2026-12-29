@@ -57,7 +57,7 @@ impl Tiers {
         &self,
         reader: &MemoryChunkReader<'_>,
         from: Option<&DiskChunkReader<'_>>,
-    ) -> bool {
+    ) {
         let destination = PinnedBlock::Memory(reader);
         let admitted = match from {
             Some(source) => self.publish_block(
@@ -71,7 +71,6 @@ impl Tiers {
                 .victim(reader.chunk(), reader.block())
                 .admit();
         }
-        admitted
     }
 
     /// The pins prevent reuse until the index and the log agree.
