@@ -193,8 +193,7 @@ PVLDB 16(11), 2023) establish five constraints:
    `PlannedGet::with_late_race(after)` starts at dispatch. The first poll
    can consume part or all of the delay. At the deadline, the late request
    asks only for bytes that the first request still owes. The first request
-   to deliver those bytes wins. Each request measures time to first byte
-   from its own dispatch. A late winner excludes the delay before dispatch.
+   to deliver those bytes wins.
 
    `RaceStragglers` adds a deadline to each normal or `Latency` GET from
    `FetchRuns`. Bulk GETs supply samples but never race. For each planned

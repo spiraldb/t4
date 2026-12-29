@@ -70,7 +70,7 @@ impl RemoteCache {
 
     /// This call sends no HEAD request. With `None`, the caller promises that
     /// the path always names the same bytes, even after a restart.
-    /// The `ObjectStore` adapter bypasses the cache for objects without a strong ETag.
+    /// The `ObjectStore` adapter bypasses the cache for objects that lack an ETag.
     ///
     /// Paths up to 1024 bytes are cached when versioned, or 1023 bytes when
     /// `version` is `None` (one byte is reserved for the immutable key prefix),
@@ -157,16 +157,14 @@ impl RemoteCache {
         pieces: impl IntoIterator<Item = Bytes>,
     ) -> RemoteFile {
         let mut file = self.open(path, version, 0);
-        let Some(cache) = self.inner.local_cache() else {
-            file.size = AdmittedPieces::sum_remaining(0, pieces.into_iter());
-            return file;
-        };
         let (total_bytes, admitted) = {
             let (key_path, tag) = file.key();
             AdmittedPieces::collect(key_path, tag, pieces)
         };
         file.size = total_bytes;
-        if let Some(admitted) = admitted {
+        if let Some(admitted) = admitted
+            && let Some(cache) = self.inner.local_cache()
+        {
             let (key_path, tag) = file.key();
             let hint = match admitted {
                 AdmittedPieces::MetadataOnly => {

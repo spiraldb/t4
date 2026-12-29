@@ -34,6 +34,7 @@ fn byte_range_resolve_matches_object_store_semantics() {
     assert_eq!(ByteRange::Offset(0).resolve(0), None);
     assert_eq!(ByteRange::Suffix(0).resolve(0), Some(0..0));
     assert_eq!(ByteRange::Suffix(10).resolve(0), Some(0..0));
+    assert!(ByteRange::Suffix(0).crosses_eof(0));
 
     // Non-empty object
     assert_eq!(ByteRange::Full.resolve(100), Some(0..100));
@@ -48,6 +49,7 @@ fn byte_range_resolve_matches_object_store_semantics() {
     assert_eq!(ByteRange::Offset(99).resolve(100), Some(99..100));
     assert_eq!(ByteRange::Offset(100).resolve(100), None);
     assert_eq!(ByteRange::Suffix(0).resolve(100), Some(100..100));
+    assert!(!ByteRange::Suffix(0).crosses_eof(100));
     assert_eq!(ByteRange::Suffix(25).resolve(100), Some(75..100));
     assert_eq!(ByteRange::Suffix(500).resolve(100), Some(0..100));
 }
@@ -418,15 +420,22 @@ fn reference_store_forbids_stale_clamping_or_oob_after_external_growth() {
         assert!(store.allows_path_read(&req, &ReadOutcome::of(Some(v2), &range)));
     }
 
-    // In-bounds reads against v1 (Bounded(10..80), Bounded(0..100), Offset(50), Full, Suffix)
-    // do not cross v1's EOF and may still serve either v1 or v2.
+    // A suffix larger than v1 requires a refresh, even if it also exceeds v2.
+    for count in [101, 500, 501] {
+        let suffix = ByteRange::Suffix(count);
+        let req = ReadRequest::new(f0, suffix.clone());
+        assert!(!store.allows_path_read(&req, &ReadOutcome::of(Some(v1), &suffix)));
+        assert!(store.allows_path_read(&req, &ReadOutcome::of(Some(v2), &suffix)));
+    }
+
+    // A read within v1 can still use either version.
     for range in [
         ByteRange::Bounded(10..80),
         ByteRange::Bounded(0..100),
         ByteRange::Offset(50),
         ByteRange::Full,
         ByteRange::Suffix(50),
-        ByteRange::Suffix(500),
+        ByteRange::Suffix(100),
     ] {
         let req = ReadRequest::new(f0, range.clone());
         assert!(store.allows_path_read(&req, &ReadOutcome::of(Some(v1), &range)));

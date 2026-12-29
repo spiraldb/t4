@@ -253,16 +253,16 @@ impl ByteRange {
         }
     }
 
-    /// Returns whether an unconditional read of this range crosses or starts at/past `file_size`,
-    /// forcing `T4Caching` to refresh from the backing store instead of answering from a stale
-    /// cached version of length `file_size`.
+    /// An unconditional read must refresh the cached size if the range crosses EOF.
+    /// A suffix on an empty object always requires a refresh, even for zero bytes.
     pub fn crosses_eof(&self, file_size: u64) -> bool {
         match self {
-            Self::Full | Self::Suffix(_) => false,
+            Self::Full => false,
             Self::Bounded(range) => {
                 range.start < range.end && (range.start >= file_size || range.end > file_size)
             }
             Self::Offset(start) => *start >= file_size,
+            Self::Suffix(count) => *count > file_size || file_size == 0,
         }
     }
 
