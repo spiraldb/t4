@@ -165,6 +165,16 @@ def wrap_command(cmd: list[str], bench_cpus: str | None) -> list[str]:
     return ["prlimit", *flags, *wrapped] if flags else wrapped
 
 
+def warm_executable(exe: Path) -> None:
+    """Pre-read a staged benchmark executable into page cache after `drop_caches` so
+    root-volume EBS demand paging never fires inside a timed benchmark window."""
+    if not exe.is_file():
+        return
+    with contextlib.suppress(OSError), exe.open("rb") as f:
+        while f.read(1 << 20):
+            pass
+
+
 def run_cmd(
     cmd: list[str],
     *,
@@ -173,6 +183,8 @@ def run_cmd(
     log_path: Path,
     extra_env: dict[str, str] | None = None,
 ) -> tuple[str, float]:
+    if cmd:
+        warm_executable(Path(cmd[0]))
     full_cmd = wrap_command(cmd, bench_cpus)
     env = {**os.environ, **extra_env} if extra_env else None
     started = time.monotonic()
