@@ -77,11 +77,12 @@ Spiral's `ManagedStore`), and an idle-exiting daemon drops warm cache state
      plan with `LocatedRead::validate` in `O(gets log gets + sources)` time
      before touching block ranges. Any invalid, out-of-bounds, or oversized
      plan falls back to `FetchRuns::default()`.
-   - **Land, commit, and abandon (`CacheStoreFetch`):** The fetch half feeds
-     downloaded bytes through `land` and settles each block on `finish` (or
-     abandons on drop or failure). The storage half keeps `Location`,
-     `PlannedBlock`, chunk allocation, and eviction private. The fetch half
-     sees only `BlocksToFetch` on retries.
+   - **Land, commit, and abandon (`CacheStoreFetch`).** As the last byte of
+     each block arrives, `FetchedBlocks::land` calls `settle` for that block.
+     A memory hit or a disk write can occur before the GET ends.
+     `finish` checks the total length. A failed or abandoned GET leaves
+     incomplete blocks uncached. The fetch half sees only `BlocksToFetch`
+     on retries.
    - **Disk events.** The owner sends the read number with each
      `OwnerFrame::DiskRead`. The client reader queues up to 4096 events per
      active read and wakes its task through `WakerRelay`. The task calls
@@ -96,9 +97,12 @@ Spiral's `ManagedStore`), and an idle-exiting daemon drops warm cache state
    - **`shutdown().await`** drains the disk tier on the owner. A client
      attempts to flush pending retirements. If the client takes ownership
      during that flush, it also drains the disk tier. Otherwise, the client
-     disconnects and stops attempts to reconnect for reads. After shutdown,
-     each barrier can open one temporary connection without a shared region
-     to deliver unconfirmed retirements.
+     disconnects and stops regular read sessions.
+
+     After shutdown, a barrier for unconfirmed retirements can still call
+     `deliver_once`. The worker opens a temporary connection without a shared
+     region to the owner, waits for the barrier reply, and disconnects. It
+     never publishes a session or attempts to take the file lock.
    - **`try_read_memory` and `try_read_resident_block`:** Both methods return
      `None` on clients because clients have no shared memory pool access. On
      the owner, single-block memory hits return zero-copy `Bytes` backed by
@@ -157,10 +161,11 @@ Spiral's `ManagedStore`), and an idle-exiting daemon drops warm cache state
        returns `Next` with another run or all fetches for the round.
      - `Land` and `LandStaged` stream fetched bytes, and `Abandon` reports a
        failed GET (none expect a reply). When the region lacks space,
-       `ClientFetch::land` splits inline `Land` payloads into pieces
-       of at most `1 MiB` (`BLOCK_SIZE`). Backpressure keeps the sender
-       queue within `FrameSender::MAX_QUEUED_BYTES` (`32 MiB`). `Commit`
-       settles a GET and returns `Committed`.
+       `ClientFetch::land` splits inline `Land` payloads into pieces of at most
+       `1 MiB` (`BLOCK_SIZE`). Backpressure keeps the sender queue within
+       `FrameSender::MAX_QUEUED_BYTES` (`32 MiB`). The owner settles complete
+       blocks before `Commit`. `Commit` checks the GET length and returns the
+       result in `Committed`.
      - `Finish` pipelines with `StartRead` (or follows `Retry`) and returns
        once tier work and fetches settle: either `Retry` for the next round
        or `Served` / `ServedInSpan`.
@@ -206,8 +211,10 @@ Spiral's `ManagedStore`), and an idle-exiting daemon drops warm cache state
      For reads, the client creates a shared memory object that cannot shrink.
      It passes the descriptor alongside the descriptor for the cache file.
      - **Linux:** `memfd_create` seals the mapping with `F_SEAL_SHRINK`,
-       `F_SEAL_GROW`, and `F_SEAL_SEAL`. The owner rejects descriptors
-       without `F_SEAL_SHRINK`.
+       `F_SEAL_GROW`, and `F_SEAL_SEAL`. Before it reads the size, the owner
+       checks `F_SEAL_SHRINK` and requires `fstatfs` to report `TMPFS_MAGIC`.
+       This excludes `MFD_HUGETLB` descriptors. A page fault on hugetlbfs
+       without a reserved huge page can cause `SIGBUS`.
      - **macOS:** Unlinked POSIX shared memory (`shm_open` + `shm_unlink` +
        `ftruncate`) fixes the size once, and XNU returns `EINVAL` on any
        later `ftruncate`. The owner probes `ftruncate` to the current size
@@ -218,8 +225,10 @@ Spiral's `ManagedStore`), and an idle-exiting daemon drops warm cache state
        read from the remote store. A span without a region closes the session.
    - **Span management and active-span exclusivity:** The client allocates
      page-aligned spans first-fit (`FreeSpans`) and merges adjacent freed
-     spans. On Linux, it hole-punches freed spans `>= 2 MiB` with
-     `fallocate(PUNCH_HOLE)`. On the owner side, `OwnerRegion` tracks every
+     spans. On Linux, the client leaves the first 8 MiB intact
+     (`ClientRegion::HOT_BYTES`) for reuse. For a freed span of at least
+     2 MiB, `fallocate(PUNCH_HOLE)` releases only the part beyond that prefix.
+     On the owner side, `OwnerRegion` tracks every
      in-use span in a `BTreeMap<u64, u64>` (`ActiveOwnerSpan` for read
      outputs, `BorrowedOwnerSpan` for staging copies). It rejects any
      overlapping span via `enter_span`.

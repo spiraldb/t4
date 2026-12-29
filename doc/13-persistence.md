@@ -14,11 +14,15 @@ pending disk writes and seal the log (`AppendState::Sealed`).
 | Process termination | Stage 1 (snapshot, superseded) | Stage 2 (current log) |
 |---|---|---|
 | Clean drop or `shutdown().await` | Warm | Warm |
-| `SIGKILL` or process crash | Cold | Warm in steady state (at most 48 MiB lost). A crash during owner rotation can cause a cold start. |
+| `SIGKILL` or process crash | Cold | Warm in steady state. Recent writer batches can require up to 48 MiB of refetches. A crash during owner rotation can cause a cold start. |
 | Any exit followed by host reboot | Warm after clean drop, else cold | Cold |
 
-The 48 MiB limit excludes the startup interval between the `<log>` rename in `PersistenceLog::rebase` and `CacheFileOwner::claim`.
-If the process dies in this interval, the next build rejects the mismatched owner ID and starts cold; if `<log>.tmp` fails before the rename, the previous owner stamps and log remain warm.
+The 48 MiB limit applies only to recent writer batches (decision 4).
+It excludes blocks that moved from disk to RAM if the writer flushed their `Free` records before the crash.
+
+At startup, a crash between the `<log>` rename in `PersistenceLog::rebase` and `CacheFileOwner::claim` can leave different owner IDs.
+The next build rejects the mismatch and starts cold.
+If the write to `<log>.tmp` fails before the rename, the previous owner stamps and log remain valid.
 
 ## Terms
 
@@ -82,12 +86,16 @@ If the process dies in this interval, the next build rejects the mismatched owne
 
 4. **Appends never call `fsync`.** After a process dies, the OS page cache
    retains appended log bytes, and completed direct-I/O chunk writes are
-   already on the drive. In steady state, a `SIGKILL` can cost at most
-   three batches (48 MiB to refetch).
+   already on the drive. In steady state, a `SIGKILL` can lose up to
+   three recent writer batches (48 MiB).
 
    - The last written batch without a flushed `Add` record
    - The batch in flight
    - The queued batch
+
+   Promotion to RAM removes the disk copy from the index.
+   If the writer flushed its `Free` record before the crash, replay cannot
+   restore that block. These refetches are additional to the three batches.
 
 5. **Log lifetime is scoped to one host boot.** A machine crash can lose dirty
    page-cache bytes or reorder volatile drive writes, which breaks the
@@ -109,19 +117,18 @@ If the process dies in this interval, the next build rejects the mismatched owne
 
 6. **Clean shutdown and `Drop` seal the log or mark it failed, and startup
    rebases it.**
-   - **`shutdown().await`:** `shutdown().await` drains `DiskWriter`, closes
-     disk chunk allocation, and flushes and seals `PersistenceLog`
-     (`AppendState::Sealed`). Reads after shutdown append no records, and the
-     subsequent `Drop` is a no-op on the log; any post-shutdown path retirement
-     that removes a live version invalidates the sealed log via `mark_failed()`
-     so retired blocks cannot resurrect on a same-boot reopen. If `DiskWriter`
-     panicked or stopped uncleanly, `shutdown().await` calls
-     `PersistenceLog::mark_failed()`. That call releases in-memory `LogAppend`
-     metadata (`clear_metadata`), invalidates `<log>` (truncating its open
-     descriptor to zero bytes, or clearing leading cache-file owner stamps if
-     truncation fails), and rejects further entries so a later restart starts
-     cold instead of replaying a pre-failure log that missed subsequent block
-     retirements.
+   - **`shutdown().await`** drains `DiskWriter` and closes disk allocation.
+     It flushes and seals `PersistenceLog` (`AppendState::Sealed`).
+     Later reads append no records. A subsequent `Drop` leaves the log intact.
+     If a path retirement removes a live version after shutdown, `mark_failed()`
+     invalidates the sealed log. This prevents replay of retired blocks.
+
+     If the writer panics, `FinishGuard::drop` calls `Tiers::writer_panicked`
+     before `PendingDisk::finish_writer` wakes the `shutdown()` callers.
+     `CacheFiles::fail` closes disk allocation and calls `PersistenceLog::mark_failed()`.
+     That call clears the metadata and rejects further entries.
+     It truncates the open log or clears the owner stamps if truncation fails.
+     The next restart starts cold.
    - **`Drop`:** In threaded mode, dropping a cache without a prior
      `shutdown().await` synchronously stops the writer, drains queued writes,
      and closes disk allocation. It then seals the log (or calls
@@ -226,11 +233,11 @@ If the process dies in this interval, the next build rejects the mismatched owne
    invalidates the log and closes disk writes. In all three cases, the writer
    clears the owner stamps.
 
-9. **Disk writes run off the read path.** `ObjectCache::cache_landed`
-   publishes memory-admitted blocks without performing disk I/O. All disk
-   writes run asynchronously on one background thread (`t4-disk-writer`).
-   That thread holds `Arc<Tiers>`, waits on a condition variable, writes one
-   batch at a time, and parks until I/O completes.
+9. **Disk writes run off the read path.** `FetchedBlocks::settle`
+   publishes a complete memory block without disk I/O.
+   It queues blocks for disk as soon as their last bytes arrive.
+   In threaded mode, `t4-disk-writer` holds `Arc<Tiers>` and waits on a
+   condition variable. It writes one batch at a time and parks until I/O completes.
    - **Batch sizing:** `PendingDisk` uses `max_batch = min(16, queue_depth)`.
      Memory victims wait in their memory chunks until a batch fires. Caches
      with fewer than 16 memory chunks flush victims one block at a time
@@ -274,7 +281,7 @@ If the process dies in this interval, the next build rejects the mismatched owne
     deletes any stale log and runs without persistence. Legacy `.snapshot`
     files from Stage 1 are ignored.
 
-13. **Owner pages and file-length checks catch stale logs and offline truncation at open.**
+13. **Owner pages and file lengths identify stale logs and short files at open.**
     A cache file can be shared across different file sets in the same boot. For
     example, a cache on `[a, b]` logs to `a.log`. A later cache on `[b]` starts
     cold, overwrites `b`'s chunks, and leaves `a.log` stale. External processes
@@ -296,7 +303,8 @@ If the process dies in this interval, the next build rejects the mismatched owne
     - **Offline changes.** Replay verifies file identity, minimum length, and the owner stamp.
       It does not verify block checksums. An in-place zero write can preserve
       `ino`, `birthtime`, `st_size`, and the stamp on page zero.
-      Crash recovery does not cover such changes.
+      A truncate followed by sparse extension to the original length can
+      also preserve all four values. Crash recovery does not cover such changes.
     - **While open.** The cache or shared owner requires exclusive access to its files.
       `t4` does not detect external changes at runtime.
       Any live disk read error (`EIO` or a short read returning

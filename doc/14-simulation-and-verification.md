@@ -7,7 +7,7 @@
 | Layer | Target / bug class | Local command | CI schedule |
 | --- | --- | --- | --- |
 | **Verus** | Arithmetic, range, bitmap, plan-validation, and log-replay invariants | `cargo verus focus --features verus` | PR, `merge_group`, push to `main` (`.#proofs`) |
-| **Loom** | Weak-memory atomic orderings in `ChunkTable`, `CallerPins`, `MemoryPool`, `AdmissionGate`, `BellLatch`, `IoTask`, and `WakerRelay` | `RUSTFLAGS="--cfg loom" cargo test --locked --no-default-features --lib loom` | PR, `merge_group`, push to `main` (`.#loom`) |
+| **Loom** | Weak-memory atomic orderings in `ChunkTable`, `CallerPins`, `MemoryPool`, `AdmissionGate`, `BellLatch`, `SubmissionBell`, `IoTask`, and `WakerRelay` | `RUSTFLAGS="--cfg loom" cargo test --locked -p t4 --no-default-features --lib ::loom_` | PR, `merge_group`, push to `main` (`.#loom`) |
 | **Miri** | Undefined behavior, aliasing, and alignment in pure-Rust unit tests | CI-only (see [Miri](#undefined-behavior-checking-miri)) | PR, `merge_group`, push to `main` (`miri` job) |
 | **Shuttle** | Multi-threaded races and deadlocks under Probabilistic Concurrency Testing (PCT) schedules (`12-seeded-concurrency-tests.md`) | `cargo test --locked --features shuttle` | PR and push to `main` (Linux + macOS). `merge_group` (Linux). Nightly fresh seeds |
 | **Deterministic simulation (`t4::sim`)** | Zero-thread virtual clock, I/O reordering, disk/log faults, crash, and reboot | `cargo test --locked --features simulation,__fuzz --test simulation_dst` | PR, `merge_group`, push to `main` (Linux, macOS, Windows). Nightly 4096-seed sweep |
@@ -60,20 +60,20 @@ Verus proves safety and structural invariants across 12 modules under `src/cache
 
 - `src/cache/mod.rs` — `BlockKey` and `FileVersionId` encoding and ordering.
 - `src/cache/page_align.rs` — 4 KiB alignment checks and rounding.
-- `src/cache/read_output.rs` — page-rounded output bounds, loans, and copy slice offsets.
+- `src/cache/read_output/mod.rs` — page-rounded output bounds, loans, and copy slice offsets.
 - `src/cache/storage/index/read_plan.rs` — block coverage and file-length clamping.
 - `src/cache/storage/index/file_version.rs` — file-version bounds and range clamping.
 - `src/cache/storage/index/page_window.rs` — per-block page windows within chunks.
 - `src/cache/policy/read.rs` — `ReadPlan` checks (sorted, non-empty, disjoint `GET` requests, coverage, race caps).
 - `src/cache/storage/disk/disk_chunks.rs` — striped disk offsets and `u64` overflow safety.
-- `src/cache/storage/chunks/free_chunks.rs` — free-chunk bitmap allocation, deallocation, and count invariant.
-- `src/cache/storage/memory/caller_pins.rs` — `StripeWord` striped caller-pin drain single-winner release protocol.
+- `src/cache/storage/chunks/free_chunks.rs` — free-set and count invariants for allocation, masked allocation, and release.
+- `src/cache/storage/memory/caller_pins/` — `StripeWord` striped caller-pin drain single-winner release protocol.
 - `src/cache/storage/persistence/log/mod.rs` — replay `next_id` monotonicity, chunk bounds, and unique block placement.
-- `src/cache/t4_caching/known_files.rs` — `ObservationFence` epoch/retirement non-regression for cold and listed metadata probes.
+- `src/cache/t4_caching/known_files/` — `ObservationFence` epoch/retirement non-regression for cold and listed metadata probes.
 
 Proofs compile only when Verus sets `cfg(verus_only)` alongside `--features verus`. Run `cargo verus focus --features verus` to prove `t4` alone, or `cargo verus verify --features verus` to prove dependencies with Verus metadata such as `bbtree`.
 
-In CI, `nix build -L .#proofs` runs `cargo verus focus`. The check requires exactly 125 verified items and zero errors.
+In CI, `nix build -L .#proofs` runs `cargo verus focus`. The check requires exactly 130 verified items and zero errors.
 
 The `SeqCst` fences in `Tiers::publish_block` and `BlockTable::remove_version_with` depend on the atomic visibility rules in `bbtree 0.2.2`.
 The manifest pins that exact version.
@@ -89,15 +89,17 @@ For a Verus upgrade, check these versions together.
 Shuttle schedules threads under sequential consistency. To catch missing `Acquire`/`Release` edges and Store-Load reorderings, `t4` runs [Loom](https://github.com/tokio-rs/loom) on its core lock-free synchronization protocols. Under `cfg(all(loom, test))`, `src/io/sync.rs` swaps atomics, locks, and condvars to `loom::sync`:
 
 - `ChunkTable` and `ClockPolicy` (`src/cache/storage/chunks/chunk_table.rs`, `src/cache/policy/clock/mod.rs`): tests check concurrent publish, pin, unpublish, reallocation ownership and free-count accounting, unindex-then-pinned-evict retirement against stale refills and tier moves, and `ClockPolicy` victim visibility across retirement and refill.
-- `CallerPins` and `MemoryPool` (`src/cache/storage/memory/caller_pins.rs`, `src/cache/storage/memory/mod.rs`): tests check `UNSTRIPED -> STRIPED` promotion Dekker fences, single-winner stripe-drain release, bounded chunk reclamation, and raw-`Arc` `PoolInner` drop lifetime across speculative reads.
+- The `CallerPins` tests in `src/cache/storage/memory/caller_pins/` check the Dekker fences for promotion from `UNSTRIPED` to `STRIPED`. They check that only one reader releases a drained stripe and that chunk reclamation stays within its limit.
+- The `MemoryPool` tests in `src/cache/storage/memory/mod.rs` check the lifetime of the raw `Arc<PoolInner>` across speculative reads.
 - The `AdmissionGate` test in `src/cache/storage/write_admission.rs` checks that a reader sees slot retirement when it observes zero active admissions.
 - `SessionWaker` / `BellLatch` (`src/cache/cache_stores/shared/owner/session_waker.rs`): tests check the Store-Load wakeup protocol between single or dual producer threads and the owner session consumer.
+- The `SubmissionBell` test in `src/io/submission_bell.rs` checks two producers that can share one notification. The worker must see queued work or receive a wakeup if it parks.
 - `IoTask` and `WakerRelay` (`src/io/io_task.rs`, `src/io/waker_relay.rs`): tests check waker replacement, cancellation, disconnect delivery, and relay teardown races.
 
-Run locally:
+Use the CI filter to select the Loom models.
 
 ```bash
-RUSTFLAGS="--cfg loom" cargo test --locked --no-default-features --lib loom
+RUSTFLAGS="--cfg loom" cargo test --locked -p t4 --no-default-features --lib ::loom_
 ```
 
 CI runs `nix build -L .#loom` (Clippy with `-D warnings` plus the Loom test suite) on every PR, merge group, and push to `main`.
@@ -111,9 +113,20 @@ The default profile runs `concurrent_pins_and_owned_holds_delay_reuse` directly 
 Two readers pin the same block while the publisher removes it.
 The test checks that the allocator can reuse the chunk only after the last hold ends.
 
-- Test selection: `.github/miri-nextest.toml` defines `test(/.../)` filter clauses targeting pure-Rust unit tests (excluding Linux `io_uring`, `madvise`, sockets, shared-memory `mmap` pools, clocks, and filesystem syscalls). Do not annotate tests with `#[cfg_attr(miri, ignore)]`. Add a filter clause to `.github/miri-nextest.toml` to run a test under Miri.
-- Zero-match CI guard: before running Miri, the `miri` CI job lists tests and fails if any filter clause in `.github/miri-nextest.toml` matches zero tests.
-- Miri allocation path: under `cfg(miri)`, `PoolMemory` (`src/cache/storage/memory/mod.rs`) allocates 2 MiB-aligned zeroed buffers via `std::alloc::alloc_zeroed` / `dealloc` instead of `mmap` or `VirtualAlloc`, and skips Linux `madvise`.
+The default profile also covers these cases.
+
+- The preferred and fallback masks in `FreeChunks::allocate_masked`
+- Replacement and removal of wakers in `WakerSlots`
+- Concurrent release of two slices on one stripe after the pool drops
+- Waker delivery and teardown in `WakerRelay`
+
+To select a pure Rust test for Miri, add a filter to `.github/miri-nextest.toml`.
+Do not annotate tests with `#[cfg_attr(miri, ignore)]`.
+
+The `miri` job lists the tests before it runs them. The job fails if a filter clause matches zero tests.
+
+Under `cfg(miri)`, `PoolMemory` uses `std::alloc::alloc_zeroed` and `dealloc` for buffers with 2 MiB alignment.
+It skips Linux `madvise`.
 
 ## Seeded concurrency testing (Shuttle)
 
@@ -176,9 +189,10 @@ PR CI compiles all `t4-fuzz` binaries with `RUSTFLAGS="--cfg t4_simulated"` in `
 ## CI and benchmark gates
 
 - `.github/workflows/rust-ci.yml` runs on PR, `merge_group`, and push to `main`:
-  - `ci` (Linux Nix) builds `.#fmt`, `.#clippy` (all feature combinations), `.#tests` (default, no-default, `__fuzz` properties, `simulation`, `t4-models`), `.#loom`, and `.#proofs`.
-  - `macos` builds `.#clippy` and `.#tests` on PR and push to `main` (skipped on `merge_group`).
-  - `windows` runs Clippy and tests for `t4-models`, default, no-default, `simulation`, and `shuttle` on PR and push to `main` (skipped on `merge_group`).
+  - The Linux `ci` job builds `.#fmt`, `.#clippy`, `.#tests`, `.#loom`, `.#proofs`, and `.#deslop`.
+  - `nix build -L .#deslop` runs `deslop-please` in ten configurations across targets, features, and custom Rust flags. Each run uses `.deslop-please.allow`.
+  - `macos` builds `.#clippy` and `.#tests` on all three events.
+  - `windows` runs Clippy and the platform tests on all three events. Its matrix includes `t4-models`, default features, no default features, simulation, and Shuttle.
   - `shuttle` builds `.#shuttle` on Linux and macOS for PR and push to `main`, and on Linux only for `merge_group`.
   - `miri` runs the Linux Miri check with the zero-match filter guard.
   - `workspace` is path-filtered on PR and `merge_group`, and always runs on push to `main`. It builds `.#workspace` (workspace check, `t4-fuzz` simulated check, fixed-seed `t4-ephyra`) and `.#bench-smoke` (Python harness unit tests plus dev-profile smoke runs of `tier_workload`, `cold_reads`, and `disk_restart`).
@@ -213,4 +227,4 @@ PR CI compiles all `t4-fuzz` binaries with `RUSTFLAGS="--cfg t4_simulated"` in `
 - `fuzz/fuzz_targets/` — libFuzzer targets (`cache_equivalence`, `frames`, `log_base`, `log_records`, `shared_owner`, `shared_mode`).
 - `.github/miri-nextest.toml` — Miri test filter list.
 - `.github/workflows/rust-ci.yml`, `fuzz.yml`, `benchmarks.yml`, `benchmarks-trigger.yml` — CI verification and benchmark workflows.
-- `flake.nix` — Nix derivations for `.#fmt`, `.#clippy`, `.#tests`, `.#loom`, `.#proofs`, `.#shuttle`, `.#workspace`, `.#bench-smoke`, and `.#miri`.
+- `flake.nix` — Nix derivations for `.#fmt`, `.#clippy`, `.#tests`, `.#loom`, `.#proofs`, `.#deslop`, `.#shuttle`, `.#workspace`, `.#bench-smoke`, and `.#miri`.

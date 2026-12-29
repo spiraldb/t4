@@ -87,7 +87,7 @@ PVLDB 16(11), 2023) establish five constraints:
    It places each completed block into the read and releases the temporary pin.
    If memory has no space, it submits a page read immediately.
 
-   `InFlight` (`src/cache/storage/in_flight.rs`) ensures each absent block is
+   `InFlight` (`src/cache/storage/in_flight/mod.rs`) ensures each absent block is
    fetched once:
    - **Single-flight claiming:** A read claims every remote block it will
      fetch before sending GETs. Concurrent readers that find a block already
@@ -474,5 +474,5 @@ exposes `path()`, `file_size()`, `asked()`, `intent()`, `blocks()`,
 | `src/cache/network/get_queue/` | `GetQueue` byte-in-flight cap, FIFO admission, adjacent GET merging, and per-`ActiveGet` stall freezing | yes |
 | `src/cache/t4_caching/` | `CacheBuilder`, `T4Caching` (`GetOptions::extensions` intent), `RemoteCache`, read orchestration | yes |
 | `src/cache/storage/cache_store/` | `LocatedRead` construction, `TierWork` overlap, `Admit::Bypass` exact-range runs, `Admit::Discard` zero-copy passing, `retry` | yes |
-| `src/cache/storage/in_flight.rs` | `InFlight`, `FetchClaim`, and `WaitBatch` timeout recovery | yes |
+| `src/cache/storage/in_flight/mod.rs` | `InFlight`, `FetchClaim`, and `WaitBatch` timeout recovery | yes |
 | `src/cache/storage/index/` | Multi-chunk index entries for mirrored disk blocks | future |

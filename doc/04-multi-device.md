@@ -50,12 +50,15 @@ Array of Independent Disks).
      stamp.
    - A chunk region of `chunks_per_file * 1 MiB` bytes stores cached blocks.
 
-   Total file length is `CacheFileOwner::PAGE + chunks_per_file * 1 MiB`. After
-   taking `flock`, `CacheFiles::open` checks that each path still names the
-   locked inode (failing `build` if replaced during open), checks that the file
-   is at least `expected_file_len` bytes long, and verifies its leading owner
-   stamp. A file shortened or replaced between runs starts the cache cold
-   (`13-persistence.md`, decision 13).
+   The minimum file length is `CacheFileOwner::PAGE + chunks_per_file * 1 MiB`.
+   After `flock`, `CacheFiles::open` checks that each path still names the
+   locked inode. A path change during open causes `build` to fail.
+   A short file or a different owner stamp causes a cold start.
+
+   An external process can truncate the file after the owner page and then
+   extend it to its original length. The sparse file can pass
+   both checks even if holes replace cached blocks.
+   Replay does not check block contents (`13-persistence.md`, decision 13).
    The cache requires exclusive access to its files while open.
 
    Because a chunk is one `1 MiB` block, a block never spans two drives.
@@ -97,15 +100,14 @@ Array of Independent Disks).
      16 `1 MiB` writes therefore stripe across drives at once. In the same Linux NVMe
      benchmarks (PR #128, Dec 2026), dropping `IOSQE_IO_LINK` raised 4-NVMe
      spillover throughput by 2.8× (`5.21` to `14.59 GB/s`).
-   - **Completion flushing and idle parking:** Under `DEFER_TASKRUN`,
-     `UringDriver` flushes deferred completion task work with completion-only
-     `io_uring_enter(0, 0, IORING_ENTER_GETEVENTS, NULL)` (`to_submit = 0`).
-     Draining completions therefore never submits queued SQEs whose buffers may
-     be dropped. `BackendLoop` parks on `receiver.recv()` when no I/O is in
-     flight and parks in `io_uring_enter(..., IORING_ENTER_GETEVENTS)` across
-     all non-empty queue depths (arming a one-shot `eventfd` poll wakeup
-     whenever free submission slots remain), burning zero spin CPU at both
-     `QD = 1` and saturated depths.
+   - **Submission and completion.** At `QD = 1`, `UringDriver` can submit
+     a fresh batch and wait for one completion in one `submit_and_wait(1)` call.
+     This applies when direct I/O fills the queue or the worker arms
+     the `eventfd` poll and finds no new requests.
+     A separate completion wait uses `min_complete = 1` with `IORING_ENTER_GETEVENTS`.
+     It can submit the wake poll but never submits leftover user operations
+     after a failed submission. When no I/O remains, `BackendLoop` waits on
+     `receiver.recv()`.
    - **Safe DMA drain and `flock` teardown:** On worker shutdown or unwind,
      `BackendLoop::drop` drains all kernel-submitted operations before dropping
      any `AlignedBuf` or `ReadOutput` pages. After `t4-io-worker` joins, the
@@ -183,9 +185,9 @@ copies required reading directly into the caller's output buffer.
 
 ### Reading straight into the output
 
-`t4` now reads disk hits directly into the caller's page-aligned `ReadOutput`
-(`src/cache/read_output.rs`), avoiding both zeroing and copying. Two factors
-govern performance on that path:
+`t4` reads disk hits directly into the caller's page-aligned `ReadOutput`
+(`src/cache/read_output/mod.rs`). This eliminates the intermediate buffer
+and its copy. Two factors govern performance on that path.
 
 - **Where fresh pages fault in.** Direct I/O pins target pages on the
   submitting thread (`t4-io-worker`). When given untouched pages, the single

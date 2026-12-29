@@ -839,6 +839,34 @@ mod tests {
         });
     }
 
+    #[cfg(not(any(loom, feature = "shuttle")))]
+    #[test]
+    fn concurrent_same_stripe_slice_drop_after_pool_drop() {
+        let (pool, chunk, block, initial) = striped_chunk();
+        enable_stripe(&pool, chunk, block, 0);
+        let first = read_after_probe(&pool, chunk, block, 0).unwrap();
+        let second = read_after_probe(&pool, chunk, block, 0).unwrap();
+        let inner = Arc::downgrade(&pool.inner);
+        drop(initial);
+        drop(pool);
+
+        // Both slices share one pool reference. Only the last release can free it.
+        assert_eq!(inner.strong_count(), 1);
+        assert_eq!(&first[..], &[77]);
+        assert_eq!(&second[..], &[77]);
+        let gate = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            for slice in [first, second] {
+                let gate = &gate;
+                scope.spawn(move || {
+                    gate.wait();
+                    drop(slice);
+                });
+            }
+        });
+        assert!(inner.upgrade().is_none());
+    }
+
     #[test]
     fn late_speculation_cannot_release_a_second_share() {
         crate::io::test_schedule::TestSchedule::once(|| {

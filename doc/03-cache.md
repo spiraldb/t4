@@ -58,12 +58,15 @@ table.
    requested bytes without caching them. Blocks never overlap, so the cache
    never merges cached byte ranges.
 
-2. **Memory and disk are both fixed arrays of 1 MiB chunks.** Each block fills
+2. **Memory and disk are both fixed arrays of 1 MiB chunks.** Each block occupies
    one chunk. A 1 MiB I/O already saturates local NVMe bandwidth, so contiguity
    beyond one chunk adds no benefit. A bitmap tracks free chunks. Any free
    chunk can hold any block, which avoids fragmentation and extent coalescing.
-   A file shorter than 1 MiB, or a file's short trailing block, still occupies
-   one chunk.
+
+   A short final block still occupies one chunk.
+   `ChunkSlot::initialized_bytes` records the initialized length in whole pages.
+   The disk writer writes only that prefix. Zeroes fill the unused bytes
+   on the last 4 KiB page.
 
    `t4` maps the memory pool once at startup and keeps it until drop. For the
    optional Unix disk tier, `CacheFiles` requires the same number of whole
@@ -117,8 +120,10 @@ table.
    with `version: None`, `t4` reserves 1 leading byte (`0xff`) for the
    immutable key prefix. The path limit is 1,023 bytes.
 
-   Each leaf in `PathTable` stores a pointer-sized `Arc<FileEntry>`.
-   The shared `FileEntry` holds the version ID and size.
+   On 64-bit targets, each `PathTable` leaf slot occupies 16 bytes.
+   It contains the file size as a `u64` and an `Arc<FileEntry>`.
+   `known_size` reads the slot without a second memory access to `FileEntry`.
+   The shared `FileEntry` also holds the size and version ID.
 
    `PathTable` uses second-chance FIFO. The path and ID indexes share one
    buffer for the path and ETag and one `referenced` bit per entry.
@@ -252,11 +257,12 @@ table.
    disk allocation, and seal the log within the boot. While running,
    `DiskWriter` compacts the log online between batches once appended records
    reach `with_max_log_bytes` (64 MiB default) or metadata bounds trigger
-   (`13-persistence.md`, decision 8). At open, `CacheFiles` checks each locked
-   file's pathname identity (failing `build` if replaced during open), checks
-   that its length is at least `CacheFiles::expected_file_len`, and verifies
-   its leading `4 KiB` owner page, starting cold if any file was shortened or
-   replaced between runs (`13-persistence.md`, decision 13).
+   (`13-persistence.md`, decision 8).
+
+   At open, `CacheFiles` checks that each path still names its locked file.
+   A path change during open causes `build` to fail.
+   A short file or an incorrect owner stamp on the first 4 KiB page causes a cold start.
+   These checks cannot detect all changes between runs (`13-persistence.md`, decision 13).
    The cache requires exclusive access to its files while open.
    Before each new allocation, `DriveHeadroom` requires at least 66 MiB free
    on the target device. Other devices keep their own budgets.
@@ -424,9 +430,11 @@ table.
     queued for that entry and otherwise needs no IPC.
     For cached body reads, `StartRead` confirms earlier retirements.
 
-    For a full read of a verified tagged object above 32 MiB, the cache resolves
-    attributes before it returns the headers. The stream reads up to 32 MiB
-    per window. Each window uses the same ETag and size.
+    For any cached `get_opts` range above 32 MiB, the stream reads at most
+    32 MiB per window. This includes partial ranges and `Listed` entries
+    with a matching `If-Match`. The cache checks the first window before
+    it returns the headers. Each later poll reads at most one more window
+    with the same ETag and size.
 
     `open_listed` reuses a verified entry only when the caller supplies
     a matching ETag and size. A conflicting hint stays on the handle
@@ -460,9 +468,6 @@ table.
 - **32-bit file IDs (`(u32, u32)` block keys).** Never-reused 32-bit IDs
   exhaust in 50 days at 1,000 new versions per second. Packing 40 bits of
   version ID and 24 bits of block index fits in one `u64`.
-- **Per-chunk block lengths to trim short writes to disk.** Only a file's final
-  block is short. For files of 100 MiB or more, trimming saves a fraction of a
-  percent of disk write volume.
 - **Access bits owned by `ChunkTable`.** A single access bit fits CLOCK, but
   frequency-based or queue-based policies need their own state anyway.
   Forwarding every hit to `PlacementPolicy` keeps the cache policy-agnostic.
@@ -496,12 +501,12 @@ table.
 | `src/cache/cache_stores/` | `CacheStore` enum, `CacheStoreFetch` trait, `InProcessCacheStore`, and multiprocess `SharedCacheStore` (`11-shared-mode.md`) | 3, 10 |
 | `src/cache/network/` | `Network`, `RangeReader`, racing and streaming `GET` execution (`get.rs`), and `GetQueue` (`get_queue/`) | 10 |
 | `src/cache/storage/cache_store/` | `ObjectCache` reads, fills (`FetchedBlocks`), promotions, evictions (`publication.rs`), `write_through.rs`, and `disk_writer/` (`DiskWriter`, `PendingDisk`, `batch.rs`) | 3, 7, 8, 9 |
-| `src/cache/storage/in_flight.rs` | `InFlight` fetch deduplication and wait timeouts | 4, 10 |
+| `src/cache/storage/in_flight/` | `InFlight` fetch deduplication and wait timeouts | 4, 10 |
 | `src/cache/storage/persistence/` | Disk-tier persistence log, strict replay, and online compaction | 9 |
 | `src/cache/policy/` | `PlacementPolicy`, `ClockPolicy`, `ReadPolicy`, `FetchRuns`, and `RaceStragglers` | 7 |
 | `src/cache/storage/index/` | `PathTable`, `BlockTable`, `FileVersion`, `PageWindow`, and `ReadPlan` | 1, 4, 5, 6 |
 | `src/cache/bounded_path_map.rs` | Bounded path map shared by `PathTable` and `KnownFiles` | 4, 11 |
-| `src/cache/read_output.rs`, `src/cache/page_align.rs` | Page-aligned output buffers and Verus-verified alignment/layout arithmetic | 3 |
+| `src/cache/read_output/`, `src/cache/page_align.rs` | Page-aligned output buffers and Verus-verified alignment/layout arithmetic | 3 |
 | `src/cache/storage/{chunks,memory,disk}/`, `src/cache/storage/{cache_file_owner,write_admission}.rs` | Free-chunk bitmap, `ChunkTable`, `MemoryPool` + `caller_pins/`, `DiskChunks`, `CacheFiles`, `DriveHeadroom`, `CacheFileOwner`, and `AdmissionGate` | 2, 3, 8, 9, 11 |
 | `src/io/` | `IoWorker`, Linux `io_uring`, fallback thread pool, simulated driver, and `AlignedBuf` | 2 |
 | `src/sim/` | Deterministic simulation engine (`Simulation`), virtual clock, and fault-injecting in-memory disk (`simulation` feature) | 9 |

@@ -37,6 +37,10 @@ impl FreeChunks {
             self.closed
         }
 
+        pub(super) closed spec fn next_word(self) -> usize {
+            self.cursor
+        }
+
         spec fn free_in(chunk_count: u32, taken: Seq<u64>) -> Set<int> {
             Set::range(0, chunk_count as int).filter(|chunk: int| !Self::is_taken(taken, chunk))
         }
@@ -123,6 +127,110 @@ impl FreeChunks {
         );
         self.cursor = word_index;
         Some(ChunkId::new((word_index * Self::WORD_BITS) as u32 + bit))
+    }
+
+    #[cfg_attr(verus_only, verus_spec(result =>
+        requires
+            old(self).wf(),
+            forall|i: usize| i < preferred.0 ==> #[trigger] preferred.1.requires((i,)),
+            forall|i: usize| i < fallback.0 ==> #[trigger] fallback.1.requires((i,)),
+            forall|f: A, chunk: ChunkId| old(self)@.contains(chunk@ as int) ==>
+                #[trigger] f.requires((chunk,)),
+        ensures
+            final(self).wf(),
+            final(self).chunks() == old(self).chunks(),
+            final(self).is_closed() == old(self).is_closed(),
+            match result {
+                Ok(chunk) => !old(self).is_closed()
+                    && old(self)@.len() > skip_if_free_at_most.unwrap_or(0)
+                    && old(self)@.contains(chunk@ as int)
+                    && final(self)@ == old(self)@.remove(chunk@ as int)
+                    && final(self).next_word() == chunk@ / 64,
+                Err(count) => final(self)@ == old(self)@
+                    && count == old(self)@.len()
+                    && final(self).next_word() == old(self).next_word(),
+            },
+    ))]
+    pub(super) fn allocate_masked<A: FnMut(ChunkId) -> bool>(
+        &mut self,
+        skip_if_free_at_most: Option<u32>,
+        preferred: (usize, impl Fn(usize) -> u64),
+        fallback: (usize, impl Fn(usize) -> u64),
+        accept: A,
+    ) -> Result<ChunkId, u32> {
+        if self.closed || self.free_count <= skip_if_free_at_most.unwrap_or(0) {
+            return Err(self.free_count);
+        }
+        // Both scans and the count on a miss share one snapshot of the free set.
+        let chunk = if let Some(chunk) = self.find_masked(preferred, None::<A>) {
+            chunk
+        } else if let Some(chunk) = self.find_masked(fallback, Some(accept)) {
+            chunk
+        } else {
+            return Err(self.free_count);
+        };
+        self.take(chunk);
+        self.cursor = (chunk.index() as usize) / Self::WORD_BITS;
+        Ok(chunk)
+    }
+
+    #[cfg_attr(verus_only, verifier::loop_isolation(false))]
+    #[cfg_attr(verus_only, verus_spec(found =>
+        requires
+            self.wf(),
+            forall|i: usize| i < mask.0 ==> #[trigger] mask.1.requires((i,)),
+            forall|f: A, chunk: ChunkId| self@.contains(chunk@ as int) ==>
+                #[trigger] f.requires((chunk,)),
+        ensures
+            found.is_some() ==> self@.contains(found.unwrap()@ as int),
+    ))]
+    fn find_masked<A: FnMut(ChunkId) -> bool>(
+        &self,
+        mask: (usize, impl Fn(usize) -> u64),
+        mut accept: Option<A>,
+    ) -> Option<ChunkId> {
+        let (words, mask_word) = mask;
+        let limit = words.min(self.taken.len());
+        if limit == 0 {
+            return None;
+        }
+        let start = self.cursor % limit;
+        for offset in 0..limit {
+            let word_index = (start + offset) % limit;
+            let taken = self.taken[word_index];
+            let allowed = mask_word(word_index);
+            let mut candidates = !taken & allowed;
+            #[cfg(verus_only)]
+            proof! { assert((!taken & allowed) & taken == 0) by (bit_vector); }
+            #[cfg_attr(verus_only, verus_spec(
+                invariant candidates & taken == 0,
+                decreases candidates,
+            ))]
+            while candidates != 0 {
+                let bit = candidates.trailing_zeros();
+                #[cfg(verus_only)]
+                proof! {
+                    broadcast use vstd::std_specs::bits::axiom_u64_trailing_zeros;
+                    assert((taken >> (bit as u64)) & 1 == 0) by (bit_vector)
+                        requires candidates & taken == 0, bit < 64,
+                            (candidates >> (bit as u64)) & 1 == 1;
+                    assert(!Self::is_taken(self.taken@, word_index * 64 + bit));
+                    let next = candidates & sub(candidates, 1u64);
+                    assert(next < candidates && next & taken == 0) by (bit_vector)
+                        requires candidates != 0, candidates & taken == 0,
+                            next == candidates & sub(candidates, 1u64);
+                }
+                let chunk = ChunkId::new((word_index * Self::WORD_BITS) as u32 + bit);
+                let Some(check) = &mut accept else {
+                    return Some(chunk);
+                };
+                if check(chunk) {
+                    return Some(chunk);
+                }
+                candidates &= candidates - 1;
+            }
+        }
+        None
     }
 
     #[cfg_attr(verus_only, verifier::loop_isolation(false))]
@@ -456,54 +564,6 @@ impl FreeChunks {
     #[cfg(test)]
     pub(super) fn free_count(&self) -> u32 {
         self.free_count
-    }
-
-    pub(super) fn allocate_masked(
-        &mut self,
-        skip_if_free_at_most: Option<u32>,
-        preferred: (usize, impl Fn(usize) -> u64),
-        fallback: (usize, impl Fn(usize) -> u64),
-        accept: impl FnMut(ChunkId) -> bool,
-    ) -> Result<ChunkId, u32> {
-        if self.free_count == 0
-            || self.closed
-            || skip_if_free_at_most.is_some_and(|known| self.free_count <= known)
-        {
-            return Err(self.free_count);
-        }
-        // Both scans and the count on a miss share one snapshot of the free set.
-        let chunk = self
-            .find_masked(preferred, |_| true)
-            .or_else(|| self.find_masked(fallback, accept))
-            .ok_or(self.free_count)?;
-        self.take(chunk);
-        self.cursor = (chunk.index() as usize) / Self::WORD_BITS;
-        Ok(chunk)
-    }
-
-    fn find_masked(
-        &self,
-        (words, mask_word): (usize, impl Fn(usize) -> u64),
-        mut accept: impl FnMut(ChunkId) -> bool,
-    ) -> Option<ChunkId> {
-        let limit = words.min(self.taken.len());
-        if limit == 0 {
-            return None;
-        }
-        let start = self.cursor % limit;
-        for offset in 0..limit {
-            let word_index = (start + offset) % limit;
-            let mut candidates = !self.taken[word_index] & mask_word(word_index);
-            while candidates != 0 {
-                let bit = candidates.trailing_zeros();
-                let chunk = ChunkId::new((word_index * Self::WORD_BITS) as u32 + bit);
-                if accept(chunk) {
-                    return Some(chunk);
-                }
-                candidates &= candidates - 1;
-            }
-        }
-        None
     }
 
     #[cfg(any(test, feature = "__fuzz", feature = "simulation"))]
