@@ -1,5 +1,5 @@
 use super::layout::CacheLayout;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 use std::io;
 use std::num::NonZeroU64;
@@ -28,7 +28,7 @@ impl PersistenceLog {
     /// Default appended record bytes before online log compaction (64 MiB).
     pub(in crate::cache::storage) const DEFAULT_MAX_LOG_BYTES: u64 = 64 << 20;
 
-    #[cfg(any(all(unix, test, not(feature = "shuttle")), feature = "__fuzz"))]
+    #[cfg(all(unix, any(all(test, not(feature = "shuttle")), feature = "__fuzz")))]
     pub(in crate::cache::storage) fn at(
         file_system: &FileSystem,
         path: &Path,
@@ -136,11 +136,11 @@ impl PersistenceLog {
         temporary.into()
     }
 
-    fn known_versions_of(base: &LogBase) -> VersionIdSet {
+    fn known_versions_of(base: &LogBase) -> KnownVersions {
         let mut versions =
-            VersionIdSet::with_capacity_and_hasher(base.versions().len(), Default::default());
+            KnownVersions::with_capacity_and_hasher(base.versions().len(), Default::default());
         for version in base.versions() {
-            versions.insert(version.version().id().get());
+            LogAppend::insert_known(&mut versions, version.version());
         }
         versions
     }
@@ -586,14 +586,31 @@ impl LogChanges<'_> {
     /// A sealed log still names its versions, but rejects new blocks.
     pub(in crate::cache::storage) fn retains_version(&self, version: FileVersionId) -> bool {
         self.append.as_ref().is_some_and(|append| {
-            append.state != AppendState::Failed && append.known_versions.contains(&version.get())
+            append.state != AppendState::Failed
+                && append.known_versions.contains_key(&version.get())
         })
+    }
+
+    #[cfg(any(
+        all(test, feature = "shuttle"),
+        feature = "__fuzz",
+        feature = "simulation"
+    ))]
+    pub(in crate::cache::storage) fn retained_version_size(
+        &self,
+        version: FileVersionId,
+    ) -> Option<u64> {
+        let append = self
+            .append
+            .as_ref()
+            .filter(|a| a.state != AppendState::Failed)?;
+        append.known_versions.get(&version.get()).copied()
     }
 
     /// The writer can publish a block only while the log accepts entries for its version.
     pub(in crate::cache::storage) fn accepts_version(&self, version: FileVersionId) -> bool {
         self.append.as_ref().is_some_and(|append| {
-            append.accepts_entries() && append.known_versions.contains(&version.get())
+            append.accepts_entries() && append.known_versions.contains_key(&version.get())
         })
     }
 
@@ -628,7 +645,7 @@ impl LogChanges<'_> {
     pub(in crate::cache::storage) fn free(&mut self, version: FileVersionId, chunk: ChunkId) {
         if let Some(append) = self.append.as_mut()
             && append.accepts_entries()
-            && append.known_versions.contains(&version.get())
+            && append.known_versions.contains_key(&version.get())
         {
             append.queue_free(chunk);
         }
@@ -682,7 +699,7 @@ impl LogChanges<'_> {
             retired.extend(
                 append
                     .known_versions
-                    .iter()
+                    .keys()
                     .copied()
                     .map(FileVersionId::new),
             );
@@ -713,7 +730,7 @@ impl LogChanges<'_> {
         }
         let mut retired_known = false;
         for id in retired {
-            if append.known_versions.remove(&id.get()) {
+            if append.known_versions.remove(&id.get()).is_some() {
                 retired_known = true;
                 if let Some(delta) = &mut append.compaction {
                     delta.retired.push(id.get());
@@ -741,7 +758,7 @@ impl LogChanges<'_> {
         Ok(append.needs_compaction(log.max_log_bytes.get(), paths_cap))
     }
 
-    #[cfg(feature = "__fuzz")]
+    #[cfg(all(unix, feature = "__fuzz"))]
     pub(in crate::cache::storage) fn free_raw(&mut self, chunk: ChunkId) {
         if let Some(append) = self.append.as_mut()
             && append.accepts_entries()
@@ -866,7 +883,20 @@ impl Hasher for VersionIdHasher {
     }
 }
 
-type VersionIdSet = HashSet<u64, BuildHasherDefault<VersionIdHasher>>;
+#[cfg(any(
+    all(test, feature = "shuttle"),
+    feature = "__fuzz",
+    feature = "simulation"
+))]
+type TrackedVersionSize = u64;
+#[cfg(not(any(
+    all(test, feature = "shuttle"),
+    feature = "__fuzz",
+    feature = "simulation"
+)))]
+type TrackedVersionSize = ();
+
+type KnownVersions = HashMap<u64, TrackedVersionSize, BuildHasherDefault<VersionIdHasher>>;
 
 struct CompactionRetry {
     bytes: u64,
@@ -881,7 +911,7 @@ struct LogAppend {
     base_bytes: u64,
     appended_bytes: u64,
     registered_versions: usize,
-    known_versions: VersionIdSet,
+    known_versions: KnownVersions,
     base_paths: BasePaths,
     logged_paths: HashMap<Box<[u8]>, PathStamp>,
     state: AppendState,
@@ -928,10 +958,25 @@ impl LogAppend {
         }
     }
 
+    fn insert_known(versions: &mut KnownVersions, version: FileVersion) {
+        #[cfg(any(
+            all(test, feature = "shuttle"),
+            feature = "__fuzz",
+            feature = "simulation"
+        ))]
+        versions.insert(version.id().get(), version.size());
+        #[cfg(not(any(
+            all(test, feature = "shuttle"),
+            feature = "__fuzz",
+            feature = "simulation"
+        )))]
+        versions.insert(version.id().get(), ());
+    }
+
     fn queue_path(&mut self, path: &[u8], e_tag: &str, version: FileVersion) {
         self.count_path_attempt();
         self.registered_versions = self.registered_versions.saturating_add(1);
-        self.known_versions.insert(version.id().get());
+        Self::insert_known(&mut self.known_versions, version);
         let latest = PathStamp {
             version,
             e_tag: e_tag.into(),

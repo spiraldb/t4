@@ -304,7 +304,10 @@ impl ObjectCache {
         NonZeroUsize::new(default).expect("default tracked paths is non-zero")
     }
 
-    #[cfg(all(test, any(unix, feature = "shuttle")))]
+    #[cfg(all(
+        test,
+        any(unix, feature = "shuttle", feature = "simulation", feature = "__fuzz")
+    ))]
     pub(in crate::cache) fn resolve<'p>(
         &self,
         path: &'p [u8],
