@@ -58,7 +58,7 @@ impl<'a> Arbitrary<'a> for CacheFileNames {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TierConfig {
     memory_blocks: u64,
-    /// Each disk file has this capacity in blocks.
+    /// `CacheFiles` requires the same whole-block capacity for every disk file.
     disk_blocks: u64,
     disk_files: CacheFileNames,
     memory_only: bool,
@@ -68,7 +68,8 @@ pub struct TierConfig {
     reads: ReadsChoice,
     /// Optional small log byte cap triggering online log compaction during short scenarios.
     max_log_bytes: Option<u64>,
-    /// At this cap, `PathTable` uses second chance and `KnownFiles` uses strict FIFO.
+    /// At this cap, `PathTable` uses second-chance FIFO. Both indexes share one
+    /// `referenced` bit per entry. `KnownFiles` uses strict FIFO.
     max_tracked_paths: Option<usize>,
     /// Number of distinct logical files generated for operations in this scenario.
     active_files: usize,

@@ -510,7 +510,10 @@ fn only_a_timer_enables_the_default_late_race() {
 
     let source = TestStorage::bytes(Bytes::new());
     let read = LocatedRead::new(b"f", 4, 0..4, None, 0, &[BlockSource::Remote]);
-    let plan = |builder: RemoteCacheBuilder| builder.build().unwrap().inner.reads.plan(&read);
+    let plan = |builder: RemoteCacheBuilder| {
+        let cache = builder.build().unwrap();
+        cache.inner.network.read_policy().plan(&read)
+    };
     assert_eq!(plan(source.builder()), FetchRuns::default().plan(&read));
     let timed = source
         .builder()

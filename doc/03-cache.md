@@ -66,9 +66,10 @@ table.
    one chunk.
 
    `t4` maps the memory pool once at startup and keeps it until drop. For the
-   optional Unix disk tier, `t4` sizes each cache file to the disk budget at
-   startup and stripes chunks across drives (`04-multi-device.md`). The OS
-   allocates disk blocks on demand as `t4` writes chunks
+   optional Unix disk tier, `CacheFiles` requires the same number of whole
+   1 MiB blocks in each file. The cache stripes chunks across drives
+   (`04-multi-device.md`). The OS allocates disk blocks on demand as
+   `t4` writes chunks
    (`archive/10-spiral-integration.md`, decision 9).
 
 3. **Reads can be partial, and single-block memory hits are zero-copy.** A read
@@ -117,9 +118,12 @@ table.
    immutable key prefix. The path limit is 1,023 bytes.
 
    Each leaf in `PathTable` holds the version ID and size inline.
-   The path and ID indexes share one buffer for the path and ETag.
-   Each hit sets a reference bit in the index that serves the lookup.
-   Eviction clears both bits and moves a referenced path to the tail once per pass.
+   `PathTable` uses second-chance FIFO. The path and ID indexes share one
+   buffer for the path and ETag and one `referenced` bit per entry.
+   A read through either index can set that bit. Eviction clears the bit
+   and moves a referenced entry to the tail. After one full pass, eviction
+   removes the oldest live entry even if readers set its bit again.
+
    `KnownFiles` uses strict FIFO order for its observation fence.
    `CacheBuilder::with_max_tracked_paths` sets both limits.
    The default is `max(65_536, 4 * total_chunks)` for `PathTable` and
@@ -182,10 +186,10 @@ table.
    `on_admit` only if the same block still owns the published memory chunk.
 
    - If the queue is full and the disk can accept a block, `t4` returns the victim.
-   - If no disk chunk is available, the victim waits for the batch result.
-     A successful batch returns the victim to CLOCK.
-   - If a closed queue rejects a victim, `t4` evicts it from memory.
-     Disk closure or low drive headroom also causes eviction.
+   - If no disk chunk is available but a device remains eligible, the victim waits for the batch result.
+     A successful batch returns the victim to CLOCK (`13-persistence.md`, decision 13).
+   - If no device remains eligible and no extent fits, `t4` evicts the victim from memory.
+     A closed queue or disk also causes eviction.
      If a write or log flush fails, `t4` unpublishes and evicts all memory
      victims in the batch, even those without a disk chunk.
      This frees memory for new blocks.
@@ -254,10 +258,10 @@ table.
    file's pathname identity (failing `build` if replaced during open), checks
    that its length is at least `CacheFiles::expected_file_len`, and verifies
    its leading `4 KiB` owner page, starting cold if any file was shortened or
-   replaced between runs (`13-persistence.md`, decision 13). While open, no
-   other process may write, truncate, or replace the cache files;
-   `DriveHeadroom` keeps a best-effort reserve of `64 MiB` plus two blocks free
-   on each distinct filesystem before writing blocks.
+   replaced between runs (`13-persistence.md`, decision 13).
+   The cache requires exclusive access to its files while open.
+   Before each new allocation, `DriveHeadroom` requires at least 66 MiB free
+   on the target device. Other devices keep their own budgets.
 
 ### Front end
 

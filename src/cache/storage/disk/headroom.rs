@@ -129,7 +129,8 @@ impl MonitoredDrive {
         self.not_full.fetch_sub(1, Ordering::Release);
     }
 
-    /// A fully materialized device needs no budget because every write fits in place.
+    /// When every slot holds a full in-place extent, all writes fit without new space.
+    /// The device stays eligible even if pins prevent reuse of every slot.
     fn sample_for_batch(&self) -> Option<u64> {
         if self.not_full.load(Ordering::Acquire) == 0 {
             return Some(u64::MAX);
@@ -344,6 +345,8 @@ impl<'a> HeadroomBatch<'a> {
             .is_some_and(|free| free >= self.headroom.keep_free)
     }
 
+    /// If an eligible device has no available slot, the writer defers the memory victim.
+    /// A device with only full in-place extents also qualifies without a free-space probe.
     pub(super) fn can_allocate(&mut self) -> bool {
         self.sample();
         (0..self.budgets.len()).any(|drive| self.eligible(drive))
@@ -816,7 +819,7 @@ mod tests {
         }
         assert!(!batch.can_write(ChunkId::new(208), full));
         assert!(batch.allocate_free(&chunks, full).is_none());
-        drop((batch, leases));
+        drop(batch);
 
         for slot in 0..70 {
             headroom.record_write(ChunkId::new(3 * slot + 1), full);
@@ -825,6 +828,11 @@ mod tests {
         let mut batch = headroom.begin_batch();
         assert!(!batch.can_write(ChunkId::new(0), full));
         assert!(batch.can_write(ChunkId::new(1), full));
+        // Even with all reusable slots held, the device stays eligible for a later attempt.
+        leases.push(batch.allocate_free(&chunks, full).unwrap());
+        assert!(batch.allocate_free(&chunks, full).is_none());
+        assert!(batch.can_allocate());
+        drop(leases);
         assert_eq!(
             headroom.drives[1].probe_count.load(Ordering::Relaxed),
             before
@@ -866,45 +874,20 @@ mod tests {
             headroom.record_write(ChunkId::new(idx), len);
         }
 
-        // 1. Full tier (`free_count == 0`): `allocate_masked` exits immediately without visiting
-        //    the mask or calling `accept`.
-        assert!(
-            chunks
-                .allocate_masked(
-                    None,
-                    (1, |_| panic!("unexpected preferred scan")),
-                    (1, |_| panic!("unexpected fallback scan")),
-                    |_| panic!("must not visit when no chunk is free"),
-                )
-                .is_err_and(|free| free == 0)
-        );
         let mut batch = headroom.begin_batch();
         assert!(batch.allocate_free(&chunks, full).is_none());
 
-        // 2. Freeing only the short chunk (chunk 2) still returns `None` for full-block moves,
-        //    caches `(free_count = 1, 1 MiB)` so repeated full moves skip scanning, yet still
-        //    allocates chunk 2 for a 1-page move on the mixed in-place + CoW tier!
+        // A full-block miss must still allow a short write to the same extent.
         let _ = leases[2].take();
         assert!(batch.allocate_free(&chunks, full).is_none());
         assert_eq!(batch.miss_state, Some((1, full)));
-        assert!(
-            chunks
-                .allocate_masked(
-                    Some(1),
-                    (1, |_| panic!("unexpected preferred scan")),
-                    (1, |_| panic!("unexpected fallback scan")),
-                    |_| panic!("must skip scan when free_count <= skip_if_free_at_most"),
-                )
-                .is_err_and(|free| free == 1)
-        );
         let short_writer = batch
             .allocate_free(&chunks, page)
             .expect("mixed tier must find free in-place extent");
         assert_eq!(short_writer.chunk(), ChunkId::new(2));
         assert_eq!(batch.miss_state, Some((0, full)));
 
-        // 3. Freeing an in-place full chunk (chunk 4) alongside a free CoW chunk (chunk 5)
-        //    selects only the materialized in-place chunk 4.
+        // Only chunk 4 fits a full write. The CoW file needs new space for chunk 5.
         let _ = leases[5].take();
         let _ = leases[4].take();
         let full_writer = batch

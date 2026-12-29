@@ -392,14 +392,17 @@ IPC overhead for its own reads.
 | Linux `c7i.8xlarge`, sleep on block (17 Nov 2026) | 1.18–1.26 µs | 42.2–44.6 µs | 21.5–21.9 µs | 363–462 µs |
 | Linux `c7i.8xlarge`, `SpinWait` 100 µs (17 Nov 2026) | 1.18–1.26 µs | 42.2–44.6 µs | 8.6–8.8 µs | 53.3–54.7 µs |
 
-*Bare-metal release reference (`bench/baselines/README.md`, `c8gd.metal-24xl`
-Graviton4).* In the retained `v0.3.2` snapshot
-(`bench/baselines/c781563-v0.3.2.json`, before zero-copy `CallerPins`), hot
-owner reads took 1.21 µs at 4 KiB and 29.43 µs at 1 MiB; hot client reads
-took 8.90 µs at 4 KiB and 31.99 µs at 1 MiB. Zero-copy `CallerPins` cut hot
-owner reads to ~235–290 ns at both 4 KiB and 1 MiB, matching unshared reads.
-Paired same-host runs on `c8gd.metal-24xl` track regressions against this
-baseline.
+*Historical measurements on `c8gd.metal-24xl` (Graviton4).* The `v0.3.2`
+snapshot predates zero-copy `CallerPins` (`bench/baselines/c781563-v0.3.2.json`).
+Hot owner reads took 1.21 µs at 4 KiB and 29.43 µs at 1 MiB.
+Hot client reads took 8.90 µs at 4 KiB and 31.99 µs at 1 MiB.
+With zero-copy `CallerPins`, hot owner reads took about 235–290 ns at both sizes.
+
+CI compares the base and head commits on the same host.
+For cumulative drift, CI resolves `anchor_ref=latest-release` to the nearest
+reachable stable release tag. If no stable tag exists, CI uses the nearest
+reachable `v*` tag (`bench/ci/workflow_policy.py`).
+
 
 ## Rejected
 

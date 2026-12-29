@@ -45,7 +45,6 @@ struct Cache {
     direct_local_cache: Option<Arc<ObjectCache>>,
     cache_store: Arc<CacheStore>,
     network: Network,
-    reads: Arc<dyn ReadPolicy>,
 }
 
 struct CacheResources {
@@ -59,6 +58,10 @@ struct CacheResources {
 /// Configures a [`RemoteCache`] or (with `object-store`) a `T4Caching`.
 /// Set [`Self::with_memory_capacity`] alone for a memory-only cache.
 /// Add one or more [`Self::with_disk_file`] calls for a disk tier on Unix.
+///
+/// For `T4Caching`, `with_write_through` and `with_write_through_limit` admit blocks only
+/// in a local cache or the shared owner process. A connected client queues path
+/// retirement on the owner. It does not stage payloads or populate the owner's blocks.
 pub struct CacheBuilder<T> {
     clock: Option<crate::io::time::Clock>,
     #[cfg(all(unix, feature = "shuttle", any(test, t4_simulated)))]
@@ -194,6 +197,10 @@ impl<T> CacheBuilder<T> {
     /// log is rewritten through `<log>.tmp` beside it. The running cache (or shared-mode owner)
     /// must exclusively own both pathnames while open. External processes must not modify or
     /// replace them. A log names its cache files, so a build on other files never takes it back.
+    ///
+    /// Each log must serve one backing `ObjectStore` namespace across restarts.
+    /// The cache identifies objects by `(path, e_tag, size)`. Two stores can assign
+    /// the same key to different bytes.
     pub fn with_log_file(mut self, path: impl Into<PathBuf>) -> Self {
         self.log_file = Some(path.into());
         self
@@ -314,8 +321,11 @@ impl<T> CacheBuilder<T> {
         self
     }
 
-    /// Shares the cache with other processes built for sharing on the same files: the first owns
-    /// it, the rest are its clients, whose tier settings count only once one takes over.
+    /// The first process owns the cache. Other processes on the same files connect as clients.
+    /// A client's tier settings apply only after it takes ownership.
+    ///
+    /// All processes on the shared socket must use the same backing `ObjectStore` namespace.
+    /// The owner identifies objects by `(path, e_tag, size)` without a store identifier.
     pub fn with_multiprocess_sharing(mut self) -> Self {
         self.sharing = true;
         self
@@ -435,7 +445,7 @@ impl<T> CacheBuilder<T> {
         #[cfg(not(unix))]
         let cache_store = CacheStore::InProcess(InProcessCacheStore::open(&mut tiers)?);
         let network = Network::new(
-            Arc::clone(&reads),
+            reads,
             bytes_in_flight,
             self.merged_up_to,
             self.sleep,
@@ -448,7 +458,6 @@ impl<T> CacheBuilder<T> {
                 direct_local_cache,
                 cache_store: Arc::new(cache_store),
                 network,
-                reads,
             },
             #[cfg(feature = "object-store")]
             known_files_capacity,
@@ -550,7 +559,7 @@ impl Cache {
         async move {
             let started = self
                 .cache_store
-                .start_read(path, e_tag, size, range, intent, &*self.reads)
+                .start_read(path, e_tag, size, range, intent, self.network.read_policy())
                 .await;
             let Ok(Some(mut round)) = started else {
                 return Ok(None);
