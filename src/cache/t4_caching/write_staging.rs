@@ -29,7 +29,6 @@ impl WriteStagingBudget {
         let inner = (max_bytes > 0).then(|| {
             Arc::new(BudgetInner {
                 max_bytes,
-                max_pieces: Self::MAX_STAGED_PIECES,
                 used: Mutex::new(BudgetUsage::default()),
             })
         });
@@ -89,7 +88,6 @@ impl WriteStagingBudget {
 #[derive(Debug)]
 struct BudgetInner {
     max_bytes: u64,
-    max_pieces: usize,
     used: Mutex<BudgetUsage>,
 }
 
@@ -143,7 +141,8 @@ impl BudgetReservation {
         ) else {
             return false;
         };
-        if next_bytes > self.budget.max_bytes || next_pieces > self.budget.max_pieces {
+        if next_bytes > self.budget.max_bytes || next_pieces > WriteStagingBudget::MAX_STAGED_PIECES
+        {
             return false;
         }
         used.bytes = next_bytes;

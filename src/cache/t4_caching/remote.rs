@@ -166,7 +166,7 @@ impl RemoteCache {
             && let Some(cache) = self.inner.local_cache()
         {
             let (key_path, tag) = file.key();
-            let version = match admitted {
+            let hint = match admitted {
                 AdmittedPieces::MetadataOnly => {
                     cache.admit_written_metadata(key_path, tag, file.size())
                 }
@@ -176,8 +176,8 @@ impl RemoteCache {
                         .await
                 }
             };
-            if let Some(version) = version {
-                file.version_hint.store(version);
+            if let Some(hint) = hint {
+                file.version_hint = hint;
             }
         }
         file

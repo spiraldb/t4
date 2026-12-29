@@ -26,9 +26,9 @@ fn retirement_during_a_disk_write_prevents_publication_and_log_add() {
                 .write_disk_batch(vec![disk_writer::PendingWrite::Landed(landed)])
         );
         assert!(write.as_mut().now_or_never().is_none());
-        assert!(files.log_knows_version(file.version().id()));
+        assert!(files.log_retains_version(file.version().id()));
         cache.forget_path(b"a", PathRetirement::All);
-        assert!(!files.log_knows_version(file.version().id()));
+        assert!(!files.log_retains_version(file.version().id()));
         pause.resume();
         block_on(read).unwrap();
         block_on(write);
@@ -275,8 +275,8 @@ fn ram_versions_demote_and_spill_after_compaction_and_recover_warm() {
                 previous = current;
                 assert!(step < 64, "compaction must fire within 64 disk writes");
             }
-            assert!(!files.log_knows_version(mem_only_old.version().id()));
-            assert!(!files.log_knows_version(stale_landed.version().id()));
+            assert!(!files.log_retains_version(mem_only_old.version().id()));
+            assert!(!files.log_retains_version(stale_landed.version().id()));
             let compacted_next_id = files.replay_log().unwrap().next_id();
 
             // 3a. Evict `mem-only`'s pre-compaction memory chunk via `VictimAction::ToDisk`.
@@ -294,8 +294,8 @@ fn ram_versions_demote_and_spill_after_compaction_and_recover_warm() {
             let (out, _) = read_through(&cache, &stale_landed, &stale_data, 0..MIB);
             assert_eq!(out, stale_data);
             disk_chunk(&cache, &stale_landed, 0);
-            assert!(files.log_knows_version(mem_only_old.version().id()));
-            assert!(files.log_knows_version(stale_landed.version().id()));
+            assert!(files.log_retains_version(mem_only_old.version().id()));
+            assert!(files.log_retains_version(stale_landed.version().id()));
 
             let sentinel = cache.resolve(b"sentinel", Some("v1"), MIB).unwrap();
             let (out, _) = read_through(&cache, &sentinel, &sentinel_data, 0..MIB);
@@ -359,13 +359,13 @@ fn fifo_miss_recovers_disk_id_and_ram_commit_retires_it_before_restart() {
             }
             let (new, lease) = cache.resolve_provisional(b"a", Some("v2"), MIB).unwrap();
             let files = &cache.tiers.disk().files;
-            assert!(files.log_knows_version(id));
+            assert!(files.log_retains_version(id));
             lease.unwrap().commit();
             policy.set_admit(Admit::Memory);
             read_through(&cache, &new, &bytes, 0..MIB);
             memory_chunk(&cache, &new, 0);
-            assert!(!files.log_knows_version(id));
-            assert!(!files.log_knows_version(new.version().id()));
+            assert!(!files.log_retains_version(id));
+            assert!(!files.log_retains_version(new.version().id()));
             assert!(files.replay_log().unwrap().versions().is_empty());
             TruncationFixture::close_for_restart(cache, abandon);
             let (reopened, _) = fixture.open_drives(&["cache"]);
@@ -398,7 +398,7 @@ fn ram_replacement_retires_disk_chunk_before_reuse() {
 
         policy.set_admit(Admit::Disk);
         let files = &cache.tiers.disk().files;
-        assert!(!files.log_knows_version(v1.version().id()));
+        assert!(!files.log_retains_version(v1.version().id()));
         assert_eq!(location(&cache, &v1, 0), None);
         for step in 0..16 {
             let name = format!("replace-churn-{step:04}");
@@ -587,7 +587,7 @@ fn retirement_modes_reach_fifo_evicted_persisted_versions_and_reject_size_mismat
             let old_id = old.version().id();
             cache.resolve(b"b", Some("v1"), MIB).unwrap();
             assert!(!cache.tiers.paths.contains_id(old_id));
-            assert!(cache.tiers.disk().files.log_knows_version(old_id));
+            assert!(cache.tiers.disk().files.log_retains_version(old_id));
 
             match mode {
                 Mode::Forget => cache.forget_path(b"a", index::PathRetirement::All),
@@ -616,7 +616,7 @@ fn retirement_modes_reach_fifo_evicted_persisted_versions_and_reject_size_mismat
                 "{mode:?}: retired block survived"
             );
             assert!(
-                !files.log_knows_version(old_id),
+                !files.log_retains_version(old_id),
                 "{mode:?}: log still knows retired id"
             );
             files.flush_log();
@@ -709,7 +709,7 @@ fn fifo_evicted_persisted_version_still_demotes_remaining_memory_block_to_disk()
 
         let file_b = cache.resolve(b"b", Some("v1"), MIB).unwrap();
         assert!(!cache.tiers.paths.contains_id(id_a));
-        assert!(cache.tiers.disk().files.log_knows_version(id_a));
+        assert!(cache.tiers.disk().files.log_retains_version(id_a));
 
         // Admitting `"b"` into memory evicts `"a"` block 1 with `VictimAction::ToDisk`; because
         // `<log>` already knows `id_a`, `can_persist_version` permits demotion to disk.
@@ -754,7 +754,7 @@ fn foreground_promotion_and_retirement_survive_online_compaction() {
         read_through(&cache, &live, &[3; 64], 0..64);
         worker.join().unwrap();
         let files = &cache.tiers.disk().files;
-        assert!(!files.log_knows_version(retired.version().id()));
+        assert!(!files.log_retains_version(retired.version().id()));
         let base = files.replay_log().unwrap();
         assert_eq!(base.versions().len(), 1);
         assert_eq!(base.versions()[0].version(), live.version());

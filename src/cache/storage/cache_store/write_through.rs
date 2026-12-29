@@ -1,8 +1,8 @@
 use bytes::Bytes;
 
 use crate::cache::policy::{Admit, BlockWrite};
-use crate::cache::storage::FileVersion;
 use crate::cache::storage::in_flight::FetchClaim;
+use crate::cache::storage::{FileVersion, VersionHint};
 use crate::cache::{BLOCK_SIZE_U64, BlockKey};
 
 use super::ObjectCache;
@@ -45,9 +45,9 @@ impl ObjectCache {
         path: &[u8],
         e_tag: &str,
         size: u64,
-    ) -> Option<FileVersion> {
-        let (version, _) = self.tiers.resolve_for_write(path, e_tag, size).ok()?;
-        Some(version)
+    ) -> Option<VersionHint> {
+        let (_, _, hint) = self.tiers.resolve_write_with_hint(path, e_tag, size).ok()?;
+        Some(hint)
     }
 
     /// Best-effort write-through admission for an object whose bytes have already been
@@ -60,14 +60,15 @@ impl ObjectCache {
         e_tag: &str,
         size: u64,
         pieces: &[Bytes],
-    ) -> Option<FileVersion> {
+    ) -> Option<VersionHint> {
         if !Self::pieces_match_size(pieces, size) {
             return None;
         }
-        let (version, fresh_version) = self.tiers.resolve_for_write(path, e_tag, size).ok()?;
+        let (version, fresh_version, hint) =
+            self.tiers.resolve_write_with_hint(path, e_tag, size).ok()?;
         self.admit_written_version_checked(path, version, pieces, fresh_version)
             .await;
-        Some(version)
+        Some(hint)
     }
 
     /// Admits committed bytes directly under a pre-resolved `version` without touching `PathTable`
@@ -270,6 +271,134 @@ mod shuttle_tests {
     use crate::cache::storage::index::Location;
     use crate::io::sync::{Arc, thread};
     use crate::io::test_schedule::TestSchedule;
+
+    #[test]
+    fn at_rest_rejects_a_block_without_a_version() {
+        TestSchedule::once(|| {
+            let memory = NonZeroU32::MIN;
+            let cache =
+                ObjectCache::new(memory, None, Arc::new(ClockPolicy::new(memory, None))).unwrap();
+            block_on(cache.admit_written(b"ram", "v", 3, &[Bytes::from_static(b"abc")])).unwrap();
+            assert_eq!(cache.check_at_rest().unwrap().len(), 1);
+            // Bypass tier retirement to reproduce a lost capacity victim.
+            cache
+                .tiers
+                .paths
+                .forget(b"ram", crate::cache::storage::PathRetirement::All);
+            let error = cache.check_at_rest().unwrap_err();
+            assert!(!error.is_transient());
+            assert!(
+                error
+                    .to_string()
+                    .contains("Neither the path table nor the log")
+            );
+        });
+    }
+
+    fn logged_single_path_cache() -> ObjectCache {
+        use crate::cache::storage::DiskFile;
+        use crate::cache::storage::cache_store::test_policy::TestPolicy;
+        use crate::io::file_system::FileSystem;
+        use std::num::NonZeroUsize;
+        use std::path::Path;
+
+        let disk = CacheFiles::open(
+            &FileSystem::default(),
+            &[DiskFile::new("cache".into(), 2 * BLOCK_SIZE_U64)],
+            Some(Path::new("cache.log")),
+            NonZeroU32::new(4).unwrap(),
+            true,
+        )
+        .unwrap()
+        .keeping_free(0);
+        let policy = Arc::new(TestPolicy::new());
+        policy.set_admit(Admit::Disk);
+        ObjectCache::open(
+            NonZeroU32::new(2).unwrap(),
+            Some(disk),
+            policy,
+            Some(NonZeroUsize::MIN),
+            crate::io::time::Clock::default(),
+            #[cfg(feature = "simulation")]
+            None,
+        )
+        .unwrap()
+    }
+
+    fn persist_block(cache: &ObjectCache, path: &[u8]) -> BlockKey {
+        let persisted = cache.resolve(path, Some("v"), 64).unwrap();
+        let mut read =
+            block_on(cache.read(&persisted, 0..64, None, &FetchRuns::default())).unwrap();
+        block_on(cache.take_fetched(&mut read, 0..64, &[7; 64])).unwrap();
+        drop(read);
+        cache.wait_for_disk_writes();
+        BlockKey::new(persisted.version().id(), 0)
+    }
+
+    #[test]
+    fn sealed_log_keeps_evicted_blocks_until_a_persisted_version_retires() {
+        TestSchedule::once(|| {
+            let cache = logged_single_path_cache();
+            let first = persist_block(&cache, b"first");
+            let second = persist_block(&cache, b"second");
+            assert!(!cache.tiers.paths.contains_id(first.file_version()));
+            block_on(cache.shutdown()).unwrap();
+            assert_eq!(cache.check_at_rest().unwrap().len(), 2);
+            let (readopted, lease) = cache.resolve_provisional(b"first", Some("v"), 64).unwrap();
+            assert!(lease.is_none());
+            assert_eq!(readopted.version().id(), first.file_version());
+            assert!(!cache.tiers.paths.contains_id(second.file_version()));
+            assert_eq!(cache.check_at_rest().unwrap().len(), 2);
+
+            // A replacement invalidates the sealed log. The second block loses its last name.
+            cache.admit_written_metadata(b"first", "new", 64).unwrap();
+            assert!(cache.tiers.blocks.get(second).is_none());
+            assert!(cache.check_at_rest().unwrap().is_empty());
+        });
+    }
+
+    #[test]
+    fn logged_cache_retires_ram_victims_on_commit_write_and_adoption() {
+        TestSchedule::once(|| {
+            let cache = logged_single_path_cache();
+            let disk_key = persist_block(&cache, b"disk");
+            let files = &cache.tiers.disk().files;
+            assert!(files.log_retains_version(disk_key.file_version()));
+            for path in [b"cold".as_slice(), b"disk"] {
+                for write in [false, true] {
+                    let hint =
+                        block_on(cache.admit_written(b"ram", "v", 64, &[Bytes::from(vec![3; 64])]))
+                            .unwrap();
+                    let id = hint.get().unwrap();
+                    let key = BlockKey::new(id, 0);
+                    assert!(!files.log_retains_version(id));
+                    assert!(!cache.tiers.paths.contains_id(disk_key.file_version()));
+                    assert!(matches!(
+                        cache.tiers.blocks.get(key),
+                        Some(Location::Memory(_))
+                    ));
+                    assert_eq!(cache.check_at_rest().unwrap().len(), 2);
+                    let next = if write {
+                        cache
+                            .admit_written_metadata(path, "v", 64)
+                            .unwrap()
+                            .get()
+                            .unwrap()
+                    } else {
+                        cache.resolve(path, Some("v"), 64).unwrap().version().id()
+                    };
+                    assert_eq!(next == disk_key.file_version(), path == b"disk");
+                    assert!(!cache.tiers.paths.contains_id(id));
+                    assert_eq!(cache.tiers.blocks.get(key), None);
+                    assert!(matches!(
+                        cache.tiers.blocks.get(disk_key),
+                        Some(Location::Disk(_))
+                    ));
+                    assert_eq!(cache.check_at_rest().unwrap().len(), 1);
+                }
+            }
+        });
+    }
 
     #[test]
     fn admit_written_handles_chunked_pieces_spanning_multiple_blocks() {
