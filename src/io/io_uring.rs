@@ -32,10 +32,16 @@ impl SubmissionBell {
     }
 
     pub(super) fn notify(&self) {
-        self.state.notify(|| {
-            // EAGAIN means that the counter is already readable.
-            let _ = retry_on_intr(|| write(&self.fd, &1u64.to_ne_bytes()));
-        });
+        self.state.notify(|| self.wake());
+    }
+
+    pub(super) fn close(&self) {
+        self.state.close(|| self.wake());
+    }
+
+    fn wake(&self) {
+        // EAGAIN means that the counter is already readable.
+        let _ = retry_on_intr(|| write(&self.fd, &1u64.to_ne_bytes()));
     }
 
     fn drain(&self) {
@@ -216,6 +222,7 @@ impl UringDriver {
 
     fn submit_with(
         &mut self,
+        allow_wait: bool,
         request_rx: Option<&mpsc::Receiver<WorkerRequest>>,
         mut submit: impl FnMut(&IoUring, usize) -> io::Result<usize>,
     ) -> Result<()> {
@@ -229,12 +236,13 @@ impl UringDriver {
             // A fresh batch can wait in the submit syscall. The poll is
             // already active or first in the SQ. An eventfd write before
             // PollAdd reaches the kernel leaves the descriptor readable.
-            let armed = !saturated
+            let armed = allow_wait
+                && !saturated
                 && self.wake != WakePoll::Idle
                 && batch > 0
                 && self.in_flight == batch
                 && request_rx.is_some_and(|rx| self.bell.state.prepare_wait(|| rx.is_empty()));
-            let result = submit(&self.ring, usize::from(saturated || armed));
+            let result = submit(&self.ring, usize::from(allow_wait && (saturated || armed)));
             if armed {
                 self.bell.state.cancel_wait();
             }
@@ -257,6 +265,10 @@ impl UringDriver {
                     if self.ring.completion().is_empty() {
                         if self.in_flight == self.unsubmitted() + self.ready.len() {
                             return Err(err.into());
+                        }
+                        if !allow_wait {
+                            // The worker flushes deferred completions before it retries this suffix.
+                            return Ok(());
                         }
                         self.enter(false)?;
                     }
@@ -317,10 +329,8 @@ impl IoDriver for UringDriver {
             self.queue_wake_poll();
         }
         let mut sq = self.ring.submission();
-        // SAFETY: `BackendLoop` keeps each operation's `InflightRequest` (and its `AlignedBuf` /
-        // `OutputMemory` backing pages) alive and untouched until the matching CQE is reaped, and
-        // `BackendLoop::drop` drains every submitted operation even on unwind. Every `fd` belongs
-        // to `self.files`, which outlives `self.ring` and all submitted operations.
+        // SAFETY: `self.files` outlives the ring. `BackendLoop` keeps the pages alive and
+        // untouched until it reaps the CQE. A fatal drain retains all unreaped buffers.
         unsafe {
             sq.push(&sqe).map_err(|_| {
                 Error::Io(std::io::Error::new(
@@ -334,11 +344,11 @@ impl IoDriver for UringDriver {
     }
 
     fn submit(&mut self) -> Result<()> {
-        self.submit_with(None, IoUring::submit_and_wait)
+        self.submit_with(false, None, IoUring::submit_and_wait)
     }
 
     fn submit_or_wait(&mut self, request_rx: &mpsc::Receiver<WorkerRequest>) -> Result<()> {
-        self.submit_with(Some(request_rx), IoUring::submit_and_wait)
+        self.submit_with(true, Some(request_rx), IoUring::submit_and_wait)
     }
 
     /// User SQEs still queued in the submission ring that the kernel has not consumed (including
@@ -508,7 +518,7 @@ mod tests {
         bell.notify();
         let mut waits = Vec::new();
         driver
-            .submit_with(Some(&rx), |ring, wait| {
+            .submit_with(true, Some(&rx), |ring, wait| {
                 waits.push(wait);
                 assert!(bell.state.is_waiting());
                 // A sender wins the interval between the empty check and enter.
@@ -533,12 +543,51 @@ mod tests {
         )
         .unwrap();
         driver
-            .submit_with(Some(&rx), |ring, wait| {
+            .submit_with(true, Some(&rx), |ring, wait| {
                 assert!(!bell.state.is_waiting());
                 assert_eq!(wait, 0);
                 ring.submit_and_wait(wait)
             })
             .unwrap();
+    }
+
+    #[test]
+    fn disconnect_after_empty_prevents_a_fresh_batch_wait() {
+        let mut driver = UringDriver::new(vec![], 2).unwrap();
+        let (tx, rx) = mpsc::channel();
+        driver.queue_wake_poll();
+        driver.push_nop(1);
+        assert!(matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        drop(tx);
+        driver.bell().close();
+        driver
+            .submit_with(true, Some(&rx), |ring, wait| {
+                assert_eq!(wait, 0);
+                ring.submit_and_wait(wait)
+            })
+            .unwrap();
+        assert!(!driver.bell.state.prepare_wait(|| rx.is_empty()));
+    }
+
+    #[test]
+    fn saturated_submit_does_not_wait_with_deferred_completions() {
+        for pressure in [None, Some(libc::EAGAIN), Some(libc::EBUSY)] {
+            let mut driver = UringDriver::new(vec![], 2).unwrap();
+            driver.all_direct_io = true;
+            // Model one earlier operation without a CQE. Only the new NOP is in the SQ.
+            driver.in_flight = 1;
+            driver.push_nop(1);
+            driver
+                .submit_with(false, None, |ring, wait| {
+                    assert_eq!(wait, 0);
+                    match pressure {
+                        Some(errno) => Err(io::Error::from_raw_os_error(errno)),
+                        None => ring.submit_and_wait(wait),
+                    }
+                })
+                .unwrap();
+            assert_eq!(driver.unsubmitted(), usize::from(pressure.is_some()));
+        }
     }
 
     #[test]
@@ -553,7 +602,7 @@ mod tests {
             driver.push_nop(63);
             let mut waits = Vec::new();
             driver
-                .submit_with(None, |ring, wait| {
+                .submit_with(true, None, |ring, wait| {
                     waits.push(wait);
                     if waits.len() == 1 {
                         return Err(io::Error::from_raw_os_error(errno));
@@ -582,7 +631,8 @@ mod tests {
             driver.queue_wake_poll();
             driver.submit().unwrap();
             driver.push_nop(1);
-            let result = driver.submit_with(None, |_, _| Err(io::Error::from_raw_os_error(errno)));
+            let result =
+                driver.submit_with(false, None, |_, _| Err(io::Error::from_raw_os_error(errno)));
             assert!(matches!(result, Err(Error::Io(err)) if err.raw_os_error() == Some(errno)));
             assert_eq!(driver.unsubmitted(), 1);
         }

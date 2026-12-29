@@ -55,7 +55,7 @@ impl<F> PanicOnSecondSubmitDriver<F> {
 }
 
 impl FileReadTask {
-    fn zeroed_page(tx: &mpsc::Sender<WorkerRequest>, offset: u64) -> Self {
+    pub(super) fn zeroed_page(tx: &mpsc::Sender<WorkerRequest>, offset: u64) -> Self {
         Self::new(
             tx.clone(),
             AlignedBuf::new_zeroed(PAGE_SIZE_NZ_U32).unwrap(),
@@ -490,6 +490,7 @@ struct GatedProgressDriver {
     queue_depth: usize,
     inflight: VecDeque<(u64, u32)>,
     completed: VecDeque<CompletionEvent>,
+    retry_after_release: Option<StdArc<AtomicBool>>,
     wait_tx: mpsc::Sender<bool>,
     release_rx: mpsc::Receiver<()>,
 }
@@ -503,6 +504,7 @@ impl GatedProgressDriver {
                 queue_depth,
                 inflight: VecDeque::new(),
                 completed: VecDeque::new(),
+                retry_after_release: None,
                 wait_tx,
                 release_rx,
             },
@@ -541,8 +543,18 @@ impl IoDriver for GatedProgressDriver {
         Ok(())
     }
 
+    fn submit_or_wait(&mut self, _: &mpsc::Receiver<WorkerRequest>) -> Result<()> {
+        if let Some(released) = self.retry_after_release.take() {
+            assert!(
+                released.load(Ordering::Acquire),
+                "retry preceded the deferred error"
+            );
+        }
+        self.submit()
+    }
+
     fn unsubmitted(&mut self) -> usize {
-        0
+        usize::from(self.retry_after_release.is_some())
     }
 
     fn pop_completion(&mut self) -> Option<CompletionEvent> {
@@ -570,6 +582,44 @@ impl IoDriver for GatedProgressDriver {
         }
         Ok(())
     }
+}
+
+#[test]
+fn submission_pressure_retries_only_after_the_deferred_error() {
+    use crate::io::io_task::FileWriteTask;
+
+    crate::io::test_schedule::TestSchedule::once(|| {
+        let (tx, rx) = mpsc::channel();
+        let dropped = StdArc::new(AtomicBool::new(false));
+        let writes = [0, 4096].map(|offset| PageWrite {
+            buf: DropTracker::tracked_buf(StdArc::clone(&dropped)),
+            at: FilePosition::new(0, offset),
+        });
+        let mut oversized = FileWriteTask::submit(
+            &tx,
+            #[cfg(feature = "simulation")]
+            None,
+            writes.into(),
+        )
+        .unwrap();
+        let mut read = FileReadTask::zeroed_page(&tx, 0);
+        let (mut driver, _wait, release) = GatedProgressDriver::new(1);
+        driver.retry_after_release = Some(dropped);
+        release.send(()).unwrap();
+        let mut backend = BackendLoop::new(1, rx, driver);
+        backend.submit_and_flush().unwrap();
+        assert_eq!(backend.driver.unsubmitted(), 0);
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(matches!(
+            Pin::new(&mut oversized).poll(&mut cx),
+            Poll::Ready(Err(_))
+        ));
+        drop(backend);
+        assert!(matches!(
+            Pin::new(&mut read).poll(&mut cx),
+            Poll::Ready(Ok(_))
+        ));
+    });
 }
 
 #[test]
@@ -623,7 +673,7 @@ fn backpressure_wait_for_progress_omits_request_rx() {
 }
 
 #[test]
-fn disconnected_sender_finish_in_flight_omits_request_rx() {
+fn disconnected_sender_omits_request_rx_with_a_free_slot() {
     crate::io::test_schedule::TestSchedule::check(|| {
         let (tx, rx) = mpsc::channel();
         let mut inflight = FileReadTask::zeroed_page(&tx, 0);
@@ -636,14 +686,14 @@ fn disconnected_sender_finish_in_flight_omits_request_rx() {
 
         assert!(
             !wait_rx.recv().unwrap(),
-            "finish_in_flight must pass None to wait_for_progress when receiver is disconnected"
+            "a disconnected receiver must not participate in the wait"
         );
         assert!(matches!(wait_rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
 
         release_tx.send(()).unwrap();
         assert!(
             wait_rx.recv().is_err(),
-            "finish_in_flight must park until completion without spinning"
+            "the worker must park until completion"
         );
         backend.join().unwrap();
 
@@ -669,7 +719,7 @@ fn live_sender_drop_transitions_wait_for_progress_to_none() {
         "wait_for_progress should receive Some(request_rx) when a slot is free and sender lives"
     );
 
-    // Dropping the sender wakes the active Select once, then finish_in_flight parks with None.
+    // Disconnect wakes the active Select once. The next wait uses only the completion channel.
     drop(tx);
     assert!(
         !wait_rx.recv().unwrap(),
@@ -807,8 +857,7 @@ fn backend_loop_resumes_partial_reads_and_writes_and_handles_eof_and_write_zero(
             .unwrap()
         };
 
-        // 1. Buffered mode (`direct_io: false`): multi-step unaligned partial write and unaligned
-        //    partial read both resume to completion (queue depth 1, completing in `finish_in_flight`).
+        // 1. Buffered reads and writes resume after unaligned short transfers and disconnect.
         let (tx, rx) = mpsc::channel();
         let mut wbuf = AlignedBuf::new_zeroed(two_pages).unwrap();
         wbuf.as_mut_slice().copy_from_slice(&payload);

@@ -8,23 +8,44 @@ pub(super) struct SubmissionBell {
 impl SubmissionBell {
     const PENDING: u8 = 1;
     const WAITING: u8 = 2;
+    const CLOSED: u8 = 4;
 
     pub(super) fn notify(&self, wake: impl FnOnce()) {
         // Dekker pair with prepare_wait. Even a coalesced notification must
         // order the enqueue before this load, regardless of the channel implementation.
         fence(Ordering::SeqCst);
-        if self.state.load(Ordering::SeqCst) == Self::PENDING {
-            return;
+        let previous = self
+            .state
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |state| {
+                (state & Self::PENDING == 0).then_some(Self::PENDING)
+            });
+        if previous == Ok(Self::WAITING) {
+            wake();
         }
-        if self.state.swap(Self::PENDING, Ordering::SeqCst) == Self::WAITING {
+    }
+
+    pub(super) fn close(&self, wake: impl FnOnce()) {
+        fence(Ordering::SeqCst);
+        let previous = self
+            .state
+            .fetch_or(Self::CLOSED | Self::PENDING, Ordering::SeqCst);
+        if previous & Self::WAITING != 0 {
             wake();
         }
     }
 
     pub(super) fn prepare_wait(&self, queue_empty: impl FnOnce() -> bool) -> bool {
-        // Consume any old notification, then check the queue. Either this
-        // check sees the item or a producer sees WAITING and wakes the worker.
-        self.state.store(Self::WAITING, Ordering::Relaxed);
+        // An empty queue cannot distinguish a disconnect from an idle sender.
+        // Consume ordinary notifications only. A concurrent close sees WAITING.
+        if self
+            .state
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |state| {
+                (state & Self::CLOSED == 0).then_some(Self::WAITING)
+            })
+            .is_err()
+        {
+            return false;
+        }
         fence(Ordering::SeqCst);
         if queue_empty() {
             true
@@ -35,19 +56,38 @@ impl SubmissionBell {
     }
 
     pub(super) fn cancel_wait(&self) {
-        // Clear WAITING, but preserve a concurrent PENDING.
+        // Preserve both PENDING and CLOSED.
         self.state.fetch_and(!Self::WAITING, Ordering::SeqCst);
     }
 
     #[cfg(test)]
     pub(super) fn is_pending(&self) -> bool {
-        self.state.load(Ordering::SeqCst) == Self::PENDING
+        self.state.load(Ordering::SeqCst) & Self::PENDING != 0
     }
 
     #[cfg(test)]
     pub(super) fn is_waiting(&self) -> bool {
-        self.state.load(Ordering::SeqCst) == Self::WAITING
+        self.state.load(Ordering::SeqCst) & Self::WAITING != 0
     }
+}
+
+#[cfg(all(test, not(loom)))]
+#[test]
+fn disconnected_empty_channel_cannot_arm_a_wait() {
+    let bell = SubmissionBell::default();
+    let (tx, rx) = crate::io::sync::mpsc::channel::<()>();
+    assert!(matches!(
+        rx.try_recv(),
+        Err(crate::io::sync::mpsc::TryRecvError::Empty)
+    ));
+    drop(tx);
+    bell.close(|| panic!("idle worker"));
+    assert!(!bell.prepare_wait(|| rx.is_empty()));
+    bell.notify(|| panic!("closed worker"));
+    bell.cancel_wait();
+    assert!(bell.is_pending());
+    assert!(!bell.is_waiting());
+    assert!(!bell.prepare_wait(|| rx.is_empty()));
 }
 
 #[cfg(all(loom, test, not(feature = "shuttle")))]
@@ -56,6 +96,25 @@ mod tests {
     use loom::sync::atomic::AtomicBool;
     use loom::thread;
     use std::sync::Arc;
+
+    #[test]
+    fn loom_submission_bell_close_cannot_miss_or_be_overwritten_by_prepare_wait() {
+        loom::model(|| {
+            let bell = Arc::new(SubmissionBell::default());
+            bell.notify(|| panic!("idle worker"));
+            let closer = Arc::clone(&bell);
+            let close = thread::spawn(move || {
+                let mut woke = false;
+                closer.close(|| woke = true);
+                woke
+            });
+            let parked = bell.prepare_wait(|| true);
+            assert_eq!(parked, close.join().unwrap());
+            bell.cancel_wait();
+            assert!(bell.is_pending());
+            assert!(!bell.prepare_wait(|| true));
+        });
+    }
 
     #[test]
     fn loom_submission_bell_coalesced_send_cannot_miss_a_park() {
