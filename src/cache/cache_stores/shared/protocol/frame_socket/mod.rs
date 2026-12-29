@@ -1,4 +1,5 @@
 //! Frame parsing and ordered sending, shared by Unix and modeled sockets.
+use super::frames::Header;
 use crate::io::io_task::TaskCompletion;
 use crate::io::sync::{
     Arc as SyncArc, Condvar, Mutex, MutexGuard,
@@ -72,14 +73,14 @@ impl FrameSocket {
 
 /// A complete wire frame. The header length includes the separate payload.
 pub(in crate::cache::cache_stores::shared) struct Outbound {
-    pub(super) header: Vec<u8>,
+    pub(super) header: Header,
     pub(super) payload: Bytes,
 }
 
 impl From<Vec<u8>> for Outbound {
     fn from(header: Vec<u8>) -> Self {
         Self {
-            header,
+            header: Header::Heap(header),
             payload: Bytes::new(),
         }
     }
@@ -87,11 +88,11 @@ impl From<Vec<u8>> for Outbound {
 
 impl Outbound {
     pub(in crate::cache::cache_stores::shared) fn len(&self) -> usize {
-        self.header.len() + self.payload.len()
+        self.header.as_slice().len() + self.payload.len()
     }
 
     fn parts(&self) -> [&[u8]; 2] {
-        [&self.header, &self.payload]
+        [self.header.as_slice(), &self.payload]
     }
 }
 
@@ -364,9 +365,9 @@ impl FrameSender {
 
     pub(in crate::cache::cache_stores::shared) fn send(
         &self,
-        frames: impl IntoIterator<Item = Vec<u8>>,
+        frames: impl IntoIterator<Item = impl Into<Outbound>>,
     ) {
-        let frames: VecDeque<_> = frames.into_iter().map(Outbound::from).collect();
+        let frames: VecDeque<_> = frames.into_iter().map(Into::into).collect();
         let bytes = frames.iter().map(Outbound::len).sum();
         self.submit(self.queue.state(), frames, bytes);
     }
@@ -711,7 +712,7 @@ mod tests {
             let batch = || {
                 (0..11u8)
                     .map(|id| Outbound {
-                        header: vec![4 * id, 4 * id + 1],
+                        header: super::Header::Heap(vec![4 * id, 4 * id + 1]),
                         payload: if id % 2 == 1 || (id == 10 && payloads == 6) {
                             Bytes::from(vec![4 * id + 2, 4 * id + 3])
                         } else {
@@ -722,7 +723,7 @@ mod tests {
             };
             let wire: Vec<_> = batch()
                 .iter()
-                .flat_map(|frame| frame.header.iter().chain(&frame.payload))
+                .flat_map(|frame| frame.header.as_slice().iter().chain(&frame.payload))
                 .copied()
                 .collect();
             for cut in 0..=wire.len() {

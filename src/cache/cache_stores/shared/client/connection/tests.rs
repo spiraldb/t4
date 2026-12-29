@@ -111,33 +111,52 @@ fn disk_events_are_bounded_per_read_and_delivered_in_order_before_a_ready_reply(
 
     crate::io::test_schedule::TestSchedule::once(|| {
         let table = std::sync::Arc::new(CallTable::default());
-        let waiting = table.wait().unwrap();
-        let call = waiting.number;
-        let record = Record(Mutex::default());
         let event = |bytes| IoEvent::new(Io::DiskRead { drive: 0, bytes }, IoPhase::Started);
-        for read in [1, 2] {
-            table.calls().reads.insert(read, ReadEvents::default());
-        }
+        table.calls().reads.insert(10, ReadEvents::default());
         for bytes in 1..=CallTable::MAX_READ_EVENTS as u32 {
-            table.disk_read(1, event(bytes)).unwrap();
+            table.disk_read(10, event(bytes)).unwrap();
         }
-        assert!(table.disk_read(1, event(1)).is_err());
-        table.disk_read(2, event(9)).unwrap();
-        table.disk_read(2, event(3)).unwrap();
-        table
-            .answer(OwnerFrame::Served { call, bytes: None })
-            .unwrap();
-        let mut future = std::pin::pin!(waiting.for_read(2, &record));
-        assert!(matches!(
-            future
-                .as_mut()
-                .poll(&mut Context::from_waker(Waker::noop())),
-            Poll::Ready(Ok(OwnerFrame::Served { .. }))
-        ));
-        assert_eq!(*record.0.lock().unwrap(), [9, 3]);
-        table.calls().reads.remove(&1);
-        table.disk_read(1, event(1)).unwrap();
-        assert!(!table.calls().reads.contains_key(&1));
+        assert!(table.disk_read(10, event(1)).is_err());
+        for poll_early in [false, true] {
+            let (read, [started, finish]) = table.start_read().unwrap().unwrap();
+            let record = Record(Mutex::default());
+            let call = started.number;
+            let mut start = std::pin::pin!(started.for_read(read, &record));
+            let mut cx = Context::from_waker(Waker::noop());
+            if poll_early {
+                assert!(start.as_mut().poll(&mut cx).is_pending());
+            }
+            table.disk_read(read, event(9)).unwrap();
+            let frame = OwnerFrame::Started {
+                call,
+                version: crate::cache::storage::FileVersion::named(
+                    crate::cache::FileVersionId::new(1),
+                    4096,
+                )
+                .unwrap(),
+                next: crate::cache::cache_stores::shared::protocol::NextStep::Fetch(Vec::new()),
+            };
+            table.answer(frame.clone()).unwrap();
+            table.disk_read(read, event(3)).unwrap();
+            table
+                .answer(OwnerFrame::Served {
+                    call: finish.number,
+                    bytes: None,
+                })
+                .unwrap();
+            assert_eq!(start.poll(&mut cx).map(Result::unwrap), Poll::Ready(frame));
+            assert_eq!(*record.0.lock().unwrap(), [9]);
+            let done = std::pin::pin!(finish.for_read(read, &record));
+            assert!(matches!(
+                done.poll(&mut cx),
+                Poll::Ready(Ok(OwnerFrame::Served { .. }))
+            ));
+            assert_eq!(*record.0.lock().unwrap(), [9, 3]);
+            table.calls().reads.remove(&read);
+        }
+        table.calls().reads.remove(&10);
+        table.disk_read(10, event(1)).unwrap();
+        assert!(!table.calls().reads.contains_key(&10));
     });
 }
 
@@ -268,7 +287,7 @@ fn waiting_call_spins_only_on_first_pending_poll() {
             spins.set(spins.get() + 1);
         });
         assert_eq!(
-            ready.map(Result::unwrap),
+            ready.map(|reply| reply.unwrap().frame),
             Poll::Ready(OwnerFrame::Committed { call: tracked_num })
         );
         assert_eq!(spins.get(), 1);
@@ -415,6 +434,8 @@ fn a_lent_span_keeps_its_bytes_for_the_owner_past_the_connection() {
         )
         .unwrap();
 
+        // Keep the loan above the hot prefix so an early release still punches it on Linux.
+        let _hot = connection.span(ClientRegion::HOT_BYTES).unwrap();
         let staged_bytes = vec![7; 4 << 20];
         let mut staged = connection.span(staged_bytes.len() as u64).unwrap();
         staged.copy_in(0, &staged_bytes);
@@ -596,9 +617,10 @@ fn dropping_waiting_call_after_table_pop_cancels_waker_before_complete() {
             "WaitingCall::drop must cancel and drop its registered waker immediately"
         );
 
-        popped
-            .completion
-            .complete(Ok(OwnerFrame::Committed { call: number }));
+        popped.completion.complete(Ok(Reply {
+            frame: OwnerFrame::Committed { call: number },
+            events: Vec::new(),
+        }));
         assert_eq!(
             wakes.load(StdOrdering::Acquire),
             0,
@@ -642,7 +664,7 @@ fn dropping_final_owner_connection_under_waker_lock_does_not_deadlock() {
         .unwrap(),
     );
     let mut waiting = connection
-        .send_call(|call| ClientFrame::Finish { call, read: 1 })
+        .send_read_call(1, true, |call| ClientFrame::Finish { call, read: 1 })
         .unwrap();
     waiting.disable_spin();
     let call_number = waiting.number;
@@ -786,7 +808,7 @@ fn an_unanswered_finish_probe_closes_a_silent_connection() {
     )
     .unwrap();
     let finish = connection
-        .send_deferred_call(|call| ClientFrame::Finish { call, read: 1 })
+        .send_read_call(1, false, |call| ClientFrame::Finish { call, read: 1 })
         .unwrap();
     let mut next = || {
         ClientFrame::decode(
@@ -955,9 +977,9 @@ fn blocked_policy_allows_sibling_replies_span_release_and_teardown() {
         1,
     )
     .unwrap();
-    let read = connection.try_take_read_number().unwrap();
+    let (read, _) = connection.calls.start_read().unwrap().unwrap();
     let mut first = connection
-        .send_deferred_call(|call| ClientFrame::Finish { call, read })
+        .send_read_call(read, false, |call| ClientFrame::Finish { call, read })
         .unwrap();
     first.disable_spin();
     let (entered, callback) = mpsc::channel();
@@ -1005,9 +1027,9 @@ fn blocked_policy_allows_sibling_replies_span_release_and_teardown() {
         caller.thread().id()
     );
 
-    let sibling = connection.try_take_read_number().unwrap();
+    let (sibling, _) = connection.calls.start_read().unwrap().unwrap();
     let reply = connection
-        .send_call(|call| ClientFrame::Finish {
+        .send_read_call(sibling, true, |call| ClientFrame::Finish {
             call,
             read: sibling,
         })
@@ -1085,7 +1107,7 @@ fn event_between_first_drain_and_reply_is_delivered_before_ready() {
 
     crate::io::test_schedule::TestSchedule::once(|| {
         let table = std::sync::Arc::new(CallTable::default());
-        let mut waiting = table.wait().unwrap();
+        let mut waiting = table.wait_for_read(2, true).unwrap();
         waiting.disable_spin();
         table.calls().reads.insert(2, ReadEvents::default());
         let early = IoEvent::new(Io::DiskRead { drive: 0, bytes: 1 }, IoPhase::Started);
@@ -1129,9 +1151,9 @@ fn concurrent_disk_events_and_reply_deliver_every_event_before_ready() {
         let frames = FrameReceiver::new(socket.try_clone().unwrap());
         let connection =
             OwnerConnection::start(socket, frames, None, ClientRetirements::new(16), 1).unwrap();
-        let read = connection.try_take_read_number().unwrap();
+        let (read, _) = connection.calls.start_read().unwrap().unwrap();
         let mut waiting = connection
-            .send_deferred_call(|call| ClientFrame::Finish { call, read })
+            .send_read_call(read, false, |call| ClientFrame::Finish { call, read })
             .unwrap();
         waiting.disable_spin();
         let call = waiting.number;
@@ -1239,11 +1261,19 @@ fn receipt_binding_rejects_stale_connections_disconnects_and_confirms_every_star
                 .unwrap()
                 .record_path(b"before-start", PathRetirement::All)
                 .unwrap();
-            let read = conn.try_take_read_number().unwrap();
-            let (started, _finish) = conn
-                .send_start_read(read, |call| {
-                    ClientFrame::encode_start(call, read, (b"obj", "v1"), 64, &(0..64), None, None)
+            let (read, [started, _finish]) = std::sync::Arc::new(conn)
+                .send_start_read(None, |call, read, output| {
+                    ClientFrame::encode_start(
+                        call,
+                        read,
+                        (b"obj", "v1"),
+                        64,
+                        &(0..64),
+                        None,
+                        output,
+                    )
                 })
+                .unwrap()
                 .unwrap();
             assert!(
                 matches!(next_frame(&mut requests), ClientFrame::ForgetPath { .. }),
@@ -1274,8 +1304,7 @@ fn receipt_binding_rejects_stale_connections_disconnects_and_confirms_every_star
                 outbox.lock().unwrap().is_empty(),
                 "StartRead reply variant {kind} must confirm attached retirement receipt"
             );
-            conn.release_read(read);
-            drop((peer, conn));
+            drop((read, peer));
         }
     });
 }
@@ -1284,7 +1313,7 @@ fn receipt_binding_rejects_stale_connections_disconnects_and_confirms_every_star
 fn call_slots_distinguish_live_and_canceled_generations() {
     crate::io::test_schedule::TestSchedule::once(|| {
         let table = std::sync::Arc::new(CallTable::default());
-        let first = table.wait_deferred().unwrap();
+        let first = table.wait_for_read(1, false).unwrap();
         for _ in 1..256 {
             drop(table.wait().unwrap());
         }

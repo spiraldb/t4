@@ -28,7 +28,7 @@ struct BodyLanding<'f, F> {
     landing: Duration,
 }
 
-impl<'c, 'f, F: CacheStoreFetch<'c>> BodyLanding<'f, F> {
+impl<'f, F: CacheStoreFetch> BodyLanding<'f, F> {
     fn new(
         place: &'f GetPlace,
         joined: JoinedParts,
@@ -157,15 +157,15 @@ impl Network {
         }
     }
 
-    pub(in crate::cache) async fn fetch<'c, R: RangeReader>(
+    pub(in crate::cache) async fn fetch<R: RangeReader>(
         &self,
         reader: &R,
-        mut blocks: impl CacheStoreFetch<'c> + 'c,
+        mut blocks: impl CacheStoreFetch,
     ) -> Result<(), R::Error> {
         let waiting = self.clock.now();
         let Some((place, joined, late_race)) = self.turn::<R>(&mut blocks).await? else {
             // Its bytes came with another GET's.
-            return blocks.finish_owned().await.map_err(R::cache_error);
+            return blocks.finish().await.map_err(R::cache_error);
         };
         let own = blocks.range();
         let bytes = joined.start().unwrap_or(own.start)..own.end;
@@ -212,7 +212,7 @@ impl Network {
         // The cap is on bytes in flight: give the place back before caching the blocks.
         drop(place);
         let finish_started = self.clock.now();
-        if let Err(error) = blocks.finish_owned().await.map_err(R::cache_error) {
+        if let Err(error) = blocks.finish().await.map_err(R::cache_error) {
             report.failed();
             return Err(error);
         }
@@ -223,7 +223,7 @@ impl Network {
 
     async fn turn<R: RangeReader>(
         &self,
-        blocks: &mut impl CacheStoreFetch<'_>,
+        blocks: &mut impl CacheStoreFetch,
     ) -> Result<Option<(GetPlace, JoinedParts, Option<Duration>)>, R::Error> {
         let late_race = self.sleep.as_ref().and(blocks.late_race());
         let wait = self.wait_timeout.zip(self.sleep.as_ref());

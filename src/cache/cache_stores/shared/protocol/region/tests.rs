@@ -533,3 +533,45 @@ fn staged_chunks_reuse_one_buffer_and_keep_the_full_span_exclusive() {
     drop(source);
     assert!(owner.borrow_staged(name).is_ok());
 }
+
+#[test]
+fn first_fit_reuses_hot_pages_and_punches_only_the_cold_tail() {
+    let region = ClientRegion::make().unwrap();
+    let hot = ClientRegion::HOT_BYTES;
+    let chunk = 2 << 20;
+    for _ in 0..3 {
+        let span = region.span(chunk).unwrap();
+        assert_eq!(span.first_page, 0);
+        assert_eq!(ClientRegion::punch_range(span.first_page, span.pages), None);
+    }
+    let prefix = region.span(hot).unwrap();
+    let cold = region.span(chunk).unwrap();
+    assert_eq!(
+        ClientRegion::punch_range(prefix.first_page, prefix.pages),
+        None
+    );
+    assert_eq!(
+        ClientRegion::punch_range(cold.first_page, cold.pages),
+        Some(hot..hot + chunk)
+    );
+    drop((prefix, cold));
+    assert_eq!(
+        ClientRegion::punch_range(1536, 1024),
+        Some((8 << 20)..(10 << 20))
+    );
+    let mut span = region.span(hot + chunk).unwrap();
+    assert_eq!(
+        ClientRegion::punch_range(span.first_page, span.pages),
+        Some(hot..hot + chunk)
+    );
+    span.copy_in(0, &[1]);
+    span.copy_in(hot as usize, &[2]);
+    drop(span);
+    let reused = region.span(hot + chunk).unwrap();
+    assert_eq!(reused.first_page, 0);
+    let owner = OwnerRegion::accept(region.descriptor().try_clone_to_owned().unwrap()).unwrap();
+    let at = |offset| owner.copy_staged(SpanName::new(offset, 1)).unwrap()[0];
+    assert_eq!(at(0), 1);
+    #[cfg(target_os = "linux")]
+    assert_eq!(at(hot), 0);
+}

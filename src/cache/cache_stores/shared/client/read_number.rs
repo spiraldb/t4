@@ -17,34 +17,26 @@ pub(super) struct ReadNumber {
     /// Outlives the store's handle, which is replaced once its owner goes.
     owner: std::sync::Arc<OwnerConnection>,
     number: u64,
-    output: Mutex<Option<std::sync::Arc<RegionSpan>>>,
+    output: Option<std::sync::Arc<RegionSpan>>,
     staged: Mutex<Vec<std::sync::Arc<RegionSpan>>>,
 }
 
 impl ReadNumber {
-    pub(super) fn try_take(owner: std::sync::Arc<OwnerConnection>) -> Option<Self> {
-        let number = owner.try_take_read_number()?;
-        Some(Self {
+    pub(super) fn new(
+        owner: std::sync::Arc<OwnerConnection>,
+        number: u64,
+        output: Option<RegionSpan>,
+    ) -> Self {
+        Self {
             number,
             owner,
-            output: Mutex::default(),
+            output: output.map(std::sync::Arc::new),
             staged: Mutex::default(),
-        })
-    }
-
-    pub(super) fn lend_output(&self, output: Option<RegionSpan>) -> Option<SpanName> {
-        let name = output.as_ref().map(RegionSpan::name);
-        *self.output.lock().unwrap_or_else(PoisonError::into_inner) =
-            output.map(std::sync::Arc::new);
-        name
+        }
     }
 
     pub(super) fn clone_output(&self) -> Option<std::sync::Arc<RegionSpan>> {
-        self.output
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .as_ref()
-            .map(std::sync::Arc::clone)
+        self.output.clone()
     }
 
     pub(super) fn number(&self) -> u64 {
@@ -62,16 +54,21 @@ impl ReadNumber {
     ) -> Result<OwnerFrame> {
         let read = self.number;
         self.owner
-            .send_call(|call| ClientFrame::TakeGets { call, read, plan })?
+            .send_read_call(read, true, |call| ClientFrame::TakeGets {
+                call,
+                read,
+                plan,
+            })?
             .for_read(read, reads)
             .await
     }
 
     pub(super) fn retry_finish(&self) -> Result<WaitingCall> {
-        self.owner.send_deferred_call(|call| ClientFrame::Finish {
-            call,
-            read: self.number,
-        })
+        self.owner
+            .send_read_call(self.number, false, |call| ClientFrame::Finish {
+                call,
+                read: self.number,
+            })
     }
 
     pub(super) fn stage(&self, len: u64) -> Option<RegionSpan> {
@@ -128,17 +125,12 @@ impl ReadNumber {
 impl Drop for ReadNumber {
     fn drop(&mut self) {
         // Kept before the read ends: the owner's end comes after.
-        let output = self
-            .output
-            .get_mut()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
         let mut spans = std::mem::take(
             self.staged
                 .get_mut()
                 .unwrap_or_else(PoisonError::into_inner),
         );
-        spans.extend(output);
+        spans.extend(self.output.take());
         self.owner.keep_until_ended(self.number, spans);
         self.owner.tell(ClientFrame::EndRead { read: self.number });
         // Release the client-side read slot only after `EndRead` is queued on the ordered socket

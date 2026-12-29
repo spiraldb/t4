@@ -228,10 +228,9 @@ impl<'s> StoreRound<'s> {
                     ended: Box::pin(async move {
                         Ok(match fetching.ended().await? {
                             RoundEnd::Retry(round) => RoundEnd::Retry(Self::InProcess(round)),
-                            RoundEnd::Served(output) => RoundEnd::Served(StoreOutput::InProcess(
-                                output,
-                                std::marker::PhantomData,
-                            )),
+                            RoundEnd::Served(output) => {
+                                RoundEnd::Served(StoreOutput::InProcess(output))
+                            }
                         })
                     }),
                 })
@@ -255,16 +254,16 @@ impl<'s> StoreRound<'s> {
     }
 }
 
-pub(super) enum StoreOutput<'s> {
-    InProcess(PartialRead, std::marker::PhantomData<&'s ()>),
+pub(super) enum StoreOutput {
+    InProcess(PartialRead),
     #[cfg(unix)]
-    Client(shared::ClientOutput<'s>),
+    Client(shared::ClientOutput),
 }
 
-impl StoreOutput<'_> {
+impl StoreOutput {
     pub(super) fn into_bytes(self) -> Option<Bytes> {
         match self {
-            Self::InProcess(output, _) => output.into_bytes(),
+            Self::InProcess(output) => output.into_bytes(),
             #[cfg(unix)]
             Self::Client(output) => output.into_bytes(),
         }
@@ -282,7 +281,7 @@ pub(super) struct RoundFetches<'s> {
     /// Success waits for the fetches and tier reads. Any error immediately aborts this
     /// read's in-flight GETs for the round. A shared owner can disconnect, or an
     /// in-process disk page read can fail.
-    pub(super) ended: BoxFuture<'s, Result<RoundEnd<StoreRound<'s>, StoreOutput<'s>>>>,
+    pub(super) ended: BoxFuture<'s, Result<RoundEnd<StoreRound<'s>, StoreOutput>>>,
 }
 
 pub(super) enum RoundEnd<Round, Output> {
@@ -291,7 +290,7 @@ pub(super) enum RoundEnd<Round, Output> {
     Served(Output),
 }
 
-pub(super) trait CacheStoreFetch<'s>: Send {
+pub(super) trait CacheStoreFetch: Send {
     fn range(&self) -> Range<u64>;
 
     fn file(&self) -> FileVersionKey;
@@ -300,51 +299,12 @@ pub(super) trait CacheStoreFetch<'s>: Send {
 
     fn late_race(&self) -> Option<Duration>;
 
-    fn land(&mut self, piece: Bytes) -> BoxFuture<'_, Result<()>>;
+    fn land(&mut self, piece: Bytes) -> impl Future<Output = Result<()>> + Send;
 
-    fn finish(self: Box<Self>) -> BoxFuture<'s, Result<()>>;
-
-    // Concrete fetches move directly into the future. Boxed implementations
-    // keep their original receiver.
-    fn finish_owned(self) -> BoxFuture<'s, Result<()>>
-    where
-        Self: Sized,
-    {
-        Box::new(self).finish()
-    }
+    fn finish(self) -> impl Future<Output = Result<()>> + Send;
 }
 
-impl<'s, T: CacheStoreFetch<'s> + ?Sized> CacheStoreFetch<'s> for Box<T> {
-    fn range(&self) -> Range<u64> {
-        (**self).range()
-    }
-
-    fn file(&self) -> FileVersionKey {
-        (**self).file()
-    }
-
-    fn race(&self) -> NonZeroU8 {
-        (**self).race()
-    }
-
-    fn late_race(&self) -> Option<Duration> {
-        (**self).late_race()
-    }
-
-    fn land(&mut self, piece: Bytes) -> BoxFuture<'_, Result<()>> {
-        (**self).land(piece)
-    }
-
-    fn finish(self: Box<Self>) -> BoxFuture<'s, Result<()>> {
-        (*self).finish()
-    }
-
-    fn finish_owned(self) -> BoxFuture<'s, Result<()>> {
-        self.finish()
-    }
-}
-
-impl<'s> CacheStoreFetch<'s> for StoreFetch<'s> {
+impl CacheStoreFetch for StoreFetch<'_> {
     fn range(&self) -> Range<u64> {
         match self {
             Self::InProcess(fetch) => fetch.range(),
@@ -377,23 +337,19 @@ impl<'s> CacheStoreFetch<'s> for StoreFetch<'s> {
         }
     }
 
-    fn land(&mut self, piece: Bytes) -> BoxFuture<'_, Result<()>> {
+    async fn land(&mut self, piece: Bytes) -> Result<()> {
         match self {
-            Self::InProcess(fetch) => Box::pin(fetch.land(piece)),
+            Self::InProcess(fetch) => fetch.land(piece).await,
             #[cfg(unix)]
-            Self::Client(fetch) => Box::pin(fetch.land(piece)),
+            Self::Client(fetch) => fetch.land(piece).await,
         }
     }
 
-    fn finish(self: Box<Self>) -> BoxFuture<'s, Result<()>> {
-        (*self).finish_owned()
-    }
-
-    fn finish_owned(self) -> BoxFuture<'s, Result<()>> {
+    async fn finish(self) -> Result<()> {
         match self {
-            Self::InProcess(fetch) => Box::pin(fetch.finish()),
+            Self::InProcess(fetch) => fetch.finish().await,
             #[cfg(unix)]
-            Self::Client(fetch) => Box::pin(fetch.finish()),
+            Self::Client(fetch) => fetch.finish().await,
         }
     }
 }
