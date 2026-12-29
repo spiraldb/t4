@@ -8,13 +8,24 @@
 
 - Before implementing a new feature, identify similar existing features, and check if it's worth to refactor existing code so it's reusable.
 
-- Scope each PR to minimize total human review cognitive load across the stack. Use the single-sentence test to keep each PR to one cohesive mental model. Split unrelated fixes, and separate production logic from large test or verification harnesses. Do not split tightly coupled parts of one mechanism into micro-PRs that force a reviewer to reload the same context.
+- Scope each PR to minimize total human review cognitive load across the stack. Use the single-sentence test upfront—before implementation or pushing—to keep each PR to one cohesive mental model. Never bundle mechanical file/test splits or unrelated micro-optimizations with behavioral fixes, and separate production logic from large test or verification harnesses. Do not split tightly coupled parts of one mechanism into micro-PRs that force a reviewer to reload the same context.
 
-- When you fix a bug, fix the root cause in the design, not the symptom. Prefer a unified mechanism or deletion of special cases over point patches, side channels, or defensive guards. If a bug escaped automated checks, widen the model, fuzzer, simulation, or proof that missed that bug class. Do not ship a point patch with only a narrow regression test.
+- Never pollute production code to serve test timing or test-only assertions. Do not add public APIs, production enum variants, synchronization/waker hooks, or extra runtime fields/memory to production types solely to deflake tests or check invariants; fix synchronization in the test harness and `#[cfg]`-gate verification-only metadata to zero-sized types (`()`) in production builds.
 
-- Whenever a change takes more than one round of review or spans multiple follow-up PRs, step back after convergence and assess the cumulative diff for over-engineering (defensive accretion, edge-case scaffolding, or complexity disproportionate to the problem). If a simpler design eliminates whole classes of edge cases without sacrificing the core requirement, simplify before shipping.
+- When you fix a bug, fix the root cause in the design, not the symptom. Prefer a unified mechanism or deletion of special cases over point patches, side channels, or defensive guards. Because bugs cluster where features outgrow models, widen the differential model, fuzzer, simulation, or proof alongside every new seam or escaped bug class—and verify widened oracles themselves across target platforms, allocator alignment, and multi-schedule concurrency (`TestSchedule::check` / Shuttle) so they do not introduce false positives.
+
+- Whenever a change takes more than one round of review or spans multiple follow-up PRs, step back before opening follow-up PRs or shipping and run a holistic anti-accretion review across the cumulative diff for over-engineering (test-driven production hooks, defensive accretion, edge-case scaffolding, or complexity disproportionate to the problem). If a simpler design eliminates whole classes of edge cases without sacrificing the core requirement, simplify before shipping.
 
 - Do not merge a pull request or enable auto-merge without explicit user approval.
+
+## Cross-Vendor Review & Verification
+
+- Keep implementer and verifier on different model vendors so no vendor grades its own homework.
+- Default 3-model pipeline for multi-PR implementation waves:
+  - **Implement:** latest Astra High (currently `Astra 6.3 High`) — surgical implementation, cross-target compilation, and executable probes. Frame Astra prompts as direct, neutral engineering specifications (avoid security/exploit buzzwords such as "adversarial", "hostile", or "attack" that falsely trip provider safety classifiers).
+  - **Per-PR / Shard Verify:** `Neon XHigh` when Astra implements (or `Astra 6.3 High` / `Mythos High` when a Google model implements) — line-by-line concurrency, state-machine, preemption-schedule, and invariant verification.
+  - **Holistic Anti-Accretion Check:** `Carbon High` across cumulative multi-round or multi-PR diffs to strip production pollution, scope creep, and unnecessary complexity before shipping.
+- When running a swarm on Google models, intermediate review passes may use `Neon XHigh`, with a final third-party (different-vendor) review queued at the end before shipping.
 
 ## Engineering
 
