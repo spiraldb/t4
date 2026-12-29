@@ -103,6 +103,21 @@ enum InflightRequestKind {
 }
 
 impl InflightRequest {
+    fn fail_unreaped(self, err: Error) {
+        match self.kind {
+            InflightRequestKind::Read {
+                buf, completion, ..
+            } => {
+                std::mem::forget(buf);
+                completion.complete(Err(err));
+            }
+            InflightRequestKind::Write { pages, completion } => {
+                std::mem::forget(pages);
+                completion.complete(Err(err));
+            }
+        }
+    }
+
     fn finish_op(mut slot: OccupiedEntry<'_, RequestId, Self>, err: Option<Error>) -> Option<Self> {
         let request = slot.get_mut();
         if request.error.is_none() {
@@ -253,13 +268,20 @@ pub(crate) trait IoDriver {
         self.push(entry)
     }
     fn submit(&mut self) -> Result<()>;
+    /// The worker can wait for a completion if a new request also wakes it.
+    fn submit_or_wait(&mut self, _request_rx: &mpsc::Receiver<WorkerRequest>) -> Result<()> {
+        self.submit()
+    }
     /// Pushed entries the kernel hasn't taken: after a failed `submit` they never run.
     fn unsubmitted(&mut self) -> usize;
     fn pop_completion(&mut self) -> Option<CompletionEvent>;
     /// Returning early is fine: the loop checks requests and completions, then waits again.
     /// When `request_rx` is `None`, the loop cannot accept new requests yet (queue full,
     /// buffered request, or channel teardown) and only waits for completions.
-    fn wait_for_progress(&mut self, request_rx: Option<&mpsc::Receiver<WorkerRequest>>);
+    fn wait_for_progress(
+        &mut self,
+        request_rx: Option<&mpsc::Receiver<WorkerRequest>>,
+    ) -> Result<()>;
 }
 
 #[cfg(all(unix, test))]
@@ -415,17 +437,7 @@ impl<D: IoDriver> BackendLoop<D> {
             completion.complete(batch.as_deref_mut());
         }
         if let Some(relay) = &self.read_waker {
-            match self.ready_read_wakers.len() {
-                0 => {}
-                1 => relay.wake(self.ready_read_wakers.pop().expect("single ready waker")),
-                n => {
-                    let batch = std::mem::replace(
-                        &mut self.ready_read_wakers,
-                        Vec::with_capacity(n.min(self.queue_depth)),
-                    );
-                    relay.wake_all(batch);
-                }
-            }
+            relay.wake_batch(&mut self.ready_read_wakers);
         }
     }
 
@@ -466,7 +478,10 @@ impl<D: IoDriver> BackendLoop<D> {
                     && self.pending_resubmits.is_empty()
                     && self.driver.available_submission_slots() > 0)
                     .then_some(&self.receiver);
-                self.driver.wait_for_progress(request_rx);
+                if let Err(err) = self.driver.wait_for_progress(request_rx) {
+                    self.fail_wait(err);
+                    return;
+                }
             }
         }
     }
@@ -514,7 +529,10 @@ impl<D: IoDriver> BackendLoop<D> {
     #[cfg(any(unix, test, all(feature = "shuttle", t4_simulated)))]
     fn finish_in_flight(&mut self) {
         while !self.inflight_requests.is_empty() {
-            self.driver.wait_for_progress(None);
+            if let Err(err) = self.driver.wait_for_progress(None) {
+                self.fail_wait(err);
+                return;
+            }
             self.poll_completions(true);
             self.flush_completions();
             let resubmit_res = self.submit_resubmits();
@@ -616,7 +634,15 @@ impl<D: IoDriver> BackendLoop<D> {
         }
 
         if submitted_any {
-            self.driver.submit()?;
+            if self.deferred.is_empty()
+                && self.pending_request.is_none()
+                && self.pending_resubmits.is_empty()
+                && !self.receiver_disconnected
+            {
+                self.driver.submit_or_wait(&self.receiver)?;
+            } else {
+                self.driver.submit()?;
+            }
         }
 
         Ok(popped_ops)
@@ -776,6 +802,16 @@ impl<D: IoDriver> BackendLoop<D> {
         }
     }
 
+    #[cfg(any(unix, test, all(feature = "shuttle", t4_simulated)))]
+    fn fail_wait(&mut self, err: Error) {
+        // Drain for buffer ownership only. A late CQE cannot hide the wait error.
+        for request in self.inflight_requests.values_mut() {
+            request.error = Some(Error::worker_failed(err.to_string()));
+        }
+        self.fail_all(err);
+        self.flush_completions();
+    }
+
     /// Waits for the operations the kernel took first: they still use their buffers. Only the
     /// untaken ones, which nothing will fill, fail at once.
     fn fail_all(&mut self, err: Error) {
@@ -827,8 +863,20 @@ impl<D: IoDriver> BackendLoop<D> {
         self.poll_completions(false);
         let untaken = self.driver.unsubmitted();
         while self.driver_operations_in_flight() > untaken {
-            self.driver.wait_for_progress(None);
+            let wait = self.driver.wait_for_progress(None);
             self.poll_completions(false);
+            if let Err(err) = wait {
+                // A broken ring can deny even the final completion-only drain.
+                // Without a CQE the kernel can still access these pages after
+                // close. Retain the buffers and fail their callers.
+                if self.driver_operations_in_flight() > untaken {
+                    for (_, request) in self.inflight_requests.drain() {
+                        request.fail_unreaped(Error::worker_failed(err.to_string()));
+                    }
+                    self.pending_resubmits.clear();
+                }
+                break;
+            }
         }
     }
 
@@ -848,8 +896,8 @@ impl<D: IoDriver> BackendLoop<D> {
 
 #[cfg(feature = "simulation")]
 pub(crate) trait AbortableDriver: IoDriver {
-    /// Discard all operations and return their tags in submission order.
-    fn discard_all(&mut self) -> Vec<u64>;
+    /// Discard all operations and completions.
+    fn discard_all(&mut self);
 }
 
 #[cfg(feature = "simulation")]
@@ -871,8 +919,7 @@ impl<D: AbortableDriver> BackendLoop<D> {
 impl<D: IoDriver> Drop for BackendLoop<D> {
     fn drop(&mut self) {
         // Drain kernel-taken DMA operations first; when `read_waker` is configured, fail any
-        // remaining unsubmitted or queued requests through `flush_completions` so foreign read
-        // wakers never execute inline on `t4-io-worker` during teardown.
+        // remaining unsubmitted or queued requests through `flush_completions` to the read relay.
         self.drain_submitted();
         if self.read_waker.is_some() {
             self.fail_remaining_with(Error::worker_disconnected);
@@ -908,6 +955,8 @@ mod scripted_tests {
         queued: Vec<(u64, u32)>,
         taken: Vec<(u64, u32)>,
         completed: VecDeque<CompletionEvent>,
+        #[cfg(feature = "shuttle")]
+        fail_wait: bool,
         #[cfg(feature = "shuttle")]
         fail_next_submit: bool,
         #[cfg(feature = "shuttle")]
@@ -984,19 +1033,34 @@ mod scripted_tests {
             self.0.with(|kernel| kernel.completed.pop_front())
         }
 
-        fn wait_for_progress(&mut self, _request_rx: Option<&mpsc::Receiver<WorkerRequest>>) {
+        fn wait_for_progress(
+            &mut self,
+            _request_rx: Option<&mpsc::Receiver<WorkerRequest>>,
+        ) -> Result<()> {
             #[cfg(feature = "shuttle")]
-            self.0
-                .with(|kernel| kernel.waited_after_failure |= kernel.failed);
+            if self.0.with(|kernel| {
+                kernel.waited_after_failure |= kernel.failed;
+                if kernel.fail_wait && kernel.failed {
+                    kernel.complete_taken();
+                }
+                kernel.failed |= kernel.fail_wait;
+                kernel.fail_wait
+            }) {
+                return Err(Error::worker_failed("fatal completion wait"));
+            }
             crate::io::sync::thread::yield_now();
+            Ok(())
         }
     }
 
     #[cfg(feature = "simulation")]
     impl AbortableDriver for ScriptedDriver {
-        fn discard_all(&mut self) -> Vec<u64> {
-            self.0
-                .with(|kernel| kernel.taken.drain(..).map(|(tag, _)| tag).collect())
+        fn discard_all(&mut self) {
+            self.0.with(|kernel| {
+                kernel.taken.clear();
+                kernel.queued.clear();
+                kernel.completed.clear();
+            });
         }
     }
 
@@ -1050,6 +1114,31 @@ mod scripted_tests {
                         Poll::Ready(Err(_))
                     ));
                 }
+            }
+        });
+    }
+
+    #[cfg(feature = "shuttle")]
+    #[test]
+    fn failed_wait_drains_late_completions_and_fails_active_reads() {
+        TestSchedule::once(|| {
+            for connected in [true, false] {
+                let script = Script::default();
+                script.with(|kernel| kernel.fail_wait = true);
+                let (tx, rx) = mpsc::channel();
+                let read = FileReadTask::new(
+                    tx.clone(),
+                    AlignedBuf::new_zeroed(PAGE_SIZE_NZ_U32).unwrap(),
+                    FilePosition::new(0, 0),
+                )
+                .unwrap();
+                let _sender = connected.then_some(tx);
+                BackendLoop::new(8, rx, ScriptedDriver(script.clone())).run();
+                assert!(
+                    script.with(|kernel| kernel.waited_after_failure && kernel.taken.is_empty())
+                );
+                let err = block_on(read).unwrap_err();
+                assert!(err.to_string().contains("fatal completion wait"));
             }
         });
     }
@@ -1292,7 +1381,10 @@ mod tests {
             })
         }
 
-        fn wait_for_progress(&mut self, request_rx: Option<&mpsc::Receiver<WorkerRequest>>) {
+        fn wait_for_progress(
+            &mut self,
+            request_rx: Option<&mpsc::Receiver<WorkerRequest>>,
+        ) -> Result<()> {
             let tail_pending = self.with(|s| {
                 s.waited_after_failure |= s.failed;
                 if s.pending_tails > 0 {
@@ -1308,6 +1400,7 @@ mod tests {
                 self.wait_until(|s| s.fresh_request_queued);
             }
             crate::io::sync::thread::yield_now();
+            Ok(())
         }
     }
 

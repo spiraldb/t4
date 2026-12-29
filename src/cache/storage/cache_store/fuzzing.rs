@@ -516,16 +516,30 @@ impl LogOracle {
     fn check_paths(&self, log: &PersistenceLog, paths: &PathTable) {
         use crate::cache::storage::PathRetirement;
         let changes = log.changes();
+        let mut live: Vec<_> = self
+            .versions
+            .values()
+            .map(|(_, version)| version.id())
+            .filter(|&id| paths.contains_id(id))
+            .collect();
         for (path, id) in &self.paths {
             let (tag, version) = &self.versions[id];
             let size = version.size();
             let wrong_tag = format!("{tag}#");
             assert_eq!(changes.adopt_matching(paths, path, tag, size ^ 1), None);
             assert_eq!(changes.adopt_matching(paths, path, &wrong_tag, size), None);
-            assert_eq!(
-                changes.adopt_matching(paths, path, tag, size),
-                Some(*version)
-            );
+            let (adopted, evicted) = changes.adopt_matching(paths, path, tag, size).unwrap();
+            assert_eq!(adopted, *version);
+            if let Some(victim) = evicted {
+                assert_eq!(live.len(), paths.capacity().get());
+                assert!(!paths.contains_id(victim));
+                live.swap_remove(live.iter().position(|&id| id == victim).unwrap());
+            }
+            if !live.contains(&version.id()) {
+                live.push(version.id());
+            }
+            assert!(live.len() <= paths.capacity().get());
+            assert!(live.iter().all(|&id| paths.contains_id(id)));
             assert!(paths.contains_id(version.id()));
             assert_eq!(paths.find(path, tag, size), Some(*version));
 

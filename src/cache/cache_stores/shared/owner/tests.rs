@@ -1439,6 +1439,50 @@ fn pending_reply() -> (UnixStream, super::ClientSession, super::FrameReceiver) {
 }
 
 #[test]
+fn close_skips_read_work_between_retirements() {
+    use crate::cache::cache_stores::shared::protocol::OwnedPathRetirement;
+
+    crate::io::test_schedule::TestSchedule::once(|| {
+        let (mut client, session, mut frames) = pending_reply();
+        let mut reads = super::ClientReads::new(
+            &session.cache,
+            None,
+            std::sync::Arc::new(SessionWaker::new().unwrap()),
+        );
+        let forget = |path: &'static [u8]| ClientFrame::ForgetPath {
+            path: path.into(),
+            scope: OwnedPathRetirement::All,
+        };
+        let start = ClientFrame::StartRead {
+            call: 2,
+            read: 1,
+            path: b"new".as_slice().into(),
+            e_tag: "v".into(),
+            size: 4096,
+            range: 0..4096,
+            intent: None,
+            output: None,
+        };
+        for frame in [
+            forget(b"p1"),
+            start.clone(),
+            ClientFrame::Finish { call: 3, read: 1 },
+            forget(b"p2"),
+        ] {
+            client.write_all(&frame.encode()).unwrap();
+        }
+        frames.fill_queued(super::ClientSession::MOST_CLIENT_FRAME_BYTES);
+        super::ClientSession::drain_closing_retirements(&mut frames, &mut reads).unwrap();
+        assert_eq!(session.cache.known_size(b"p1"), None);
+        assert_eq!(session.cache.known_size(b"p2"), None);
+        assert!(reads.take_outgoing().unwrap().is_empty());
+        reads
+            .take(start)
+            .expect("the drain left the read number unused");
+    });
+}
+
+#[test]
 fn failed_reply_drains_retirements_after_close() {
     crate::io::test_schedule::TestSchedule::once(|| {
         use crate::cache::cache_stores::shared::protocol::OwnedPathRetirement;
