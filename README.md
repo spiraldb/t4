@@ -32,9 +32,7 @@ let store = T4Caching::builder(s3)
     .build()?;
 ```
 
-On Unix, a persistence log and multiprocess sharing each require at least one disk file. All files must have the same capacity in whole 1 MiB blocks. Each log or shared socket must serve one `ObjectStore` namespace. The cache key `(path, e_tag, size)` can identify different bytes in different stores.
-
-`CacheBuilder` defaults to `ClockPolicy` for placement and `FetchRuns` for reads. A timer such as `.with_sleep(...)` changes the default read policy to `RaceStragglers::at(0.9)`. An explicit `.with_read_policy(...)` overrides the default read policy with or without a timer.
+On Unix, add one or more disk files to keep evicted blocks on local drives. A persistence log and multiprocess sharing both require at least one disk file. By default, `t4` uses `ClockPolicy` for placement and `RaceStragglers::at(0.9)` for reads. Late straggler racing activates only when you configure `.with_sleep(...)`.
 
 ```rust,no_run
 use std::sync::Arc;
@@ -93,9 +91,7 @@ The caller provides the file size, so `open` sends no `HEAD` request. Call `Remo
 
 Write-through is best effort. It admits the bytes of a committed write into memory or disk so that the first subsequent read does not fetch them from remote storage.
 
-`T4Caching` supports write-through for a local cache or the owner of a shared cache. With `.with_write_through()`, the cache can admit committed single and multipart writes that return an ETag. A connected client skips payload staging and queues retirement of the stale path on the owner. The client does not populate the owner's cache blocks.
-
-Write-through is off by default. With `.with_write_through()`, all clones share a 64 MiB staging budget. `.with_write_through_limit(bytes)` sets a different budget. Staging or local cache errors never fail a committed remote write. While the blocks remain resident, the first read after an admitted write sends at most one `HEAD` and no body `GET`.
+On `T4Caching`, `.with_write_through()` admits the payloads of committed `put`, `put_opts`, `put_multipart`, and `put_multipart_opts` calls that return an ETag. A shared staging budget limits in-flight staged bytes to 64 MiB by default, or to the value passed to `.with_write_through_limit(bytes)`. Staging or local cache errors never fail a committed remote write. While the blocks remain resident, the first read after an admitted write sends at most one `HEAD` and no body `GET`.
 
 ```rust,no_run
 use std::sync::Arc;
@@ -170,10 +166,7 @@ sim.crash_process();
 ### Built-in defaults
 
 - **`ClockPolicy`** (default `PlacementPolicy`): Maintains a CLOCK hand per tier. A disk block promotes to memory on its second hit since the hand last passed it, so single-pass scans do not evict hot memory blocks. When memory is full and a disk tier is present, `ClockPolicy` spills new blocks to disk automatically. Call `ClockPolicy::with_bypass_below(bytes)` to bypass the 1 MiB block cache with exact-range GETs for cold reads smaller than `bytes` (excluding `ReadIntent::Warm`).
-- **`FetchRuns`** is the default read policy without a timer. It splits normal and `ReadIntent::Latency` runs into GETs of at most 4 MiB (`FetchRuns::NORMAL_GET_MOST`). It fetches each `ReadIntent::Throughput` or `ReadIntent::Warm` run in one GET.
-- **`RaceStragglers::at(0.9)`** is the default read policy with a timer. It uses the same GETs as `FetchRuns::default()`. For normal and latency reads, it starts one backup GET after a delay that depends on request size and recent p90 samples.
-
-`FetchRuns::racing_footers(FetchRuns::FOOTER_RACE)` opts into parallel requests for the last 2 MiB of `.parquet` and `.vortex` files.
+- **`RaceStragglers`** (default `ReadPolicy`): Uses `RaceStragglers::at(0.9)` over `FetchRuns::default()`. `FetchRuns::default()` splits normal and `ReadIntent::Latency` runs into GETs of at most 4 MiB (`FetchRuns::NORMAL_GET_MOST`). It fetches `ReadIntent::Throughput` and `ReadIntent::Warm` runs in a single GET. `RaceStragglers::at(0.9)` starts one backup copy of a normal or `Latency` GET that runs past the p90 of recent GET durations. Use `FetchRuns::racing_footers(FetchRuns::FOOTER_RACE)` to opt in to racing the last 2 MiB of `.parquet` and `.vortex` files.
 
 Override either policy on the builder:
 

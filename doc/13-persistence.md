@@ -63,18 +63,14 @@ If the process dies in this interval, the next build rejects the mismatched owne
       each successful, live block and queues its `Add`. The next batch,
       compaction, or shutdown flushes these entries.
 
-   `PathTable` uses second-chance FIFO. The path and ID indexes share one
-   `referenced` bit per entry. Eviction clears the bit and moves a referenced
-   entry to the tail at most once per pass.
-
-   If the log still knows an evicted ID, later blocks can use it.
-   A read or ordinary write with the same path, ETag, and size restores
-   that ID from the log.
+   FIFO eviction removes a path from `PathTable`. The log still knows the
+   ID, so later blocks can use it. A read or ordinary write with the same
+   path, ETag, and size restores the ID from the log.
 
    Each path has at most one live ID in the log. A new commit retires all
    other IDs for the path, even if the replacement stays in RAM. A fresh
-   write always allocates a new ID. Retirement includes IDs that
-   `PathTable` evicted from the directory.
+   write always allocates a new ID. Retirement includes IDs that FIFO
+   eviction removed from the directory.
 
    Retirement flushes all pending `Free` records for a known ID to the OS
    page cache before it returns. This includes earlier frees from promotion
@@ -267,9 +263,8 @@ If the process dies in this interval, the next build rejects the mismatched owne
     cold, overwrites `b`'s chunks, and leaves `a.log` stale. External processes
     can also truncate or replace cache files between runs.
 
-    `CacheFiles` requires the same capacity in whole 1 MiB blocks for every file.
-    Each file needs at least `CacheFileOwner::PAGE + chunks_per_file * 1 MiB` bytes.
-
+    Every cache file expects length
+    `CacheFileOwner::PAGE + chunks_per_file * 1 MiB`:
     - **Leading owner page (offset 0, 4 KiB):** The page starts with a
       24-byte stamp `[b"t4 owner", owner_id]` where `owner_id` is 16 random
       bytes. Each build records the new ID in the owner pages and in
@@ -280,41 +275,33 @@ If the process dies in this interval, the next build rejects the mismatched owne
       `expected_len` and matches the `LogBase` owner stamp on its leading page
       (`CacheFileOwner::of`), replay proceeds. Otherwise the cache starts cold.
       Both paths rotate the owner ID before chunk reuse (decision 6).
-    - **Offline changes.** Replay verifies file identity, minimum length, and the owner stamp.
-      It does not verify block checksums. An in-place zero write can preserve
-      `ino`, `birthtime`, `st_size`, and the stamp on page zero.
-      Crash recovery does not cover such changes.
-    - **While open.** The cache or shared owner requires exclusive access to its files.
-      `t4` does not detect external changes at runtime.
+    - **While open:** The running cache (or shared-mode owner) must exclusively
+      own its cache files. No other process may write, truncate, or replace
+      them while open: `t4` does not detect external modifications at runtime.
       Any live disk read error (`EIO` or a short read returning
       `UnexpectedEof`) evicts only the failed chunk (`evict_disk_reader`), so
       the read falls back to the remote store while the disk tier stays open.
-    - **Free space.** Before a new allocation, `DriveHeadroom` requires at least
-      66 MiB free on the target device. Files on that device share a budget
-      within one cache. At 66 MiB, one 1 MiB reservation leaves 65 MiB and
-      blocks the next allocation on that device. Other writers can still consume that space.
+    - **Free space.** For new allocations, `DriveHeadroom` requires at least
+      66 MiB free on each filesystem. Files on the same device share a budget within one cache.
+      At 66 MiB, one 1 MiB reservation leaves 65 MiB and blocks the next allocation.
+      Other writers can still consume that space.
 
-      A low estimate or failed probe restricts only that device to writes
-      that fit existing in-place extents. On Linux ext4, XFS, tmpfs, and the
-      simulated disk, these writes need no reservation. Cache files must
-      remain free of reflink clones because a shared XFS extent can require new space.
-      Larger writes and filesystems with unknown or copy-on-write behavior require a full reservation.
-
-      The cache records the longest prefix of each chunk after successful writes.
-      Replay restores the lengths of retained blocks. The writer can reuse
-      a free extent or evict a disk block whose extent fits the write.
+      On Linux ext4, XFS, tmpfs, and the simulated disk, an overwrite within
+      the allocated pages of a chunk needs no reservation (cache files must not
+      be reflink-cloned with `FICLONE`, since overwriting a shared XFS extent
+      still allocates blocks).
+      The cache tracks materialized chunks and their longest written prefix
+      after successful batches, and restores retained block lengths on replay.
+      Below the reserve, the writer allocates directly from free materialized
+      chunks whose extent covers the write without scanning sparse slots.
+      If no free chunk fits, the writer can evict a disk block whose extent covers the write.
       It returns shorter blocks to the policy without eviction.
 
-      If every slot on a device holds a full in-place extent (`not_full == 0`),
-      `sample_for_batch` skips the probe and keeps the device eligible.
-      `not_full` counts slots that need more space for a full write.
-      Pins can still prevent reuse of every slot.
-
-      If the writer cannot place a memory victim, device eligibility determines the result.
-      With no eligible device, the writer evicts the victim immediately.
-      Otherwise, the writer defers the victim until the batch ends.
-      A successful batch returns the victim to the memory policy.
-      A failed batch evicts it.
+      Below the reserve, any unplaced memory victim evicts directly in RAM so
+      fresh blocks keep caching; returning a victim to the memory policy on
+      transient disk-pin contention happens while at least one drive retains its
+      reserve.
+      Larger writes and filesystems with unknown or copy-on-write behavior still require the full reservation.
 
 14. **Persistence is opt-in and accepts any log path.** Persistence runs only
     when the caller sets `CacheBuilder::with_log_file(path)`. Without it,
@@ -324,32 +311,19 @@ If the process dies in this interval, the next build rejects the mismatched owne
 
 ## Measurements
 
-### Stage 2 restart workloads
+### Current Stage 2 Linux NVMe baseline
 
-The full CI suite uses the following `disk_restart` workloads
-(`bench/ci/runner.py`). Each block holds 1 MiB. The block counts exclude
-scratch data for churn.
+Measured on bare-metal `c8gd.metal-24xl` (ARM64 Graviton4, 3×1.9 TB local
+NVMe RAID0, Linux 7.0, `bench/src/bin/disk_restart.rs`). See
+`bench/baselines/README.md` (baseline `623f907`, 21 Dec 2026):
 
-| Workload | Blocks | Blocks per object |
-|---|---:|---:|
-| `disk_restart::64m-files` | 65,536 | 64 |
-| `disk_restart::1m-files` | 16,384 | 1 |
-| `disk_restart::64m-churn` | 65,536 | 64 |
+| Workload | Cache rebuild (`build_ms`) | Log replay (`log_replay_ms`) | Refetched blocks |
+|---|---:|---:|---:|
+| `disk_restart::64m-files` | 1.95 ms | 2.08 ms | 0 |
+| `disk_restart::1m-files` | 2.56 ms | 2.41 ms | 0 |
+| `disk_restart::64m-churn` | 1.22 ms | 1.65 ms | 0 |
 
-CI compares commits on the same host. For cumulative drift, CI resolves
-`anchor_ref=latest-release` at run time (`bench/ci/workflow_policy.py`).
-
-### Historical Stage 2 Linux NVMe measurements (21 Dec 2026)
-
-[Run 50754467296](https://github.com/spiraldb/t4/actions/runs/50754467296)
-measured commit `623f907` on a bare-metal `c8gd.metal-24xl` with Graviton4
-and three 1.9 TB NVMe drives in RAID0. This run used smaller workloads.
-
-| Workload | Blocks | Cache rebuild (`build_ms`) | Log replay (`log_replay_ms`) | Refetched blocks |
-|---|---:|---:|---:|---:|
-| `disk_restart::64m-files` | 8,192 | 1.95 ms | 2.08 ms | 0 |
-| `disk_restart::1m-files` | 2,048 | 2.56 ms | 2.41 ms | 0 |
-| `disk_restart::64m-churn` | 4,096 | 1.22 ms | 1.65 ms | 0 |
+Every restart verified all cached files with zero remote GETs.
 
 ### Historical Stage 1 snapshot baseline (16 Nov 2026)
 

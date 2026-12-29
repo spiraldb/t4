@@ -66,10 +66,9 @@ table.
    one chunk.
 
    `t4` maps the memory pool once at startup and keeps it until drop. For the
-   optional Unix disk tier, `CacheFiles` requires the same number of whole
-   1 MiB blocks in each file. The cache stripes chunks across drives
-   (`04-multi-device.md`). The OS allocates disk blocks on demand as
-   `t4` writes chunks
+   optional Unix disk tier, `t4` sizes each cache file to the disk budget at
+   startup and stripes chunks across drives (`04-multi-device.md`). The OS
+   allocates disk blocks on demand as `t4` writes chunks
    (`archive/10-spiral-integration.md`, decision 9).
 
 3. **Reads can be partial, and single-block memory hits are zero-copy.** A read
@@ -117,18 +116,10 @@ table.
    with `version: None`, `t4` reserves 1 leading byte (`0xff`) for the
    immutable key prefix. The path limit is 1,023 bytes.
 
-   On 64-bit targets, the path B-tree in `PathTable` stores each value in
-   a 16-byte leaf slot `(size, Arc<FileEntry>)`. A version lookup compares the inline
-   `u64` size before it dereferences the `Arc` to compare the ETag.
-   The secondary index `LiveVersionIds` stores a pointer-sized `Arc<FileEntry>`
-   for each ID. Both indexes share the same `FileEntry` allocation.
-   It holds the version ID and size, the path and ETag, and one `referenced` bit.
-
-   `PathTable` uses second-chance FIFO.
-   A read through either index can set the bit. Eviction clears the bit
-   and moves a referenced entry to the tail. After one full pass, eviction
-   removes the oldest live entry even if readers set its bit again.
-
+   Each leaf in `PathTable` holds the version ID and size inline.
+   The path and ID indexes share one buffer for the path and ETag.
+   Each hit sets a reference bit in the index that serves the lookup.
+   Eviction clears both bits and moves a referenced path to the tail once per pass.
    `KnownFiles` uses strict FIFO order for its observation fence.
    `CacheBuilder::with_max_tracked_paths` sets both limits.
    The default is `max(65_536, 4 * total_chunks)` for `PathTable` and
@@ -191,10 +182,10 @@ table.
    `on_admit` only if the same block still owns the published memory chunk.
 
    - If the queue is full and the disk can accept a block, `t4` returns the victim.
-   - If no disk chunk is available but a device remains eligible, the victim waits for the batch result.
-     A successful batch returns the victim to CLOCK (`13-persistence.md`, decision 13).
-   - If no disk chunk is available and no device remains eligible, `t4` evicts the victim from memory.
-     A closed queue or disk also causes eviction.
+   - If no disk chunk is available, the victim waits for the batch result.
+     A successful batch returns the victim to CLOCK.
+   - If a closed queue rejects a victim, `t4` evicts it from memory.
+     Disk closure or low drive headroom also causes eviction.
      If a write or log flush fails, `t4` unpublishes and evicts all memory
      victims in the batch, even those without a disk chunk.
      This frees memory for new blocks.
@@ -263,10 +254,10 @@ table.
    file's pathname identity (failing `build` if replaced during open), checks
    that its length is at least `CacheFiles::expected_file_len`, and verifies
    its leading `4 KiB` owner page, starting cold if any file was shortened or
-   replaced between runs (`13-persistence.md`, decision 13).
-   The cache requires exclusive access to its files while open.
-   Before each new allocation, `DriveHeadroom` requires at least 66 MiB free
-   on the target device. Other devices keep their own budgets.
+   replaced between runs (`13-persistence.md`, decision 13). While open, no
+   other process may write, truncate, or replace the cache files;
+   `DriveHeadroom` keeps a best-effort reserve of `64 MiB` plus two blocks free
+   on each distinct filesystem before writing blocks.
 
 ### Front end
 
@@ -484,8 +475,8 @@ table.
 
 | Module | Responsibility | Decisions |
 |---|---|---|
-| `src/cache/t4_caching/` | `T4Caching`, `FileHandle`, `CacheBuilder`, `remote.rs` (`RemoteCache`, `RemoteStorage`, `RemoteFile`), `known_files/` (`KnownFiles`), `write_staging.rs` | 10, 11 |
-| `src/cache/cache_stores/` | `CacheStore` enum, `CacheStoreFetch` trait, `InProcessCacheStore`, and multiprocess `SharedCacheStore` (`11-shared-mode.md`) | 3, 10 |
+| `src/cache/t4_caching/` | `T4Caching`, `FileHandle`, `CacheBuilder`, `remote.rs` (`RemoteCache`, `RemoteStorage`, `RemoteFile`), `object_store_integration.rs` (`KnownFiles`), `write_staging.rs` | 10, 11 |
+| `src/cache/cache_stores/` | `CacheStore` trait, `InProcessCacheStore`, and multiprocess `SharedCacheStore` (`11-shared-mode.md`) | 3, 10 |
 | `src/cache/network/` | `Network`, `RangeReader`, racing and streaming `GET` execution (`get.rs`), and `GetQueue` (`get_queue/`) | 10 |
 | `src/cache/storage/cache_store/` | `ObjectCache` reads, fills (`FetchedBlocks`), promotions, evictions (`publication.rs`), `write_through.rs`, and `disk_writer/` (`DiskWriter`, `PendingDisk`, `batch.rs`) | 3, 7, 8, 9 |
 | `src/cache/storage/in_flight.rs` | `InFlight` fetch deduplication and wait timeouts | 4, 10 |
@@ -494,7 +485,7 @@ table.
 | `src/cache/storage/index/` | `PathTable`, `BlockTable`, `FileVersion`, `PageWindow`, and `ReadPlan` | 1, 4, 5, 6 |
 | `src/cache/bounded_path_map.rs` | Bounded path map shared by `PathTable` and `KnownFiles` | 4, 11 |
 | `src/cache/read_output.rs`, `src/cache/page_align.rs` | Page-aligned output buffers and Verus-verified alignment/layout arithmetic | 3 |
-| `src/cache/storage/{chunks,memory,disk}/`, `src/cache/storage/{cache_file_owner,write_admission}.rs` | Free-chunk bitmap, `ChunkTable`, `MemoryPool` + `caller_pins/`, `DiskChunks`, `CacheFiles`, `DriveHeadroom`, `CacheFileOwner`, and `AdmissionGate` | 2, 3, 8, 9, 11 |
+| `src/cache/storage/{chunks,memory,disk}/`, `src/cache/storage/{cache_file_owner,write_admission}.rs` | Free-chunk bitmap, `ChunkTable`, `MemoryPool` + `caller_pins.rs`, `DiskChunks`, `CacheFiles`, `DriveHeadroom`, `CacheFileOwner`, and `AdmissionGate` | 2, 3, 8, 9, 11 |
 | `src/io/` | `IoWorker`, Linux `io_uring`, fallback thread pool, simulated driver, and `AlignedBuf` | 2 |
 | `src/sim/` | Deterministic simulation engine (`Simulation`), virtual clock, and fault-injecting in-memory disk (`simulation` feature) | 9 |
 

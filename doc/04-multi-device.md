@@ -55,8 +55,12 @@ Array of Independent Disks).
    locked inode (failing `build` if replaced during open), checks that the file
    is at least `expected_file_len` bytes long, and verifies its leading owner
    stamp. A file shortened or replaced between runs starts the cache cold
-   (`13-persistence.md`, decision 13).
-   The cache requires exclusive access to its files while open.
+   (`13-persistence.md`, decision 13). While open, no other process may write,
+   truncate, or replace the cache files: `t4` does not detect that. Before
+   writing a batch, `DriveHeadroom` (`src/cache/storage/disk/headroom.rs`)
+   admits blocks only while each distinct filesystem keeps a best-effort
+   reserve of `64 MiB` plus two blocks free (`13-persistence.md`,
+   decision 13).
 
    Because a chunk is one `1 MiB` block, a block never spans two drives.
    Adjacent chunk IDs map to different drives, and `FreeChunks` allocates
@@ -69,11 +73,8 @@ Array of Independent Disks).
    block counts before it opens any file. Total capacity is
    `n * chunks_per_file` chunks.
 
-   `DriveHeadroom` requires 64 MiB plus two blocks free on the target device
-   before each new allocation (`13-persistence.md`, decision 13).
-   Files on the same device share this budget within one cache.
-   A low estimate or a failed probe restricts only that device to writes
-   that fit existing in-place extents.
+   Files on the same device share one reserve. A low free space estimate or a
+   failed probe restricts only that device to writes that fit existing extents.
    Other devices can still allocate space.
 
 4. **One `IoWorker` drives all cache files.** A single thread (`t4-io-worker`,
