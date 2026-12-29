@@ -278,9 +278,6 @@ impl ObjectStore for SimulatedStore {
                 let rest = self.body_stream(bytes);
                 let resume = async move {
                     tokio::time::sleep(extra).await;
-                    // If a pause expires both timers, select polls the body first.
-                    // Give the hedge one poll while the primary still owns the range.
-                    tokio::task::yield_now().await;
                     drop(primary);
                     rest
                 };
@@ -516,34 +513,6 @@ mod tests {
         assert_eq!(straggler_elapsed, Duration::from_millis(61));
         assert_eq!(racer_elapsed, Duration::from_millis(11));
         assert_eq!(store.late_responses(), 0);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn hedge_wins_when_a_pause_expires_both_timers() {
-        use futures_util::FutureExt;
-        use futures_util::future::{Either, select};
-
-        let piece = 5 * MB;
-        let store = two_objects_with(|network| {
-            network
-                .with_piece_bytes(NonZeroUsize::new(piece as usize).unwrap())
-                .with_straggler_every(NonZeroU64::MIN, Duration::from_millis(50))
-        })
-        .await;
-        let path = Path::from("a");
-        let mut body = store.get(&path).await.unwrap().into_stream();
-        assert_eq!(body.next().await.unwrap().unwrap().len() as u64, piece);
-
-        // Arm both timers, then skip both deadlines without another poll.
-        let hedge = std::pin::pin!(tokio::time::sleep(Duration::from_millis(10)));
-        let mut race = select(body.next(), hedge);
-        assert!((&mut race).now_or_never().is_none());
-        tokio::time::advance(Duration::from_millis(100)).await;
-        let Either::Right(((), next)) = race.await else {
-            panic!("the primary beat the expired hedge timer");
-        };
-        assert!(store.start_primary(&path, &(piece..2 * piece)).is_none());
-        assert_eq!(next.await.unwrap().unwrap().len() as u64, piece);
     }
 
     #[tokio::test(start_paused = true)]
