@@ -34,6 +34,7 @@ impl ReplayTranscript {
         let sim = Simulation::manual(seed);
         let mut rng = SimRng::new(seed);
         sim.set_completion_order(DstSeedRange::order(&mut rng));
+        sim.set_overwrites_allocate_blocks(seed & 1 == 1);
 
         let file_len = (BLOCKS_PER_FILE * BLOCK) as usize;
         let paths: Vec<String> = (0..PATH_COUNT).map(|i| format!("obj_{i}")).collect();
@@ -544,153 +545,166 @@ fn seeded_replay_compaction_and_headroom_faults_preserve_exact_bytes_and_reserve
         })
     }));
 
-    for seed in DstSeedRange::resolve(&[1, 7, 42, 60, 99, 2025, 0x5eed_cafe]) {
-        DstSeedRange::announce(seed);
-        let sim = Simulation::manual(seed);
-        let mut rng = SimRng::new(seed);
-        sim.set_completion_order(DstSeedRange::order(&mut rng));
-        // The data reserve and the log use separate devices.
-        sim.set_path_device(LOG, LOG_DEVICE);
-        let exec = LocalExecutor::new(sim.clone());
-        let build = || {
-            RemoteCache::builder(store.clone())
-                .with_memory_capacity(BLOCK)
-                .with_disk_file("churn.cache", 2 * BLOCK)
-                .with_log_file(LOG)
-                .with_max_log_bytes(CAP)
-                .with_placement_policy(|sizes| FixedPlacementPolicy::new(sizes, Admit::Disk))
-                .with_simulation(&sim)
-                .build()
-                .unwrap()
-        };
-        let read = |cache: &RemoteCache, index: usize, version: usize, range: Range<u64>| {
-            let path = paths[index];
-            let tag = &tags[version];
-            let handle = cache.open(path, Some(tag.clone()), SIZE);
-            let expected = store.expected(path, Some(tag), range.clone());
-            let got = exec.drive(handle.read(range, None)).unwrap();
-            assert_eq!(got, expected, "seed {seed}, path {path}, version {version}");
-            sim.run_until_idle();
-        };
-        let mut cache = build();
-        let mut versions = [0; 4];
-        let mut compacted = 0;
-        let mut overwrites = 0;
-        let ops = PatternBuilder::ops(seed, 48);
-        for (epoch, stream) in ops.as_chunks::<16>().0.iter().enumerate() {
-            let fault_at = 2 + rng.next_usize(4);
-            let fail_write = epoch == 0 || (epoch == 2 && rng.next_usize(2) == 0);
-            let mut base = sim.file_size(LOG).unwrap();
-            for (step, &op) in stream.iter().enumerate() {
-                let fault = step == fault_at;
-                let retry = step == fault_at + 1;
-                // After a restart, force a miss beside the two warm blocks of path zero.
-                let index = match step {
-                    0 => 1 + usize::from(op % 3),
-                    _ if retry => usize::from(stream[fault_at] % 4),
-                    _ => usize::from(op % 4),
-                };
-                let cold_write_fault = epoch == 0 && step == 0;
-                let post_fault_low = epoch == 0 && step == 1;
-                let tail = !cold_write_fault && !post_fault_low && (op & 4 != 0);
-                let low = !cold_write_fault
-                    && !fault
-                    && !retry
-                    && (op & 8 != 0 || post_fault_low || (epoch > 0 && step == 0));
-                let budget = u64::from(op % 66) * BLOCK;
-                sim.set_free_space(low.then_some(budget));
-                if cold_write_fault {
-                    sim.fail_next_chunk_write(io::ErrorKind::Other);
-                }
-                if fault {
-                    // A long Path crosses the trigger within the live log's first page.
-                    // ENOSPC stops preparation. With space, EXDEV stops publication.
-                    if fail_write {
-                        sim.set_device_free_space(LOG_DEVICE, Some(0));
-                    } else {
-                        sim.set_path_device(TEMP, TEMP_DEVICE);
+    for cow in [false, true] {
+        for seed in DstSeedRange::resolve(&[1, 7, 42, 60, 99, 2025, 0x5eed_cafe]) {
+            DstSeedRange::announce(seed);
+            let sim = Simulation::manual(seed);
+            let mut rng = SimRng::new(seed);
+            sim.set_completion_order(DstSeedRange::order(&mut rng));
+            sim.set_overwrites_allocate_blocks(cow);
+            // The data reserve and the log use separate devices.
+            sim.set_path_device(LOG, LOG_DEVICE);
+            let exec = LocalExecutor::new(sim.clone());
+            let build = || {
+                RemoteCache::builder(store.clone())
+                    .with_memory_capacity(BLOCK)
+                    .with_disk_file("churn.cache", 2 * BLOCK)
+                    .with_log_file(LOG)
+                    .with_max_log_bytes(CAP)
+                    .with_placement_policy(|sizes| FixedPlacementPolicy::new(sizes, Admit::Disk))
+                    .with_simulation(&sim)
+                    .build()
+                    .unwrap()
+            };
+            let read = |cache: &RemoteCache, index: usize, version: usize, range: Range<u64>| {
+                let path = paths[index];
+                let tag = &tags[version];
+                let handle = cache.open(path, Some(tag.clone()), SIZE);
+                let expected = store.expected(path, Some(tag), range.clone());
+                let got = exec.drive(handle.read(range, None)).unwrap();
+                assert_eq!(got, expected, "seed {seed}, path {path}, version {version}");
+                sim.run_until_idle();
+            };
+            let mut cache = build();
+            let mut versions = [0; 4];
+            let mut compacted = 0;
+            let mut overwrites = 0;
+            let ops = PatternBuilder::ops(seed, 48);
+            for (epoch, stream) in ops.as_chunks::<16>().0.iter().enumerate() {
+                let fault_at = 2 + rng.next_usize(4);
+                let fail_write = epoch == 0 || (epoch == 2 && rng.next_usize(2) == 0);
+                let mut base = sim.file_size(LOG).unwrap();
+                for (step, &op) in stream.iter().enumerate() {
+                    let fault = step == fault_at;
+                    let retry = step == fault_at + 1;
+                    // After a restart, force a miss beside the two warm blocks of path zero.
+                    let index = match step {
+                        0 => 1 + usize::from(op % 3),
+                        _ if retry => usize::from(stream[fault_at] % 4),
+                        _ => usize::from(op % 4),
+                    };
+                    let cold_write_fault = epoch == 0 && step == 0;
+                    let post_fault_low = epoch == 0 && step == 1;
+                    let tail = !cold_write_fault && !post_fault_low && (op & 4 != 0);
+                    let low = !cold_write_fault
+                        && !fault
+                        && !retry
+                        && (op & 8 != 0 || post_fault_low || (epoch > 0 && step == 0));
+                    let budget = u64::from(op % 66) * BLOCK;
+                    sim.set_free_space(low.then_some(budget));
+                    if cold_write_fault {
+                        sim.fail_next_chunk_write(io::ErrorKind::Other);
+                    }
+                    if fault {
+                        // A long Path crosses the trigger within the live log's first page.
+                        // ENOSPC stops preparation. With space, EXDEV stops publication.
+                        if fail_write {
+                            sim.set_device_free_space(LOG_DEVICE, Some(0));
+                        } else {
+                            sim.set_path_device(TEMP, TEMP_DEVICE);
+                        }
+                    }
+                    if retry || op & 16 != 0 {
+                        versions[index] ^= 1;
+                    }
+                    let version = if fault { 2 } else { versions[index] };
+                    let before = sim.read_file(LOG).unwrap();
+                    let stats = sim.io_stats();
+                    read(
+                        &cache,
+                        index,
+                        version,
+                        if tail { BLOCK..SIZE } else { 0..BLOCK },
+                    );
+                    let after = sim.read_file(LOG).unwrap();
+                    assert!(!after.is_empty());
+                    if cold_write_fault {
+                        assert_eq!(
+                            sim.io_stats().failed_chunk_writes(),
+                            stats.failed_chunk_writes() + 1
+                        );
+                    }
+                    if low {
+                        assert_eq!(
+                            sim.io_stats().failed_chunk_writes(),
+                            stats.failed_chunk_writes()
+                        );
+                        assert_eq!(sim.free_space(), Some(budget), "seed {seed}, step {step}");
+                        overwrites += sim.io_stats().chunk_writes() - stats.chunk_writes();
+                    }
+                    if retry {
+                        assert!(
+                            !after.starts_with(&before),
+                            "retirement must retry compaction"
+                        );
+                    }
+                    if fault {
+                        assert!(after.starts_with(&before));
+                        assert!(after.len() as u64 >= base + base.max(CAP));
+                        assert!(after.len() < PAGE_SIZE);
+                        assert_eq!(
+                            sim.file_size(TEMP).unwrap_err().kind(),
+                            io::ErrorKind::NotFound
+                        );
+                        sim.set_device_free_space(LOG_DEVICE, None);
+                        sim.set_path_device(TEMP, LOG_DEVICE);
+                    } else if !after.starts_with(&before) {
+                        compacted += 1;
+                        base = after.len() as u64;
                     }
                 }
-                if retry || op & 16 != 0 {
-                    versions[index] ^= 1;
+                sim.set_free_space(None);
+                // Persist both lengths. The next epoch starts under pressure.
+                versions[0] ^= 1;
+                let bytes = store.expected(paths[0], Some(&tags[versions[0]]), 0..SIZE);
+                let split = BLOCK as usize - 13;
+                exec.drive(cache.admit_committed(
+                    paths[0],
+                    Some(tags[versions[0]].clone()),
+                    [bytes.slice(..split), bytes.slice(split..)],
+                ));
+                sim.run_until_idle();
+                let gets = store.gets();
+                read(&cache, 0, versions[0], BLOCK - 13..SIZE);
+                assert_eq!(store.gets(), gets, "cross-block admission missed");
+                cache.check_at_rest().unwrap();
+                match epoch {
+                    0 => exec.drive(cache.shutdown()).unwrap(),
+                    1 => sim.crash_process(),
+                    _ => sim.reboot_host(),
                 }
-                let version = if fault { 2 } else { versions[index] };
-                let before = sim.read_file(LOG).unwrap();
-                let stats = sim.io_stats();
-                read(
-                    &cache,
-                    index,
-                    version,
-                    if tail { BLOCK..SIZE } else { 0..BLOCK },
+                drop(cache);
+                cache = build();
+                let gets = store.gets();
+                read(&cache, 0, versions[0], 0..SIZE);
+                if epoch == 0 {
+                    assert_eq!(store.gets(), gets, "warm reopen lost a persisted extent");
+                }
+            }
+            assert!(
+                compacted >= 2,
+                "seed {seed} (cow={cow}) skipped online compaction"
+            );
+            if cow {
+                assert_eq!(
+                    overwrites, 0,
+                    "seed {seed} overwrote under low headroom on CoW filesystem"
                 );
-                let after = sim.read_file(LOG).unwrap();
-                assert!(!after.is_empty());
-                if cold_write_fault {
-                    assert_eq!(
-                        sim.io_stats().failed_chunk_writes(),
-                        stats.failed_chunk_writes() + 1
-                    );
-                }
-                if low {
-                    assert_eq!(
-                        sim.io_stats().failed_chunk_writes(),
-                        stats.failed_chunk_writes()
-                    );
-                    assert_eq!(sim.free_space(), Some(budget), "seed {seed}, step {step}");
-                    overwrites += sim.io_stats().chunk_writes() - stats.chunk_writes();
-                }
-                if retry {
-                    assert!(
-                        !after.starts_with(&before),
-                        "retirement must retry compaction"
-                    );
-                }
-                if fault {
-                    assert!(after.starts_with(&before));
-                    assert!(after.len() as u64 >= base + base.max(CAP));
-                    assert!(after.len() < PAGE_SIZE);
-                    assert_eq!(
-                        sim.file_size(TEMP).unwrap_err().kind(),
-                        io::ErrorKind::NotFound
-                    );
-                    sim.set_device_free_space(LOG_DEVICE, None);
-                    sim.set_path_device(TEMP, LOG_DEVICE);
-                } else if !after.starts_with(&before) {
-                    compacted += 1;
-                    base = after.len() as u64;
-                }
+            } else {
+                assert!(overwrites > 0, "seed {seed} skipped low-space reuse");
             }
-            sim.set_free_space(None);
-            // Persist both lengths. The next epoch starts under pressure.
-            versions[0] ^= 1;
-            let bytes = store.expected(paths[0], Some(&tags[versions[0]]), 0..SIZE);
-            let split = BLOCK as usize - 13;
-            exec.drive(cache.admit_committed(
-                paths[0],
-                Some(tags[versions[0]].clone()),
-                [bytes.slice(..split), bytes.slice(split..)],
-            ));
-            sim.run_until_idle();
-            let gets = store.gets();
-            read(&cache, 0, versions[0], BLOCK - 13..SIZE);
-            assert_eq!(store.gets(), gets, "cross-block admission missed");
-            cache.check_at_rest().unwrap();
-            match epoch {
-                0 => exec.drive(cache.shutdown()).unwrap(),
-                1 => sim.crash_process(),
-                _ => sim.reboot_host(),
-            }
-            drop(cache);
-            cache = build();
-            let gets = store.gets();
-            read(&cache, 0, versions[0], 0..SIZE);
-            if epoch == 0 {
-                assert_eq!(store.gets(), gets, "warm reopen lost a persisted extent");
-            }
+            exec.drive(cache.shutdown()).unwrap();
         }
-        assert!(compacted >= 2, "seed {seed} skipped online compaction");
-        assert!(overwrites > 0, "seed {seed} skipped low-space reuse");
-        exec.drive(cache.shutdown()).unwrap();
     }
 }
 
