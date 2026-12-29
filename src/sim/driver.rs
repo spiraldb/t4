@@ -143,11 +143,9 @@ impl SimDriver {
 }
 
 impl AbortableDriver for SimDriver {
-    fn discard_all(&mut self) -> Vec<u64> {
+    fn discard_all(&mut self) {
         self.completions.clear();
-        let mut ops = std::mem::take(&mut self.inflight);
-        ops.sort_unstable_by_key(|op| op.submission_seq);
-        ops.into_iter().map(|op| op.entry.user_data()).collect()
+        self.inflight.clear();
     }
 }
 
@@ -193,8 +191,12 @@ impl IoDriver for SimDriver {
         self.completions.pop_front()
     }
 
-    fn wait_for_progress(&mut self, _request_rx: Option<&mpsc::Receiver<WorkerRequest>>) {
+    fn wait_for_progress(
+        &mut self,
+        _request_rx: Option<&mpsc::Receiver<WorkerRequest>>,
+    ) -> Result<()> {
         let _ = self.execute_at(0);
+        Ok(())
     }
 }
 
@@ -340,7 +342,7 @@ mod tests {
                 user_data: 20,
             })
             .unwrap();
-        driver.wait_for_progress(None);
+        driver.wait_for_progress(None).unwrap();
         let c_read = driver.pop_completion().unwrap();
         assert_eq!(
             (c_read.user_data, c_read.result as usize),
@@ -358,7 +360,7 @@ mod tests {
                 .all(|&b| b == 0xA5)
         );
 
-        // Capped short read + injected EIO + `discard_all` ordering.
+        // Capped short read + injected EIO + `discard_all`.
         let mut short_read_buf = AlignedBuf::new_zeroed(two_pages).unwrap();
         short_read_buf.as_mut_slice().fill(0xEE);
         sim.short_read_next_chunk(PAGE_SIZE);
@@ -421,7 +423,10 @@ mod tests {
                 4,
             )
             .unwrap();
-        assert_eq!(driver.discard_all(), vec![30, 31]);
+        assert!(driver.execute_at(0));
+        driver.discard_all();
+        assert!(driver.pop_completion().is_none());
+        assert!(!driver.execute_at(0));
     }
 
     #[cfg(not(feature = "shuttle"))]

@@ -2,7 +2,6 @@ use std::collections::VecDeque;
 use std::io;
 use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, Ordering};
 
 use io_uring::{EnterFlags, IoUring, opcode, squeue, types};
 use rustix::event::{EventfdFlags, eventfd};
@@ -12,6 +11,7 @@ use crate::io::backend_loop::{CompletionEvent, IoDriver, SubmissionEntry};
 use crate::io::error::{Error, Result};
 use crate::io::file_system::OpenFile;
 use crate::io::io_task::{FilePosition, WorkerRequest};
+use crate::io::submission_bell::SubmissionBell as BellState;
 use crate::io::sync::mpsc;
 
 // Each request fits the u32 queue depth, so its zero-based operation index
@@ -20,44 +20,22 @@ const WAKE_USER_DATA: u64 = u64::MAX;
 
 pub(super) struct SubmissionBell {
     fd: OwnedFd,
-    state: AtomicU8,
+    state: BellState,
 }
 
 impl SubmissionBell {
-    const PENDING: u8 = 1;
-    const PARKED: u8 = 2;
-
     fn new() -> io::Result<Self> {
         Ok(Self {
             fd: eventfd(0, EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK)?,
-            state: AtomicU8::new(0),
+            state: BellState::default(),
         })
     }
 
     pub(super) fn notify(&self) {
-        // Order this load after the channel's SeqCst send or disconnect. If it
-        // sees PENDING, the worker must check the channel again before it parks.
-        if self.state.load(Ordering::SeqCst) == Self::PENDING {
-            return;
-        }
-        // The two swaps serialize the park and the notification. Either the
-        // worker consumes PENDING or exactly one sender takes PARKED.
-        if self.state.swap(Self::PENDING, Ordering::SeqCst) == Self::PARKED {
+        self.state.notify(|| {
             // EAGAIN means that the counter is already readable.
             let _ = retry_on_intr(|| write(&self.fd, &1u64.to_ne_bytes()));
-        }
-    }
-
-    fn prepare_wait(&self) -> bool {
-        if self.state.swap(Self::PARKED, Ordering::SeqCst) == Self::PENDING {
-            self.cancel_wait();
-            return false;
-        }
-        true
-    }
-
-    fn cancel_wait(&self) {
-        self.state.fetch_and(!Self::PARKED, Ordering::SeqCst);
+        });
     }
 
     fn drain(&self) {
@@ -78,7 +56,7 @@ pub(super) struct UringDriver {
     bell: Arc<SubmissionBell>,
     wake: WakePoll,
     files: Box<[OpenFile]>,
-    /// Only a saturated ring of direct file operations can block inside submit.
+    /// A saturated direct I/O batch can wait without a wake poll.
     all_direct_io: bool,
     /// Requested queue depth cap (`ring.submission().capacity()` rounds up to a power of two).
     queue_depth: usize,
@@ -193,61 +171,94 @@ impl UringDriver {
         })
     }
 
-    fn completion_ready(&mut self) -> bool {
-        if !self.ring.completion().is_empty() {
-            return true;
-        }
-        if !self.ring.submission().taskrun() {
-            return false;
-        }
-        self.enter(0, 0);
-        !self.ring.completion().is_empty()
+    // Only the poll can enter the SQ here. In particular, a failed submit
+    // can leave a suffix of user operations that must never reach the kernel.
+    fn enter(&mut self, submit_poll: bool) -> Result<()> {
+        self.enter_with(submit_poll, |ring, count| {
+            // SAFETY: PollAdd references no user buffer. The signal mask is null.
+            unsafe {
+                ring.submitter().enter::<libc::sigset_t>(
+                    count,
+                    1,
+                    EnterFlags::GETEVENTS.bits(),
+                    None,
+                )
+            }
+        })
     }
 
-    fn enter(&self, to_submit: u32, min_complete: u32) {
-        debug_assert!(to_submit <= u32::from(self.wake == WakePoll::Queued));
-        // SAFETY: Only the poll can be submitted here. It references no user
-        // buffer. GETEVENTS also runs deferred task work. The signal mask is null.
-        let _ = unsafe {
-            self.ring.submitter().enter::<libc::sigset_t>(
-                to_submit,
-                min_complete,
-                EnterFlags::GETEVENTS.bits(),
-                None,
-            )
-        };
+    fn enter_with(
+        &mut self,
+        submit_poll: bool,
+        mut enter: impl FnMut(&IoUring, u32) -> io::Result<usize>,
+    ) -> Result<()> {
+        loop {
+            let count = u32::from(submit_poll && self.wake == WakePoll::Queued);
+            let result = enter(&self.ring, count);
+            if count != 0 && self.ring.submission().is_empty() {
+                self.wake = WakePoll::Armed;
+            }
+            match result {
+                Ok(_) => return Ok(()),
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err) if matches!(err.raw_os_error(), Some(libc::EAGAIN | libc::EBUSY)) => {
+                    // Reap any CQEs before another enter. Back off if the
+                    // kernel still lacks resources and the CQ is empty.
+                    if self.ring.completion().is_empty() {
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                    }
+                    return Ok(());
+                }
+                Err(err) => return Err(err.into()),
+            }
+        }
     }
 
     fn submit_with(
         &mut self,
+        request_rx: Option<&mpsc::Receiver<WorkerRequest>>,
         mut submit: impl FnMut(&IoUring, usize) -> io::Result<usize>,
     ) -> Result<()> {
-        while !self.ring.submission().is_empty() {
-            // A full ring must wait for a user slot anyway. One CQE suffices.
-            let wait =
+        loop {
+            let batch = self.unsubmitted();
+            if batch == 0 && self.wake != WakePoll::Queued {
+                return Ok(());
+            }
+            let saturated =
                 self.all_direct_io && self.in_flight == self.queue_depth && self.ready.is_empty();
-            match submit(&self.ring, usize::from(wait)) {
+            // A fresh batch can wait in the submit syscall. The poll is
+            // already active or first in the SQ. An eventfd write before
+            // PollAdd reaches the kernel leaves the descriptor readable.
+            let armed = !saturated
+                && self.wake != WakePoll::Idle
+                && batch > 0
+                && self.in_flight == batch
+                && request_rx.is_some_and(|rx| self.bell.state.prepare_wait(|| rx.is_empty()));
+            let result = submit(&self.ring, usize::from(saturated || armed));
+            if armed {
+                self.bell.state.cancel_wait();
+            }
+            // The poll precedes all batch entries, even on a short submit.
+            if self.wake == WakePoll::Queued && self.ring.submission().len() <= batch {
+                self.wake = WakePoll::Armed;
+            }
+            match result {
                 Ok(0) => {
                     return Err(Error::Io(io::Error::new(
                         io::ErrorKind::WriteZero,
                         "io_uring submitted 0 queued SQEs",
                     )));
                 }
-                Ok(_) => {
-                    // A queued poll always precedes all user SQEs.
-                    if self.wake == WakePoll::Queued {
-                        self.wake = WakePoll::Armed;
-                    }
-                }
+                Ok(_) => {}
                 Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
                 Err(err) if matches!(err.raw_os_error(), Some(libc::EAGAIN | libc::EBUSY)) => {
                     // Never resubmit the queued suffix in a completion-only wait.
                     // An armed eventfd poll cannot guarantee progress.
-                    if !self.completion_ready() {
+                    if self.ring.completion().is_empty() {
                         if self.in_flight == self.unsubmitted() + self.ready.len() {
                             return Err(err.into());
                         }
-                        self.enter(0, 1);
+                        self.enter(false)?;
                     }
                     while let Some(event) = self.reap() {
                         self.ready.push_back(event);
@@ -256,12 +267,10 @@ impl UringDriver {
                 Err(err) => return Err(err.into()),
             }
         }
-        Ok(())
     }
 
     fn reap(&mut self) -> Option<CompletionEvent> {
-        while self.completion_ready() {
-            let cqe = self.ring.completion().next()?;
+        while let Some(cqe) = self.ring.completion().next() {
             if cqe.user_data() == WAKE_USER_DATA {
                 self.wake = WakePoll::Idle;
                 self.bell.drain();
@@ -282,23 +291,6 @@ impl UringDriver {
         // SAFETY: The bell outlives the ring. PollAdd takes no buffer.
         unsafe { self.ring.submission().push(&poll) }.expect("reserved wake slot");
         self.wake = WakePoll::Queued;
-    }
-
-    // The caller verified that the SQ contains no user operations.
-    fn wait_for_request_or_completion(&mut self) {
-        if !self.bell.prepare_wait() {
-            return;
-        }
-        if self.ring.completion().is_empty() {
-            if self.wake == WakePoll::Idle {
-                self.queue_wake_poll();
-            }
-            self.enter(u32::from(self.wake == WakePoll::Queued), 1);
-            if self.wake == WakePoll::Queued && self.ring.submission().is_empty() {
-                self.wake = WakePoll::Armed;
-            }
-        }
-        self.bell.cancel_wait();
     }
 }
 
@@ -321,6 +313,9 @@ impl IoDriver for UringDriver {
             )));
         }
         let sqe = self.build_sqe(entry)?;
+        if self.in_flight == 0 && self.wake == WakePoll::Idle {
+            self.queue_wake_poll();
+        }
         let mut sq = self.ring.submission();
         // SAFETY: `BackendLoop` keeps each operation's `InflightRequest` (and its `AlignedBuf` /
         // `OutputMemory` backing pages) alive and untouched until the matching CQE is reaped, and
@@ -339,7 +334,11 @@ impl IoDriver for UringDriver {
     }
 
     fn submit(&mut self) -> Result<()> {
-        self.submit_with(IoUring::submit_and_wait)
+        self.submit_with(None, IoUring::submit_and_wait)
+    }
+
+    fn submit_or_wait(&mut self, request_rx: &mpsc::Receiver<WorkerRequest>) -> Result<()> {
+        self.submit_with(Some(request_rx), IoUring::submit_and_wait)
     }
 
     /// User SQEs still queued in the submission ring that the kernel has not consumed (including
@@ -355,17 +354,32 @@ impl IoDriver for UringDriver {
         Some(event)
     }
 
-    fn wait_for_progress(&mut self, request_rx: Option<&mpsc::Receiver<WorkerRequest>>) {
+    fn wait_for_progress(
+        &mut self,
+        request_rx: Option<&mpsc::Receiver<WorkerRequest>>,
+    ) -> Result<()> {
         let unsubmitted = self.unsubmitted();
-        if !self.ready.is_empty() || self.in_flight <= unsubmitted || self.completion_ready() {
-            return;
+        if !self.ready.is_empty()
+            || self.in_flight <= unsubmitted
+            || !self.ring.completion().is_empty()
+        {
+            return Ok(());
         }
-        if request_rx.is_some() && unsubmitted == 0 {
-            self.wait_for_request_or_completion();
+        if let Some(rx) = request_rx
+            && unsubmitted == 0
+        {
+            if !self.bell.state.prepare_wait(|| rx.is_empty()) {
+                return Ok(());
+            }
+            if self.wake == WakePoll::Idle {
+                self.queue_wake_poll();
+            }
+            let result = self.enter(true);
+            self.bell.state.cancel_wait();
+            result
         } else {
-            // Backpressure and teardown need only user completions. Never
-            // submit queued operations after a short or failed submit.
-            self.enter(0, 1);
+            // GETEVENTS runs deferred task work without submission.
+            self.enter(false)
         }
     }
 }
@@ -382,7 +396,7 @@ mod tests {
     impl SubmissionBell {
         fn wait_for_parked(&self, expected: bool) {
             let deadline = Instant::now() + Duration::from_secs(5);
-            while (self.state.load(Ordering::SeqCst) == Self::PARKED) != expected {
+            while self.state.is_waiting() != expected {
                 assert!(Instant::now() < deadline, "expected parked = {expected}");
                 std::thread::yield_now();
             }
@@ -402,7 +416,7 @@ mod tests {
 
         fn wait_for_drained(&self) {
             let deadline = Instant::now() + Duration::from_secs(5);
-            while self.state.load(Ordering::SeqCst) == Self::PARKED || self.is_readable() {
+            while self.state.is_waiting() || self.is_readable() {
                 assert!(
                     Instant::now() < deadline,
                     "worker did not wake and drain eventfd"
@@ -416,36 +430,36 @@ mod tests {
     fn early_notification_skips_wait_and_parked_senders_coalesce() {
         let bell = SubmissionBell::new().unwrap();
         bell.notify();
-        assert!(!bell.prepare_wait());
+        assert!(!bell.state.prepare_wait(|| false));
         let mut counter = [0; 8];
         assert_eq!(read(&bell.fd, &mut counter), Err(rustix::io::Errno::AGAIN));
 
-        assert!(bell.prepare_wait());
+        assert!(bell.state.prepare_wait(|| true));
         bell.notify();
         bell.notify();
         assert_eq!(read(&bell.fd, &mut counter), Ok(8));
         assert_eq!(u64::from_ne_bytes(counter), 1);
-        assert!(!bell.prepare_wait());
+        assert!(!bell.state.prepare_wait(|| false));
     }
 
     #[test]
     fn cancel_wait_preserves_a_concurrent_notification() {
         let bell = SubmissionBell::new().unwrap();
         for notify_first in [true, false] {
-            assert!(bell.prepare_wait());
+            assert!(bell.state.prepare_wait(|| true));
             if notify_first {
                 bell.notify();
-                bell.cancel_wait();
+                bell.state.cancel_wait();
+                assert!(bell.state.is_pending());
             } else {
-                bell.cancel_wait();
+                bell.state.cancel_wait();
                 bell.notify();
             }
             bell.notify();
-            assert_eq!(bell.state.load(Ordering::Relaxed), SubmissionBell::PENDING);
+            assert!(bell.state.is_pending());
             assert_eq!(bell.is_readable(), notify_first);
             bell.drain();
-            assert!(!bell.prepare_wait());
-            assert_eq!(bell.state.load(Ordering::Relaxed), 0);
+            assert!(!bell.state.prepare_wait(|| false));
         }
     }
 
@@ -456,6 +470,75 @@ mod tests {
             unsafe { self.ring.submission().push(&nop) }.unwrap();
             self.in_flight += 1;
         }
+    }
+
+    #[test]
+    fn completion_wait_retries_interrupts_and_propagates_fatal_errors() {
+        let mut driver = UringDriver::new(vec![], 2).unwrap();
+        for errno in [
+            libc::EAGAIN,
+            libc::EBUSY,
+            libc::EBADF,
+            libc::EFAULT,
+            libc::EINVAL,
+        ] {
+            let mut errors = [libc::EINTR, errno].into_iter();
+            let result = driver.enter_with(false, |_, count| {
+                assert_eq!(count, 0);
+                Err(io::Error::from_raw_os_error(errors.next().unwrap()))
+            });
+            assert!(errors.next().is_none());
+            if matches!(errno, libc::EAGAIN | libc::EBUSY) {
+                result.unwrap();
+            } else {
+                assert!(matches!(result, Err(Error::Io(err)) if err.raw_os_error() == Some(errno)));
+            }
+        }
+    }
+
+    #[test]
+    fn fresh_batch_arms_before_submit_and_skips_wait_for_a_queued_request() {
+        use crate::io::io_task::FileReadTask;
+
+        let mut driver = UringDriver::new(vec![], 2).unwrap();
+        let bell = driver.bell();
+        let (tx, rx) = mpsc::channel();
+        driver.queue_wake_poll();
+        driver.push_nop(1);
+        bell.notify();
+        let mut waits = Vec::new();
+        driver
+            .submit_with(Some(&rx), |ring, wait| {
+                waits.push(wait);
+                assert!(bell.state.is_waiting());
+                // A sender wins the interval between the empty check and enter.
+                bell.notify();
+                assert!(bell.is_readable());
+                ring.submit_and_wait(wait)
+            })
+            .unwrap();
+        assert_eq!(waits, [1]);
+        assert!(!bell.state.is_waiting());
+        while driver.pop_completion().is_none() {
+            driver.wait_for_progress(None).unwrap();
+        }
+        if driver.wake == WakePoll::Idle {
+            driver.queue_wake_poll();
+        }
+        driver.push_nop(2);
+        let _read = FileReadTask::new(
+            tx,
+            AlignedBuf::new_zeroed(PAGE_SIZE_NZ_U32).unwrap(),
+            FilePosition::new(0, 0),
+        )
+        .unwrap();
+        driver
+            .submit_with(Some(&rx), |ring, wait| {
+                assert!(!bell.state.is_waiting());
+                assert_eq!(wait, 0);
+                ring.submit_and_wait(wait)
+            })
+            .unwrap();
     }
 
     #[test]
@@ -470,7 +553,7 @@ mod tests {
             driver.push_nop(63);
             let mut waits = Vec::new();
             driver
-                .submit_with(|ring, wait| {
+                .submit_with(None, |ring, wait| {
                     waits.push(wait);
                     if waits.len() == 1 {
                         return Err(io::Error::from_raw_os_error(errno));
@@ -481,7 +564,7 @@ mod tests {
             assert_eq!(waits, [1, 0]);
             let mut tags = Vec::new();
             while tags.len() < 64 {
-                driver.wait_for_progress(None);
+                driver.wait_for_progress(None).unwrap();
                 while let Some(event) = driver.pop_completion() {
                     tags.push(event.user_data);
                 }
@@ -499,7 +582,7 @@ mod tests {
             driver.queue_wake_poll();
             driver.submit().unwrap();
             driver.push_nop(1);
-            let result = driver.submit_with(|_, _| Err(io::Error::from_raw_os_error(errno)));
+            let result = driver.submit_with(None, |_, _| Err(io::Error::from_raw_os_error(errno)));
             assert!(matches!(result, Err(Error::Io(err)) if err.raw_os_error() == Some(errno)));
             assert_eq!(driver.unsubmitted(), 1);
         }
@@ -572,7 +655,7 @@ mod tests {
         assert_eq!(driver.unsubmitted(), 1);
         driver.submit().unwrap();
         let completion = loop {
-            driver.wait_for_progress(Some(&rx));
+            driver.wait_for_progress(Some(&rx)).unwrap();
             if let Some(cqe) = driver.pop_completion() {
                 break cqe;
             }
@@ -599,7 +682,7 @@ mod tests {
         driver.submit().unwrap();
         assert_eq!(driver.available_submission_slots(), 0, "taken, not reaped");
         let completion = loop {
-            driver.wait_for_progress(None);
+            driver.wait_for_progress(None).unwrap();
             if let Some(cqe) = driver.pop_completion() {
                 break cqe;
             }
@@ -653,6 +736,7 @@ mod tests {
         // Collect every completion before asserting so an unwind cannot drop an in-flight buffer.
         let mut completions = Vec::new();
         while completions.len() < 2 {
+            driver.wait_for_progress(None).unwrap();
             if let Some(cqe) = driver.pop_completion() {
                 completions.push((cqe.user_data, cqe.result));
             }
@@ -672,9 +756,12 @@ mod tests {
             })
             .unwrap();
         driver.submit().unwrap();
-        let completion = std::iter::repeat_with(|| driver.pop_completion())
-            .find_map(|completion| completion)
-            .unwrap();
+        let completion = loop {
+            driver.wait_for_progress(None).unwrap();
+            if let Some(event) = driver.pop_completion() {
+                break event;
+            }
+        };
         assert_eq!(completion.user_data, 3);
         assert_eq!(completion.result, read_back.len_u32() as i32);
         assert_eq!(&read_back.as_slice()[..6], b"second");
@@ -723,7 +810,7 @@ mod tests {
             drop(write_end);
 
             let first_cqe = loop {
-                driver.wait_for_progress(request_rx);
+                driver.wait_for_progress(request_rx).unwrap();
                 if let Some(cqe) = driver.pop_completion() {
                     break cqe;
                 }
@@ -737,7 +824,7 @@ mod tests {
                 None => {
                     driver.submit().unwrap();
                     loop {
-                        driver.wait_for_progress(None);
+                        driver.wait_for_progress(None).unwrap();
                         if let Some(cqe) = driver.pop_completion() {
                             break cqe;
                         }

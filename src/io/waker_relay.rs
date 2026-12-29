@@ -78,23 +78,13 @@ impl WakeItem {
     }
 }
 
-#[derive(Default)]
-struct RelayChannel {
-    tx: Option<mpsc::Sender<WakeItem>>,
-    closed: bool,
-}
-
-/// Dispatches foreign `Waker::wake()` callbacks on a lazily-spawned helper thread so internal
-/// worker threads (`t4-io-worker`, `t4-disk-writer`) never block on caller/executor locks held
-/// across synchronous teardown.
-///
-/// Closing or dropping `WakerRelay` detaches and closes the sender without joining the helper
-/// thread, so foreign `Waker` or thread-local destructors can never form a teardown join cycle.
+/// The helper thread isolates foreign callbacks from worker locks. If the
+/// helper cannot accept a wake, the caller delivers it with panic isolation.
 pub(crate) struct WakerRelay {
     thread_name: &'static str,
     inline: bool,
     state: AtomicU8,
-    channel: Mutex<RelayChannel>,
+    channel: Mutex<Option<mpsc::Sender<WakeItem>>>,
     #[cfg(test)]
     fail_spawn: AtomicBool,
     #[cfg(test)]
@@ -155,10 +145,10 @@ impl WakerRelay {
             .channel
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if channel.closed {
+        if self.state.load(Ordering::Acquire) == Self::CLOSED {
             return Ok(false);
         }
-        if channel.tx.is_some() {
+        if channel.is_some() {
             return Ok(true);
         }
         #[cfg(test)]
@@ -183,7 +173,7 @@ impl WakerRelay {
                 #[cfg(test)]
                 exited.store(true, Ordering::Release);
             })?;
-        channel.tx = Some(tx);
+        *channel = Some(tx);
         self.state.store(Self::STARTED, Ordering::Release);
         Ok(true)
     }
@@ -193,7 +183,7 @@ impl WakerRelay {
             .channel
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        match &channel.tx {
+        match &*channel {
             Some(tx) => tx.send(item).err().map(|err| err.0),
             None => Some(item),
         }
@@ -206,10 +196,14 @@ impl WakerRelay {
         }
         #[cfg(test)]
         self.relayed_count.fetch_add(1, Ordering::Relaxed);
-        if let Some(item) = self.try_send(item)
-            && matches!(self.try_start(), Ok(true))
-        {
-            let _ = self.try_send(item);
+        let unsent = if matches!(self.try_start(), Ok(true)) {
+            self.try_send(item)
+        } else {
+            Some(item)
+        };
+        // The channel lock must be free before a callback can reenter close().
+        if let Some(item) = unsent {
+            item.deliver();
         }
     }
 
@@ -240,6 +234,10 @@ impl WakerRelay {
     }
 
     pub(crate) fn wake_all(&self, mut wakers: Vec<Waker>) {
+        self.wake_batch(&mut wakers);
+    }
+
+    pub(super) fn wake_batch(&self, wakers: &mut Vec<Waker>) {
         wakers.retain(|waker| {
             if Self::is_inline_safe(waker) {
                 waker.wake_by_ref();
@@ -251,7 +249,7 @@ impl WakerRelay {
         match wakers.len() {
             0 => {}
             1 => self.dispatch(WakeItem::One(wakers.pop().expect("single waker"))),
-            _ => self.dispatch(WakeItem::Batch(wakers)),
+            _ => self.dispatch(WakeItem::Batch(std::mem::take(wakers))),
         }
     }
 
@@ -273,9 +271,8 @@ impl WakerRelay {
                 .channel
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            channel.closed = true;
             self.state.store(Self::CLOSED, Ordering::Release);
-            channel.tx.take()
+            channel.take()
         };
         drop(tx);
     }
@@ -290,7 +287,6 @@ impl WakerRelay {
         self.channel
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .tx
             .is_some()
     }
 
@@ -311,10 +307,7 @@ impl WakerRelay {
             thread_name: "t4-loom-relay",
             inline: false,
             state: AtomicU8::new(Self::STARTED),
-            channel: Mutex::new(RelayChannel {
-                tx: Some(tx),
-                closed: false,
-            }),
+            channel: Mutex::new(Some(tx)),
             fail_spawn: AtomicBool::new(false),
             relayed_count: AtomicUsize::new(0),
             exited: Arc::new(AtomicBool::new(false)),
@@ -394,6 +387,31 @@ mod tests {
     }
 
     #[test]
+    fn spawn_failure_and_close_deliver_inline_even_after_a_panic() {
+        crate::io::test_schedule::TestSchedule::once(|| {
+            let relay = WakerRelay::new("unavailable");
+            relay.set_fail_spawn(true);
+            let (tx, rx) = mpsc::channel();
+            let record = |panic_after_send| {
+                Waker::from(StdArc::new(ThreadRecorder {
+                    tx: tx.clone(),
+                    panic_after_send,
+                }))
+            };
+            relay.wake_all(vec![record(true), record(false)]);
+            relay.close();
+            relay.wake(record(false));
+            for _ in 0..3 {
+                assert_eq!(
+                    rx.try_recv().unwrap(),
+                    thread::current().name().map(str::to_owned)
+                );
+            }
+            assert!(rx.try_recv().is_err());
+        });
+    }
+
+    #[test]
     fn miri_inline_safe_waker_clone_wake_by_ref_wake_and_drop() {
         crate::io::test_schedule::TestSchedule::check(|| {
             struct Counter(AtomicUsize);
@@ -416,7 +434,11 @@ mod tests {
                 w2.wake_by_ref();
                 w2.wake();
             });
-            relay.wake_all(vec![w3.clone(), w3]);
+            let mut batch = vec![w3.clone(), w3];
+            let capacity = batch.capacity();
+            relay.wake_batch(&mut batch);
+            assert!(batch.is_empty());
+            assert_eq!(batch.capacity(), capacity);
             worker.join().unwrap();
 
             assert!(!relay.has_thread());
@@ -465,7 +487,7 @@ pub(super) mod loom_tests {
     }
 
     #[test]
-    fn loom_wake_batch_and_wake_racing_close_deliver_at_most_once() {
+    fn loom_wake_batch_and_wake_racing_close_deliver_exactly_once() {
         loom::model(|| {
             let (relay, rx) = WakerRelay::started_for_loom();
             let relay = StdArc::new(relay);
@@ -491,9 +513,9 @@ pub(super) mod loom_tests {
                 item.deliver();
             }
 
-            assert!(b1_tracker.wakes() <= 1);
+            assert_eq!(b1_tracker.wakes(), 1);
             assert_eq!(b1_tracker.wakes(), b2_tracker.wakes());
-            assert!(single_tracker.wakes() <= 1);
+            assert_eq!(single_tracker.wakes(), 1);
             assert_eq!(StdArc::strong_count(&b1_tracker), 1);
             assert_eq!(StdArc::strong_count(&b2_tracker), 1);
             assert_eq!(StdArc::strong_count(&single_tracker), 1);
@@ -501,7 +523,7 @@ pub(super) mod loom_tests {
     }
 
     #[test]
-    fn loom_wake_with_disconnected_channel_races_close_without_inline_call() {
+    fn loom_disconnected_channel_delivers_inline_despite_close() {
         loom::model(|| {
             let (relay, rx) = WakerRelay::started_for_loom();
             drop(rx);
@@ -522,8 +544,8 @@ pub(super) mod loom_tests {
             producer.join().unwrap();
             closer.join().unwrap();
 
-            assert_eq!(b1_tracker.wakes(), 0);
-            assert_eq!(b2_tracker.wakes(), 0);
+            assert_eq!(b1_tracker.wakes(), 1);
+            assert_eq!(b2_tracker.wakes(), 1);
             assert_eq!(StdArc::strong_count(&b1_tracker), 1);
             assert_eq!(StdArc::strong_count(&b2_tracker), 1);
         });
@@ -551,8 +573,8 @@ pub(super) mod loom_tests {
             producer.join().unwrap();
             closer.join().unwrap();
 
-            assert_eq!(b1_tracker.wakes(), 0);
-            assert_eq!(single_tracker.wakes(), 0);
+            assert_eq!(b1_tracker.wakes(), 1);
+            assert_eq!(single_tracker.wakes(), 1);
             assert_eq!(StdArc::strong_count(&b1_tracker), 1);
             assert_eq!(StdArc::strong_count(&single_tracker), 1);
         });

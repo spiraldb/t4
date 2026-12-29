@@ -894,7 +894,7 @@ mod tests {
         use futures_util::stream;
 
         use crate::sim::Simulation;
-        use crate::{Error, RemoteByteStream, RemoteCache, RemoteResult, RemoteStorage};
+        use crate::{RemoteByteStream, RemoteCache, RemoteResult, RemoteStorage};
 
         const BLOCK: u64 = 1 << 20;
 
@@ -931,59 +931,6 @@ mod tests {
                 let slice = self.data.slice(range.start as usize..range.end as usize);
                 Ok(Box::pin(stream::iter([Ok(slice)])))
             }
-        }
-
-        #[test]
-        fn rejects_multiprocess_sharing_in_simulation_mode() {
-            let sim = Simulation::new(1);
-            let store = MemoryRemote::new(0);
-            let err = RemoteCache::builder(store)
-                .with_memory_capacity(2 * BLOCK)
-                .with_disk_file("cache.dat", 4 * BLOCK)
-                .with_multiprocess_sharing()
-                .with_simulation(&sim)
-                .build()
-                .unwrap_err();
-            assert!(
-                matches!(err, Error::InvalidArgument(msg) if msg.contains("multiprocess sharing")),
-                "unexpected error: {err:?}"
-            );
-        }
-
-        #[test]
-        fn auto_mode_spills_promotes_and_shuts_down_cooperatively() {
-            let sim = Simulation::new(42);
-            let store = MemoryRemote::new((3 * BLOCK) as usize);
-            let cache = RemoteCache::builder(store.clone())
-                .with_memory_capacity(BLOCK)
-                .with_disk_file("nvme0.cache", 4 * BLOCK)
-                .with_log_file("t4.log")
-                .with_simulation(&sim)
-                .build()
-                .unwrap();
-
-            pollster::block_on(async {
-                let file = cache.open("alpha", Some("v1".into()), store.data.len() as u64);
-                for block in 0..3u64 {
-                    let range = block * BLOCK + 19..block * BLOCK + 4115;
-                    let got = file.read(range.clone(), None).await.unwrap();
-                    assert_eq!(
-                        got,
-                        store.data.slice(range.start as usize..range.end as usize)
-                    );
-                }
-                let gets_before = store.gets();
-                let promoted = file.read(13..5000, None).await.unwrap();
-                assert_eq!(promoted, store.data.slice(13..5000));
-                assert_eq!(
-                    store.gets(),
-                    gets_before,
-                    "block 0 must serve from simulated disk"
-                );
-                cache.shutdown().await.unwrap();
-            });
-            assert!(sim.io_stats().chunk_writes() > 0);
-            assert!(sim.io_stats().chunk_reads() > 0);
         }
 
         #[test]

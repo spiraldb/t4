@@ -4,6 +4,7 @@ use std::task::{Context, Poll, Waker};
 
 use crate::io::aligned_buf::AlignedBuf;
 use crate::io::error::{Error, Result};
+use crate::io::sync::atomic::{AtomicBool, Ordering};
 use crate::io::sync::mpsc;
 use crate::io::sync::{Arc, Mutex, catch_foreign_unwind, cooperative_yield};
 use crate::io::waker_relay::WakerRelay;
@@ -13,7 +14,7 @@ pub(crate) type PendingWriteCompletion = PendingCompletion<()>;
 
 /// Ensures every request accepted onto the worker channel completes even if the worker unwinds or
 /// drops its receiver concurrently with `Sender::send`, routing orphaned read wakers through
-/// [`WakerRelay`] so foreign wakers never execute inline on `t4-io-worker`.
+/// [`WakerRelay`].
 pub(crate) struct PendingCompletion<T> {
     completion: Option<Arc<TaskCompletion<T>>>,
     relay: Option<Arc<WakerRelay>>,
@@ -121,6 +122,9 @@ pub(crate) struct PageWrite {
 }
 
 pub(crate) struct TaskCompletion<T> {
+    // A poll can prepare its waker outside the lock. Only the mutex grants
+    // ownership of the result or the registered waker.
+    ready: AtomicBool,
     inner: Mutex<TaskCompletionState<T>>,
 }
 
@@ -133,25 +137,28 @@ enum TaskCompletionState<T> {
 impl<T> TaskCompletion<T> {
     pub(crate) fn new() -> Self {
         Self {
+            ready: AtomicBool::new(false),
             inner: Mutex::new(TaskCompletionState::Pending(None)),
         }
     }
 
     pub(crate) fn ready(result: Result<T>) -> Self {
         Self {
+            ready: AtomicBool::new(true),
             inner: Mutex::new(TaskCompletionState::Ready(result)),
         }
     }
 
     pub(crate) fn complete_taking_waker(&self, result: Result<T>) -> Option<Waker> {
-        match std::mem::replace(
-            &mut *self
-                .inner
-                .lock()
-                .expect("task completion mutex poisoned while completing"),
-            TaskCompletionState::Ready(result),
-        ) {
-            TaskCompletionState::Pending(waker) => waker,
+        let mut inner = self
+            .inner
+            .lock()
+            .expect("task completion mutex poisoned while completing");
+        match std::mem::replace(&mut *inner, TaskCompletionState::Ready(result)) {
+            TaskCompletionState::Pending(waker) => {
+                self.ready.store(true, Ordering::Release);
+                waker
+            }
             TaskCompletionState::Ready(_) => panic!("task completion completed twice"),
             TaskCompletionState::Consumed => {
                 panic!("task completion completed after result was consumed")
@@ -167,13 +174,8 @@ impl<T> TaskCompletion<T> {
         }
     }
 
-    /// Never blocks: a completion held by its completer just then reads as not ready.
-    #[cfg(unix)]
     pub(crate) fn is_ready(&self) -> bool {
-        matches!(
-            self.inner.try_lock().as_deref(),
-            Ok(TaskCompletionState::Ready(_))
-        )
+        self.ready.load(Ordering::Acquire)
     }
 
     pub(crate) fn cancel(&self) {
@@ -191,61 +193,35 @@ impl<T> TaskCompletion<T> {
     }
 
     pub(crate) fn poll_result(&self, cx: &mut Context<'_>) -> Poll<Result<T>> {
-        {
-            let mut inner = self
-                .inner
-                .lock()
-                .expect("task completion mutex poisoned while polling");
-            match &mut *inner {
-                TaskCompletionState::Ready(_) => {
-                    let TaskCompletionState::Ready(result) =
-                        std::mem::replace(&mut *inner, TaskCompletionState::Consumed)
-                    else {
-                        unreachable!("state changed while polling completion");
-                    };
-                    return Poll::Ready(result);
-                }
-                TaskCompletionState::Pending(Some(existing)) if cx.waker().will_wake(existing) => {
-                    drop(inner);
-                    cooperative_yield();
-                    return Poll::Pending;
-                }
-                TaskCompletionState::Pending(_) => {}
-                TaskCompletionState::Consumed => {
-                    drop(inner);
-                    panic!("task completion polled after result consumed");
-                }
+        // A clone can reenter completion. Check the authoritative state after
+        // the clone, and release the lock before either waker can drop.
+        let new_waker = (!self.is_ready()).then(|| cx.waker().clone());
+        let mut inner = self
+            .inner
+            .lock()
+            .expect("task completion mutex poisoned while polling");
+        match &mut *inner {
+            TaskCompletionState::Pending(waker) => {
+                let old = waker.replace(new_waker.expect("completion cannot revert to pending"));
+                drop(inner);
+                drop(old);
+                cooperative_yield();
+                Poll::Pending
+            }
+            TaskCompletionState::Ready(_) => {
+                let TaskCompletionState::Ready(result) =
+                    std::mem::replace(&mut *inner, TaskCompletionState::Consumed)
+                else {
+                    unreachable!("state changed while polling completion");
+                };
+                self.ready.store(false, Ordering::Release);
+                Poll::Ready(result)
+            }
+            TaskCompletionState::Consumed => {
+                drop(inner);
+                panic!("task completion polled after result consumed");
             }
         }
-        // Clone outside `self.inner` so custom `RawWaker` vtables cannot deadlock.
-        let new_waker = cx.waker().clone();
-        let (poll, dropped_waker) = {
-            let mut inner = self
-                .inner
-                .lock()
-                .expect("task completion mutex poisoned while polling");
-            match &mut *inner {
-                TaskCompletionState::Pending(waker) => (Poll::Pending, waker.replace(new_waker)),
-                TaskCompletionState::Ready(_) => {
-                    let TaskCompletionState::Ready(result) =
-                        std::mem::replace(&mut *inner, TaskCompletionState::Consumed)
-                    else {
-                        unreachable!("state changed while polling completion");
-                    };
-                    (Poll::Ready(result), Some(new_waker))
-                }
-                TaskCompletionState::Consumed => {
-                    drop(inner);
-                    drop(new_waker);
-                    panic!("task completion polled after result consumed");
-                }
-            }
-        };
-        drop(dropped_waker);
-        if poll.is_pending() {
-            cooperative_yield();
-        }
-        poll
     }
 }
 
@@ -533,11 +509,14 @@ mod tests {
                 Poll::Pending
             ));
 
+            assert!(!completion.is_ready());
             completion.complete(Ok(42));
+            assert!(completion.is_ready());
             assert!(flag.called.load(Ordering::Acquire));
 
             let poll = completion.poll_result(&mut Context::from_waker(Waker::noop()));
             assert!(matches!(poll, Poll::Ready(Ok(42))));
+            assert!(!completion.is_ready());
         });
     }
 

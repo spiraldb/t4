@@ -141,7 +141,18 @@ impl T4Caching {
         location: &Path,
         range: Range<u64>,
     ) -> object_store::Result<Bytes> {
-        self.read_bytes(location, range).await
+        let ready = self.cached_ready_known_file(location);
+        if let Some(file) = &ready
+            && range.start < range.end
+            && !Self::bounded_crosses_eof(&range, file.meta().size)
+        {
+            match self.backend.cached_block(file, range.clone(), None) {
+                CachedBlock::Hit(bytes) => return Ok(bytes),
+                CachedBlock::Miss => {}
+                CachedBlock::Bypass => return Box::pin(self.forward_bytes(location, range)).await,
+            }
+        }
+        self.read_bytes_miss(location, range, ready).await
     }
 
     /// The size of the version of `location` the cache holds, asking the inner store nothing: a
@@ -277,8 +288,36 @@ impl T4Caching {
         self.backend.known.remember_listed(listed)
     }
 
-    /// A canceled probe can publish metadata before the owner acknowledges its retirement.
+    // Keep the HEAD and shared barrier futures out of warm adapter reads.
+    #[inline]
+    fn cached_ready_known_file(&self, location: &Path) -> Option<Arc<KnownFile>> {
+        self.backend
+            .known
+            .get(location)
+            .filter(|file| !self.backend.needs_retirement_sync(file))
+    }
+
+    #[inline]
     pub(super) async fn known_file(
+        &self,
+        location: &Path,
+    ) -> object_store::Result<(Arc<KnownFile>, bool)> {
+        if let Some(file) = self.cached_ready_known_file(location) {
+            return Ok((file, true));
+        }
+        self.known_file_miss(location).await
+    }
+
+    /// A canceled probe can publish metadata before the owner acknowledges its retirement.
+    #[cold]
+    fn known_file_miss<'a>(
+        &'a self,
+        location: &'a Path,
+    ) -> BoxFuture<'a, object_store::Result<(Arc<KnownFile>, bool)>> {
+        Box::pin(self.resolve_known_file(location))
+    }
+
+    async fn resolve_known_file(
         &self,
         location: &Path,
     ) -> object_store::Result<(Arc<KnownFile>, bool)> {
@@ -292,6 +331,14 @@ impl T4Caching {
         };
         self.backend.sync_retirement(&file).await;
         Ok((file, cached))
+    }
+
+    #[cold]
+    fn refresh_metadata<'a>(
+        &'a self,
+        location: &'a Path,
+    ) -> BoxFuture<'a, object_store::Result<Arc<KnownFile>>> {
+        Box::pin(self.ask_store(location))
     }
 
     /// The store's own answer, whether or not it is kept.
@@ -325,28 +372,59 @@ impl T4Caching {
             self.backend.sync_retirement(&file).await;
             return Ok(file);
         }
-        self.ask_store(&file.meta().location).await
+        self.refresh_metadata(&file.meta().location).await
     }
 
-    /// As `get_range` reads, without fetching attributes that `get_range` discards.
-    async fn read_bytes(&self, location: &Path, range: Range<u64>) -> object_store::Result<Bytes> {
-        let (mut file, cached) = self.known_file(location).await?;
-        if cached && Self::bounded_crosses_eof(&range, file.meta().size) {
-            file = self.ask_store(location).await?;
-        }
-        if file.meta().e_tag.is_some()
-            && let Ok(known) = ObjectRead::bounded_bytes_of(range.clone(), file.meta().size)
-        {
-            let extensions = Extensions::new();
-            let reader = ObjectRead::new(&self.backend, &file, &extensions, None);
-            match reader.read_cached(known).await {
-                Ok(Some(bytes)) => return Ok(bytes),
-                Ok(None) | Err(object_store::Error::Precondition { .. }) => {}
-                Err(error) => return Err(error),
+    #[cold]
+    fn read_bytes_miss<'a>(
+        &'a self,
+        location: &'a Path,
+        range: Range<u64>,
+        ready: Option<Arc<KnownFile>>,
+    ) -> BoxFuture<'a, object_store::Result<Bytes>> {
+        Box::pin(async move {
+            // For a valid range, get_range already checked the ready snapshot for
+            // resident bytes. A new snapshot needs its own cache check.
+            let checked = ready.is_some();
+            let (mut file, cached) = match ready {
+                Some(file) => (file, true),
+                None => self.resolve_known_file(location).await?,
+            };
+            let refresh = cached && Self::bounded_crosses_eof(&range, file.meta().size);
+            if refresh {
+                file = self.ask_store(location).await?;
             }
-        }
+            if file.meta().e_tag.is_some()
+                && let Ok(known) = ObjectRead::bounded_bytes_of(range.clone(), file.meta().size)
+            {
+                let extensions = Extensions::new();
+                let reader = ObjectRead::new(&self.backend, &file, &extensions, None);
+                let result = if checked && !refresh {
+                    reader.read_through_checked(known).await
+                } else {
+                    reader.read_cached(known).await
+                };
+                match result {
+                    Ok(Some(bytes)) => return Ok(bytes),
+                    Ok(None) | Err(object_store::Error::Precondition { .. }) => {}
+                    Err(error) => return Err(error),
+                }
+            }
+            self.forward_bytes(location, range).await
+        })
+    }
+
+    #[cold]
+    async fn forward_bytes(
+        &self,
+        location: &Path,
+        range: Range<u64>,
+    ) -> object_store::Result<Bytes> {
         let options = GetOptions::new().with_range(Some(range));
-        self.forward(location, options).await?.bytes().await
+        self.forward_checked(location, options, |_| Ok(()))
+            .await?
+            .bytes()
+            .await
     }
 
     /// Each untagged span must agree with the initial metadata and the other spans.
@@ -449,12 +527,13 @@ impl T4Caching {
 
     /// The store's answer to a read the cache can't serve: it may find the file changed, so it is
     /// kept, and any body stream error invalidates `KnownFiles` and `PathTable`.
-    async fn forward(
-        &self,
-        location: &Path,
+    #[cold]
+    fn forward<'a>(
+        &'a self,
+        location: &'a Path,
         options: GetOptions,
-    ) -> object_store::Result<GetResult> {
-        self.forward_checked(location, options, |_| Ok(())).await
+    ) -> BoxFuture<'a, object_store::Result<GetResult>> {
+        Box::pin(self.forward_checked(location, options, |_| Ok(())))
     }
 
     async fn forward_checked(
@@ -598,7 +677,7 @@ impl ObjectStore for T4Caching {
                     .as_ref()
                     .is_some_and(|range| Self::range_crosses_eof(range, file.meta().size))
             {
-                file = self.ask_store(location).await?;
+                file = self.refresh_metadata(location).await?;
             }
             if file.meta().e_tag.is_none() {
                 return self.forward(location, options).await;
@@ -675,7 +754,7 @@ impl ObjectStore for T4Caching {
                     .iter()
                     .any(|range| Self::bounded_crosses_eof(range, file.meta().size))
             {
-                file = self.ask_store(location).await?;
+                file = self.refresh_metadata(location).await?;
             }
             cached = false;
             let clamped: Vec<Range<u64>> = ranges
@@ -705,7 +784,7 @@ impl ObjectStore for T4Caching {
             match result {
                 Ok(result) => return Ok(result),
                 Err(object_store::Error::Precondition { .. }) if attempt + 1 < MAX_ATTEMPTS => {
-                    file = self.ask_store(location).await?;
+                    file = self.refresh_metadata(location).await?;
                 }
                 Err(error) => return Err(error),
             }
@@ -838,7 +917,47 @@ impl MultipartUpload for ForgettingUpload {
     }
 }
 
+enum CachedBlock {
+    Hit(Bytes),
+    Miss,
+    Bypass,
+}
+
 impl ObjectBackend {
+    #[inline]
+    fn needs_retirement_sync(&self, file: &KnownFile) -> bool {
+        file.needs_retirement_sync(&self.cache.cache_store)
+    }
+
+    #[inline]
+    fn cached_block(
+        &self,
+        file: &KnownFile,
+        range: Range<u64>,
+        intent: Option<ReadIntent>,
+    ) -> CachedBlock {
+        let meta = file.meta();
+        let Some(e_tag) = meta.e_tag.as_deref() else {
+            return CachedBlock::Bypass;
+        };
+        if !file.is_live_verified() && !self.can_read_cache(meta) {
+            return CachedBlock::Bypass;
+        }
+        let Some(cache) = self.local_cache() else {
+            return CachedBlock::Miss;
+        };
+        cache
+            .try_read_resident_block(
+                meta.location.as_ref().as_bytes(),
+                e_tag,
+                meta.size,
+                range,
+                intent,
+                Some(file.version_hint()),
+            )
+            .map_or(CachedBlock::Miss, CachedBlock::Hit)
+    }
+
     #[inline]
     pub(super) async fn sync_retirement(&self, file: &KnownFile) {
         file.sync_retirement(&self.cache.cache_store).await;
@@ -925,29 +1044,14 @@ impl<'a> ObjectRead<'a> {
         &self,
         range: Range<u64>,
     ) -> object_store::Result<Option<Bytes>> {
-        let meta = self.file.meta();
-        if !self.file.is_live_verified() && !self.store.can_read_cache(meta) {
-            return Ok(None);
+        match self
+            .store
+            .cached_block(self.file, range.clone(), self.intent)
+        {
+            CachedBlock::Hit(bytes) => Ok(Some(bytes)),
+            CachedBlock::Bypass => Ok(None),
+            CachedBlock::Miss => self.read_through_checked_miss(range).await,
         }
-        let Some(e_tag) = meta.e_tag.as_deref() else {
-            return Ok(None);
-        };
-        let intent = self.intent;
-        if let Some(cache) = self.store.local_cache() {
-            let path = meta.location.as_ref().as_bytes();
-            let resident = cache.try_read_resident_block(
-                path,
-                e_tag,
-                meta.size,
-                range.clone(),
-                intent,
-                Some(self.file.version_hint()),
-            );
-            if resident.is_some() {
-                return Ok(resident);
-            }
-        }
-        self.read_through_checked_miss(range).await
     }
 
     #[cold]

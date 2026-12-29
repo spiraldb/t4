@@ -589,48 +589,45 @@ mod tests {
         let size = 9 * MIB + MIB / 2;
         let whole = [BlockSource::Remote; 10];
         let across_footer = [BlockSource::Remote; 4];
-        for fetches in [
-            FetchRuns::default(),
-            FetchRuns::racing_footers(NonZeroU8::MIN),
-        ] {
-            for path in [b"t/a.parquet".as_slice(), b"t/a.vortex".as_slice()] {
-                for intent in [None, Some(ReadIntent::Latency)] {
-                    assert_eq!(
-                        plan_by(fetches, path, size, intent, 0, &whole),
-                        [
-                            PlannedGet::once(0..4),
-                            PlannedGet::once(4..8),
-                            PlannedGet::once(8..10)
-                        ],
-                        "runs split only by NORMAL_GET_MOST, not at footer_start"
-                    );
-                    assert_eq!(
-                        plan_by(fetches, path, size, intent, 5, &across_footer),
-                        [PlannedGet::once(5..9)],
-                        "a run crossing file_size - 2 MiB stays one GET"
-                    );
-                    assert_eq!(
-                        plan_by(fetches, path, size, intent, 9, &[BlockSource::Remote]),
-                        [PlannedGet::once(9..10)],
-                        "a cold tail read sends one GET"
-                    );
-                    assert_eq!(
-                        plan_by(fetches, path, MIB, intent, 0, &[BlockSource::Remote]),
-                        [PlannedGet::once(0..1)],
-                        "a small file sends one GET"
-                    );
-                    assert_eq!(
-                        plan_by(fetches, path, 3 * MIB + MIB / 2, intent, 0, &across_footer),
-                        [PlannedGet::once(0..4)],
-                        "a 3.5 MiB file stays one GET without splitting at footer_start"
-                    );
-                }
-                for intent in [Some(ReadIntent::Throughput), Some(ReadIntent::Warm)] {
-                    assert_eq!(
-                        plan_by(fetches, path, size, intent, 0, &whole),
-                        [PlannedGet::once(0..10)]
-                    );
-                }
+        let fetches = FetchRuns::default();
+        assert_eq!(fetches, FetchRuns::racing_footers(NonZeroU8::MIN));
+        for path in [b"t/a.parquet".as_slice(), b"t/a.vortex".as_slice()] {
+            for intent in [None, Some(ReadIntent::Latency)] {
+                assert_eq!(
+                    plan_by(fetches, path, size, intent, 0, &whole),
+                    [
+                        PlannedGet::once(0..4),
+                        PlannedGet::once(4..8),
+                        PlannedGet::once(8..10)
+                    ],
+                    "runs split only by NORMAL_GET_MOST, not at footer_start"
+                );
+                assert_eq!(
+                    plan_by(fetches, path, size, intent, 5, &across_footer),
+                    [PlannedGet::once(5..9)],
+                    "a run crossing file_size - 2 MiB stays one GET"
+                );
+                assert_eq!(
+                    plan_by(fetches, path, size, intent, 9, &[BlockSource::Remote]),
+                    [PlannedGet::once(9..10)],
+                    "a cold tail read sends one GET"
+                );
+                assert_eq!(
+                    plan_by(fetches, path, MIB, intent, 0, &[BlockSource::Remote]),
+                    [PlannedGet::once(0..1)],
+                    "a small file sends one GET"
+                );
+                assert_eq!(
+                    plan_by(fetches, path, 3 * MIB + MIB / 2, intent, 0, &across_footer),
+                    [PlannedGet::once(0..4)],
+                    "a 3.5 MiB file stays one GET without splitting at footer_start"
+                );
+            }
+            for intent in [Some(ReadIntent::Throughput), Some(ReadIntent::Warm)] {
+                assert_eq!(
+                    plan_by(fetches, path, size, intent, 0, &whole),
+                    [PlannedGet::once(0..10)]
+                );
             }
         }
     }
