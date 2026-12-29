@@ -117,12 +117,15 @@ table.
    with `version: None`, `t4` reserves 1 leading byte (`0xff`) for the
    immutable key prefix. The path limit is 1,023 bytes.
 
-   Each leaf in `PathTable` stores a pointer-sized `Arc<FileEntry>`.
-   The shared `FileEntry` holds the version ID and size.
+   On 64-bit targets, the path B-tree in `PathTable` stores each value in
+   a 16-byte leaf slot `(size, Arc<FileEntry>)`. A version lookup compares the inline
+   `u64` size before it dereferences the `Arc` to compare the ETag.
+   The secondary index `LiveVersionIds` stores a pointer-sized `Arc<FileEntry>`
+   for each ID. Both indexes share the same `FileEntry` allocation.
+   It holds the version ID and size, the path and ETag, and one `referenced` bit.
 
-   `PathTable` uses second-chance FIFO. The path and ID indexes share one
-   buffer for the path and ETag and one `referenced` bit per entry.
-   A read through either index can set that bit. Eviction clears the bit
+   `PathTable` uses second-chance FIFO.
+   A read through either index can set the bit. Eviction clears the bit
    and moves a referenced entry to the tail. After one full pass, eviction
    removes the oldest live entry even if readers set its bit again.
 
@@ -481,8 +484,8 @@ table.
 
 | Module | Responsibility | Decisions |
 |---|---|---|
-| `src/cache/t4_caching/` | `T4Caching`, `FileHandle`, `CacheBuilder`, `remote.rs` (`RemoteCache`, `RemoteStorage`, `RemoteFile`), `object_store_integration.rs` (`KnownFiles`), `write_staging.rs` | 10, 11 |
-| `src/cache/cache_stores/` | `CacheStore` trait, `InProcessCacheStore`, and multiprocess `SharedCacheStore` (`11-shared-mode.md`) | 3, 10 |
+| `src/cache/t4_caching/` | `T4Caching`, `FileHandle`, `CacheBuilder`, `remote.rs` (`RemoteCache`, `RemoteStorage`, `RemoteFile`), `known_files/` (`KnownFiles`), `write_staging.rs` | 10, 11 |
+| `src/cache/cache_stores/` | `CacheStore` enum, `CacheStoreFetch` trait, `InProcessCacheStore`, and multiprocess `SharedCacheStore` (`11-shared-mode.md`) | 3, 10 |
 | `src/cache/network/` | `Network`, `RangeReader`, racing and streaming `GET` execution (`get.rs`), and `GetQueue` (`get_queue/`) | 10 |
 | `src/cache/storage/cache_store/` | `ObjectCache` reads, fills (`FetchedBlocks`), promotions, evictions (`publication.rs`), `write_through.rs`, and `disk_writer/` (`DiskWriter`, `PendingDisk`, `batch.rs`) | 3, 7, 8, 9 |
 | `src/cache/storage/in_flight.rs` | `InFlight` fetch deduplication and wait timeouts | 4, 10 |
@@ -491,7 +494,7 @@ table.
 | `src/cache/storage/index/` | `PathTable`, `BlockTable`, `FileVersion`, `PageWindow`, and `ReadPlan` | 1, 4, 5, 6 |
 | `src/cache/bounded_path_map.rs` | Bounded path map shared by `PathTable` and `KnownFiles` | 4, 11 |
 | `src/cache/read_output.rs`, `src/cache/page_align.rs` | Page-aligned output buffers and Verus-verified alignment/layout arithmetic | 3 |
-| `src/cache/storage/{chunks,memory,disk}/`, `src/cache/storage/{cache_file_owner,write_admission}.rs` | Free-chunk bitmap, `ChunkTable`, `MemoryPool` + `caller_pins.rs`, `DiskChunks`, `CacheFiles`, `DriveHeadroom`, `CacheFileOwner`, and `AdmissionGate` | 2, 3, 8, 9, 11 |
+| `src/cache/storage/{chunks,memory,disk}/`, `src/cache/storage/{cache_file_owner,write_admission}.rs` | Free-chunk bitmap, `ChunkTable`, `MemoryPool` + `caller_pins/`, `DiskChunks`, `CacheFiles`, `DriveHeadroom`, `CacheFileOwner`, and `AdmissionGate` | 2, 3, 8, 9, 11 |
 | `src/io/` | `IoWorker`, Linux `io_uring`, fallback thread pool, simulated driver, and `AlignedBuf` | 2 |
 | `src/sim/` | Deterministic simulation engine (`Simulation`), virtual clock, and fault-injecting in-memory disk (`simulation` feature) | 9 |
 

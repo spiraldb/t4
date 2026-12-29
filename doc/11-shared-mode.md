@@ -69,7 +69,7 @@ Spiral's `ManagedStore`), and an idle-exiting daemon drops warm cache state
    - **Start read (`start_read`):** Resolves the file version (minted once by
      the owner so `GetQueue` merge keys agree across processes). It serves
      resident memory and disk hits (zero-copy for owner single-block memory
-     hits, copied into the output span for clients) and returns a `ReadRound`.
+     hits, copied into the output span for clients) and returns a `StoreRound`.
    - **Plan and claim (`plan_gets`):** `TierWork::locate` gathers block
      sources into a `LocatedRun` holding claims in `HeldRun`. The caller's
      fetch half runs `ReadPolicy::plan` locally (`LocatedRun::planned_by`)
@@ -209,8 +209,13 @@ Spiral's `ManagedStore`), and an idle-exiting daemon drops warm cache state
        transferring bytes inside socket frames.
    - **Span management and active-span exclusivity:** The client allocates
      page-aligned spans first-fit (`FreeSpans`) and merges adjacent freed
-     spans. On Linux, it hole-punches freed spans `>= 2 MiB` with
-     `fallocate(PUNCH_HOLE)`. On the owner side, `OwnerRegion` tracks every
+     spans. On Linux, the client keeps the first 8 MiB of the region
+     (`ClientRegion::HOT_BYTES`) mapped for reuse. For a freed span of at
+     least 2 MiB, `ClientRegion::punch_range` selects only the portion at
+     region offsets of 8 MiB or more. The client requests `FALLOC_FL_PUNCH_HOLE`
+     only for that portion.
+
+     On the owner side, `OwnerRegion` tracks every
      in-use span in a `BTreeMap<u64, u64>` (`ActiveOwnerSpan` for read
      outputs, `BorrowedOwnerSpan` for staging copies). It rejects any
      overlapping span via `enter_span`.
@@ -449,7 +454,7 @@ reachable `v*` tag (`bench/ci/workflow_policy.py`).
 | `src/cache/storage/` | Storage half: `ObjectCache`, index, `InFlight`, memory and disk tiers |
 | `src/cache/network/` | Fetch half: GET execution, `GetQueue`, racing, `ReadPolicy` |
 | `src/cache/t4_caching/` | `CacheBuilder::with_multiprocess_sharing`, `T4Caching`, `RemoteCache` |
-| `src/cache/cache_stores/mod.rs` | `CacheStore`, `ReadRound`, `CacheStoreFetch`, `FileVersionKey` |
+| `src/cache/cache_stores/mod.rs` | `CacheStore`, `StoreRound`, `CacheStoreFetch`, `FileVersionKey` |
 | `src/cache/cache_stores/in_process.rs` | Unshared `InProcessCacheStore` |
 | `src/cache/cache_stores/shared/mod.rs` | `SharedCacheStore` ownership, client delegation, failover |
 | `src/cache/cache_stores/shared/spin_wait.rs` | `SpinWait::BEFORE_SLEEP` (100 µs spin before sleep) |
@@ -461,7 +466,7 @@ reachable `v*` tag (`bench/ci/workflow_policy.py`).
 | `src/cache/cache_stores/shared/protocol/handshake.rs` | `Hello`, `SCM_RIGHTS` descriptor passing, `CLOEXEC`, and admission checks |
 | `src/cache/cache_stores/shared/protocol/region/` | `ClientRegion`, `OwnerRegion`, `FreeSpans`, active-span exclusivity, volatile staging copy |
 | `src/cache/cache_stores/shared/fuzzing/`, `src/cache/t4_caching/shared_fuzzing/` | `shared_owner` fuzz client/frame script and end-to-end session runner |
-| `src/cache/t4_caching/tests/sharing.rs`, `processes.rs` | In-process Shuttle tests and real multi-process OS tests |
+| `src/cache/t4_caching/tests/version_coherence/sharing.rs`, `src/cache/t4_caching/tests/sharing/`, `src/cache/t4_caching/tests/processes.rs` | Shared version coherence, in-process Shuttle tests, and OS tests across processes |
 | `src/cache/t4_caching/shared_scenario/` | Scripted multi-process Shuttle scenario runner (`shared_mode` fuzz target and fixed scripts) |
 
 For the seeded concurrency test corpus, replay instructions, and retained
