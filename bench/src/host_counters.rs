@@ -2,7 +2,7 @@
 
 use std::fmt;
 use std::fs;
-use std::io::{self, Read};
+use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -18,11 +18,6 @@ impl PageCache {
         Command::new("sync").status()?;
         fs::write("/proc/sys/vm/drop_caches", "3")
             .map_err(|error| format!("dropping the page cache (run as root): {error}"))?;
-        // The flush also evicts executable pages that the harness read before launch.
-        // Read them from the root volume before the timed pass.
-        let mut executable = fs::File::open("/proc/self/exe")?;
-        let mut buffer = vec![0; 1 << 20];
-        while executable.read(&mut buffer)? != 0 {}
         Ok(())
     }
 

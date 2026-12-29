@@ -265,7 +265,7 @@ fn owner_reads_hot(bencher: Bencher, len: u64) {
 }
 
 #[divan::bench(
-    // Even the 2 MiB read fits inside the 8 MiB prefix that Linux leaves intact.
+    // Linux punches spans of at least 2 MiB when the client returns them.
     args = [4 << 10, BLOCK_BYTES, 2 * BLOCK_BYTES],
     sample_count = CLIENT_HOT_SAMPLE_COUNT,
     sample_size = CLIENT_HOT_SAMPLE_SIZE,

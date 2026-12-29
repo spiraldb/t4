@@ -230,22 +230,27 @@ fn waker_slots_replace_and_register_again_after_a_wake() {
         let mut slot = None;
         let (first, old) = FlagWaker::new();
         let (second, new) = FlagWaker::new();
-        for waker in [&old, &old, &new] {
+        let mut poll_pending = |waker: &Waker| {
             let cx = Context::from_waker(waker);
             let poll = WakerSlots::poll_locked(&mut slot, &cx, lock, |s| (None::<()>, s));
             assert!(poll.is_pending());
             assert_eq!(lock().len(), 1);
-        }
+        };
+        poll_pending(&old);
+        poll_pending(&old);
+        poll_pending(&new);
         let batch = lock().take_all();
         WakerSlots::wake_all(batch);
         assert!(!first.take());
         assert!(second.take());
 
         // A wake drains the registry, but the waiter still holds its old slot ID.
-        let cx = Context::from_waker(&new);
-        let poll = WakerSlots::poll_locked(&mut slot, &cx, lock, |s| (None::<()>, s));
-        assert!(poll.is_pending());
-        assert!(lock().is_current(&slot, &new));
+        poll_pending(&new);
+        let batch = lock().take_all();
+        WakerSlots::wake_all(batch);
+        assert!(second.take());
+
+        poll_pending(&new);
         WakerSlots::clear_locked(&mut slot, lock, |s| s);
         assert!(lock().is_empty());
     });
@@ -1151,11 +1156,15 @@ fn arbtest_wait_batch_deadlines_and_streaming_rearm() {
                         Pin::new(&mut batch.wait).poll(&mut Context::from_waker(&batch.waker));
                     if now < batch.last_progress_at + timeout && batch.expected.contains(&None) {
                         assert!(result.is_pending());
+                        assert!(!batch.flag.take());
                         for (fetch, end) in batch.fetches.iter().zip(&batch.expected) {
                             let state = fetch.state();
                             assert_eq!(state.waiters.len(), usize::from(end.is_none()));
                             if end.is_none() {
-                                assert!(state.waiters.entries[0].1.will_wake(&batch.waker));
+                                let registered = state.waiters.entries[0].1.clone();
+                                drop(state);
+                                registered.wake();
+                                assert!(batch.flag.take());
                             }
                         }
                     } else {

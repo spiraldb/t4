@@ -200,9 +200,7 @@ PR CI compiles all `t4-fuzz` binaries with `RUSTFLAGS="--cfg t4_simulated"` in `
   - `required` is the single branch-ruleset gate aggregating all jobs above.
 - `.github/workflows/fuzz.yml` runs nightly at 10:00 UTC (and on `workflow_dispatch`) for the 6 libFuzzer targets, `dst-and-chaos-sweep`, `shuttle-fresh-seeds`, and `ephyra-fresh-seed`, reporting failures through `.github/actions/report-ci-failure`.
 - `.github/workflows/benchmarks.yml` and `.github/workflows/benchmarks-trigger.yml` manage paired bare-metal benchmarks:
-  - Internal PRs run on `c8gd.metal-24xl` for benchmark harness changes or the `benchmark` label. Label removal also triggers a new plan.
-  - Relevant merge groups and scheduled runs on `main` use the same instance family. The workflow builds the optional release anchor first, then the base, then HEAD.
-  - Both comparisons check the requested suite. The runs must agree on NVMe topology and raw drive count when they report those fields.
+  - The workflows run on RunsOn `c8gd.metal-24xl` (ARM64 Graviton4 with local NVMe RAID0) for `benchmark`-labeled internal PRs, benchmark-relevant `merge_group` batches, and daily `main` runs (`benchmarks-trigger.yml`).
   - Only gated full runs with the `[scheduled]` tag can advance the daily reference. Manual dispatches carry the `[manual]` tag.
   - The suite requires direct I/O for `shared_reads`. The standalone binary accepts `T4_BENCH_ALLOW_BUFFERED_IO=1` for local tests.
   - `compaction_lazy_path_churn` requires log rotation after warmup and checks disk hits for measured paths after restart. Warmup paths do not count. Both rates use requested bytes, and `durable_gb_per_s` includes shutdown time.
