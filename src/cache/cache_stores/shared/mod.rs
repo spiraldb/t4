@@ -220,7 +220,7 @@ impl SharedCacheStore {
         #[cfg(feature = "object-store")]
         let retirements = ClientRetirements::new(tiers.client_retirement_capacity());
         #[cfg(feature = "object-store")]
-        let confirmed_generation = Arc::clone(&retirements.lock().unwrap().confirmed_generation);
+        let confirmed_generation = retirements.lock().unwrap().confirmed_generation();
         let store = CacheRole {
             #[cfg(all(feature = "shuttle", any(test, t4_simulated)))]
             transport,
@@ -682,6 +682,10 @@ impl ClientRetirements {
         self.paths.len() + usize::from(self.overflowed_at_gen.is_some())
     }
 
+    fn confirmed_generation(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.confirmed_generation)
+    }
+
     fn unconfirmed_generation(&self) -> Option<u64> {
         (!self.is_empty()).then_some(self.generation)
     }
@@ -1051,6 +1055,7 @@ mod retirement_unit_tests {
         crate::io::test_schedule::TestSchedule::once(|| {
             let retirements = ClientRetirements::new(1);
             let mut pending = retirements.lock().unwrap();
+            let confirmed_generation = pending.confirmed_generation();
             pending.record_path(b"a", PathRetirement::All).unwrap();
             let first = pending.flush_pending_to(1, |_| {}).unwrap();
             pending.record_path(b"b", PathRetirement::All).unwrap();
@@ -1060,7 +1065,7 @@ mod retirement_unit_tests {
             for receipt in [first, overflow] {
                 pending.confirm(receipt);
                 assert_eq!(
-                    pending.confirmed_generation.load(Ordering::Acquire),
+                    confirmed_generation.load(Ordering::Acquire),
                     receipt.generation
                 );
                 assert_eq!(
@@ -1071,7 +1076,7 @@ mod retirement_unit_tests {
             pending.confirm(latest);
             pending.confirm(first);
             assert_eq!(
-                pending.confirmed_generation.load(Ordering::Acquire),
+                confirmed_generation.load(Ordering::Acquire),
                 latest.generation
             );
             assert!(pending.is_empty());
