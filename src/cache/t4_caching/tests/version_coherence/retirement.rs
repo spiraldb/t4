@@ -37,7 +37,11 @@ fn online_compaction_retires_stalled_provisional_read_below_next_id() {
             assert_eq!(get_range(&store, &keep, 0..4096), keep_data);
             release_tx.send(()).unwrap();
             assert_eq!(job.join().unwrap(), stalled_data);
-            store.cache_store().owned().unwrap().wait_for_disk_writes();
+            store
+                .cache_store()
+                .local_cache()
+                .unwrap()
+                .wait_for_disk_writes();
         }
         let restarted = build();
         let keep_meta = head(inner.as_ref(), &keep);

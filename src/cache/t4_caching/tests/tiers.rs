@@ -308,7 +308,11 @@ fn t4_caching_online_log_compaction_recovers_warm_after_abrupt_drop() {
         let mut compactions = 0usize;
         for i in 0..OBJECTS {
             let bytes = block_on(cache.open_listed(metas[i].clone()).read(0..MIB, None)).unwrap();
-            cache.cache_store().owned().unwrap().wait_for_disk_writes();
+            cache
+                .cache_store()
+                .local_cache()
+                .unwrap()
+                .wait_for_disk_writes();
             assert_eq!(bytes, payloads[i]);
             let len = dir.file_len(&dir.log());
             if len < prev_len {
@@ -320,7 +324,11 @@ fn t4_caching_online_log_compaction_recovers_warm_after_abrupt_drop() {
             compactions >= 1,
             "expected online compaction, saw {compactions}"
         );
-        cache.cache_store().owned().unwrap().abandon_persistence();
+        cache
+            .cache_store()
+            .local_cache()
+            .unwrap()
+            .abandon_persistence();
         drop(cache);
         inner.take_asked();
 
@@ -383,9 +391,17 @@ fn shortened_log_in_read_only_dir_starts_cold_and_never_serves_reused_chunk_byte
 
     let store = open();
     assert_eq!(get_range(&store, &path_a, 0..MIB), data_a);
-    store.cache_store().owned().unwrap().wait_for_disk_writes();
+    store
+        .cache_store()
+        .local_cache()
+        .unwrap()
+        .wait_for_disk_writes();
     // Flush A's `Add` into a committed record on disk before reusing chunk 0 for C.
-    store.cache_store().owned().unwrap().flush_persistence_log();
+    store
+        .cache_store()
+        .local_cache()
+        .unwrap()
+        .flush_persistence_log();
     let len_after_a = std::fs::metadata(&log_path).unwrap().len();
     let base_after_a =
         crate::cache::storage::ObjectCache::replay_log(&log_path, &cache_path, 1).unwrap();
@@ -395,7 +411,11 @@ fn shortened_log_in_read_only_dir_starts_cold_and_never_serves_reused_chunk_byte
     // Reuse the sole disk chunk for C (flushing `[Path(C), Free(0)]` as the next record), then
     // cut that record to a 4-byte torn tail so startup replay would still accept A at chunk 0!
     assert_eq!(get_range(&store, &path_c, 0..MIB), data_c);
-    store.cache_store().owned().unwrap().wait_for_disk_writes();
+    store
+        .cache_store()
+        .local_cache()
+        .unwrap()
+        .wait_for_disk_writes();
 
     let shortened = std::fs::OpenOptions::new()
         .write(true)
@@ -418,7 +438,11 @@ fn shortened_log_in_read_only_dir_starts_cold_and_never_serves_reused_chunk_byte
         let p = Path::from(format!("trigger-compact-{step:02}-padding-path"));
         put(inner.as_ref(), &p, &data_c);
         assert_eq!(get_range(&store, &p, 0..MIB), data_c);
-        store.cache_store().owned().unwrap().wait_for_disk_writes();
+        store
+            .cache_store()
+            .local_cache()
+            .unwrap()
+            .wait_for_disk_writes();
     }
     assert!(
         log_path.exists(),
@@ -470,22 +494,38 @@ fn replaced_log_snapshot_detected_during_compaction_forces_cold_restart() {
 
     let store = open();
     assert_eq!(get_range(&store, &path_a, 0..MIB), data_a);
-    store.cache_store().owned().unwrap().wait_for_disk_writes();
-    store.cache_store().owned().unwrap().flush_persistence_log();
+    store
+        .cache_store()
+        .local_cache()
+        .unwrap()
+        .wait_for_disk_writes();
+    store
+        .cache_store()
+        .local_cache()
+        .unwrap()
+        .flush_persistence_log();
 
     let snapshot = dir.path().join("saved.log");
     std::fs::copy(&log_path, &snapshot).unwrap();
 
     // Overwrite chunk 0 with C, then replace the log pathname with the pre-reuse snapshot.
     assert_eq!(get_range(&store, &path_c, 0..MIB), data_c);
-    store.cache_store().owned().unwrap().wait_for_disk_writes();
+    store
+        .cache_store()
+        .local_cache()
+        .unwrap()
+        .wait_for_disk_writes();
     std::fs::rename(&snapshot, &log_path).unwrap();
 
     for step in 0..8usize {
         let p = Path::from(format!("trigger-compact-{step:02}-padding-path"));
         put(inner.as_ref(), &p, &data_c);
         assert_eq!(get_range(&store, &p, 0..MIB), data_c);
-        store.cache_store().owned().unwrap().wait_for_disk_writes();
+        store
+            .cache_store()
+            .local_cache()
+            .unwrap()
+            .wait_for_disk_writes();
     }
     drop(store);
 

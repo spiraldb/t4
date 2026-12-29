@@ -473,7 +473,7 @@ fn a_client_gone_mid_read_hands_its_claims_to_their_waiters() {
         crate::io::sync::thread::spawn(move || {
             let _ = done.send(read_listed(&waiting, &meta, 0..MIB));
         });
-        wait_until(|| owner.cache_store().owned().unwrap().waiting_reads() == 1);
+        wait_until(|| owner.cache_store().local_cache().unwrap().waiting_reads() == 1);
         assert!(finished.try_recv().is_err());
 
         drop(client);
@@ -682,7 +682,13 @@ fn disk_failure_releases_claims_before_a_late_finish_and_defers_ended() {
             ..
         }
     ));
-    assert!(owner.cache_store().owned().unwrap().in_flight_is_empty());
+    assert!(
+        owner
+            .cache_store()
+            .local_cache()
+            .unwrap()
+            .in_flight_is_empty()
+    );
 
     // The failed round ignores a late commit. Only Finish reports the tier error.
     client.send(&ClientFrame::Commit {

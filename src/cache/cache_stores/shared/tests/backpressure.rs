@@ -59,7 +59,7 @@ fn slow_shared_fetch_survives_recheck_without_disconnecting() {
         let mut get = planned.fetches.pop().unwrap();
         let connection = store.owner_connection().unwrap();
         let owner_store = owner.cache_store();
-        let owned = owner_store.owned().unwrap();
+        let owned = owner_store.local_cache().unwrap();
         assert!(!owned.in_flight_is_empty());
 
         // Cross `FrameSocket::RECHECK` (1 s) while holding an open fetch quietly or streaming.
@@ -283,7 +283,10 @@ fn a_shared_claim_outlives_the_waiting_clients_call_timeout() {
     .unwrap();
     let second = block_on(StoreRound::Client(read).plan_gets()).unwrap();
     assert!(second.fetches.is_empty());
-    assert_eq!(owner.cache_store().owned().unwrap().waiting_reads(), 1);
+    assert_eq!(
+        owner.cache_store().local_cache().unwrap().waiting_reads(),
+        1
+    );
     let before = waiting.socket_bytes().1;
     let deadline = std::time::Instant::now() + Duration::from_secs(3);
     while waiting.socket_bytes().1 == before {

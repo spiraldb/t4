@@ -115,7 +115,7 @@ impl SharedProcess {
     fn read(&self, range: Range<u64>) -> Bytes {
         let file = self.cache.open_listed(self.meta.clone());
         let bytes = block_on(file.read(range, None)).unwrap();
-        if let Some(cache) = self.cache.cache_store().owned() {
+        if let Some(cache) = self.cache.cache_store().local_cache() {
             cache.wait_for_disk_writes();
         }
         bytes
@@ -131,7 +131,7 @@ impl SharedProcess {
     }
 
     fn owns(&self) -> bool {
-        self.cache.cache_store().owned().is_some()
+        self.cache.cache_store().local_cache().is_some()
     }
 
     fn fetched_bytes(&self) -> u64 {
@@ -246,7 +246,15 @@ fn a_client_killed_holding_a_claim_hands_it_to_its_waiter() {
 
     let read = owner.read_on_thread(0..MIB);
     wait_until(
-        || owner.cache.cache_store().owned().unwrap().waiting_reads() == 1,
+        || {
+            owner
+                .cache
+                .cache_store()
+                .local_cache()
+                .unwrap()
+                .waiting_reads()
+                == 1
+        },
         "the owner's read registered on the client's claim",
     );
     assert!(read.try_recv().is_err());

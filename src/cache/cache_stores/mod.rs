@@ -159,14 +159,6 @@ impl CacheStore {
         }
     }
 
-    #[cfg(any(
-        all(test, not(feature = "shuttle")),
-        all(unix, test, feature = "object-store")
-    ))]
-    pub(super) fn owned(&self) -> Option<&ObjectCache> {
-        self.local_cache()
-    }
-
     #[cfg(feature = "object-store")]
     #[inline]
     pub(super) fn confirmed_generation(&self) -> u64 {

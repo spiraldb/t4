@@ -19,7 +19,7 @@ fn read(store: &T4Caching, path: &Path, options: GetOptions) -> (Attributes, Byt
     let answer = block_on(store.get_opts(path, options)).unwrap();
     let attributes = answer.attributes.clone();
     let bytes = block_on(answer.bytes()).unwrap();
-    if let Some(cache) = store.cache_store().owned() {
+    if let Some(cache) = store.cache_store().local_cache() {
         cache.wait_for_disk_writes();
     }
     (attributes, bytes)

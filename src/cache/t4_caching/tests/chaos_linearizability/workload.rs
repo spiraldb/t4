@@ -281,7 +281,7 @@ impl ChaosWorkload {
 
         let owner = build_shared();
         let client = build_shared();
-        assert!(owner.cache_store().owned().is_some());
+        assert!(owner.cache_store().local_cache().is_some());
         assert!(client.cache_store().owner_connection().is_some());
 
         // Hold the sole `owner` handle in an option slot so Worker 0 drops the FINAL owner
@@ -354,11 +354,11 @@ impl ChaosWorkload {
                 #[cfg(feature = "shuttle")]
                 transport.advance_clock(Duration::from_millis(50));
                 #[cfg(not(feature = "shuttle"))]
-                if client.cache_store().owned().is_none() {
+                if client.cache_store().local_cache().is_none() {
                     std::thread::sleep(Duration::from_millis(5));
                 }
                 let _ = block_on(client.cache_store().known_size(b""));
-                client.cache_store().owned().is_some()
+                client.cache_store().local_cache().is_some()
             },
             "shared client takes over cache ownership after mid-run owner drop",
         );

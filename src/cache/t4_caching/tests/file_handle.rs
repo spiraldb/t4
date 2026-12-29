@@ -187,7 +187,7 @@ fn warm_single_chunk_file_handle_read_is_zero_copy_and_aligned() {
         inner.take_asked();
 
         let cache_store = store.cache_store();
-        let owned = cache_store.owned().unwrap();
+        let owned = cache_store.local_cache().unwrap();
         for range in [0..4096, 100..4200, 4095..4097, MIB + 3..MIB + 4099] {
             let bytes = block_on(file.read(range.clone(), None)).unwrap();
             assert_eq!(bytes, data.slice(range.start as usize..range.end as usize));
@@ -255,7 +255,7 @@ fn a_scan_larger_than_memory_hits_disk_on_the_second_pass() {
         );
         store
             .cache_store()
-            .owned()
+            .local_cache()
             .unwrap()
             .check_at_rest()
             .unwrap();
@@ -313,7 +313,7 @@ fn try_read_memory_serves_single_and_multi_block_ram_hits_aligned() {
         reads.heard.lock().unwrap().clear();
 
         let cache_store = store.cache_store();
-        let owned = cache_store.owned().unwrap();
+        let owned = cache_store.local_cache().unwrap();
         for range in [
             0..1,
             100..500,
@@ -380,7 +380,11 @@ fn try_read_memory_returns_none_for_partial_ram_and_disk_resident_blocks() {
             block_on(file.read(0..2 * MIB, None)).unwrap(),
             data.slice(0..2 * MIB as usize)
         );
-        store.cache_store().owned().unwrap().wait_for_disk_writes();
+        store
+            .cache_store()
+            .local_cache()
+            .unwrap()
+            .wait_for_disk_writes();
         inner.take_asked();
         reads.heard.lock().unwrap().clear();
 
@@ -476,7 +480,10 @@ fn bypass_fetches_exact_range_without_widening_or_caching() {
             );
         }
         let cache_store = store.cache_store();
-        assert_eq!(cache_store.owned().unwrap().check_at_rest().unwrap(), []);
+        assert_eq!(
+            cache_store.local_cache().unwrap().check_at_rest().unwrap(),
+            []
+        );
     });
 }
 
@@ -511,7 +518,11 @@ fn bypass_serves_warm_ram_and_disk_hits_without_remote_gets() {
             block_on(file.read(0..2 * MIB, None)).unwrap(),
             data.slice(0..2 * MIB as usize)
         );
-        store.cache_store().owned().unwrap().wait_for_disk_writes();
+        store
+            .cache_store()
+            .local_cache()
+            .unwrap()
+            .wait_for_disk_writes();
         inner.take_asked();
 
         // Small point reads on block 0 (RAM) and block 1 (Disk) hit cache: 0 GETs.
@@ -607,7 +618,10 @@ fn bypass_does_not_claim_in_flight_block_slot() {
         // Caching read must NOT block on the bypassed read: no in-flight slot was claimed.
         let cached = block_on(file.read(0..MIB, None)).unwrap();
         assert_eq!(cached, data);
-        assert_eq!(store.cache_store().owned().unwrap().waiting_reads(), 0);
+        assert_eq!(
+            store.cache_store().local_cache().unwrap().waiting_reads(),
+            0
+        );
 
         drop(open);
         let bypassed = bypass_rx.recv().unwrap();

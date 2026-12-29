@@ -86,7 +86,7 @@ impl RemoteCache {
         assert_eq!(self.inner.network.bytes_in_flight(), 0);
         assert_eq!(self.inner.network.stalled_bytes_in_flight(), 0);
         let store = self.inner.cache_store();
-        let owned = store.owned().unwrap();
+        let owned = store.local_cache().unwrap();
         #[cfg(unix)]
         owned.wait_for_disk_writes();
         assert!(owned.in_flight_is_empty());
@@ -184,7 +184,7 @@ fn stalled_owner_reader_evicts_and_recovers_when_resumed_or_dropped() {
         );
 
         let store = cache.inner.cache_store();
-        let owned = store.owned().unwrap();
+        let owned = store.local_cache().unwrap();
         assert_eq!(owned.waiting_reads(), 2);
         assert_eq!(sleeps.len(), 2);
 

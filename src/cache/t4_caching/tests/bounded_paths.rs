@@ -182,7 +182,7 @@ fn bounded_builder_rejects_zero_max_tracked_paths_and_checks_defaults_and_debug(
         assert_eq!(
             default_store
                 .cache_store()
-                .owned()
+                .local_cache()
                 .unwrap()
                 .tracked_paths_capacity(),
             T4CachingBuilder::DEFAULT_MIN_TRACKED_PATHS
@@ -225,10 +225,17 @@ fn bounded_path_table_and_known_files_under_churn_and_discard_compaction() {
             assert_eq!(get_range(&store, &path, 0..128), payload.slice(0..128));
             assert!(store.known_files_len() <= 4);
             assert!(store.known_files_queue_len() <= 16);
-            assert!(store.cache_store().owned().unwrap().tracked_paths_len() <= 4);
+            assert!(
+                store
+                    .cache_store()
+                    .local_cache()
+                    .unwrap()
+                    .tracked_paths_len()
+                    <= 4
+            );
         }
         let cache_store = store.cache_store();
-        let owned = cache_store.owned().unwrap();
+        let owned = cache_store.local_cache().unwrap();
         owned.wait_for_disk_writes();
         assert_eq!(owned.pending_log_metadata_counts(), (0, 0));
 
@@ -271,7 +278,7 @@ fn bounded_path_table_and_known_files_under_churn_and_discard_compaction() {
             }
             seed_store
                 .cache_store()
-                .owned()
+                .local_cache()
                 .unwrap()
                 .wait_for_disk_writes();
         }
@@ -285,7 +292,7 @@ fn bounded_path_table_and_known_files_under_churn_and_discard_compaction() {
         assert_eq!(get_range(&disk_store, &extra, 0..64), block.slice(0..64));
         disk_store
             .cache_store()
-            .owned()
+            .local_cache()
             .unwrap()
             .wait_for_disk_writes();
         assert!(
@@ -476,7 +483,11 @@ fn bounded_local_overwrite_eviction_stale_open_listed_and_epoch_protection() {
             c2_bytes.slice(0..64)
         );
         assert_eq!(warm_c2.try_read_memory(0..64), Some(c2_bytes.slice(0..64)));
-        store.cache_store().owned().unwrap().wait_for_disk_writes();
+        store
+            .cache_store()
+            .local_cache()
+            .unwrap()
+            .wait_for_disk_writes();
         inner.take_asked();
         assert_eq!(
             block_on(warm_c2.read(0..64, None)).unwrap(),
@@ -767,7 +778,11 @@ fn bounded_listed_reads_coalesce_under_memory_and_discard_serve_disk_offline_and
         put(inner.as_ref(), &other, &file_bytes(512, 22));
         let meta = block_on(inner.head(&path)).unwrap();
         block_on(cache.open_listed(meta.clone()).read(7..32, None)).unwrap();
-        cache.cache_store().owned().unwrap().wait_for_disk_writes();
+        cache
+            .cache_store()
+            .local_cache()
+            .unwrap()
+            .wait_for_disk_writes();
         cache.open_listed(block_on(inner.head(&other)).unwrap()); // evict from `KnownFiles` only
         let file = cache.open_listed(meta);
         inner.take_asked();
@@ -869,7 +884,7 @@ fn bounded_restart_with_smaller_max_tracked_paths_preserves_warm_blocks_and_vers
         {
             let first = open_with_cap(16);
             let cache_store = first.cache_store();
-            let owned = cache_store.owned().unwrap();
+            let owned = cache_store.local_cache().unwrap();
             for i in 0..5 {
                 let out = block_on(first.open_listed(metas[i].clone()).read(0..MIB, None)).unwrap();
                 owned.wait_for_disk_writes();
@@ -882,7 +897,7 @@ fn bounded_restart_with_smaller_max_tracked_paths_preserves_warm_blocks_and_vers
         {
             let reopened = open_with_cap(2);
             let cache_store = reopened.cache_store();
-            let owned = cache_store.owned().unwrap();
+            let owned = cache_store.local_cache().unwrap();
             assert_eq!(owned.tracked_paths_capacity(), 2);
             assert_eq!(owned.tracked_paths_len(), 2);
 
@@ -1007,7 +1022,7 @@ fn bounded_discard_churn_over_large_persisted_base_does_not_rewrite_log() {
     {
         let first = build(1024, Admit::Disk);
         let cache_store = first.cache_store();
-        let owned = cache_store.owned().unwrap();
+        let owned = cache_store.local_cache().unwrap();
         for path in &persisted_paths {
             assert_eq!(get_range(&first, path, 0..1), Bytes::from_static(b"x"));
         }
@@ -1024,7 +1039,7 @@ fn bounded_discard_churn_over_large_persisted_base_does_not_rewrite_log() {
 
     {
         let cache_store = reopened.cache_store();
-        let owned = cache_store.owned().unwrap();
+        let owned = cache_store.local_cache().unwrap();
         for i in 0..256usize {
             let churn = Path::from(format!("churn-{i}"));
             put(inner.as_ref(), &churn, &Bytes::from_static(b"y"));
@@ -1097,12 +1112,16 @@ fn discarded_reads_leave_disk_metadata_unchanged_after_restart() {
         for i in 0..254 {
             put_and_read(&first, Path::from(format!("base-{i:03}")));
         }
-        first.cache_store().owned().unwrap().wait_for_disk_writes();
+        first
+            .cache_store()
+            .local_cache()
+            .unwrap()
+            .wait_for_disk_writes();
     }
     {
         let second = build(256);
         let cache_store = second.cache_store();
-        let owned = cache_store.owned().unwrap();
+        let owned = cache_store.local_cache().unwrap();
         assert_eq!(owned.pending_log_metadata_counts(), (0, 254));
         put_and_read(&second, Path::from("disk-new"));
         owned.wait_for_disk_writes();
@@ -1141,7 +1160,7 @@ fn discarded_reads_leave_disk_metadata_unchanged_after_restart() {
         .build()
         .unwrap();
     let live_store = live.cache_store();
-    let live_owned = live_store.owned().unwrap();
+    let live_owned = live_store.local_cache().unwrap();
     for i in 0..255 {
         put_and_read(&live, Path::from(format!("live-disk-{i:03}")));
         live_owned.wait_for_disk_writes();
@@ -1213,7 +1232,11 @@ fn bounded_evicted_replacement_retires_spilling_older_memory_victim_across_resta
             // Evict the replacement from the path table and apply memory pressure.
             assert_eq!(get_range(&first, &path_b, 0..3), Bytes::from_static(b"bbb"));
             assert_eq!(get_range(&first, &path_c, 0..3), Bytes::from_static(b"ccc"));
-            first.cache_store().owned().unwrap().wait_for_disk_writes();
+            first
+                .cache_store()
+                .local_cache()
+                .unwrap()
+                .wait_for_disk_writes();
         }
 
         // The RAM replacement must retire the old bytes before restart.
@@ -1280,7 +1303,7 @@ fn bounded_shuttle_concurrent_reads_and_evictions_under_small_cap() {
 
         assert!(store.known_files_len() <= 2);
         let cache_store = store.cache_store();
-        let owned = cache_store.owned().unwrap();
+        let owned = cache_store.local_cache().unwrap();
         owned.wait_for_disk_writes();
         assert!(owned.tracked_paths_len() <= 2);
         owned.check_at_rest().unwrap();
@@ -1603,7 +1626,7 @@ fn second_chance_keeps_a_hot_path_and_reclaims_unlogged_blocks() {
             assert_eq!(
                 store
                     .cache_store()
-                    .owned()
+                    .local_cache()
                     .unwrap()
                     .check_at_rest()
                     .unwrap()

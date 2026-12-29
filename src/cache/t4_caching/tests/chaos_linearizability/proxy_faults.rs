@@ -271,7 +271,11 @@ fn list_updates_stale_verified_entry_after_external_overwrite_and_preserves_unch
         let v1_stream_meta = chaos.head_backing_direct(&path_stream);
         let v1_delim_meta = chaos.head_backing_direct(&path_delim);
         let pre_overwrite_v1_handle = exec.drive(store.open(&path_stream)).unwrap();
-        store.cache_store().owned().unwrap().wait_for_disk_writes();
+        store
+            .cache_store()
+            .local_cache()
+            .unwrap()
+            .wait_for_disk_writes();
 
         // 1. Calling `list(None)` and `list_with_delimiter(None)` while V1 is unchanged preserves
         //    `Some(attrs_v1)`: subsequent `store.get(&path)` serves `attrs_v1` + `V1` bytes with
