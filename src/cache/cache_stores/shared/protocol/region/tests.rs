@@ -555,10 +555,14 @@ fn first_fit_reuses_hot_pages_and_punches_only_the_cold_tail() {
         Some(hot..hot + chunk)
     );
     drop((prefix, cold));
-    assert_eq!(
-        ClientRegion::punch_range(1536, 1024),
-        Some((8 << 20)..(10 << 20))
-    );
+    // Cover every split of a minimum-size punch across the hot boundary.
+    for cold_pages in 1..=chunk / PAGE {
+        let start = (hot - chunk) / PAGE + cold_pages;
+        assert_eq!(
+            ClientRegion::punch_range(start, chunk / PAGE),
+            Some(hot..hot + cold_pages * PAGE)
+        );
+    }
     let mut span = region.span(hot + chunk).unwrap();
     assert_eq!(
         ClientRegion::punch_range(span.first_page, span.pages),

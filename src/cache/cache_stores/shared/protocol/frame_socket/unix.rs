@@ -409,9 +409,11 @@ impl FrameSocket {
         let socket_flags = if poll_incoming {
             PollFlags::IN
         } else {
-            // Darwin XNU ignores descriptors polled with empty `events`; `POLLHUP` wakes on peer
-            // closure on both Linux and macOS without waking on unread bytes while backpressured.
-            PollFlags::HUP
+            // Darwin ignores empty event masks. Linux reports a half-close via POLLRDHUP.
+            let flags = PollFlags::HUP;
+            #[cfg(target_os = "linux")]
+            let flags = flags | PollFlags::RDHUP;
+            flags
         };
         let mut with_shutdown;
         let mut without_shutdown;

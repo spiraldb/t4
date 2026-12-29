@@ -6,23 +6,34 @@ use std::os::unix::net::UnixStream;
 use std::task::Wake;
 
 use super::SessionWaker;
-use crate::cache::cache_stores::shared::protocol::{ClientFrame, FrameSocket};
+use crate::cache::cache_stores::shared::protocol::{ClientFrame, FrameSocket, OwnerRegion};
 
-#[cfg(feature = "shuttle")]
 #[test]
 fn backpressured_session_detects_peer_close_but_ignores_data() {
     crate::io::test_schedule::TestSchedule::check(|| {
-        let (client, socket) = FrameSocket::pair().unwrap();
+        let (mut client, socket) = UnixStream::pair().unwrap();
+        let socket = FrameSocket::new(socket).unwrap();
         let waker = SessionWaker::new().unwrap();
-        client.send(&ClientFrame::ForgetAllPaths.encode()).unwrap();
+        client
+            .write_all(&ClientFrame::ForgetAllPaths.encode())
+            .unwrap();
         assert!(
             !waker
                 .wait_for(&socket, false, Some(std::time::Duration::ZERO))
                 .unwrap()
         );
 
+        #[cfg(all(target_os = "linux", not(feature = "shuttle")))]
+        {
+            client.shutdown(std::net::Shutdown::Write).unwrap();
+            assert!(waker.wait_for(&socket, false, None).unwrap());
+        }
+        #[cfg(feature = "shuttle")]
         let peer = crate::io::sync::thread::spawn(move || drop(client));
+        #[cfg(not(feature = "shuttle"))]
+        drop(client);
         assert!(waker.wait_for(&socket, false, None).unwrap());
+        #[cfg(feature = "shuttle")]
         peer.join().unwrap();
     });
 }
@@ -208,7 +219,7 @@ mod acceptor_and_session_tests {
         };
         thread::spawn(move || {
             let mut frames = FrameReceiver::new(session.socket.try_clone().unwrap());
-            let result = session.serve_reads(&mut frames, None);
+            let result = session.serve_reads(&mut frames, Some(super::OwnerRegion::test_page()));
             session.socket.shut_down();
             result
         })
@@ -744,7 +755,7 @@ mod acceptor_and_session_tests {
 fn a_session_can_drop_the_owner_while_a_sibling_needs_its_policy_lock() {
     use super::{FrameReceiver, OwnerFrame, OwnerListener};
     use crate::cache::BlockKey;
-    use crate::cache::cache_stores::shared::protocol::{Hello, PROTOCOL_VERSION};
+    use crate::cache::cache_stores::shared::protocol::{ClientRegion, Hello};
     use crate::cache::policy::{Admit, BlockRead, DiskHit, MemoryVictim, PlacementPolicy, Tier};
     use crate::cache::storage::ObjectCache;
     use crate::io::file_system::FileSystem;
@@ -829,7 +840,11 @@ fn a_session_can_drop_the_owner_while_a_sibling_needs_its_policy_lock() {
             let socket =
                 FrameSocket::new(address.connect(rustix::process::geteuid()).unwrap()).unwrap();
             let file = fs.open_existing(&path, true).unwrap();
-            Hello::new(PROTOCOL_VERSION, file).send(&socket).unwrap();
+            let region = ClientRegion::make().unwrap();
+            Hello::for_client(file, Some(&region))
+                .unwrap()
+                .send(&socket)
+                .unwrap();
             let mut frames = FrameReceiver::new(socket.try_clone().unwrap());
             let welcome = frames.receive(FrameSocket::MOST_BYTES).unwrap().unwrap();
             assert!(matches!(
@@ -888,7 +903,7 @@ fn batched_starts_resolve_after_retirement_without_republishing_the_old_version(
         .unwrap();
         let mut reads = ClientReads::new(
             &cache,
-            None,
+            Some(OwnerRegion::test_page()),
             std::sync::Arc::new(SessionWaker::new().unwrap()),
         );
         let start = |read, path| ClientFrame::StartRead {
@@ -966,7 +981,11 @@ fn client_reads_caps_open_reads_and_heap_output_bytes() {
         let waker = std::sync::Arc::new(SessionWaker::new().unwrap());
         let task_waker = Waker::from(std::sync::Arc::clone(&waker));
         let mut cx = Context::from_waker(&task_waker);
-        let mut reads = ClientReads::new(&cache, None, std::sync::Arc::clone(&waker));
+        let mut reads = ClientReads::new(
+            &cache,
+            Some(OwnerRegion::test_page()),
+            std::sync::Arc::clone(&waker),
+        );
 
         let start = |call, read, bytes| ClientFrame::StartRead {
             call,
@@ -1032,7 +1051,7 @@ fn client_reads_caps_open_reads_and_heap_output_bytes() {
         assert!(reads.take_outgoing().unwrap().is_empty());
 
         // Reaching MAX_OPEN_READS disconnects the session cleanly on the next StartRead.
-        let mut bounded = ClientReads::new(&cache, None, waker);
+        let mut bounded = ClientReads::new(&cache, Some(OwnerRegion::test_page()), waker);
         for i in 0..ClientReads::MAX_OPEN_READS as u64 {
             bounded.take(start(i, i, 4096)).unwrap();
         }
@@ -1105,7 +1124,11 @@ fn cancelled_heap_read_keeps_budget_reserved_until_in_flight_disk_read_drops_mem
         let waker = std::sync::Arc::new(SessionWaker::new().unwrap());
         let task_waker = Waker::from(std::sync::Arc::clone(&waker));
         let mut cx = Context::from_waker(&task_waker);
-        let mut reads = ClientReads::new(&cache, None, std::sync::Arc::clone(&waker));
+        let mut reads = ClientReads::new(
+            &cache,
+            Some(OwnerRegion::test_page()),
+            std::sync::Arc::clone(&waker),
+        );
 
         let pause = worker.pausing_next_read();
 
@@ -1289,7 +1312,11 @@ fn client_reads_caps_queued_inbox_bytes_and_frames_and_releases_on_drain_or_end(
         };
 
         // 1. Byte cap: 32 x 1 MiB queued `Land` frames reach 32 MiB; the next byte disconnects.
-        let mut reads = ClientReads::new(&cache, None, std::sync::Arc::clone(&waker));
+        let mut reads = ClientReads::new(
+            &cache,
+            Some(OwnerRegion::test_page()),
+            std::sync::Arc::clone(&waker),
+        );
         reads.take(start(1)).unwrap();
         let one_mib = bytes::Bytes::from(vec![0x33; BLOCK_SIZE]);
         for _ in 0..32 {
@@ -1339,7 +1366,11 @@ fn client_reads_caps_queued_inbox_bytes_and_frames_and_releases_on_drain_or_end(
         assert_eq!(reads.queued_inbox_bytes(), 0);
 
         // 2. Popping queued frames during `run()` releases inbox budget for subsequent frames.
-        let mut active = ClientReads::new(&cache, None, std::sync::Arc::clone(&waker));
+        let mut active = ClientReads::new(
+            &cache,
+            Some(OwnerRegion::test_page()),
+            std::sync::Arc::clone(&waker),
+        );
         active.take(start(2)).unwrap();
         active.run(&mut cx);
         active
@@ -1366,7 +1397,7 @@ fn client_reads_caps_queued_inbox_bytes_and_frames_and_releases_on_drain_or_end(
         );
 
         // 3. Frame count cap: flooding > 4,096 empty frames also disconnects.
-        let mut empty_flood = ClientReads::new(&cache, None, waker);
+        let mut empty_flood = ClientReads::new(&cache, Some(OwnerRegion::test_page()), waker);
         empty_flood.take(start(3)).unwrap();
         for _ in 0..ClientReads::MAX_QUEUED_INBOX_FRAMES {
             empty_flood
@@ -1446,7 +1477,7 @@ fn close_skips_read_work_between_retirements() {
         let (mut client, session, mut frames) = pending_reply();
         let mut reads = super::ClientReads::new(
             &session.cache,
-            None,
+            Some(OwnerRegion::test_page()),
             std::sync::Arc::new(SessionWaker::new().unwrap()),
         );
         let forget = |path: &'static [u8]| ClientFrame::ForgetPath {

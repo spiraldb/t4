@@ -394,30 +394,45 @@ fn a_stalled_handshake_does_not_block_a_read_or_a_barrier_poll() {
 fn a_late_handoff_waiter_reuses_the_first_barrier_receipt() {
     use std::task::{Context, Waker};
 
-    crate::io::test_schedule::TestSchedule::once(|| {
-        let dir = TestDirectory::new();
-        let inner = Arc::new(InMemory::new());
-        let owner = shared(&inner, &dir).build().unwrap();
-        let client = shared(&inner, &dir).build().unwrap();
-        drop(owner);
-        wait_until(|| owner_gone(&client));
-        let _successor = shared(&inner, &dir).build().unwrap();
-        let store = client.cache_store();
-        store.forget_all_paths();
-        dir.transport.hold_handshakes();
-        let mut first = std::pin::pin!(store.sync_forgets());
-        let mut late = std::pin::pin!(store.sync_forgets());
-        let mut cx = Context::from_waker(Waker::noop());
-        assert!(first.as_mut().poll(&mut cx).is_pending());
-        assert!(late.as_mut().poll(&mut cx).is_pending());
-        dir.transport.release_handshakes();
-        block_on(first);
-        assert_eq!(store.unconfirmed_retirements(), 0);
-        let connection = store.owner_connection().unwrap();
-        let sent = connection.socket_bytes().0;
-        block_on(late);
-        assert_eq!(connection.socket_bytes().0, sent);
-    });
+    for closed in [false, true] {
+        crate::io::test_schedule::TestSchedule::once(move || {
+            let dir = TestDirectory::new();
+            let inner = Arc::new(InMemory::new());
+            let owner = shared(&inner, &dir).build().unwrap();
+            let client = shared(&inner, &dir).build().unwrap();
+            if closed {
+                block_on(client.shutdown()).unwrap();
+            }
+            drop(owner);
+            if !closed {
+                wait_until(|| owner_gone(&client));
+            }
+            let _successor = shared(&inner, &dir).build().unwrap();
+            let store = client.cache_store();
+            let role = store.shared_role().unwrap();
+            let target = store.forget_all_paths();
+            dir.transport.hold_handshakes();
+            let mut first = std::pin::pin!(store.sync_forgets());
+            let mut late = std::pin::pin!(store.sync_forgets());
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(first.as_mut().poll(&mut cx).is_pending());
+            assert!(late.as_mut().poll(&mut cx).is_pending());
+            dir.transport.release_handshakes();
+            block_on(first);
+            assert_eq!(store.confirmed_generation(), target);
+
+            // A later retirement must not extend the waiter's original target.
+            store.forget_all_paths();
+            let attempts = role.hand_off().connections;
+            let sent = || store.owner_connection().map(|owner| owner.socket_bytes().0);
+            let before = sent();
+            block_on(late);
+            assert_eq!(store.confirmed_generation(), target);
+            assert_eq!(store.unconfirmed_retirements(), 1);
+            assert_eq!(role.hand_off().connections, attempts);
+            assert_eq!(sent(), before);
+        });
+    }
 }
 
 #[cfg(feature = "shuttle")]
@@ -484,15 +499,14 @@ fn concurrent_barriers_share_one_retry_after_a_failed_handshake() {
             if closed {
                 let failed = attempts();
                 block_on(store.sync_forgets());
-                assert_eq!(attempts(), failed);
+                assert_eq!(attempts(), failed + 1);
                 store.forget_all_paths();
                 block_on(store.sync_forgets());
-                assert_eq!(attempts(), failed + 1);
+                assert_eq!(attempts(), failed + 2);
                 drop(holder);
                 let successor = shared(&inner, &dir).build().unwrap();
-                dir.transport.advance_clock(Hello::WAIT);
                 block_on(store.sync_forgets());
-                assert_eq!(attempts(), failed + 2);
+                assert_eq!(attempts(), failed + 3);
                 assert_eq!(store.unconfirmed_retirements(), 0);
                 assert!(role.client_closed());
                 assert!(store.owner_connection().is_none());

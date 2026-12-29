@@ -340,7 +340,7 @@ impl ClientSession {
                 .send(&OwnerFrame::Welcome { version, region }.encode())?;
         }
         hello.admit(self.first_file)?;
-        // A region refused, the client's reads' bytes go in the frames.
+        // A session without a region can still retire paths and query sizes.
         let region = hello
             .into_region()
             .and_then(|memory| OwnerRegion::accept(memory).ok())
@@ -402,6 +402,11 @@ impl ClientSession {
                 (a, b) => a.or(b),
             };
             if waker.wait_for(&self.socket, poll_incoming, wait_timeout)? {
+                // Without read interest, socket readiness means that the peer closed.
+                if !poll_incoming {
+                    frames.fill_queued(Self::MOST_CLIENT_FRAME_BYTES);
+                    return Self::drain_closing_retirements(frames, &mut reads);
+                }
                 // A frame half come waits for its rest, not the session.
                 match frames.fill() {
                     Ok(true) => {}

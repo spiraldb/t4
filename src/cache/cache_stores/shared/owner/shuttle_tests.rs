@@ -29,7 +29,9 @@ impl SessionPeer {
                 first_file: FileIdentity::new(1, 1),
             };
             let mut frames = FrameReceiver::new(session.socket.try_clone().unwrap());
-            session.serve_reads(&mut frames, None).unwrap();
+            session
+                .serve_reads(&mut frames, Some(super::OwnerRegion::test_page()))
+                .unwrap();
             session.socket.shut_down();
         });
         Self {

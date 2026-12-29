@@ -175,6 +175,7 @@ fn tiny_staged_pieces_preserve_sibling_reads_while_disk_landing_stalls() {
                 &path,
                 super::ClientRetirements::new(16),
                 1,
+                true,
                 &dir.transport,
             )
             .unwrap()

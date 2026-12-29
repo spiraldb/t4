@@ -80,18 +80,19 @@ impl<'c> ClientReads<'c> {
                 if self.reads.len() >= Self::MAX_OPEN_READS {
                     return Err(FrameReader::malformed("read count: too many open reads"));
                 }
-                if output.is_some() && self.region.is_none() {
-                    return Err(FrameReader::malformed("output: a span of no region"));
-                }
+                let Some(region) = &self.region else {
+                    if output.is_some() {
+                        return Err(FrameReader::malformed("output: a span of no region"));
+                    }
+                    self.refuse(read, OwnerFrame::Uncacheable { call });
+                    return Ok(());
+                };
                 if PathTable::cacheable(&path, Some(&e_tag), size).is_err() {
                     self.refuse(read, OwnerFrame::Uncacheable { call });
                     return Ok(());
                 }
                 let (output, heap_lease) = match output {
-                    Some(span) => {
-                        let region = self.region.as_ref().expect("checked region presence");
-                        (Some((std::sync::Arc::clone(region), span)), None)
-                    }
+                    Some(span) => (Some((std::sync::Arc::clone(region), span)), None),
                     None => {
                         let Some(guard) =
                             Self::heap_output_bytes_for(&range, size).and_then(|bytes| {
@@ -128,7 +129,7 @@ impl<'c> ClientReads<'c> {
                 });
                 let served = ServedRead {
                     cache: self.cache,
-                    region: self.region.clone(),
+                    region: std::sync::Arc::clone(region),
                     outbox: self.outbox.clone(),
                     frames: Rc::clone(&frames),
                     wait_deadline: wait_deadline.clone(),
@@ -562,7 +563,7 @@ impl StepAnswer {
 
 struct ServedRead<'c> {
     cache: &'c ObjectCache,
-    region: Option<std::sync::Arc<OwnerRegion>>,
+    region: std::sync::Arc<OwnerRegion>,
     outbox: Outbox,
     frames: Rc<RefCell<ReadFrames>>,
     wait_deadline: Option<Rc<WaitDeadline>>,
@@ -796,15 +797,16 @@ impl<'c> ServedRead<'c> {
                     None => Err("fetch number: of no fetch"),
                 },
                 ClientFrame::LandStaged { fetch, staged, .. } => {
-                    match (fetches.get_mut(fetch as usize), &self.region) {
+                    match fetches.get_mut(fetch as usize) {
                         _ if output.is_some_and(|output| output.overlaps(staged)) => {
                             Err("staged bytes: in the read's output")
                         }
-                        (Some(landing), Some(region)) => {
-                            landing.land_staged(region, staged, &mut scratch).await
+                        Some(landing) => {
+                            landing
+                                .land_staged(&self.region, staged, &mut scratch)
+                                .await
                         }
-                        (None, _) => Err("fetch number: of no fetch"),
-                        (Some(_), None) => Err("staged bytes: in no region"),
+                        None => Err("fetch number: of no fetch"),
                     }
                 }
                 ClientFrame::Commit { call, fetch, .. } => match fetches.get_mut(fetch as usize) {
