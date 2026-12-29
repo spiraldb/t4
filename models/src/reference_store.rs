@@ -230,23 +230,67 @@ impl ReferenceStore {
         }
     }
 
-    /// Records that a path-based operation (`get`, `head`, `open`, or `open_listed`) witnessed
-    /// `observed_etag` for `file` with no concurrent outside write in flight.
-    ///
-    /// Retires stale versions strictly older than `observed_etag` for subsequent path-based reads
-    /// and newly opened handles while keeping committed `(path, e_tag)` bindings intact so
-    /// previously opened pinned handles remain valid under [`Self::allows_pinned_read`].
+    /// A single-path read with metadata can install the current version in `KnownFiles`.
     pub fn observe_refresh(&mut self, file: FileName, observed_etag: &str) {
+        self.observe_metadata(file, observed_etag, true);
+    }
+
+    /// A 304 preserves compatible metadata but cannot install an absent entry in `KnownFiles`.
+    pub fn observe_not_modified(&mut self, file: FileName, observed_etag: &str) {
+        self.retire_superseded(file, observed_etag, true);
+    }
+
+    /// A LIST entry must retire contradicted blocks only if the observation fence cannot reject it.
+    pub fn observe_listed_refresh(
+        &mut self,
+        file: FileName,
+        observed_etag: &str,
+        retires_blocks: bool,
+    ) {
+        self.observe_metadata(file, observed_etag, retires_blocks);
+    }
+
+    fn observe_metadata(&mut self, file: FileName, observed_etag: &str, retires_blocks: bool) {
+        if self.file(file).current_etag() == Some(observed_etag) {
+            self.mark_observed(file);
+        }
+        self.retire_superseded(file, observed_etag, retires_blocks);
+    }
+
+    fn retire_superseded(&mut self, file: FileName, observed_etag: &str, retires_blocks: bool) {
+        let log_slot = self.active_log_slot;
         let state = &mut self.files[file.index()];
         if state.current_etag.as_deref() == Some(observed_etag) {
             state.stale.clear();
-            state.observed_by_cache = true;
+            if retires_blocks {
+                let retired = state
+                    .known_versions
+                    .iter()
+                    .filter(|(tag, _)| tag != observed_etag)
+                    .cloned();
+                state
+                    .locally_retired_by_slot
+                    .entry(log_slot)
+                    .or_default()
+                    .extend(retired);
+            }
         } else if let Some(pos) = state
             .stale
             .iter()
             .rposition(|version| version.e_tag() == Some(observed_etag))
         {
-            state.stale.drain(..pos);
+            let drained = state.stale.drain(..pos);
+            if retires_blocks {
+                let retired = drained.filter_map(|old| {
+                    let tag = old.e_tag?;
+                    (tag != observed_etag).then_some((tag, old.content.size()))
+                });
+                state
+                    .locally_retired_by_slot
+                    .entry(log_slot)
+                    .or_default()
+                    .extend(retired);
+            }
         }
     }
 

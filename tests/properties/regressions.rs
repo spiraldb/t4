@@ -366,7 +366,7 @@ fn regression_alternating_v1_v2_path_replacements() {
             );
 
             // The Precondition above forgets stale v1 from KnownFiles; a path-based get now
-            // witnesses v2, retiring v1 for path reads while handle_v1 stays pinned to v1.
+            // witnesses v2, retiring v1 for both path reads and cached block hits on handle_v1.
             let refreshed_v2 = cache.get(&path).await.unwrap();
             let refreshed_etag = refreshed_v2.meta.e_tag.clone().unwrap();
             assert_eq!(refreshed_etag, etag_v2);
@@ -379,11 +379,16 @@ fn regression_alternating_v1_v2_path_replacements() {
                 &ReadRequest::new(f0, ByteRange::Bounded(range.clone())),
                 &ReadOutcome::of(Some(v1), &ByteRange::Bounded(range.clone())),
             ));
-            assert!(model.allows_pinned_read(
+            assert!(!model.allows_pinned_read(
                 f0,
                 &etag_v1,
                 &ByteRange::Bounded(range.clone()),
                 &ReadOutcome::of(Some(v1), &ByteRange::Bounded(range.clone())),
+            ));
+            assert!(handle_v1.try_read_memory(range.clone()).is_none());
+            assert!(matches!(
+                handle_v1.read(range.clone(), None).await,
+                Err(object_store::Error::Precondition { .. })
             ));
 
             // 3. Adapter write v3 invalidates KnownFiles immediately: path reads must see v3.
