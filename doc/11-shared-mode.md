@@ -69,7 +69,7 @@ Spiral's `ManagedStore`), and an idle-exiting daemon drops warm cache state
    - **Start read (`start_read`):** Resolves the file version (minted once by
      the owner so `GetQueue` merge keys agree across processes). It serves
      resident memory and disk hits (zero-copy for owner single-block memory
-     hits, copied into the output span for clients) and returns a `ReadRound`.
+     hits, copied into the output span for clients) and returns a `StoreRound`.
    - **Plan and claim (`plan_gets`):** `TierWork::locate` gathers block
      sources into a `LocatedRun` holding claims in `HeldRun`. The caller's
      fetch half runs `ReadPolicy::plan` locally (`LocatedRun::planned_by`)
@@ -392,14 +392,17 @@ IPC overhead for its own reads.
 | Linux `c7i.8xlarge`, sleep on block (17 Nov 2026) | 1.18–1.26 µs | 42.2–44.6 µs | 21.5–21.9 µs | 363–462 µs |
 | Linux `c7i.8xlarge`, `SpinWait` 100 µs (17 Nov 2026) | 1.18–1.26 µs | 42.2–44.6 µs | 8.6–8.8 µs | 53.3–54.7 µs |
 
-*Bare-metal release reference (`bench/baselines/README.md`, `c8gd.metal-24xl`
-Graviton4).* In the retained `v0.3.2` snapshot
-(`bench/baselines/c781563-v0.3.2.json`, before zero-copy `CallerPins`), hot
-owner reads took 1.21 µs at 4 KiB and 29.43 µs at 1 MiB; hot client reads
-took 8.90 µs at 4 KiB and 31.99 µs at 1 MiB. Zero-copy `CallerPins` cut hot
-owner reads to ~235–290 ns at both 4 KiB and 1 MiB, matching unshared reads.
-Paired same-host runs on `c8gd.metal-24xl` track regressions against this
-baseline.
+*Historical measurements on `c8gd.metal-24xl` (Graviton4).* The `v0.3.2`
+snapshot predates zero-copy `CallerPins` (`bench/baselines/c781563-v0.3.2.json`).
+Hot owner reads took 1.21 µs at 4 KiB and 29.43 µs at 1 MiB.
+Hot client reads took 8.90 µs at 4 KiB and 31.99 µs at 1 MiB.
+With zero-copy `CallerPins`, hot owner reads took about 235–290 ns at both sizes.
+
+CI compares the base and head commits on the same host.
+For cumulative drift, CI resolves `anchor_ref=latest-release` to the nearest
+reachable stable release tag. If no stable tag exists, CI uses the nearest
+reachable `v*` tag (`bench/ci/workflow_policy.py`).
+
 
 ## Rejected
 
@@ -446,7 +449,7 @@ baseline.
 | `src/cache/storage/` | Storage half: `ObjectCache`, index, `InFlight`, memory and disk tiers |
 | `src/cache/network/` | Fetch half: GET execution, `GetQueue`, racing, `ReadPolicy` |
 | `src/cache/t4_caching/` | `CacheBuilder::with_multiprocess_sharing`, `T4Caching`, `RemoteCache` |
-| `src/cache/cache_stores/mod.rs` | `CacheStore`, `ReadRound`, `CacheStoreFetch`, `FileVersionKey` |
+| `src/cache/cache_stores/mod.rs` | `CacheStore`, `StoreRound`, `CacheStoreFetch`, `FileVersionKey` |
 | `src/cache/cache_stores/in_process.rs` | Unshared `InProcessCacheStore` |
 | `src/cache/cache_stores/shared/mod.rs` | `SharedCacheStore` ownership, client delegation, failover |
 | `src/cache/cache_stores/shared/spin_wait.rs` | `SpinWait::BEFORE_SLEEP` (100 µs spin before sleep) |
@@ -458,7 +461,7 @@ baseline.
 | `src/cache/cache_stores/shared/protocol/handshake.rs` | `Hello`, `SCM_RIGHTS` descriptor passing, `CLOEXEC`, and admission checks |
 | `src/cache/cache_stores/shared/protocol/region/` | `ClientRegion`, `OwnerRegion`, `FreeSpans`, active-span exclusivity, volatile staging copy |
 | `src/cache/cache_stores/shared/fuzzing/`, `src/cache/t4_caching/shared_fuzzing/` | `shared_owner` fuzz client/frame script and end-to-end session runner |
-| `src/cache/t4_caching/tests/sharing.rs`, `processes.rs` | In-process Shuttle tests and real multi-process OS tests |
+| `src/cache/t4_caching/tests/version_coherence/sharing.rs`, `src/cache/t4_caching/tests/sharing/`, `src/cache/t4_caching/tests/processes.rs` | Shared version coherence, in-process Shuttle tests, and OS tests across processes |
 | `src/cache/t4_caching/shared_scenario/` | Scripted multi-process Shuttle scenario runner (`shared_mode` fuzz target and fixed scripts) |
 
 For the seeded concurrency test corpus, replay instructions, and retained
