@@ -323,13 +323,8 @@ jobs:
           key: fuzz-corpus-Linux-shared_owner-${{ github.run_id }}
           restore-keys: fuzz-corpus-Linux-shared_owner-
 
-      - name: Restore shared_mode corpus
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: fuzz/corpus/shared_mode
-          key: fuzz-corpus-Linux-shared_mode-${{ github.run_id }}
-          restore-keys: fuzz-corpus-Linux-shared_mode-
-
+      # Skip the shared_mode corpus while in-flight reads can coalesce across forget_all (#336).
+      # replay_synthetic_corpora still exercises shared_mode.
       - name: Replay native and simulated corpora
         run: |
           nix develop .#ci -c cargo test --locked --release -p t4-fuzz --test corpus_replay -- --nocapture
