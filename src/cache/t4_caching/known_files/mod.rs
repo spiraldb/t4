@@ -32,8 +32,8 @@ pub(super) struct KnownFile {
     attributes: Option<Attributes>,
     /// Snapshots can read the generation. Only the slot owns its lease.
     observation: Arc<AtomicU64>,
-    /// Shared-client retirement sequence that must be confirmed before a warm HEAD returns this entry.
-    barrier_seq: u64,
+    /// The owner must confirm this retirement before a reader uses this snapshot.
+    barrier_gen: AtomicU64,
     version_hint: VersionHint,
     /// A caller hint that conflicts with a verified slot never owns its lease; clears once a
     /// store response verifies or rejects the hint so later supersession bypasses block widening.
@@ -50,7 +50,7 @@ impl KnownFile {
         meta: &ObjectMeta,
         attributes: Option<&Attributes>,
         compatible: Option<&Self>,
-        barrier_seq: u64,
+        barrier_gen: u64,
     ) -> Arc<Self> {
         Arc::new(Self {
             meta: ObjectMeta {
@@ -61,11 +61,21 @@ impl KnownFile {
             observation: compatible
                 .map(|file| Arc::clone(&file.observation))
                 .unwrap_or_default(),
-            barrier_seq: compatible.map_or(barrier_seq, |file| file.barrier_seq.max(barrier_seq)),
+            barrier_gen: AtomicU64::new(compatible.map_or(barrier_gen, |file| {
+                file.barrier_gen.load(Ordering::Acquire).max(barrier_gen)
+            })),
             detached_hint: AtomicBool::new(false),
             version_hint: compatible
                 .map_or_else(VersionHint::new, |file| file.version_hint.clone()),
         })
+    }
+
+    #[inline]
+    pub(super) async fn sync_retirement(&self, store: &CacheStore) {
+        let generation = self.barrier_gen.load(Ordering::Acquire);
+        if generation != 0 && store.confirmed_generation() < generation {
+            store.sync_forgets().await;
+        }
     }
 
     #[inline]
@@ -144,13 +154,6 @@ enum KnownEntry {
 const _: () = assert!(size_of::<KnownEntry>() == 16);
 
 impl KnownEntry {
-    fn lease(&self) -> Option<Arc<SlotLease>> {
-        match self {
-            Self::Verified { lease, .. } => Some(Arc::clone(lease)),
-            Self::Listed(_) => None,
-        }
-    }
-
     fn duplicate(
         &self,
         meta: &ObjectMeta,
@@ -420,8 +423,6 @@ impl ListingSnapshot {
 pub(super) struct KnownFiles {
     metas: ObservedPathMap<KnownEntry>,
     cache_store: Weak<CacheStore>,
-    retired_seq: AtomicU64,
-    confirmed_seq: AtomicU64,
     stripes: Box<[PathStripe; EPOCH_STRIPES]>,
 }
 
@@ -430,8 +431,6 @@ impl KnownFiles {
         Self {
             metas: ObservedPathMap::new_observed(capacity),
             cache_store,
-            retired_seq: AtomicU64::new(0),
-            confirmed_seq: AtomicU64::new(0),
             // Build on the heap because the stripe array exceeds a Shuttle task's stack.
             stripes: (0..EPOCH_STRIPES)
                 .map(|_| PathStripe::default())
@@ -620,7 +619,7 @@ impl KnownFiles {
         let compatible = current
             .map(|(_, entry)| entry)
             .filter(|entry| entry.file().has_bytes_of(meta));
-        let barrier_seq = if !matches!(&compatible, Some(KnownEntry::Verified { .. })) {
+        let barrier_gen = if !matches!(&compatible, Some(KnownEntry::Verified { .. })) {
             let scope = meta.e_tag.as_deref().map_or(PathRetirement::All, |e_tag| {
                 PathRetirement::ExceptVersion {
                     e_tag,
@@ -636,7 +635,7 @@ impl KnownFiles {
             meta,
             attributes,
             compatible.as_ref().map(KnownEntry::file),
-            barrier_seq,
+            barrier_gen,
         );
         let lease = match compatible {
             Some(KnownEntry::Verified { lease, .. }) => lease,
@@ -674,7 +673,7 @@ impl KnownFiles {
             meta,
             attributes: None,
             observation: Arc::default(),
-            barrier_seq: 0,
+            barrier_gen: AtomicU64::new(0),
             version_hint: VersionHint::new(),
             detached_hint: AtomicBool::new(detached_hint),
         });
@@ -727,21 +726,28 @@ impl KnownFiles {
         retirement: Option<PathRetirement<'_>>,
     ) {
         writes.note_mutation(key);
+        let mut bumped = None;
         let slot_present = match metas_action {
             MetasMutation::Remove => self.metas.remove(key).is_some(),
             MetasMutation::BumpCompatibleObservation { .. } => {
-                let bumped = self.metas.bump_observation(key, KnownEntry::lease);
-                if let Some((obs, Some(lease))) = &bumped {
-                    lease.publish(*obs);
-                }
+                bumped = self.metas.bump_observation(key, Clone::clone);
                 bumped.is_some()
             }
         };
         if metas_action.advances_epoch(slot_present) {
             self.stripe_for(key).epoch.fetch_add(1, Ordering::Release);
         }
-        if let Some(scope) = retirement {
-            self.retire_cache_paths(Some((key, scope)));
+        let generation = retirement.map_or(0, |scope| self.retire_cache_paths(Some((key, scope))));
+        if let Some((obs, entry)) = bumped {
+            if generation != 0 {
+                entry
+                    .file()
+                    .barrier_gen
+                    .store(generation, Ordering::Release);
+            }
+            if let KnownEntry::Verified { lease, .. } = entry {
+                lease.publish(obs);
+            }
         }
     }
 
@@ -891,29 +897,15 @@ impl KnownFiles {
         }
     }
 
-    /// A missing path means that every path must retire. Returns a non-zero barrier sequence
-    /// when a shared-mode client queued a retirement that awaits owner confirmation.
+    /// A missing path retires all paths. Local retirements complete synchronously.
     fn retire_cache_paths(&self, path: Option<(&[u8], PathRetirement<'_>)>) -> u64 {
         let Some(store) = self.cache_store.upgrade() else {
             return 0;
         };
-        let is_local = store.local_cache().is_some();
         match path {
             Some((key, scope)) => store.forget_path(key, scope),
             None => store.forget_all_paths(),
         }
-        if is_local {
-            0
-        } else {
-            // Increment after queueing into `ClientRetirements` so any `sync_forgets` that
-            // observes this sequence via `Acquire` also sees the queued retirement.
-            self.retired_seq.fetch_add(1, Ordering::AcqRel) + 1
-        }
-    }
-
-    #[inline]
-    pub(super) fn needs_barrier(&self, file: &KnownFile) -> bool {
-        file.barrier_seq != 0 && self.confirmed_seq.load(Ordering::Acquire) < file.barrier_seq
     }
 
     pub(super) fn remembering(
@@ -944,11 +936,7 @@ impl KnownFiles {
 
     pub(super) async fn sync_forgets(&self) {
         if let Some(store) = self.cache_store.upgrade() {
-            let target = self.retired_seq.load(Ordering::Acquire);
             store.sync_forgets().await;
-            if target != 0 && !store.has_unconfirmed_retirements() {
-                self.confirmed_seq.fetch_max(target, Ordering::Release);
-            }
         }
     }
 

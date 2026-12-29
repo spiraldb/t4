@@ -1306,6 +1306,8 @@ fn arbtest_general_shared_scenarios() {
             .expect("T4_SHUTTLE_SEED must be hexadecimal");
         (parsed as u32) ^ ((parsed >> 32) as u32)
     });
+    // A client can take ownership inside shutdown before another process retires a disk version.
+    run_seed(0x856d_f655_0000_0080, false);
     // A spawned shutdown can close the client before a second shutdown and Join.
     run_seed(0xbf36_17b6_0000_0080, false);
     run_seed(0xc610_0c70_0000_0080, false);
@@ -1681,4 +1683,97 @@ fn a_detached_slice_cannot_excuse_an_unrelated_region_span() {
         drop(leaked);
         run.finish(4);
     });
+}
+
+#[test]
+fn shutdown_can_take_ownership_before_a_later_retirement_closes_the_log() {
+    crate::io::test_schedule::TestSchedule::once(|| {
+        let settings = SharedSettings::new(2).on_disk();
+        let mut run = ScenarioRun::start(&settings);
+        run.apply(
+            1,
+            &WriteBehind {
+                file: 0,
+                size: Some(64),
+            },
+        );
+        run.apply(
+            2,
+            &Read {
+                process: 0,
+                read: whole(0),
+            },
+        );
+        run.apply(3, &Drop { process: 0 });
+        run.apply(
+            4,
+            &ForgetUnsynced {
+                process: 1,
+                file: 1,
+                all: false,
+            },
+        );
+        // The client acquires the file lock inside the shutdown barrier.
+        run.apply(5, &Shutdown { process: 1 });
+        assert_eq!(run.known_size(1, 0), Some(64));
+        assert!(!run.retirement_after_shutdown(1));
+        run.apply(6, &Restart { process: 0 });
+        run.apply(
+            7,
+            &Write {
+                process: 0,
+                file: 0,
+                size: Some(128),
+            },
+        );
+        assert!(run.retirement_after_shutdown(1));
+        assert_eq!(run.known_size(1, 0), None);
+        run.assert_log_closed(1);
+        run.finish(8);
+    });
+}
+
+#[test]
+fn closed_client_mutations_retire_old_bytes_on_the_live_owner() {
+    for size in [Some(128), None] {
+        crate::io::test_schedule::TestSchedule::once(move || {
+            let settings = SharedSettings::new(2).on_disk();
+            let mut run = ScenarioRun::start(&settings);
+            run.apply(
+                1,
+                &WriteBehind {
+                    file: 0,
+                    size: Some(64),
+                },
+            );
+            run.apply(
+                2,
+                &Read {
+                    process: 0,
+                    read: whole(0),
+                },
+            );
+            run.apply(3, &Shutdown { process: 1 });
+            run.apply(
+                4,
+                &Write {
+                    process: 1,
+                    file: 0,
+                    size,
+                },
+            );
+            assert_eq!(run.floor(0), 4);
+            assert_eq!(run.known_size(0, 0), None);
+            run.apply(
+                5,
+                &ReadListed {
+                    process: 0,
+                    file: 0,
+                    stale: true,
+                    range: 0..1,
+                },
+            );
+            run.finish(6);
+        });
+    }
 }

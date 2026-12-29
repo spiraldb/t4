@@ -333,8 +333,8 @@ fn shutdown_waits_for_active_handoff_then_closes() {
         block_on(store.sync_forgets());
         assert_eq!(
             store.unconfirmed_retirements(),
-            1,
-            "a closed client never reconnects"
+            0,
+            "a closed client delivers retirements without a persistent session"
         );
         assert!(store.owner_connection().is_none());
         assert!(store.local_cache().is_none());
