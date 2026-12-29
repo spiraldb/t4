@@ -378,3 +378,42 @@ fn timestamp_only_not_modified_requires_a_fresh_observation_after_external_overw
         }
     });
 }
+
+#[test]
+fn conditional_errors_preserve_verified_metadata_only_for_one_strong_tag() {
+    let mut cached = CachedStore::new(CacheShape {
+        memory_blocks: 1,
+        disk_blocks: None,
+        disk_write_through: false,
+        write_through_limit: None,
+        max_tracked_paths: None,
+    });
+    block_on(async {
+        let name = ObjectName::Second;
+        for (condition, keep) in [
+            (ReadCondition::UnmodifiedSince(Date::BeforeLastWrite), false),
+            (ReadCondition::NoneMatch(ETags::Any), false),
+            (ReadCondition::NoneMatch(ETags::SupersededOrCurrent), false),
+            (ReadCondition::NoneMatch(ETags::Current), true),
+            (ReadCondition::Match(ETags::Superseded), true),
+        ] {
+            cached
+                .compare_get(name, ReadRange::Whole, false, None, None)
+                .await;
+            cached
+                .compare_get(name, ReadRange::Whole, false, Some(condition), None)
+                .await;
+            assert_eq!(cached.provenance.e_tag(name).is_some(), keep);
+            assert_eq!(
+                cached.cache().known_size(&name.path()).await.is_some(),
+                keep
+            );
+            cached
+                .compare(&Read::OpenListed {
+                    name,
+                    hint: OpenListedHint::WrongSizeSameETag,
+                })
+                .await;
+        }
+    });
+}

@@ -1840,17 +1840,37 @@ print("╰─ lookup  100 ns │ 100 ns │ 100 ns │ 100 ns │ 2 │ 4")
                 with mock.patch.object(subprocess, "run", side_effect=fake_subproc_run):
                     binaries._run_cargo_build_json(repo, ["--bins"])
                     binaries._run_cargo_build_json(repo, ["--benches"])
-            self.assertIn("--release", seen_cmds[0])
-            self.assertNotIn("--config", seen_cmds[0])
-            self.assertIsNone(seen_envs[0])
+            self.assertEqual(
+                seen_cmds[0][2:5],
+                ["--release", "--config", "profile.release.codegen-units=1"],
+            )
             self.assertEqual(
                 seen_cmds[1][2:6],
                 ["--profile", "bench", "--config", "profile.bench.codegen-units=1"],
             )
-            assert seen_envs[1] is not None
-            self.assertIn("-C target-cpu=native", seen_envs[1]["RUSTFLAGS"])
-            self.assertIn("-align-all-functions=6", seen_envs[1]["RUSTFLAGS"])
-            self.assertIn("-align-all-nofallthru-blocks=6", seen_envs[1]["RUSTFLAGS"])
+            for env in seen_envs:
+                assert env is not None
+                self.assertIn("-C target-cpu=native", env["RUSTFLAGS"])
+                self.assertIn("-align-all-functions=6", env["RUSTFLAGS"])
+                self.assertIn("-align-all-nofallthru-blocks=6", env["RUSTFLAGS"])
+
+            events: list[str] = []
+            dummy_exe = write_executable(tmp_path / "dummy_exe", "#!/bin/sh\nexit 0\n")
+            with (
+                mock.patch.object(
+                    host, "warm_executable", side_effect=lambda p: events.append(f"warm:{p.name}")
+                ),
+                mock.patch.object(
+                    subprocess,
+                    "run",
+                    side_effect=lambda cmd, **kw: (
+                        events.append("exec"),
+                        subprocess.CompletedProcess(cmd, 0, stdout="ok\n", stderr=""),
+                    )[1],
+                ),
+            ):
+                host.run_cmd([str(dummy_exe)], bench_cpus=None, timeout_s=5, log_path=tmp_path / "dummy.log")
+            self.assertEqual(events, ["warm:dummy_exe", "exec"])
 
             # `cache_paths` runs single-file hot microbenchmarks in one process (`--skip known_files_`)
             # and 64K-path `known_files_*` scale benchmarks in a separate fresh process.

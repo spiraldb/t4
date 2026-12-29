@@ -129,10 +129,10 @@ def _run_cargo_build_json(repo_root: Path, extra_args: list[str]) -> list[dict[s
     profile_args = (
         ["--profile", "bench", "--config", "profile.bench.codegen-units=1"]
         if use_bench_profile
-        else ["--release"]
+        else ["--release", "--config", "profile.release.codegen-units=1"]
     )
     env: dict[str, str] | None = None
-    if use_bench_profile and "CARGO_ENCODED_RUSTFLAGS" not in os.environ:
+    if "CARGO_ENCODED_RUSTFLAGS" not in os.environ:
         env = dict(os.environ)
         existing = env.get("RUSTFLAGS", "").strip()
         if "-align-all-functions=" not in existing:
