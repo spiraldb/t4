@@ -183,7 +183,9 @@ impl WorkloadConfig {
             net_coalesce_blocks: pick_u64(16, 64),
             net_coalesce_reads_per_reader: 4,
             net_coalesce_first_byte: Duration::from_millis(4),
-            net_straggler_measured_reads: pick_u64(48, 128),
+            // With eight reads in flight, at least 88 finish before read 96.
+            // They replace all 64 warmup samples before the last smoke straggler.
+            net_straggler_measured_reads: pick_u64(96, 128),
             net_straggler_warmup_in_flight: pick_usize(8, 32),
             net_straggler_in_flight: 8,
             net_straggler_first_byte: Duration::from_millis(pick_u64(20, 2)),
