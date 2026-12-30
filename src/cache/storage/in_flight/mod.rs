@@ -652,6 +652,30 @@ impl FetchClaim {
         self.end(location.map(FetchEnd::Cached));
     }
 
+    /// The shard lock excludes new waiters. Only the map and this claim can own the fetch.
+    pub(in crate::cache::storage) fn finish_if_unshared(&mut self) -> bool {
+        let key = self.fetch.key.packed();
+        let mut fetches = self.in_flight.shard(self.fetch.key).lock();
+        if Arc::strong_count(&self.fetch) != 2
+            || !fetches
+                .get(&key)
+                .is_some_and(|current| Arc::ptr_eq(current, &self.fetch))
+        {
+            return false;
+        }
+        let removed = fetches.remove(&key);
+        drop(fetches);
+        drop(removed);
+
+        // Acquire prior owners' releases before we skip the fetch state lock.
+        let sole_owner = Arc::get_mut(&mut self.fetch).is_some();
+        debug_assert!(sole_owner);
+        if sole_owner {
+            self.requests = 0;
+        }
+        sole_owner
+    }
+
     pub(super) fn pass_if_shared(mut self, bytes: &[u8]) {
         // Detach before the count so no new reader can join. Even an unpolled
         // waiter owns an Arc, and a timeout can already have removed the map entry.

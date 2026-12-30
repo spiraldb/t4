@@ -8,9 +8,8 @@ use crate::cache::policy::Admit;
 use crate::cache::read_output::ReadOutput;
 use crate::cache::storage::in_flight::FetchClaim;
 use crate::cache::storage::index::FileVersion;
-use crate::cache::storage::memory::LentMemoryChunk;
+use crate::cache::storage::memory::{FillingMemoryChunk, MemoryChunkReader};
 use crate::cache::{BLOCK_SIZE_U64, BlockKey, FileVersionId};
-use crate::io::aligned_buf::AlignedBuf;
 use crate::io::error::{Error, Result};
 use crate::io::sync::Arc;
 
@@ -73,10 +72,7 @@ impl Tiers {
                     .and_then(NonZeroU32::new)
                     .expect("a block is a chunk's bytes or fewer, one or more");
                 match self.allocate_memory() {
-                    Some(writer) => {
-                        let (chunk, lent) = writer.lend_for_read(&self.memory, actual_len);
-                        Landing::Memory { chunk, lent }
-                    }
+                    Some(writer) => Landing::Memory(writer.prepare_fill(actual_len)),
                     None if self.placement.spill_to_disk_when_memory_full() => {
                         self.disk_landing_or_passing(len)
                     }
@@ -86,6 +82,21 @@ impl Tiers {
             Admit::Disk => self.disk_landing_or_passing(len),
             Admit::Discard => Landing::Passing(Passing::new(len)),
             Admit::Bypass => Landing::Nowhere,
+        }
+    }
+
+    pub(super) fn settle_memory_claim(
+        &self,
+        key: BlockKey,
+        reader: &MemoryChunkReader<'_>,
+        block_len: usize,
+        mut claim: FetchClaim,
+    ) {
+        if !claim.finish_if_unshared() {
+            match self.published_location(key, Some(reader)) {
+                Some(location) => claim.ended(Some(location)),
+                None => claim.pass_if_shared(&reader.bytes()[..block_len]),
+            }
         }
     }
 
@@ -228,23 +239,25 @@ impl FetchedBlocks<'_> {
         let claim = block.claim.take();
         match std::mem::replace(&mut block.landing, Landing::Nowhere) {
             Landing::Passing(passing) => {
-                if let Some(claim) = claim {
+                if let Some(mut claim) = claim
+                    && !claim.finish_if_unshared()
+                {
                     claim.passed(passing.into_pieces());
                 }
             }
             Landing::Disk(pages) => self.tiers.write_landed(key, pages, claim).await,
-            Landing::Memory { chunk, lent } => {
-                let reader = lent.publish(chunk, key);
+            Landing::Memory(chunk) => {
+                let reader = chunk.publish(key);
                 self.tiers.publish_memory(&reader, None);
                 if let Some(claim) = claim {
-                    match self.tiers.published_location(key, Some(&reader)) {
-                        Some(location) => claim.ended(Some(location)),
-                        None => claim.pass_if_shared(&reader.bytes()[..self.block_len(index)]),
-                    }
+                    self.tiers
+                        .settle_memory_claim(key, &reader, self.block_len(index), claim);
                 }
             }
             Landing::Due(_) | Landing::Nowhere => {
-                if let Some(claim) = claim {
+                if let Some(mut claim) = claim
+                    && !claim.finish_if_unshared()
+                {
                     claim.ended(None);
                 }
             }
@@ -382,10 +395,7 @@ impl<'c> FetchedBlocks<'c> {
 
 enum Landing<'c> {
     Due(Admit),
-    Memory {
-        chunk: AlignedBuf,
-        lent: LentMemoryChunk<'c>,
-    },
+    Memory(FillingMemoryChunk<'c>),
     Disk(ReadOutput),
     /// Waiters can request bytes outside the first read's output.
     Passing(Passing),
@@ -395,7 +405,7 @@ enum Landing<'c> {
 impl Landing<'_> {
     fn take(&mut self, at: usize, piece: &mut impl Buf, len: usize) {
         match self {
-            Self::Memory { chunk, .. } => chunk.copy_in(at, &piece.chunk()[..len]),
+            Self::Memory(chunk) => chunk.copy_in(at, &piece.chunk()[..len]),
             Self::Disk(pages) => pages.copy_in(at as u64, &piece.chunk()[..len]),
             Self::Passing(passing) => {
                 passing.take(piece, len);
@@ -506,7 +516,7 @@ mod tests {
                 assert_eq!(fetches, std::slice::from_ref(&(0..8)));
                 let mut fetched = cache.receive(&mut owner, 0..8).unwrap();
                 block_on(fetched.land(&b"abcd"[..])).unwrap();
-                assert!(matches!(fetched.blocks[0].landing, Landing::Memory { .. }));
+                assert!(matches!(fetched.blocks[0].landing, Landing::Memory(_)));
 
                 // Both readers join. For path retirement neither registers a waker.
                 let (mut first, first_work) =
@@ -575,6 +585,74 @@ mod tests {
             Arc::new(AlwaysPickChunkZero(on_admit)),
         )
         .unwrap()
+    }
+
+    #[cfg(feature = "shuttle")]
+    #[test]
+    fn single_block_write_releases_the_claim_and_chunk_on_admission_panic() {
+        use futures_util::FutureExt;
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+
+        crate::io::test_schedule::TestSchedule::once(|| {
+            let cache = one_chunk_cache(|_| panic!("policy rejected the block"));
+            let pieces = [Bytes::from_static(b"abc")];
+            let result = catch_unwind(AssertUnwindSafe(|| {
+                let _ = cache
+                    .admit_written(b"panic", "v1", 3, &pieces)
+                    .now_or_never();
+            }));
+            assert_eq!(
+                result.unwrap_err().downcast_ref::<&str>(),
+                Some(&"policy rejected the block")
+            );
+            assert!(cache.in_flight.is_empty());
+            assert_eq!(cache.tiers.memory.free_count(), 1);
+            assert!(cache.check_at_rest().unwrap().is_empty());
+        });
+    }
+
+    #[cfg(feature = "shuttle")]
+    #[test]
+    fn memory_settlement_wakes_waiters_with_the_location_or_evicted_bytes() {
+        use crate::cache::storage::{in_flight::FetchEnd, index::Location};
+        use crate::io::sync::thread;
+        use shuttle::future::block_on;
+
+        crate::io::test_schedule::TestSchedule::check(|| {
+            for evict in [false, true] {
+                let cache = one_chunk_cache(|_| {});
+                let file = cache.resolve(b"key", Some("v"), 3).unwrap();
+                let key = BlockKey::new(file.version().id(), 0);
+                let claim = cache.in_flight.claim(key, Admit::Memory).unwrap();
+                let flights = Arc::clone(&cache.in_flight);
+                let fetch = flights.get(key).unwrap();
+                let waiter = thread::spawn(move || {
+                    block_on(flights.wait_batch(
+                        vec![(key, fetch)],
+                        None,
+                        None,
+                        &crate::io::time::Clock::default(),
+                    ))
+                });
+                let mut fill = cache
+                    .tiers
+                    .allocate_memory()
+                    .unwrap()
+                    .prepare_fill(NonZeroU32::new(3).unwrap());
+                fill.copy_in(0, b"abc");
+                let reader = fill.publish(key);
+                cache.tiers.publish_memory(&reader, None);
+                let expected = if evict {
+                    assert!(cache.tiers.evict_from_memory(reader.chunk()));
+                    FetchEnd::Passed(Bytes::from_static(b"abc"))
+                } else {
+                    FetchEnd::Cached(Location::Memory(reader.chunk()))
+                };
+                cache.tiers.settle_memory_claim(key, &reader, 3, claim);
+                assert_eq!(waiter.join().unwrap(), vec![(key, expected)]);
+                assert!(cache.in_flight.is_empty());
+            }
+        });
     }
 
     #[cfg(feature = "shuttle")]

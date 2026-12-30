@@ -737,12 +737,14 @@ impl KnownFiles {
             .and_then(|staged| {
                 let store = self.cache_store.upgrade()?;
                 let key = Self::key(location);
-                let stripe = self.stripe_for(key);
+                let stripe_idx = Self::stripe(key);
+                let stripe = &self.stripes[stripe_idx];
                 let mut writes = stripe.writes.lock();
                 let cache_ticket = store.local_cache()?.begin_write_admission(key);
                 let known_ticket = writes.begin(key);
                 stripe.writes.started(&writes);
                 Some(PendingWrite::Admit {
+                    stripe_idx,
                     store,
                     known_ticket,
                     cache_ticket,
@@ -1121,6 +1123,7 @@ pub(super) struct WriteReservation<'a> {
 enum PendingWrite {
     Invalidate,
     Admit {
+        stripe_idx: usize,
         store: Arc<CacheStore>,
         known_ticket: u64,
         cache_ticket: u64,
@@ -1174,6 +1177,7 @@ impl WriteReservation<'_> {
         retirement: Option<PathRetirement<'_>>,
     ) -> Option<WriteFill> {
         let PendingWrite::Admit {
+            stripe_idx,
             store,
             known_ticket,
             cache_ticket,
@@ -1184,7 +1188,7 @@ impl WriteReservation<'_> {
             return None;
         };
         let key = KnownFiles::key(self.location);
-        let stripe = self.known.stripe_for(key);
+        let stripe = &self.known.stripes[stripe_idx];
         let mut writes = stripe.writes.lock();
         self.known.metas.remove(key);
         // The owner keeps the cache for its lifetime once it reserves a ticket.

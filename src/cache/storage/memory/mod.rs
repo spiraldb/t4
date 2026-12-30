@@ -206,11 +206,10 @@ impl<'pool> MemoryChunkWriter<'pool> {
         MemoryChunkReader::from_table(self.inner, self.lease.publish(block))
     }
 
-    pub(in crate::cache) fn lend_for_read(
+    pub(in crate::cache) fn prepare_fill(
         self,
-        pool: &Arc<MemoryPool>,
         actual_len: NonZeroU32,
-    ) -> (AlignedBuf, LentMemoryChunk<'pool>) {
+    ) -> FillingMemoryChunk<'pool> {
         let actual = actual_len.get() as usize;
         assert!(
             actual <= BLOCK_SIZE,
@@ -218,10 +217,9 @@ impl<'pool> MemoryChunkWriter<'pool> {
         );
         let len_bytes = actual.next_multiple_of(PAGE_SIZE);
         let len = NonZeroU32::new(len_bytes as u32).expect("non-zero actual_len rounds up > 0");
-        let start = self.inner.memory.chunk_start(self.lease.chunk());
-        // Zero any sub-page tail padding before lending `start` so callers filling `0..actual`
-        // never expose or spill residual bytes from a prior chunk occupant in `actual..len_bytes`.
+        // A disk spill includes the last page. Clear any bytes from the previous block.
         if actual < len_bytes {
+            let start = self.inner.memory.chunk_start(self.lease.chunk());
             // SAFETY: `self` exclusively owns this unpublished chunk (`actual < len_bytes <= BLOCK_SIZE`).
             unsafe {
                 start
@@ -230,23 +228,58 @@ impl<'pool> MemoryChunkWriter<'pool> {
                     .write_bytes(0, len_bytes - actual);
             }
         }
-        let hold = self.lease.hold_owned(pool);
-        // SAFETY: page-aligned; unpublished, so only the read writes it; `hold` keeps it alive.
-        let buffer = unsafe { AlignedBuf::lent(start, len, Arc::new(hold)) };
-        let lent = LentMemoryChunk {
+        FillingMemoryChunk {
             lease: self.lease,
             inner: self.inner,
             len,
-        };
-        (buffer, lent)
+        }
+    }
+
+    pub(in crate::cache) fn lend_for_read(
+        self,
+        pool: &Arc<MemoryPool>,
+        actual_len: NonZeroU32,
+    ) -> (AlignedBuf, LentMemoryChunk<'pool>) {
+        let fill = self.prepare_fill(actual_len);
+        let start = fill.inner.memory.chunk_start(fill.lease.chunk());
+        let hold = fill.lease.hold_owned(pool);
+        // SAFETY: The lease grants exclusive access to these pages. The hold pins them for I/O.
+        let buffer = unsafe { AlignedBuf::lent(start, fill.len, Arc::new(hold)) };
+        (buffer, LentMemoryChunk(fill))
     }
 }
 
-pub(in crate::cache) struct LentMemoryChunk<'pool> {
+pub(in crate::cache) struct FillingMemoryChunk<'pool> {
     lease: ChunkLease<'pool>,
     inner: &'pool Arc<PoolInner>,
     len: NonZeroU32,
 }
+
+impl<'pool> FillingMemoryChunk<'pool> {
+    pub(in crate::cache) fn copy_in(&mut self, offset: usize, src: &[u8]) {
+        assert!(
+            offset
+                .checked_add(src.len())
+                .is_some_and(|end| end <= self.len.get() as usize)
+        );
+        if !src.is_empty() {
+            let start = self.inner.memory.chunk_start(self.lease.chunk());
+            // SAFETY: The lease grants exclusive access. The range fits in the leased pages.
+            unsafe {
+                start
+                    .as_ptr()
+                    .add(offset)
+                    .copy_from_nonoverlapping(src.as_ptr(), src.len());
+            }
+        }
+    }
+
+    pub(in crate::cache) fn publish(self, block: BlockKey) -> MemoryChunkReader<'pool> {
+        MemoryChunkReader::from_table(self.inner, self.lease.publish_with_len(block, self.len))
+    }
+}
+
+pub(in crate::cache) struct LentMemoryChunk<'pool>(FillingMemoryChunk<'pool>);
 
 impl<'pool> LentMemoryChunk<'pool> {
     pub(in crate::cache) fn publish(
@@ -254,7 +287,8 @@ impl<'pool> LentMemoryChunk<'pool> {
         filled: AlignedBuf,
         block: BlockKey,
     ) -> MemoryChunkReader<'pool> {
-        let start = self.inner.memory.chunk_start(self.lease.chunk());
+        let fill = self.0;
+        let start = fill.inner.memory.chunk_start(fill.lease.chunk());
         assert_eq!(
             filled.as_ptr(),
             start.as_ptr().cast_const(),
@@ -262,11 +296,11 @@ impl<'pool> LentMemoryChunk<'pool> {
         );
         assert_eq!(
             filled.len_u32(),
-            self.len.get(),
+            fill.len.get(),
             "a lent chunk publishes with its lent page length"
         );
         drop(filled);
-        MemoryChunkReader::from_table(self.inner, self.lease.publish_with_len(block, self.len))
+        fill.publish(block)
     }
 }
 
@@ -1192,6 +1226,38 @@ mod tests {
             drop(pool);
             assert_eq!(&bytes_b[..], &expected_b[..]);
             drop(bytes_b);
+        });
+    }
+
+    #[cfg(not(loom))]
+    #[test]
+    fn direct_fill_reclaims_partial_chunks_and_clears_only_the_final_page_tail() {
+        crate::io::test_schedule::TestSchedule::once(|| {
+            let pool = pool(1);
+            let mut partial = pool
+                .allocate()
+                .unwrap()
+                .prepare_fill(NonZeroU32::new(BLOCK_SIZE as u32).unwrap());
+            partial.copy_in(0, &[0xaa; 2 * PAGE_SIZE]);
+            drop(partial);
+            assert_eq!(pool.free_count(), 1);
+
+            let len = NonZeroU32::new(PAGE_SIZE as u32 + 3).unwrap();
+            let mut fill = pool.allocate().unwrap().prepare_fill(len);
+            fill.copy_in(0, &[7; PAGE_SIZE - 1]);
+            fill.copy_in(PAGE_SIZE - 1, b"last");
+            fill.copy_in(2 * PAGE_SIZE, &[]);
+            let key = BlockKey::new(FileVersionId::new(1), 0);
+            let reader = fill.publish(key);
+            assert_eq!(reader.block(), key);
+            assert_eq!(reader.write_len() as usize, 2 * PAGE_SIZE);
+            let bytes = reader.bytes();
+            assert_eq!(&bytes[..PAGE_SIZE - 1], &[7; PAGE_SIZE - 1]);
+            assert_eq!(&bytes[PAGE_SIZE - 1..PAGE_SIZE + 3], b"last");
+            assert!(bytes[PAGE_SIZE + 3..2 * PAGE_SIZE].iter().all(|&b| b == 0));
+            assert!(reader.unpublish());
+            drop(reader);
+            assert_eq!(pool.free_count(), 1);
         });
     }
 

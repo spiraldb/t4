@@ -1,3 +1,5 @@
+use std::num::NonZeroU32;
+
 use bytes::Bytes;
 
 use crate::cache::policy::{Admit, BlockWrite};
@@ -50,10 +52,7 @@ impl ObjectCache {
         Some(hint)
     }
 
-    /// Best-effort write-through admission for an object whose bytes have already been
-    /// committed to remote storage. Reuses [`FetchedBlocks`] so memory allocation, eviction,
-    /// disk spillover, concurrent in-flight reader wakeup, and persistence-log ordering match
-    /// the read-fill pipeline.
+    /// Admit committed bytes directly for a single memory block. Other writes use [`FetchedBlocks`].
     pub(in crate::cache) async fn admit_written(
         &self,
         path: &[u8],
@@ -133,7 +132,37 @@ impl ObjectCache {
             else {
                 return;
             };
-            let mut fetched = FetchedBlocks::for_single_write(&self.tiers, version, admit, claim);
+            let fallback = if matches!(admit, Admit::Memory) {
+                if let Some(writer) = self.tiers.allocate_memory() {
+                    let mut filling = writer.prepare_fill(
+                        NonZeroU32::new(size as u32)
+                            .expect("single-block write has 0 < size <= BLOCK_SIZE"),
+                    );
+                    let mut offset = 0;
+                    for piece in pieces {
+                        if !piece.is_empty() {
+                            filling.copy_in(offset, piece);
+                            offset += piece.len();
+                        }
+                    }
+                    assert_eq!(offset as u64, size);
+                    let key = BlockKey::new(version.id(), 0);
+                    let reader = filling.publish(key);
+                    self.tiers.publish_memory(&reader, None);
+                    self.tiers.settle_memory_claim(key, &reader, offset, claim);
+                    return;
+                }
+                // Memory allocation already tried eviction.
+                if self.tiers.placement.spill_to_disk_when_memory_full() {
+                    Admit::Disk
+                } else {
+                    Admit::Discard
+                }
+            } else {
+                admit
+            };
+            let mut fetched =
+                FetchedBlocks::for_single_write(&self.tiers, version, fallback, claim);
             for piece in pieces {
                 if !piece.is_empty() && fetched.land(piece.clone()).await.is_err() {
                     return;
@@ -260,8 +289,6 @@ mod tests {
 
 #[cfg(all(test, feature = "shuttle"))]
 mod shuttle_tests {
-    use std::num::NonZeroU32;
-
     use bytes::Bytes;
     use shuttle::future::block_on;
 
@@ -434,13 +461,76 @@ mod shuttle_tests {
     }
 
     #[test]
+    fn single_memory_block_accepts_fragmented_pieces_in_one_poll() {
+        use futures_util::FutureExt;
+
+        TestSchedule::once(|| {
+            let memory = NonZeroU32::MIN;
+            let cache =
+                ObjectCache::new(memory, None, Arc::new(ClockPolicy::new(memory, None))).unwrap();
+            let pieces = [
+                Bytes::from_static(b"ab"),
+                Bytes::new(),
+                Bytes::from_static(b"cde"),
+            ];
+            cache
+                .admit_written(b"single", "v1", 5, &pieces)
+                .now_or_never()
+                .unwrap()
+                .unwrap();
+            let got = cache
+                .try_read_memory(b"single", "v1", 5, 0..5, None)
+                .unwrap();
+            assert_eq!(&got[..], b"abcde");
+            drop(got);
+            assert_eq!(cache.check_at_rest().unwrap().len(), 1);
+        });
+    }
+
+    #[test]
     fn admit_written_spills_to_disk_when_memory_is_pinned_under_clock_policy() {
+        use crate::cache::policy::{BlockRead, ChunkId, DiskHit, MemoryVictim, Tier};
+        use crate::io::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountPicks {
+            clock: ClockPolicy,
+            picks: AtomicUsize,
+        }
+
+        impl PlacementPolicy for CountPicks {
+            fn on_memory_hit(&self, chunk: ChunkId, read: &BlockRead<'_>) {
+                self.clock.on_memory_hit(chunk, read);
+            }
+            fn on_disk_hit(&self, chunk: ChunkId, read: &BlockRead<'_>) -> DiskHit {
+                self.clock.on_disk_hit(chunk, read)
+            }
+            fn on_remote_read(&self, read: &BlockRead<'_>) -> Admit {
+                self.clock.on_remote_read(read)
+            }
+            fn on_admit(&self, tier: Tier, chunk: ChunkId, block: BlockKey) {
+                self.clock.on_admit(tier, chunk, block);
+            }
+            fn pick_memory_victims(&self, count: usize) -> Vec<MemoryVictim> {
+                self.picks.fetch_add(1, Ordering::Relaxed);
+                self.clock.pick_memory_victims(count)
+            }
+            fn pick_disk_victims(&self, count: usize) -> Vec<ChunkId> {
+                self.clock.pick_disk_victims(count)
+            }
+            fn spill_to_disk_when_memory_full(&self) -> bool {
+                self.clock.spill_to_disk_when_memory_full()
+            }
+        }
+
         TestSchedule::iterations(200, || {
             let memory = NonZeroU32::new(1).unwrap();
             let disk =
                 CacheFiles::in_memory(NonZeroU32::new(4).unwrap(), NonZeroU32::MIN, 4).unwrap();
-            let policy = Arc::new(ClockPolicy::new(memory, NonZeroU32::new(4)));
-            let cache = ObjectCache::new(memory, disk, policy).unwrap();
+            let policy = Arc::new(CountPicks {
+                clock: ClockPolicy::new(memory, NonZeroU32::new(4)),
+                picks: AtomicUsize::new(0),
+            });
+            let cache = ObjectCache::new(memory, disk, policy.clone()).unwrap();
 
             let block0 = Bytes::from(vec![0x11u8; 64]);
             let block1 = Bytes::from(vec![0x22u8; 64]);
@@ -463,6 +553,7 @@ mod shuttle_tests {
 
             block_on(cache.admit_written(b"spilled", "v1", 64, std::slice::from_ref(&block1)));
             cache.wait_for_disk_writes();
+            assert_eq!(policy.picks.load(Ordering::Relaxed), 1);
             assert_eq!(
                 &reader.bytes()[..64],
                 block0.as_ref(),
@@ -493,13 +584,13 @@ mod shuttle_tests {
 
     #[test]
     fn concurrent_admit_written_and_read_converge_without_leaking_in_flight() {
-        TestSchedule::iterations(200, || {
+        let run = |admit: Admit| {
             let memory = NonZeroU32::new(4).unwrap();
             let disk =
                 CacheFiles::in_memory(NonZeroU32::new(4).unwrap(), NonZeroU32::MIN, 4).unwrap();
             let policy: Arc<dyn PlacementPolicy> = Arc::new(FixedPlacementPolicy::new(
                 crate::cache::policy::TierSizes::new(memory, NonZeroU32::new(4)),
-                Admit::Disk,
+                admit,
             ));
             let cache = Arc::new(ObjectCache::new(memory, disk, policy).unwrap());
             let payload = Bytes::from(vec![0xABu8; 128]);
@@ -539,7 +630,15 @@ mod shuttle_tests {
             reader.join().unwrap();
             cache.wait_for_disk_writes();
             assert!(cache.in_flight.is_empty());
-        });
+            if matches!(admit, Admit::Memory) {
+                let got = cache
+                    .try_read_memory(b"race", "v1", 128, 0..128, None)
+                    .unwrap();
+                assert_eq!(got, payload);
+            }
+        };
+        TestSchedule::check(move || run(Admit::Memory));
+        TestSchedule::iterations(200, move || run(Admit::Disk));
     }
 
     #[test]

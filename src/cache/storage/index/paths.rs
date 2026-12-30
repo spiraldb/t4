@@ -136,14 +136,14 @@ impl Default for RetiredVersions {
 }
 
 impl RetiredVersions {
-    fn record(&mut self, mutation: Mutation<Arc<FileEntry>, ()>) -> bool {
+    fn record<R>(&mut self, mutation: Mutation<Arc<FileEntry>, R>) -> Option<R> {
         match mutation {
-            Mutation::Reused(()) => return false,
+            Mutation::Reused(result) => return Some(result),
             Mutation::Inserted => {}
             Mutation::Replaced(entry) => self.push(entry.id),
             Mutation::Evicted(entry) => self.evicted = Some(entry.id),
         }
-        true
+        None
     }
 
     pub(in crate::cache::storage) fn evicted(&self) -> Option<FileVersionId> {
@@ -762,11 +762,6 @@ impl PathTable {
         FileVersion::named(entry.id, size)
     }
 
-    fn publish_write(&self, path: &[u8], entry: Arc<FileEntry>, retired: &mut RetiredVersions) {
-        entry.touch();
-        retired.record(self.paths.mutate(path, |_, _| None, |_| entry));
-    }
-
     /// Names `path` at `(e_tag, size)` for a committed write, coalescing with any matching
     /// in-flight provisional read while returning superseded committed and provisional
     /// `FileVersionId`s so their blocks and disk log entries can be retired immediately
@@ -786,31 +781,47 @@ impl PathTable {
         );
         let mut provisional = self.lock_provisional();
         let mut retired = RetiredVersions::default();
-        let reused = provisional.take(path, |e| e.is_version(e_tag, size));
+        let mut reused = provisional.take(path, |e| e.is_version(e_tag, size));
         provisional.forget_with(path, PathRetirement::ExceptVersion { e_tag, size }, |id| {
             retired.push(id);
         });
-        if let Some(version) = self.find(path, e_tag, size) {
+        if reused.is_none() && self.next_id() >= FileVersionId::LIMIT {
+            if let Some(version) = self.find(path, e_tag, size) {
+                return (Ok((version, WriteNaming::Existing)), retired);
+            }
+            if let Some(previous) = self.paths.remove(path) {
+                retired.push(previous.id);
+            }
+            return (Err(UncacheableObject::VersionIdsExhausted), retired);
+        }
+
+        let mut published = None;
+        let existing = retired.record(self.paths.mutate(
+            path,
+            |stored_size, stored| Self::match_version(*stored_size, stored, e_tag, size),
+            |_| {
+                let (entry, naming) = match reused.take() {
+                    Some(entry) => (entry, WriteNaming::PromotedProvisional),
+                    None => {
+                        let id = self
+                            .mint_id()
+                            .expect("the provisional lock serializes ID allocation");
+                        (FileEntry::new(id, path, e_tag, size), WriteNaming::Fresh)
+                    }
+                };
+                entry.touch();
+                published = Some((entry.id, naming));
+                entry
+            },
+        ));
+        drop(provisional);
+        if let Some(version) = existing {
             if let Some(unused) = reused {
                 retired.push(unused.id);
             }
             return (Ok((version, WriteNaming::Existing)), retired);
         }
-        let (entry, naming) = match reused {
-            Some(entry) => (entry, WriteNaming::PromotedProvisional),
-            None => match self.mint_id() {
-                Some(id) => (FileEntry::new(id, path, e_tag, size), WriteNaming::Fresh),
-                None => {
-                    if let Some(previous) = self.paths.remove(path) {
-                        retired.push(previous.id);
-                    }
-                    return (Err(UncacheableObject::VersionIdsExhausted), retired);
-                }
-            },
-        };
-        let id = entry.id;
-        self.publish_write(path, entry, &mut retired);
-        drop(provisional);
+        let (id, naming) = published.expect("a path mutation publishes or reuses a version");
         let version =
             FileVersion::named(id, size).expect("size checked against FileVersion::MAX_SIZE");
         (Ok((version, naming)), retired)
@@ -851,7 +862,9 @@ impl PathTable {
         let mut retired = provisional.complete_write(path, ticket)?;
         let version = match self.mint_id() {
             Some(id) => {
-                self.publish_write(path, FileEntry::new(id, path, e_tag, size), &mut retired);
+                let entry = FileEntry::new(id, path, e_tag, size);
+                entry.touch();
+                retired.record(self.paths.mutate(path, |_, _| None::<()>, |_| entry));
                 FileVersion::named(id, size)
             }
             None => {
@@ -904,15 +917,17 @@ impl PathTable {
         }) else {
             return (false, retired);
         };
-        let committed = retired.record(self.paths.mutate(
-            path,
-            |size, stored| {
-                (Self::match_version(*size, stored, e_tag, version.size()).is_some()
-                    || stored.id > version.id())
-                .then_some(())
-            },
-            |_| taken,
-        ));
+        let committed = retired
+            .record(self.paths.mutate(
+                path,
+                |size, stored| {
+                    (Self::match_version(*size, stored, e_tag, version.size()).is_some()
+                        || stored.id > version.id())
+                    .then_some(())
+                },
+                |_| taken,
+            ))
+            .is_none();
         if committed {
             provisional.retire_before(path, version.id(), |id| retired.push(id));
         }
@@ -1511,6 +1526,29 @@ mod tests {
                 table.stage_read(b"prov/overflow-path", "e", 64),
                 Err(UncacheableObject::ProvisionalTableFull)
             );
+        });
+    }
+
+    #[cfg(not(loom))]
+    #[test]
+    fn write_hits_retire_unused_provisionals_and_preserve_the_last_id() {
+        crate::io::test_schedule::TestSchedule::once(|| {
+            let table = PathTable::new();
+            table.resume_ids_at(FileVersionId::LIMIT - 2);
+            let (unused, _) = table.stage_read(b"a", "v1", 64).unwrap();
+            let restored = FileVersion::named(FileVersionId::new(1), 64).unwrap();
+            table.adopt(b"a", "v1", restored).unwrap();
+            let (hit, retired) = table.name_for_write(b"a", "v1", 64);
+            assert_eq!(hit, Ok((restored, WriteNaming::Existing)));
+            assert_eq!(retired.as_slice(), &[unused.id()]);
+            assert_eq!(table.name_for_write(b"a", "v1", 64).0, hit);
+            assert_eq!(table.next_id(), FileVersionId::LIMIT - 1);
+
+            let (last, _) = table.stage_read(b"a", "v2", 64).unwrap();
+            let (promoted, retired) = table.name_for_write(b"a", "v2", 64);
+            assert_eq!(promoted, Ok((last, WriteNaming::PromotedProvisional)));
+            assert_eq!(retired.as_slice(), &[restored.id()]);
+            assert_eq!(table.next_id(), FileVersionId::LIMIT);
         });
     }
 
