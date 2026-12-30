@@ -1,29 +1,49 @@
 use std::collections::HashMap;
 use std::fmt;
-use std::hash::{DefaultHasher, Hasher};
+use std::hash::DefaultHasher;
+use std::hash::Hasher;
 use std::num::NonZeroUsize;
 use std::pin::Pin;
-use std::sync::{PoisonError, Weak};
-use std::task::{Context, Poll};
+use std::sync::PoisonError;
+use std::sync::Weak;
+use std::task::Context;
+use std::task::Poll;
 
 use bytes::Bytes;
 use futures_util::future::BoxFuture;
-use futures_util::stream::{self, BoxStream, Stream, StreamExt};
+use futures_util::stream::BoxStream;
+use futures_util::stream::Stream;
+use futures_util::stream::StreamExt;
+use futures_util::stream::{self};
+use object_store::Attributes;
+use object_store::GetOptions;
+use object_store::GetResult;
+use object_store::GetResultPayload;
+use object_store::ObjectMeta;
+use object_store::PutResult;
 use object_store::path::Path;
-use object_store::{Attributes, GetOptions, GetResult, GetResultPayload, ObjectMeta, PutResult};
 #[cfg(verus_only)]
 use vstd::prelude::*;
 
 use super::write_staging::StagedWrite;
 #[cfg(target_pointer_width = "64")]
-use crate::cache::bounded_path_map::{ObservationCounters, Slot};
-use crate::cache::bounded_path_map::{Observations, ObservedPathMap};
+use crate::cache::bounded_path_map::ObservationCounters;
+use crate::cache::bounded_path_map::Observations;
+use crate::cache::bounded_path_map::ObservedPathMap;
+#[cfg(target_pointer_width = "64")]
+use crate::cache::bounded_path_map::Slot;
 use crate::cache::cache_stores::CacheStore;
-use crate::cache::storage::{
-    AdmissionGate, AdmissionTickets, FileVersion, PathRetirement, VersionHint,
-};
-use crate::io::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use crate::io::sync::{Arc, Mutex, MutexGuard};
+use crate::cache::storage::AdmissionGate;
+use crate::cache::storage::AdmissionTickets;
+use crate::cache::storage::FileVersion;
+use crate::cache::storage::PathRetirement;
+use crate::cache::storage::VersionHint;
+use crate::io::sync::Arc;
+use crate::io::sync::Mutex;
+use crate::io::sync::MutexGuard;
+use crate::io::sync::atomic::AtomicBool;
+use crate::io::sync::atomic::AtomicU64;
+use crate::io::sync::atomic::Ordering;
 
 /// Keep the hit flags near the Arc count. Only a store answer can satisfy HEAD.
 #[derive(Debug)]
@@ -858,7 +878,9 @@ impl KnownFiles {
         conditions: &GetOptions,
         error: &object_store::Error,
     ) -> bool {
-        use object_store::Error::{NotFound, NotModified, Precondition};
+        use object_store::Error::NotFound;
+        use object_store::Error::NotModified;
+        use object_store::Error::Precondition;
 
         let retirement = match error {
             Precondition { .. } if conditions.if_none_match.is_none() => {

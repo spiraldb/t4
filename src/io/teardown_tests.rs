@@ -2,8 +2,11 @@ use std::collections::VecDeque;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc as StdArc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::task::{Context, Poll, Waker};
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
+use std::task::Context;
+use std::task::Poll;
+use std::task::Waker;
 
 use super::*;
 use crate::PAGE_SIZE_NZ_U32;
@@ -742,7 +745,8 @@ fn live_sender_drop_transitions_wait_for_progress_to_none() {
 
 #[test]
 fn backend_loop_resumes_partial_reads_and_writes_and_handles_eof_and_write_zero() {
-    use crate::io::io_task::{FileWriteTask, PageWrite};
+    use crate::io::io_task::FileWriteTask;
+    use crate::io::io_task::PageWrite;
 
     struct PartialDriver {
         queue_depth: usize,
@@ -944,7 +948,8 @@ fn backend_loop_resumes_partial_reads_and_writes_and_handles_eof_and_write_zero(
 
 #[test]
 fn write_and_failed_read_buffers_drop_before_waker_runs_on_both_wake_paths() {
-    use crate::io::io_task::{FileWriteTask, PageWrite};
+    use crate::io::io_task::FileWriteTask;
+    use crate::io::io_task::PageWrite;
     use crate::io::waker_relay::WakerRelay;
 
     struct ImmediateDriver(VecDeque<CompletionEvent>);

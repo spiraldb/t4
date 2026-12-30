@@ -1,25 +1,42 @@
-use std::fs::{File, OpenOptions};
+use std::fs::File;
+use std::fs::OpenOptions;
 use std::io::ErrorKind;
 #[cfg(feature = "query-bench")]
-use std::io::{Read, Write};
+use std::io::Read;
+#[cfg(feature = "query-bench")]
+use std::io::Write;
 use std::ops::Range;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::FileExt;
-use std::path::{Path as FsPath, PathBuf};
+use std::path::Path as FsPath;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use bytes::Bytes;
 use clap::ValueEnum;
 #[cfg(feature = "query-bench")]
-use foyer::{BlockEngineConfig, DeviceBuilder, FsDeviceBuilder, HybridCache, HybridCacheBuilder};
+use foyer::BlockEngineConfig;
 #[cfg(feature = "query-bench")]
-use kismet_cache::{CacheBuilder, CacheHitAction};
+use foyer::DeviceBuilder;
+#[cfg(feature = "query-bench")]
+use foyer::FsDeviceBuilder;
+#[cfg(feature = "query-bench")]
+use foyer::HybridCache;
+#[cfg(feature = "query-bench")]
+use foyer::HybridCacheBuilder;
+#[cfg(feature = "query-bench")]
+use kismet_cache::CacheBuilder;
+#[cfg(feature = "query-bench")]
+use kismet_cache::CacheHitAction;
 use object_store::ObjectStore;
 use object_store::path::Path;
 #[cfg(feature = "query-bench")]
-use sha2::{Digest, Sha256};
+use sha2::Digest;
+#[cfg(feature = "query-bench")]
+use sha2::Sha256;
 use t4::T4Caching;
-use t4::policy::{Admit, FixedPlacementPolicy};
+use t4::policy::Admit;
+use t4::policy::FixedPlacementPolicy;
 
 use crate::Error;
 use crate::synthetic_objects::SyntheticObjects;
@@ -617,7 +634,8 @@ impl FreshRead {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::request_cost::{CountedStore, RequestCounter};
+    use crate::request_cost::CountedStore;
+    use crate::request_cost::RequestCounter;
 
     #[tokio::test]
     async fn t4_stripes_across_multiple_dirs() {

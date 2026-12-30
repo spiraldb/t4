@@ -112,11 +112,7 @@ def rec(
     suffix = rec_id.rsplit("/", 1)[-1]
     if metric is None:
         if resolved_suite == "micro":
-            resolved_metric = (
-                "mean_ns"
-                if suffix == "t=16" or "/client_reads_hot_contended/" in rec_id
-                else "median_ns"
-            )
+            resolved_metric = "mean_ns" if suffix == "t=16" or "/client_reads_hot_contended/" in rec_id else "median_ns"
         elif suffix == "throughput":
             resolved_metric = "gb_per_s"
         else:
@@ -126,11 +122,7 @@ def rec(
 
     spec = inventory.METRIC_SPECS.get(resolved_metric)
     resolved_unit = unit if unit is not None else (spec.unit if spec else "ns")
-    resolved_higher = (
-        higher_is_better
-        if higher_is_better is not None
-        else (spec.higher_is_better if spec else False)
-    )
+    resolved_higher = higher_is_better if higher_is_better is not None else (spec.higher_is_better if spec else False)
     entry: dict[str, Any] = {
         "id": rec_id,
         "suite": resolved_suite,
@@ -202,9 +194,7 @@ def make_full_v2_records(
             if smoke
             else {"64m-files": (65536, 64), "1m-files": (16384, 1), "64m-churn": (65536, 64)}
         )
-        for rec_id in sorted(
-            inventory.expected_nvme_ids(smoke=smoke, include_competitors=include_competitors)
-        ):
+        for rec_id in sorted(inventory.expected_nvme_ids(smoke=smoke, include_competitors=include_competitors)):
             val = 0.025 if rec_id.endswith("cpu_s_per_gb") else (65_000.0 if rec_id.endswith("p50_ns") else 10.0)
             details: dict[str, Any] | None = None
             if rec_id.startswith("nvme/disk_restart/"):

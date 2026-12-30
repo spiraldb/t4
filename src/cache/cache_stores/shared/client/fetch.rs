@@ -9,8 +9,12 @@ use super::connection::OwnerConnection;
 use super::read_number::ReadNumber;
 use crate::cache::BLOCK_SIZE;
 use crate::cache::cache_stores::FileVersionKey;
-use crate::cache::cache_stores::shared::protocol::{FetchSpec, OwnerFrame, RegionSpan, SpanName};
-use crate::io::error::{Error, Result};
+use crate::cache::cache_stores::shared::protocol::FetchSpec;
+use crate::cache::cache_stores::shared::protocol::OwnerFrame;
+use crate::cache::cache_stores::shared::protocol::RegionSpan;
+use crate::cache::cache_stores::shared::protocol::SpanName;
+use crate::io::error::Error;
+use crate::io::error::Result;
 
 pub(in crate::cache) struct ClientFetch {
     read: std::sync::Arc<ReadNumber>,

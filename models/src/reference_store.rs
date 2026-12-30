@@ -1,7 +1,13 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
+use std::collections::HashSet;
 use std::ops::Range;
 
-use crate::{ByteRange, FileName, FileSize, ObjectContent, ReadOutcome, ReadRequest};
+use crate::ByteRange;
+use crate::FileName;
+use crate::FileSize;
+use crate::ObjectContent;
+use crate::ReadOutcome;
+use crate::ReadRequest;
 
 /// A superseded object version (and its optional ETag) overwritten behind the cache's back.
 #[derive(Clone, Debug, PartialEq, Eq)]

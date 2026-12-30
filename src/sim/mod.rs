@@ -20,27 +20,40 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::io;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::MutexGuard;
+use std::sync::PoisonError;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+use driver::SimDriver;
+use driver::SimIoState;
+use faults::ChunkReadFault;
+use faults::ChunkWriteFault;
+use faults::FaultQueue;
+pub use faults::IoCompletionOrder;
+pub use faults::SimIoStats;
 use futures_util::future::BoxFuture;
-
-use crate::io::file_system::LogAppendFault;
-use crate::io::time::SimClock;
-use driver::{SimDriver, SimIoState};
-pub use faults::{IoCompletionOrder, SimIoStats};
-
-use faults::{ChunkReadFault, ChunkWriteFault, FaultQueue};
 #[doc(hidden)]
 pub use rng::SimRng;
 
-use crate::io::backend_loop::{BackendLoop, DeferredCompletion};
+use crate::io::backend_loop::BackendLoop;
+use crate::io::backend_loop::DeferredCompletion;
 use crate::io::error::Error;
-use crate::io::file_system::{FileSystem, InMemoryDisk, SimHost, SimOpenFile};
-use crate::io::io_task::{SimTaskHandle, SimTaskNotify, WorkerRequest};
+use crate::io::file_system::FileSystem;
+use crate::io::file_system::InMemoryDisk;
+use crate::io::file_system::LogAppendFault;
+use crate::io::file_system::SimHost;
+use crate::io::file_system::SimOpenFile;
+use crate::io::io_task::SimTaskHandle;
+use crate::io::io_task::SimTaskNotify;
+use crate::io::io_task::WorkerRequest;
 use crate::io::sync::mpsc;
 use crate::io::time::Clock;
+use crate::io::time::SimClock;
 
 /// Cooperative background writer task hosted by a [`Simulation`] without an OS thread.
 pub(crate) trait SimWriterTask: Send {
@@ -896,7 +909,8 @@ impl SimCore {
 
 #[cfg(test)]
 mod tests {
-    use std::task::{Context, Waker};
+    use std::task::Context;
+    use std::task::Waker;
     use std::time::Duration;
 
     use super::Simulation;
@@ -925,15 +939,21 @@ mod tests {
     mod cache_seams {
         use std::ops::Range;
         use std::sync::Arc;
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        use std::task::{Context, Poll, Waker};
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::atomic::Ordering;
+        use std::task::Context;
+        use std::task::Poll;
+        use std::task::Waker;
 
         use async_trait::async_trait;
         use bytes::Bytes;
         use futures_util::stream;
 
+        use crate::RemoteByteStream;
+        use crate::RemoteCache;
+        use crate::RemoteResult;
+        use crate::RemoteStorage;
         use crate::sim::Simulation;
-        use crate::{RemoteByteStream, RemoteCache, RemoteResult, RemoteStorage};
 
         const BLOCK: u64 = 1 << 20;
 

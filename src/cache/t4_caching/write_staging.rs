@@ -1,13 +1,17 @@
 use std::sync::PoisonError;
 #[cfg(any(test, feature = "__fuzz", feature = "simulation"))]
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(any(test, feature = "__fuzz", feature = "simulation"))]
+use std::time::Instant;
 
 use bytes::Bytes;
 use object_store::PutPayload;
 
 use super::remote::PayloadPieces;
 use crate::cache::storage::PathTable;
-use crate::io::sync::{Arc, Mutex, MutexGuard};
+use crate::io::sync::Arc;
+use crate::io::sync::Mutex;
+use crate::io::sync::MutexGuard;
 
 /// Shared aggregate staging budget for in-flight `T4Caching` writes (`put_opts` and
 /// `put_multipart_opts`) across a [`T4Caching`](super::T4Caching) instance and all its clones.

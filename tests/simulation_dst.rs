@@ -4,17 +4,30 @@ use std::collections::BTreeMap;
 use std::io;
 use std::ops::Range;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::task::{Context, Poll, Waker};
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
+use std::task::Context;
+use std::task::Poll;
+use std::task::Waker;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use bytes::Bytes;
 use futures_util::future::BoxFuture;
 use futures_util::stream;
-use t4::policy::{Admit, FixedPlacementPolicy, RaceStragglers, ReadIntent};
-use t4::sim::{IoCompletionOrder, SimRng, Simulation};
-use t4::{Error, PAGE_SIZE, RemoteByteStream, RemoteCache, RemoteResult, RemoteStorage};
+use t4::Error;
+use t4::PAGE_SIZE;
+use t4::RemoteByteStream;
+use t4::RemoteCache;
+use t4::RemoteResult;
+use t4::RemoteStorage;
+use t4::policy::Admit;
+use t4::policy::FixedPlacementPolicy;
+use t4::policy::RaceStragglers;
+use t4::policy::ReadIntent;
+use t4::sim::IoCompletionOrder;
+use t4::sim::SimRng;
+use t4::sim::Simulation;
 
 #[path = "simulation_dst/crash_recovery.rs"]
 mod crash_recovery;
@@ -36,7 +49,8 @@ mod tiny_clock;
 #[path = "simulation_dst/wake_order.rs"]
 mod wake_order;
 
-use executor::{LocalExecutor, TestWaker};
+use executor::LocalExecutor;
+use executor::TestWaker;
 
 const BLOCK: u64 = 1 << 20;
 

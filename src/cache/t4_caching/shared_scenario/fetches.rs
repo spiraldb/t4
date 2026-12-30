@@ -2,7 +2,8 @@ use std::ops::Range;
 
 use object_store::GetRange;
 
-use super::model::{Content, Model};
+use super::model::Content;
+use super::model::Model;
 use crate::cache::BLOCK_SIZE_U64;
 use crate::cache::read_output::ReadOutput;
 

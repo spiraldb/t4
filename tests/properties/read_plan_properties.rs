@@ -1,28 +1,56 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
+use std::collections::VecDeque;
 use std::future::Future;
 use std::num::NonZeroU8;
 use std::ops::Range;
-use std::pin::{Pin, pin};
-use std::sync::{Arc, Condvar, Mutex};
-use std::task::{Context, Poll, Waker};
+use std::pin::Pin;
+use std::pin::pin;
+use std::sync::Arc;
+use std::sync::Condvar;
+use std::sync::Mutex;
+use std::task::Context;
+use std::task::Poll;
+use std::task::Waker;
 use std::time::Duration;
 
 use arbtest::arbtest;
 use async_trait::async_trait;
 use bytes::Bytes;
-use futures_util::future::{join, join_all};
+use futures_util::future::join;
+use futures_util::future::join_all;
 use futures_util::stream;
 use pollster::block_on;
-use t4::policy::{
-    Admit, BlockKey, BlockRead, BlockSource, ChunkId, DiskHit, FetchRuns, Io, IoEvent, IoPhase,
-    LocatedRead, MemoryVictim, PlacementPolicy, PlannedGet, ReadIntent, ReadPlan, ReadPolicy, Tier,
-    VictimAction,
-};
-use t4::{RemoteByteStream, RemoteCache, RemoteResult, RemoteStorage};
-use t4_models::{
-    BLOCK_SIZE, ModelBlockSource, ModelPlannedGet, ObjectContent, PAGE_SIZE, PageAlignment,
-    ReadPlanOracle, TestGate,
-};
+use t4::RemoteByteStream;
+use t4::RemoteCache;
+use t4::RemoteResult;
+use t4::RemoteStorage;
+use t4::policy::Admit;
+use t4::policy::BlockKey;
+use t4::policy::BlockRead;
+use t4::policy::BlockSource;
+use t4::policy::ChunkId;
+use t4::policy::DiskHit;
+use t4::policy::FetchRuns;
+use t4::policy::Io;
+use t4::policy::IoEvent;
+use t4::policy::IoPhase;
+use t4::policy::LocatedRead;
+use t4::policy::MemoryVictim;
+use t4::policy::PlacementPolicy;
+use t4::policy::PlannedGet;
+use t4::policy::ReadIntent;
+use t4::policy::ReadPlan;
+use t4::policy::ReadPolicy;
+use t4::policy::Tier;
+use t4::policy::VictimAction;
+use t4_models::BLOCK_SIZE;
+use t4_models::ModelBlockSource;
+use t4_models::ModelPlannedGet;
+use t4_models::ObjectContent;
+use t4_models::PAGE_SIZE;
+use t4_models::PageAlignment;
+use t4_models::ReadPlanOracle;
+use t4_models::TestGate;
 
 use super::PropertyBudget;
 
@@ -181,8 +209,11 @@ impl PlacementPolicy for PlacementAdapter {
 #[cfg(all(unix, feature = "object-store"))]
 #[test]
 fn deleted_disk_version_stays_retired_after_fifo_eviction() {
-    use object_store::{ObjectStoreExt, memory::InMemory, path::Path};
     use std::os::unix::fs::MetadataExt;
+
+    use object_store::ObjectStoreExt;
+    use object_store::memory::InMemory;
+    use object_store::path::Path;
 
     for compact in [true, false] {
         let dir = tempfile::tempdir().unwrap();
@@ -980,7 +1011,10 @@ fn arbtest_fetch_runs_plans_satisfy_validated_read_plan_and_skip_bypass() {
 
 #[test]
 fn arbtest_custom_policy_bypass_carving_and_retry_oracle() {
-    use ModelBlockSource::{Disk, InFlight, Memory, Remote};
+    use ModelBlockSource::Disk;
+    use ModelBlockSource::InFlight;
+    use ModelBlockSource::Memory;
+    use ModelBlockSource::Remote;
     let mut harness = ReadPlanHarness::new();
     // Guarantee a retry across both a bypass and a warm fragment even with a short budget.
     harness.run_probe(

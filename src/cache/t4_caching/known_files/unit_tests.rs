@@ -11,9 +11,11 @@ pub(super) fn verified(path: &str) -> ObjectMeta {
 }
 
 pub(super) fn test_store() -> Arc<CacheStore> {
-    use crate::cache::cache_stores::{InProcessCacheStore, TierSettings};
-    use crate::io::file_system::FileSystem;
     use std::num::NonZeroU32;
+
+    use crate::cache::cache_stores::InProcessCacheStore;
+    use crate::cache::cache_stores::TierSettings;
+    use crate::io::file_system::FileSystem;
 
     let mut tiers = TierSettings::for_test(
         FileSystem::default(),
@@ -79,7 +81,8 @@ fn input_errors_repeat_invalidation_only_after_new_work_or_an_observation() {
 
 #[test]
 fn ready_delete_errors_retire_each_pending_path_once_per_batch() {
-    use futures_util::{FutureExt, stream};
+    use futures_util::FutureExt;
+    use futures_util::stream;
 
     crate::io::test_schedule::TestSchedule::once(|| {
         let known = Arc::new(KnownFiles::with_capacity(NonZeroUsize::new(64).unwrap()));
@@ -123,7 +126,8 @@ fn ready_delete_errors_retire_each_pending_path_once_per_batch() {
 
 #[test]
 fn observed_stream_counts_the_error_until_sync_finishes() {
-    use futures_util::{FutureExt, stream};
+    use futures_util::FutureExt;
+    use futures_util::stream;
 
     crate::io::test_schedule::TestSchedule::once(|| {
         let known = KnownFiles::with_capacity(NonZeroUsize::MIN);
@@ -403,7 +407,9 @@ fn cancelled_and_revoked_writes_release_both_tickets() {
 #[test]
 fn open_listed_retains_live_verified_across_get_opts_attributes_upgrade() {
     use futures_util::stream;
-    use object_store::{Attribute, AttributeValue, Extensions};
+    use object_store::Attribute;
+    use object_store::AttributeValue;
+    use object_store::Extensions;
 
     crate::io::test_schedule::TestSchedule::once(|| {
         for listed_first in [false, true] {

@@ -1,21 +1,42 @@
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::BTreeMap;
+use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::PoisonError;
 
 use bytes::Bytes;
 
+use super::FuzzedHello;
+use super::FuzzedPath;
+use super::FuzzedSpan;
+use super::FuzzedStep;
 use super::shared_files::SharedFiles;
-use super::{FuzzedHello, FuzzedPath, FuzzedSpan, FuzzedStep};
-use crate::cache::cache_stores::shared::protocol::{
-    ClientFrame, ClientRegion, FrameReceiver, FrameSocket, Hello, NextStep, OwnedPathRetirement,
-    OwnerAddress, OwnerFrame, PROTOCOL_VERSION, RegionSpan, SpanName, Transport,
-};
+use crate::cache::cache_stores::shared::protocol::ClientFrame;
+use crate::cache::cache_stores::shared::protocol::ClientRegion;
+use crate::cache::cache_stores::shared::protocol::FrameReceiver;
+use crate::cache::cache_stores::shared::protocol::FrameSocket;
+use crate::cache::cache_stores::shared::protocol::Hello;
+use crate::cache::cache_stores::shared::protocol::NextStep;
+use crate::cache::cache_stores::shared::protocol::OwnedPathRetirement;
+use crate::cache::cache_stores::shared::protocol::OwnerAddress;
+use crate::cache::cache_stores::shared::protocol::OwnerFrame;
+use crate::cache::cache_stores::shared::protocol::PROTOCOL_VERSION;
+use crate::cache::cache_stores::shared::protocol::RegionSpan;
+use crate::cache::cache_stores::shared::protocol::SpanName;
+use crate::cache::cache_stores::shared::protocol::Transport;
 use crate::cache::policy::FetchRuns;
 use crate::cache::read_output::ReadOutput;
-use crate::cache::storage::{CacheableFile, FileVersion, LocatedRun, PathTable};
-use crate::io::file_system::{FileSystem, OpenFile};
-use crate::io::sync::thread::{self, JoinHandle};
-use crate::io::sync::{Arc, Condvar, Mutex, MutexGuard};
+use crate::cache::storage::CacheableFile;
+use crate::cache::storage::FileVersion;
+use crate::cache::storage::LocatedRun;
+use crate::cache::storage::PathTable;
+use crate::io::file_system::FileSystem;
+use crate::io::file_system::OpenFile;
+use crate::io::sync::Arc;
+use crate::io::sync::Condvar;
+use crate::io::sync::Mutex;
+use crate::io::sync::MutexGuard;
+use crate::io::sync::thread::JoinHandle;
+use crate::io::sync::thread::{self};
 
 /// A connection the fuzzer scripts frame by frame. It tracks what it asked and what the owner
 /// answered only to land a shared file's true bytes; everything else it sends as told.

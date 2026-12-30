@@ -4,18 +4,24 @@
 
 use std::cell::Cell;
 use std::io::Write;
-use std::path::{Path as FsPath, PathBuf};
+use std::path::Path as FsPath;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use bytes::Bytes;
 use divan::Bencher;
+use object_store::ObjectStore;
+use object_store::ObjectStoreExt;
 use object_store::memory::InMemory;
 use object_store::path::Path;
-use object_store::{ObjectStore, ObjectStoreExt};
 use pollster::block_on;
-use t4::policy::{Admit, FixedPlacementPolicy};
-use t4::{FileHandle, T4Caching, T4CachingBuilder};
-use t4_bench::fixture_pool::{FixturePool, RoundLifecycle};
+use t4::FileHandle;
+use t4::T4Caching;
+use t4::T4CachingBuilder;
+use t4::policy::Admit;
+use t4::policy::FixedPlacementPolicy;
+use t4_bench::fixture_pool::FixturePool;
+use t4_bench::fixture_pool::RoundLifecycle;
 use t4_bench::synthetic_objects::SyntheticObjects;
 
 #[cfg(feature = "mimalloc")]

@@ -66,7 +66,12 @@ def parse_divan_output(suite_name: str, text: str) -> list[dict[str, Any]]:
         slowest_ns, median_ns, mean_ns = (parse_time_to_ns(cols[i]) for i in (1, 2, 3))
         if fastest_ns is None or slowest_ns is None or median_ns is None or mean_ns is None:
             raise ValueError(f"malformed divan timing values in {suite_name} line {line_no}: {raw_line!r}")
-        for col_name, val_ns in (("fastest", fastest_ns), ("slowest", slowest_ns), ("median", median_ns), ("mean", mean_ns)):
+        for col_name, val_ns in (
+            ("fastest", fastest_ns),
+            ("slowest", slowest_ns),
+            ("median", median_ns),
+            ("mean", mean_ns),
+        ):
             if not math.isfinite(val_ns) or val_ns < 0.0:
                 raise ValueError(f"invalid divan {col_name} timing in {suite_name} line {line_no}: {raw_line!r}")
 
@@ -143,10 +148,23 @@ def _check_csv_fields(row: dict[str, str], label: str, expected: dict[str, int])
 
 def parse_cold_reads_csv(csv_path: Path, case: ColdReadCase) -> list[dict[str, Any]]:
     suite_tag = case.label
-    rows = _csv_rows(csv_path, {
-        "cache", "pass", "blocks", "in_flight", "seconds", "gb_per_s", "source_gets",
-        "misses", "wrong", "p50_us", "p99_us", "max_us",
-    })
+    rows = _csv_rows(
+        csv_path,
+        {
+            "cache",
+            "pass",
+            "blocks",
+            "in_flight",
+            "seconds",
+            "gb_per_s",
+            "source_gets",
+            "misses",
+            "wrong",
+            "p50_us",
+            "p99_us",
+            "max_us",
+        },
+    )
     if not rows or len(rows) != case.passes:
         raise RuntimeError(f"cold_reads {suite_tag} expected {case.passes} passes, got {len(rows)}")
 
@@ -199,9 +217,7 @@ def parse_cold_reads_csv(csv_path: Path, case: ColdReadCase) -> list[dict[str, A
         )
         details = {"read_bytes": read_bytes, **base_details}
         if mean_ns_raw := (last.get("mean_ns") or "").strip():
-            details["mean_ns"] = round(
-                require_positive_float(float(mean_ns_raw), f"cold_reads {suite_tag} mean_ns"), 1
-            )
+            details["mean_ns"] = round(require_positive_float(float(mean_ns_raw), f"cold_reads {suite_tag} mean_ns"), 1)
         records.append(
             make_record(
                 f"nvme/cold_reads/{suite_tag}/p50_ns",
@@ -227,9 +243,7 @@ def parse_cold_reads_csv(csv_path: Path, case: ColdReadCase) -> list[dict[str, A
 
     if (is_latency or suite_tag in ("t4", "t4-striped")) and cpu_seconds is not None and blocks > 0:
         gb_read = (blocks * read_bytes) / 1e9
-        cpu_s_per_gb = require_positive_float(
-            cpu_seconds / gb_read, f"cold_reads {suite_tag} cpu_s_per_gb"
-        )
+        cpu_s_per_gb = require_positive_float(cpu_seconds / gb_read, f"cold_reads {suite_tag} cpu_s_per_gb")
         records.append(
             make_record(
                 f"nvme/cold_reads/{suite_tag}/cpu_s_per_gb",
@@ -257,9 +271,19 @@ def parse_cold_reads_csv(csv_path: Path, case: ColdReadCase) -> list[dict[str, A
 def parse_disk_restart_csv(
     csv_path: Path, case_name: str, *, blocks: int, file_blocks: int, restarts: int
 ) -> list[dict[str, Any]]:
-    rows = _csv_rows(csv_path, {
-        "restart", "blocks", "file_blocks", "cache_files", "log_bytes", "drop_ms", "build_ms", "gets_after_build",
-    })
+    rows = _csv_rows(
+        csv_path,
+        {
+            "restart",
+            "blocks",
+            "file_blocks",
+            "cache_files",
+            "log_bytes",
+            "drop_ms",
+            "build_ms",
+            "gets_after_build",
+        },
+    )
     for row in rows:
         _check_csv_fields(row, f"disk_restart {case_name}", {"blocks": blocks, "file_blocks": file_blocks})
     # Only the numbered restarts contribute to the metrics.
@@ -272,25 +296,17 @@ def parse_disk_restart_csv(
         _check_csv_fields(row, f"disk_restart {case_name}", {"restart": index})
         gets = int(row["gets_after_build"])
         if gets != 0:
-            raise RuntimeError(
-                f"disk_restart {case_name} restart {row['restart']} issued {gets} unexpected refetches"
-            )
+            raise RuntimeError(f"disk_restart {case_name} restart {row['restart']} issued {gets} unexpected refetches")
 
     def row_details(row: dict[str, str]) -> dict[str, Any]:
         return {k: int(row[k]) for k in ("blocks", "file_blocks", "cache_files", "log_bytes")}
 
     first, last = restart_rows[0], restart_rows[-1]
-    build_ms = require_positive_float(
-        float(last["build_ms"]), f"disk_restart {case_name} build_ms"
-    )
+    build_ms = require_positive_float(float(last["build_ms"]), f"disk_restart {case_name} build_ms")
     last_drop_ms = (
-        require_finite_float(float(last["drop_ms"]), f"disk_restart {case_name} drop_ms")
-        if last["drop_ms"]
-        else 0.0
+        require_finite_float(float(last["drop_ms"]), f"disk_restart {case_name} drop_ms") if last["drop_ms"] else 0.0
     )
-    first_build_ms = require_positive_float(
-        float(first["build_ms"]), f"disk_restart {case_name} log_replay_ms"
-    )
+    first_build_ms = require_positive_float(float(first["build_ms"]), f"disk_restart {case_name} log_replay_ms")
     first_details = row_details(first)
 
     records = [
@@ -386,7 +402,9 @@ def parse_tier_workload_json(json_path: Path, *, smoke: bool = False) -> list[di
             if cpu_val is not None:
                 details["cpu_seconds"] = round(cpu_val, 4)
             records.append(
-                make_record(f"workloads/{case}/p50_ns", "workloads", f"tier_workload::{case} (p50)", "p50_ns", p50_val, details)
+                make_record(
+                    f"workloads/{case}/p50_ns", "workloads", f"tier_workload::{case} (p50)", "p50_ns", p50_val, details
+                )
             )
         else:
             gb_val = require_positive_float(item.get("gb_per_s"), f"tier_workload {case} gb_per_s")
@@ -412,7 +430,12 @@ def parse_tier_workload_json(json_path: Path, *, smoke: bool = False) -> list[di
                 if counters["source_gets"] != item.get("ops") or resident_paths > counters["source_gets"]:
                     raise ValueError(f"{case} has inconsistent GET and replay counts")
             opt_float(item, "p50_ns", case)
-            details = {"elapsed_ms": item.get("elapsed_ms"), "p50_ns": item.get("p50_ns"), "p99_ns": item.get("p99_ns"), **counters}
+            details = {
+                "elapsed_ms": item.get("elapsed_ms"),
+                "p50_ns": item.get("p50_ns"),
+                "p99_ns": item.get("p99_ns"),
+                **counters,
+            }
             if cpu_val is not None:
                 details["cpu_seconds"] = round(cpu_val, 4)
             if shutdown_val is not None:
@@ -420,7 +443,14 @@ def parse_tier_workload_json(json_path: Path, *, smoke: bool = False) -> list[di
             if resident_paths is not None:
                 details["resident_paths"] = resident_paths
             records.append(
-                make_record(f"workloads/{case}/gb_per_s", "workloads", f"tier_workload::{case} (throughput)", "gb_per_s", gb_val, details)
+                make_record(
+                    f"workloads/{case}/gb_per_s",
+                    "workloads",
+                    f"tier_workload::{case} (throughput)",
+                    "gb_per_s",
+                    gb_val,
+                    details,
+                )
             )
 
         if durable_gb_val is not None:
@@ -454,7 +484,14 @@ def parse_tier_workload_json(json_path: Path, *, smoke: bool = False) -> list[di
                 if cpu_val is not None:
                     p99_details["cpu_seconds"] = round(cpu_val, 4)
             records.append(
-                make_record(f"workloads/{case}/p99_ns", "workloads", f"tier_workload::{case} (p99)", "p99_ns", p99_val, p99_details)
+                make_record(
+                    f"workloads/{case}/p99_ns",
+                    "workloads",
+                    f"tier_workload::{case} (p99)",
+                    "p99_ns",
+                    p99_val,
+                    p99_details,
+                )
             )
 
         if shutdown_val is not None:

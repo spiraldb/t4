@@ -48,9 +48,7 @@ SUITE_TITLES = (
 )
 
 
-def render_summary_markdown(
-    system: dict[str, Any], records: list[dict[str, Any]], total_seconds: float
-) -> str:
+def render_summary_markdown(system: dict[str, Any], records: list[dict[str, Any]], total_seconds: float) -> str:
     lines = [
         f"## t4 Benchmarks (`{system['commit'][:10]}`)",
         "",

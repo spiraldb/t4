@@ -17,14 +17,23 @@ use std::ops::Range;
 use std::time::Duration;
 
 use futures_util::TryStreamExt;
-use object_store::{GetOptions, GetRange, ObjectMeta, ObjectStore};
-
-use crate::cache::T4Caching;
-use crate::cache::policy::{FetchRuns, IoEvent, LocatedRead, PlannedGet, ReadPlan, ReadPolicy};
-use crate::io::sync::thread;
-use model::{Answer, Model};
+use model::Answer;
+use model::Model;
+use object_store::GetOptions;
+use object_store::GetRange;
+use object_store::ObjectMeta;
+use object_store::ObjectStore;
 use remote::Remote;
 use run::ScenarioRun;
+
+use crate::cache::T4Caching;
+use crate::cache::policy::FetchRuns;
+use crate::cache::policy::IoEvent;
+use crate::cache::policy::LocatedRead;
+use crate::cache::policy::PlannedGet;
+use crate::cache::policy::ReadPlan;
+use crate::cache::policy::ReadPolicy;
+use crate::io::sync::thread;
 
 /// A script of what each process does; a schedule's seed picks how their threads interleave.
 #[derive(Clone, Debug)]

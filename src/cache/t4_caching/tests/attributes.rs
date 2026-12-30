@@ -1,4 +1,5 @@
-use object_store::{Attribute, Attributes};
+use object_store::Attribute;
+use object_store::Attributes;
 
 use super::*;
 use crate::io::test_schedule::TestSchedule;

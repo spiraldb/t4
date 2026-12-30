@@ -1,9 +1,13 @@
 //! Extended multi-waker and writer-panic teardown verification for [`RemoteCache::shutdown`].
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 use std::sync::mpsc;
-use std::task::{Context, Poll, Wake, Waker};
+use std::task::Context;
+use std::task::Poll;
+use std::task::Wake;
+use std::task::Waker;
 use std::time::Duration;
 
 use pollster::block_on;
@@ -11,9 +15,13 @@ use pollster::block_on;
 use super::tests::TestStorage;
 use super::*;
 use crate::cache::ChunkId;
-use crate::cache::policy::{
-    Admit, BlockRead, DiskHit, FixedPlacementPolicy, MemoryVictim, PlacementPolicy, Tier,
-};
+use crate::cache::policy::Admit;
+use crate::cache::policy::BlockRead;
+use crate::cache::policy::DiskHit;
+use crate::cache::policy::FixedPlacementPolicy;
+use crate::cache::policy::MemoryVictim;
+use crate::cache::policy::PlacementPolicy;
+use crate::cache::policy::Tier;
 
 struct SignalWake(mpsc::Sender<()>);
 
@@ -169,7 +177,9 @@ impl GatedDiskEvict {
     /// Polls a single-poll `UniformSource` read to `Ready`, enqueuing `key` into `DiskQueue`
     /// without blocking on an executor.
     fn poll_ready_read(cache: &RemoteCache, key: &str) {
-        use std::task::{Context, Poll, Waker};
+        use std::task::Context;
+        use std::task::Poll;
+        use std::task::Waker;
 
         let file = cache.open(key, Some("v1".into()), crate::cache::BLOCK_SIZE_U64);
         let mut cx = Context::from_waker(Waker::noop());
@@ -259,7 +269,10 @@ impl GatedDiskEvict {
 fn threaded_os_shutdown_polled_from_disk_queue_waiter_and_dropping_last_cache_does_not_self_join() {
     use std::sync::atomic::AtomicBool;
     use std::sync::mpsc;
-    use std::task::{Context, Poll, Wake, Waker};
+    use std::task::Context;
+    use std::task::Poll;
+    use std::task::Wake;
+    use std::task::Waker;
     use std::time::Duration;
 
     struct ShutdownOnWake {
@@ -460,7 +473,7 @@ fn threaded_os_concurrent_shutdown_poll_and_drop_under_task_mutex_does_not_deadl
             "task-mutex-cancel-shutdown",
             Arc::clone(&source),
         );
-        let (state, waker, _, _) = TaskMutexWaker::new();
+        let (state, waker, ..) = TaskMutexWaker::new();
         let mut cx = Context::from_waker(&waker);
 
         let task_guard = state.task_mutex.lock().unwrap();
@@ -487,7 +500,7 @@ fn threaded_os_concurrent_shutdown_poll_and_drop_under_task_mutex_does_not_deadl
             "task-mutex-cancel-read",
             Arc::clone(&source),
         );
-        let (state, waker, _, _) = TaskMutexWaker::new();
+        let (state, waker, ..) = TaskMutexWaker::new();
         let mut cx = Context::from_waker(&waker);
 
         let task_guard = state.task_mutex.lock().unwrap();
@@ -544,7 +557,10 @@ fn threaded_os_concurrent_shutdown_poll_and_drop_under_task_mutex_does_not_deadl
 fn threaded_os_writer_panic_unblocks_waiting_read_shutdown_and_drop() {
     use std::sync::atomic::AtomicBool;
     use std::sync::mpsc;
-    use std::task::{Context, Poll, Wake, Waker};
+    use std::task::Context;
+    use std::task::Poll;
+    use std::task::Wake;
+    use std::task::Waker;
     use std::time::Duration;
 
     let mib = crate::cache::BLOCK_SIZE_U64;
@@ -1036,9 +1052,10 @@ fn post_shutdown_reads_serve_hits_without_growing_sealed_persistence_log() {
 #[cfg(feature = "object-store")]
 #[test]
 fn post_shutdown_mutation_after_fifo_eviction_invalidates_sealed_log_across_larger_reopen() {
+    use object_store::ObjectStore;
+    use object_store::ObjectStoreExt;
     use object_store::memory::InMemory;
     use object_store::path::Path;
-    use object_store::{ObjectStore, ObjectStoreExt};
 
     use crate::T4Caching;
 
@@ -1107,9 +1124,10 @@ fn post_shutdown_mutation_after_fifo_eviction_invalidates_sealed_log_across_larg
 #[cfg(feature = "object-store")]
 #[test]
 fn post_shutdown_uncached_object_store_reads_preserve_sealed_log_and_idempotency() {
+    use object_store::ObjectStore;
+    use object_store::ObjectStoreExt;
     use object_store::memory::InMemory;
     use object_store::path::Path;
-    use object_store::{ObjectStore, ObjectStoreExt};
 
     use crate::T4Caching;
 

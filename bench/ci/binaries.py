@@ -119,9 +119,7 @@ def detect_target_schema_version(target_dir: Path, records: list[dict[str, Any]]
     return version
 
 
-BENCH_ALIGN_RUSTFLAGS = (
-    "-C llvm-args=-align-all-functions=6 -C llvm-args=-align-all-nofallthru-blocks=6"
-)
+BENCH_ALIGN_RUSTFLAGS = "-C llvm-args=-align-all-functions=6 -C llvm-args=-align-all-nofallthru-blocks=6"
 
 
 def _run_cargo_build_json(repo_root: Path, extra_args: list[str]) -> list[dict[str, Any]]:
@@ -137,7 +135,16 @@ def _run_cargo_build_json(repo_root: Path, extra_args: list[str]) -> list[dict[s
         existing = env.get("RUSTFLAGS", "").strip()
         if "-align-all-functions=" not in existing:
             env["RUSTFLAGS"] = f"{existing} {BENCH_ALIGN_RUSTFLAGS}".strip()
-    cmd = ["cargo", "build", *profile_args, "--locked", "-p", "t4-bench", "--message-format=json-render-diagnostics", *extra_args]
+    cmd = [
+        "cargo",
+        "build",
+        *profile_args,
+        "--locked",
+        "-p",
+        "t4-bench",
+        "--message-format=json-render-diagnostics",
+        *extra_args,
+    ]
     print(f"+ {' '.join(cmd)}", flush=True)
     proc = subprocess.run(cmd, cwd=repo_root, env=env, stdout=subprocess.PIPE, text=True, check=False)
     if proc.returncode != 0:

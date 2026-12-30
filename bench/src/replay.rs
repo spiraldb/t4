@@ -6,14 +6,17 @@ use std::collections::btree_map::Entry;
 use std::num::NonZeroUsize;
 use std::ops::Range;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use std::time::Instant;
 
 use futures_util::TryStreamExt;
+use object_store::ObjectStore;
+use object_store::ObjectStoreExt;
 use object_store::path::Path;
-use object_store::{ObjectStore, ObjectStoreExt};
 
 use crate::Error;
-use crate::request_trace::{RecordedRequest, RequestKind};
+use crate::request_trace::RecordedRequest;
+use crate::request_trace::RequestKind;
 use crate::table_store::TableLocation;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -387,7 +390,8 @@ mod tests {
     use object_store::memory::InMemory;
 
     use super::*;
-    use crate::request_trace::{RequestTrace, TracedStore};
+    use crate::request_trace::RequestTrace;
+    use crate::request_trace::TracedStore;
 
     #[tokio::test]
     async fn a_traced_workload_replays_as_traced() {

@@ -4,21 +4,41 @@ use std::sync::OnceLock;
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use futures_util::future::{BoxFuture, ready};
-use futures_util::stream::{self, BoxStream, StreamExt};
+use futures_util::future::BoxFuture;
+use futures_util::future::ready;
+use futures_util::stream::BoxStream;
+use futures_util::stream::StreamExt;
+use futures_util::stream::{self};
+use object_store::CopyOptions;
+use object_store::Extensions;
+use object_store::GetOptions;
+use object_store::GetRange;
+use object_store::GetResult;
+use object_store::GetResultPayload;
+use object_store::ListResult;
+use object_store::MultipartUpload;
+use object_store::OBJECT_STORE_COALESCE_DEFAULT;
+use object_store::ObjectMeta;
+use object_store::ObjectStore;
+use object_store::PutMode;
+use object_store::PutMultipartOptions;
+use object_store::PutOptions;
+use object_store::PutPayload;
+use object_store::PutResult;
+use object_store::RenameOptions;
+use object_store::UploadPart;
+use object_store::coalesce_ranges;
 use object_store::path::Path;
-use object_store::{
-    CopyOptions, Extensions, GetOptions, GetRange, GetResult, GetResultPayload, ListResult,
-    MultipartUpload, OBJECT_STORE_COALESCE_DEFAULT, ObjectMeta, ObjectStore, PutMode,
-    PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions, UploadPart,
-    coalesce_ranges,
-};
 
-use super::known_files::{
-    ForgetOnDrop, InFlightDeletes, KnownFile, KnownFiles, ObservedFileStream,
-};
-use super::write_staging::{MultipartStaging, WriteStagingBudget};
-use super::{Cache, CacheBuilder};
+use super::Cache;
+use super::CacheBuilder;
+use super::known_files::ForgetOnDrop;
+use super::known_files::InFlightDeletes;
+use super::known_files::KnownFile;
+use super::known_files::KnownFiles;
+use super::known_files::ObservedFileStream;
+use super::write_staging::MultipartStaging;
+use super::write_staging::WriteStagingBudget;
 use crate::cache::BLOCK_SIZE_U64;
 use crate::cache::network::RangeReader;
 use crate::cache::policy::ReadIntent;

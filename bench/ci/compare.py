@@ -43,7 +43,9 @@ def _value_for_statistic(rec: dict[str, Any], metric: str) -> float | None:
 
 
 def resolve_comparable_values(
-    base: dict[str, Any], head: dict[str, Any], paired: dict[str, Any] | None,
+    base: dict[str, Any],
+    head: dict[str, Any],
+    paired: dict[str, Any] | None,
 ) -> tuple[float, float, float | None]:
     """Select the primary pair's statistic before any comparison with the paired base."""
     rec_id = head["id"]
@@ -78,9 +80,7 @@ def _valid_restart_geometry(rec: dict[str, Any]) -> bool:
     return all(type(details.get(key)) is int for key in keys)
 
 
-def incompatible_workload_geometry(
-    rec_id: str, base_rec: dict[str, Any], head_rec: dict[str, Any]
-) -> str | None:
+def incompatible_workload_geometry(rec_id: str, base_rec: dict[str, Any], head_rec: dict[str, Any]) -> str | None:
     """Report changes to the geometry of a restart measurement."""
     if not rec_id.startswith("nvme/disk_restart/"):
         return None
@@ -162,7 +162,9 @@ def compare_payloads(
     base_system, base_results = _validate_results_payload(base_data, "base")
     head_system, head_results = _validate_results_payload(head_data, "head")
 
-    validate_suite_completeness(head_system, head_results, label="head", suite_override=expected_suite, ignore_allow_missing=True)
+    validate_suite_completeness(
+        head_system, head_results, label="head", suite_override=expected_suite, ignore_allow_missing=True
+    )
     validate_suite_completeness(base_system, base_results, label="base", suite_override=expected_suite)
 
     systems = {"base": base_system, "head": head_system}
@@ -170,14 +172,22 @@ def compare_payloads(
     paired_base_map = None
     if paired_base_payload is not None:
         paired_base_system, paired_base_results = _validate_results_payload(paired_base_payload, "paired_base")
-        validate_suite_completeness(paired_base_system, paired_base_results, label="paired_base", suite_override=expected_suite)
+        validate_suite_completeness(
+            paired_base_system, paired_base_results, label="paired_base", suite_override=expected_suite
+        )
         systems["paired_base"] = paired_base_system
         paired_base_map = {rec["id"]: rec for rec in paired_base_results}
 
     # Older baselines omit some fields. Compare all runs that report each field.
     for key in (
-        "suite", "smoke", "include_competitors", "nvme_backed", "nvme_topology",
-        "raw_nvme_count", "taskset_applied", "temp_dirs_retained",
+        "suite",
+        "smoke",
+        "include_competitors",
+        "nvme_backed",
+        "nvme_topology",
+        "raw_nvme_count",
+        "taskset_applied",
+        "temp_dirs_retained",
     ):
         reported = {label: system[key] for label, system in systems.items() if key in system}
         if key == "suite" and expected_suite is not None:
@@ -204,7 +214,9 @@ def compare_payloads(
     base_map = {rec["id"]: rec for rec in base_results}
     comparisons: list[dict[str, Any]] = []
     seen_head_ids: set[str] = set()
-    regressions = improvements = new_benches = missing_benches = retired_benches = rescaled_benches = preexisting_drift = 0
+    regressions = improvements = new_benches = missing_benches = retired_benches = rescaled_benches = (
+        preexisting_drift
+    ) = 0
     gated_compared = informational_compared = 0
 
     for head_rec in head_results:
@@ -284,7 +296,11 @@ def compare_payloads(
             gated_compared += 1
             unit = head_rec["unit"]
             if unit == "ns":
-                floor = max(min_abs_delta_ns, TOKIO_TIMER_MIN_ABS_DELTA_NS.get(rec_id, 0.0)) if min_abs_delta_ns > 0.0 else 0.0
+                floor = (
+                    max(min_abs_delta_ns, TOKIO_TIMER_MIN_ABS_DELTA_NS.get(rec_id, 0.0))
+                    if min_abs_delta_ns > 0.0
+                    else 0.0
+                )
             elif unit == "ms":
                 floor = min_abs_delta_ms
             elif unit == "s/GB":
@@ -426,7 +442,12 @@ def compare_payloads(
         group = [c for c in comparisons if c["suite"] == suite_key]
         if not group:
             continue
-        lines += [f"### {title}", "", "| Benchmark | Base | Head | Delta | Gate | Status |", "| --- | ---: | ---: | ---: | ---: | --- |"]
+        lines += [
+            f"### {title}",
+            "",
+            "| Benchmark | Base | Head | Delta | Gate | Status |",
+            "| --- | ---: | ---: | ---: | ---: | --- |",
+        ]
         for c in group:
             gate_str = f"{c['threshold_pct']:g}%" if c["gated"] else "—"
             if c["head"] is None:
@@ -451,7 +472,9 @@ def compare_payloads(
                     p_pct = c["paired_delta_pct"]
                     p_sign = "+" if p_pct >= 0 else ""
                     status_cell = f"⚠️ pre-existing (base {paired_str}, {p_sign}{p_pct:.1f}%)"
-                lines.append(f"| `{c['name']}` | {base_str} | **{head_str}** | {sign}{c['delta_pct']:.1f}% | {gate_str} | {status_cell} |")
+                lines.append(
+                    f"| `{c['name']}` | {base_str} | **{head_str}** | {sign}{c['delta_pct']:.1f}% | {gate_str} | {status_cell} |"
+                )
         lines.append("")
 
     summary_json: dict[str, Any] = {

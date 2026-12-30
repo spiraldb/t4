@@ -1,8 +1,11 @@
 use std::ops::Range;
 
-use crate::cache::policy::{BlockSource, LocatedRead, ReadIntent, ReadPlan, ReadPolicy};
-
 use super::CacheableFile;
+use crate::cache::policy::BlockSource;
+use crate::cache::policy::LocatedRead;
+use crate::cache::policy::ReadIntent;
+use crate::cache::policy::ReadPlan;
+use crate::cache::policy::ReadPolicy;
 
 /// Data alone, so that a client's crosses the socket (`doc/11-shared-mode.md`).
 #[derive(Clone, Debug, PartialEq, Eq)]

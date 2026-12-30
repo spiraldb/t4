@@ -5,11 +5,18 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use futures_util::future::BoxFuture;
 
-use super::{Cache, CacheBuilder};
+use super::Cache;
+use super::CacheBuilder;
 use crate::cache::CachePath;
-use crate::cache::network::{RangeReader, RemoteByteStream, RemoteError, RemoteResult};
+use crate::cache::network::RangeReader;
+use crate::cache::network::RemoteByteStream;
+use crate::cache::network::RemoteError;
+use crate::cache::network::RemoteResult;
 use crate::cache::policy::ReadIntent;
-use crate::cache::storage::{FileVersion, ObjectCache, PathTable, VersionHint};
+use crate::cache::storage::FileVersion;
+use crate::cache::storage::ObjectCache;
+use crate::cache::storage::PathTable;
+use crate::cache::storage::VersionHint;
 use crate::io::sync::Arc;
 
 /// A source of byte ranges. The caller supplies all metadata at open time.

@@ -2,14 +2,25 @@
 //! with configurable completion ordering and fault injection.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::MutexGuard;
+use std::sync::PoisonError;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
 
-use super::faults::{ChunkReadFault, ChunkWriteFault, FaultQueue};
-use crate::io::backend_loop::{AbortableDriver, CompletionEvent, IoDriver, SubmissionEntry};
-use crate::io::error::{Error, Result};
+use super::faults::ChunkReadFault;
+use super::faults::ChunkWriteFault;
+use super::faults::FaultQueue;
+use crate::io::backend_loop::AbortableDriver;
+use crate::io::backend_loop::CompletionEvent;
+use crate::io::backend_loop::IoDriver;
+use crate::io::backend_loop::SubmissionEntry;
+use crate::io::error::Error;
+use crate::io::error::Result;
 use crate::io::file_system::SimOpenFile;
-use crate::io::io_task::{FilePosition, WorkerRequest};
+use crate::io::io_task::FilePosition;
+use crate::io::io_task::WorkerRequest;
 use crate::io::sync::mpsc;
 
 /// All drivers on one host share a fault queue and a submission sequence.
@@ -208,12 +219,16 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
+    use crate::PAGE_SIZE;
+    use crate::PAGE_SIZE_NZ_U32;
+    use crate::PAGE_SIZE_U32;
+    use crate::PAGE_SIZE_U64;
     use crate::io::aligned_buf::AlignedBuf;
     use crate::io::backend_loop::BackendLoop;
-    use crate::io::io_task::{FileWriteTask, PageWrite};
+    use crate::io::io_task::FileWriteTask;
+    use crate::io::io_task::PageWrite;
     use crate::io::io_worker::IoWorker;
     use crate::sim::Simulation;
-    use crate::{PAGE_SIZE, PAGE_SIZE_NZ_U32, PAGE_SIZE_U32, PAGE_SIZE_U64};
 
     fn page(offset: u64) -> PageWrite {
         PageWrite {
@@ -280,7 +295,9 @@ mod tests {
     #[test]
     fn inspection_does_not_deliver_a_queued_rejection() {
         use std::future::Future;
-        use std::task::{Context, Poll, Waker};
+        use std::task::Context;
+        use std::task::Poll;
+        use std::task::Waker;
 
         let sim = Simulation::manual(18);
         let fs = sim.file_system();
@@ -551,10 +568,16 @@ mod tests {
     #[cfg(not(feature = "shuttle"))]
     #[test]
     fn miri_simulated_cache_unaligned_disk_read_and_partial_failure() {
-        use crate::policy::{Admit, FixedPlacementPolicy};
-        use crate::{RemoteByteStream, RemoteCache, RemoteFile, RemoteResult, RemoteStorage};
         use bytes::Bytes;
         use pollster::block_on;
+
+        use crate::RemoteByteStream;
+        use crate::RemoteCache;
+        use crate::RemoteFile;
+        use crate::RemoteResult;
+        use crate::RemoteStorage;
+        use crate::policy::Admit;
+        use crate::policy::FixedPlacementPolicy;
 
         struct Offline;
 
@@ -628,7 +651,9 @@ mod tests {
     #[test]
     fn multi_page_write_reserves_disjoint_submission_sequences_under_lifo() {
         use std::future::Future;
-        use std::task::{Context, Poll, Waker};
+        use std::task::Context;
+        use std::task::Poll;
+        use std::task::Waker;
 
         let sim = Simulation::manual(88);
         sim.set_completion_order(crate::sim::IoCompletionOrder::Lifo);

@@ -86,8 +86,9 @@ fn a_discarded_block_is_fetched_every_time() {
 #[cfg(all(unix, feature = "object-store"))]
 #[test]
 fn promotions_limit_ram_pins_and_submit_fallback_reads_before_the_first_completion() {
-    use crate::cache::policy::IoPhase;
     use futures_util::FutureExt;
+
+    use crate::cache::policy::IoPhase;
 
     #[derive(Default)]
     struct DiskReads(Mutex<usize>);

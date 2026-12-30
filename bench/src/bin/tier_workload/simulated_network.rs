@@ -1,18 +1,31 @@
-use std::num::{NonZeroU64, NonZeroUsize};
+use std::num::NonZeroU64;
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::future::try_join_all;
+use object_store::ObjectStore;
+use object_store::ObjectStoreExt;
 use object_store::path::Path;
-use object_store::{ObjectStore, ObjectStoreExt};
 use t4::T4Caching;
-use t4::policy::{Admit, FetchRuns, FixedPlacementPolicy, RaceStragglers, ReadIntent};
+use t4::policy::Admit;
+use t4::policy::FetchRuns;
+use t4::policy::FixedPlacementPolicy;
+use t4::policy::RaceStragglers;
+use t4::policy::ReadIntent;
 use t4_bench::Error;
-use t4_bench::request_cost::{CountedStore, RequestCounter, RequestCounts};
-use t4_bench::simulated_store::{NetworkModel, SimulatedStore};
+use t4_bench::request_cost::CountedStore;
+use t4_bench::request_cost::RequestCounter;
+use t4_bench::request_cost::RequestCounts;
+use t4_bench::simulated_store::NetworkModel;
+use t4_bench::simulated_store::SimulatedStore;
 
+use super::BLOCK_BYTES;
+use super::CaseResult;
+use super::MeasurementWindow;
+use super::ScopedCacheFiles;
+use super::WorkloadRunner;
 use super::read_batch::ReadBatch;
-use super::{BLOCK_BYTES, CaseResult, MeasurementWindow, ScopedCacheFiles, WorkloadRunner};
 
 const STREAM_PIECE_BYTES: usize = 64 << 10;
 const MERGE_CAP_BYTES: u64 = 4 << 20;

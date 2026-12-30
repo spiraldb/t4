@@ -1,8 +1,11 @@
-use crate::io::time::Clock;
 use std::future::Future;
 use std::time::Duration;
 
-use super::policy::{Io, IoEvent, IoPhase, ReadPolicy};
+use super::policy::Io;
+use super::policy::IoEvent;
+use super::policy::IoPhase;
+use super::policy::ReadPolicy;
+use crate::io::time::Clock;
 
 pub(super) struct IoReport<'r> {
     policy: &'r dyn ReadPolicy,

@@ -3,14 +3,22 @@
 #[path = "../../tests/support/equivalence.rs"]
 mod equivalence;
 
-use arbitrary::{Arbitrary, Unstructured};
-use equivalence::{CacheInspector, EquivalenceHarness, ExpectedVersionBytes};
+use arbitrary::Arbitrary;
+use arbitrary::Unstructured;
+use equivalence::CacheInspector;
+use equivalence::EquivalenceHarness;
+use equivalence::ExpectedVersionBytes;
 use pollster::block_on;
-use t4::__fuzz::{FuzzedFrame, FuzzedLogBase, FuzzedLogRecords};
+use t4::__fuzz::FuzzedFrame;
+use t4::__fuzz::FuzzedLogBase;
+use t4::__fuzz::FuzzedLogRecords;
 #[cfg(t4_simulated)]
-use t4::__fuzz::{FuzzedSession, SharedScenario};
+use t4::__fuzz::FuzzedSession;
+#[cfg(t4_simulated)]
+use t4::__fuzz::SharedScenario;
 use t4::T4Caching;
-use t4::policy::{ChunkId, Tier};
+use t4::policy::ChunkId;
+use t4::policy::Tier;
 use t4_models::Scenario;
 
 struct FuzzInspector;

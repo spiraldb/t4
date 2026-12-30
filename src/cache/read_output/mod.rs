@@ -1,5 +1,6 @@
-use crate::io::sync::atomic::{AtomicBool, Ordering};
-use std::alloc::{Layout, alloc, dealloc};
+use std::alloc::Layout;
+use std::alloc::alloc;
+use std::alloc::dealloc;
 #[cfg(any(unix, test))]
 use std::any::Any;
 use std::num::NonZeroU32;
@@ -12,9 +13,13 @@ use bytes::Bytes;
 use vstd::prelude::*;
 
 use super::page_align::PageAlign;
+use crate::PAGE_SIZE;
+use crate::PAGE_SIZE_U64;
 use crate::io::aligned_buf::AlignedBuf;
-use crate::io::error::{Error, Result};
-use crate::{PAGE_SIZE, PAGE_SIZE_U64};
+use crate::io::error::Error;
+use crate::io::error::Result;
+use crate::io::sync::atomic::AtomicBool;
+use crate::io::sync::atomic::Ordering;
 
 #[cfg_attr(verus_only, verus_verify)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1081,7 +1086,7 @@ impl ReadOutput {
             self.padding_zeroed,
             "into_padded_bytes requires zeroed padding"
         );
-        let (memory, _, _) = self.take_allocated_filled()?;
+        let (memory, ..) = self.take_allocated_filled()?;
         let len = memory.len;
         Some(Bytes::from_owner(FilledOutput { memory, at: 0, len }))
     }

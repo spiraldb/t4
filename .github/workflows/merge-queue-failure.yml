@@ -26,7 +26,7 @@ on:
       - "PR Labels"
     types: [completed]
 
-permissions: {}
+permissions: { }
 
 jobs:
   # Extract the PR number before entering the concurrency group so reports from separate queue
@@ -80,8 +80,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
-      actions: read # to list the failed jobs of the merge-queue runs
-      pull-requests: write # to comment on the PR
+      actions: read  # to list the failed jobs of the merge-queue runs
+      pull-requests: write  # to comment on the PR
     steps:
       - name: Collect failed jobs and report on PR
         shell: bash

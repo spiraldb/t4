@@ -5,7 +5,9 @@ use shuttle::scheduler::PctScheduler;
 #[cfg(all(feature = "shuttle", any(test, t4_simulated)))]
 use shuttle::scheduler::RandomScheduler;
 #[cfg(all(test, feature = "shuttle"))]
-use shuttle::scheduler::{ReplayScheduler, Scheduler};
+use shuttle::scheduler::ReplayScheduler;
+#[cfg(all(test, feature = "shuttle"))]
+use shuttle::scheduler::Scheduler;
 
 pub(crate) struct TestSchedule;
 
@@ -172,7 +174,8 @@ impl TestSchedule {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
+    use std::sync::Mutex;
 
     use super::TestSchedule;
 
@@ -193,8 +196,9 @@ mod tests {
     #[cfg(feature = "shuttle")]
     #[test]
     fn fuzzed_schedules_vary_across_seeds() {
-        use crate::io::sync::thread;
         use std::collections::HashSet;
+
+        use crate::io::sync::thread;
 
         let mut distinct = HashSet::new();
         for seed in 0..16 {

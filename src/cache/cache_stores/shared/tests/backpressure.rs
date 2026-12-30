@@ -1,5 +1,6 @@
 use super::*;
-use crate::cache::cache_stores::{CacheStoreFetch, StoreRound};
+use crate::cache::cache_stores::CacheStoreFetch;
+use crate::cache::cache_stores::StoreRound;
 
 #[cfg(not(feature = "shuttle"))]
 #[test]
@@ -148,11 +149,13 @@ fn inline_land_past_sender_cap_chunks_and_backpressures_without_disconnecting_si
 #[cfg(feature = "shuttle")]
 #[test]
 fn tiny_staged_pieces_preserve_sibling_reads_while_disk_landing_stalls() {
+    use std::num::NonZeroU32;
+
     use crate::cache::cache_stores::RoundEnd;
     use crate::cache::policy::TierSizes;
-    use crate::cache::storage::{CacheFiles, ObjectCache};
+    use crate::cache::storage::CacheFiles;
+    use crate::cache::storage::ObjectCache;
     use crate::io::io_worker::IoWorker;
-    use std::num::NonZeroU32;
 
     crate::io::test_schedule::TestSchedule::once(|| {
         let dir = TestDirectory::new();

@@ -3,17 +3,28 @@ use std::ops::Range;
 
 use bytes::Bytes;
 
-use crate::cache::policy::{Admit, BlockRead, ReadIntent};
+use super::ObjectCache;
+use super::ReadPlan;
+use super::Tiers;
+use super::partial_read::BlockFate;
+use super::partial_read::FetchBlockPlan;
+use crate::cache::BLOCK_SIZE_U64;
+use crate::cache::BlockKey;
+use crate::cache::policy::Admit;
+use crate::cache::policy::BlockRead;
+use crate::cache::policy::ReadIntent;
 use crate::cache::read_output::ReadOutput;
 use crate::cache::storage::disk::DiskChunkReader;
-use crate::cache::storage::in_flight::{BlockFetch, FetchClaim, InFlight};
-use crate::cache::storage::index::{FileVersion, Location, PathTable, PlannedBlock, VersionHint};
+use crate::cache::storage::in_flight::BlockFetch;
+use crate::cache::storage::in_flight::FetchClaim;
+use crate::cache::storage::in_flight::InFlight;
+use crate::cache::storage::index::FileVersion;
+use crate::cache::storage::index::Location;
+use crate::cache::storage::index::PathTable;
+use crate::cache::storage::index::PlannedBlock;
+use crate::cache::storage::index::VersionHint;
 use crate::cache::storage::memory::MemoryChunkReader;
-use crate::cache::{BLOCK_SIZE_U64, BlockKey};
 use crate::io::sync::Arc;
-
-use super::partial_read::{BlockFate, FetchBlockPlan};
-use super::{ObjectCache, ReadPlan, Tiers};
 
 impl ObjectCache {
     /// Synchronously serves `range` if every block it touches is resident in memory (or empty):

@@ -227,7 +227,8 @@ fn takeover_after_listener_failure_succeeds_for_default_and_custom_placement() {
 #[cfg(feature = "shuttle")]
 #[test]
 fn cancelled_shutdown_during_active_handoff_keeps_the_client_open() {
-    use std::task::{Context, Waker};
+    use std::task::Context;
+    use std::task::Waker;
     crate::io::test_schedule::TestSchedule::check(|| {
         let dir = TestDirectory::new();
         let inner = Arc::new(InMemory::new());
@@ -286,7 +287,8 @@ fn cancelled_shutdown_during_active_handoff_keeps_the_client_open() {
 #[cfg(feature = "shuttle")]
 #[test]
 fn shutdown_waits_for_active_handoff_then_closes() {
-    use std::task::{Context, Waker};
+    use std::task::Context;
+    use std::task::Waker;
     crate::io::test_schedule::TestSchedule::check(|| {
         let dir = TestDirectory::new();
         let inner = Arc::new(InMemory::new());
@@ -345,7 +347,8 @@ fn shutdown_waits_for_active_handoff_then_closes() {
 #[cfg(feature = "shuttle")]
 #[test]
 fn a_stalled_handshake_does_not_block_a_read_or_a_barrier_poll() {
-    use std::task::{Context, Waker};
+    use std::task::Context;
+    use std::task::Waker;
     crate::io::test_schedule::TestSchedule::check(|| {
         let dir = TestDirectory::new();
         let inner = Arc::new(InMemory::new());
@@ -392,7 +395,8 @@ fn a_stalled_handshake_does_not_block_a_read_or_a_barrier_poll() {
 #[cfg(feature = "shuttle")]
 #[test]
 fn a_late_handoff_waiter_reuses_the_first_barrier_receipt() {
-    use std::task::{Context, Waker};
+    use std::task::Context;
+    use std::task::Waker;
 
     for closed in [false, true] {
         crate::io::test_schedule::TestSchedule::once(move || {
@@ -438,7 +442,8 @@ fn a_late_handoff_waiter_reuses_the_first_barrier_receipt() {
 #[cfg(feature = "shuttle")]
 #[test]
 fn concurrent_barriers_share_one_retry_after_a_failed_handshake() {
-    use std::task::{Context, Waker};
+    use std::task::Context;
+    use std::task::Waker;
 
     for closed in [false, true] {
         crate::io::test_schedule::TestSchedule::once(move || {

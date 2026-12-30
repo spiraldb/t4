@@ -1,21 +1,32 @@
-#[cfg(all(feature = "shuttle", any(test, t4_simulated)))]
-use super::protocol::{Listener as UnixListener, Transport};
-use crate::io::sync::Mutex;
-use crate::io::sync::atomic::{AtomicBool, Ordering};
-use crate::io::sync::thread::{self, JoinHandle};
 #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
-use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::net::UnixListener;
+#[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
+use std::os::unix::net::UnixStream;
 use std::sync::PoisonError;
-use std::task::{Context, Waker};
+use std::task::Context;
+use std::task::Waker;
 
-use super::protocol::{
-    ClientFrame, FrameReceiver, FrameSocket, Hello, OwnerAddress, OwnerFrame, OwnerRegion,
-    PROTOCOL_VERSION,
-};
+use super::protocol::ClientFrame;
+use super::protocol::FrameReceiver;
+use super::protocol::FrameSocket;
+use super::protocol::Hello;
+#[cfg(all(feature = "shuttle", any(test, t4_simulated)))]
+use super::protocol::Listener as UnixListener;
+use super::protocol::OwnerAddress;
+use super::protocol::OwnerFrame;
+use super::protocol::OwnerRegion;
+use super::protocol::PROTOCOL_VERSION;
+#[cfg(all(feature = "shuttle", any(test, t4_simulated)))]
+use super::protocol::Transport;
 use crate::cache::storage::ObjectCache;
 use crate::io::error::Result;
 use crate::io::file_system::FileIdentity;
 use crate::io::sync::Arc;
+use crate::io::sync::Mutex;
+use crate::io::sync::atomic::AtomicBool;
+use crate::io::sync::atomic::Ordering;
+use crate::io::sync::thread::JoinHandle;
+use crate::io::sync::thread::{self};
 
 mod client_reads;
 #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
@@ -28,7 +39,9 @@ use client_reads::ClientReads;
 use session_waker::SessionWaker;
 
 #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
-use super::protocol::{ShutdownBell, ShutdownWake};
+use super::protocol::ShutdownBell;
+#[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
+use super::protocol::ShutdownWake;
 
 /// The file lock must outlive the sessions and the removal of the socket address.
 pub(super) struct OwnerListener {

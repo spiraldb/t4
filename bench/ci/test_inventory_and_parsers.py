@@ -62,11 +62,14 @@ class TestExpectedIdContracts(unittest.TestCase):
         previous = [r for r in current if "/full_pool_" not in r["id"]]
         with tempfile.TemporaryDirectory() as tmp:
             target = Path(tmp)
-            write_executable(target / "bench-cache_paths", f"""#!{sys.executable}
+            write_executable(
+                target / "bench-cache_paths",
+                f"""#!{sys.executable}
 print("cache_paths")
 print("├─ distinct_try_read_memory_hit")
 print("╰─ known_files_lookup_64k")
-""")
+""",
+            )
             version = binaries.detect_target_schema_version(target, previous)
         self.assertEqual(version, 3)
         base = make_results_payload("old", previous, suite="micro", workload_schema_version=version)
@@ -82,10 +85,13 @@ print("╰─ known_files_lookup_64k")
         previous = [r for r in current if r["id"] not in added | {"workloads/clock_hot_scan/p99_ns"}]
         with tempfile.TemporaryDirectory() as tmp:
             target = Path(tmp)
-            write_executable(target / "bench-cache_paths", f"""#!{sys.executable}
+            write_executable(
+                target / "bench-cache_paths",
+                f"""#!{sys.executable}
 print("├─ full_pool_try_read_memory_hit")
 print("╰─ known_files_lookup_64k")
-""")
+""",
+            )
             self.assertEqual(binaries.detect_target_schema_version(target, previous), 4)
         base = make_results_payload("old", previous, suite="all", workload_schema_version=4)
         head = make_results_payload("new", current, suite="all")
@@ -95,8 +101,8 @@ print("╰─ known_files_lookup_64k")
         with self.assertRaisesRegex(ValueError, "clock_hot_scan"):
             compare.compare_payloads(head, base)
         slower = [
-            dict(r, value=r["value"] * (0.5 if r["higher_is_better"] else 2))
-            if r["id"] in added else r for r in current
+            dict(r, value=r["value"] * (0.5 if r["higher_is_better"] else 2)) if r["id"] in added else r
+            for r in current
         ]
         summary, _ = compare.compare_payloads(head, make_results_payload("slow", slower, suite="all"))
         self.assertEqual(summary["regressions"], 7)
@@ -107,16 +113,23 @@ print("╰─ known_files_lookup_64k")
         for marker in ("", "clock_evict", "object_store_get_stream_warm_33m"):
             with self.subTest(marker=marker), tempfile.TemporaryDirectory() as tmp:
                 target = Path(tmp)
-                write_executable(target / "bench-cache_paths", f"""#!{sys.executable}
+                write_executable(
+                    target / "bench-cache_paths",
+                    f"""#!{sys.executable}
 print("├─ full_pool_try_read_memory_hit")
 print("├─ known_files_lookup_64k")
 print("├─ known_files_open_64k")
 print("╰─ {marker}")
-""")
+""",
+                )
                 version = binaries.detect_target_schema_version(target, previous)
                 self.assertEqual(version, 6 if marker else 5)
                 base = make_results_payload(
-                    "old", previous, suite="micro", workload_schema_version=version, allow_missing=True,
+                    "old",
+                    previous,
+                    suite="micro",
+                    workload_schema_version=version,
+                    allow_missing=True,
                 )
                 head = make_results_payload("new", current, suite="micro")
                 if marker:
@@ -178,13 +191,8 @@ print("╰─ {marker}")
             },
         )
         expected_retired = {
-            f"workloads/{case}/{m}"
-            for case in FE898A0_RETIRED_WORKLOAD_CASES
-            for m in ("p50_ns", "p99_ns")
-        } | {
-            f"workloads/compaction_path_churn/{m}"
-            for m in ("gb_per_s", "durable_gb_per_s", "p99_ns", "shutdown_ms")
-        }
+            f"workloads/{case}/{m}" for case in FE898A0_RETIRED_WORKLOAD_CASES for m in ("p50_ns", "p99_ns")
+        } | {f"workloads/compaction_path_churn/{m}" for m in ("gb_per_s", "durable_gb_per_s", "p99_ns", "shutdown_ms")}
         self.assertEqual(inventory.RETIRED_BENCHMARK_IDS, expected_retired)
         self.assertTrue(inventory.RETIRED_BENCHMARK_IDS.isdisjoint(inventory.EXPECTED_WORKLOAD_IDS))
 
@@ -233,16 +241,22 @@ cache_paths                       fastest       │ slowest       │ median    
         )
 
     def test_full_pool_and_fixed_thread_client_metrics(self) -> None:
-        full = parsers.parse_divan_output("cache_paths", """╰─ full_pool_try_read_memory_hit │ │ │ │ │
+        full = parsers.parse_divan_output(
+            "cache_paths",
+            """╰─ full_pool_try_read_memory_hit │ │ │ │ │
    ╰─ 4096 │ │ │ │ │
       ├─ t=1  10 ns │ 60 ns │ 20 ns │ 30 ns │ 2 │ 4
       ╰─ t=16  10 ns │ 60 ns │ 20 ns │ 30 ns │ 2 │ 4
-""")
-        shared = parsers.parse_divan_output("shared_reads", """├─ client_reads_hot_contended │ │ │ │ │
+""",
+        )
+        shared = parsers.parse_divan_output(
+            "shared_reads",
+            """├─ client_reads_hot_contended │ │ │ │ │
 │  ╰─ 4096  10 ns │ 60 ns │ 20 ns │ 30 ns │ 2 │ 4
 ╰─ client_reads_hot │ │ │ │ │
    ╰─ 4096  10 ns │ 60 ns │ 20 ns │ 30 ns │ 2 │ 4
-""")
+""",
+        )
         self.assertEqual(
             [(r["metric"], r["value"]) for r in full + shared],
             [("median_ns", 20), ("mean_ns", 30), ("mean_ns", 30), ("median_ns", 20)],
@@ -308,7 +322,9 @@ class TestCsvAndJsonParsers(unittest.TestCase):
 
     def test_cold_reads_checks_every_pass_against_the_request(self) -> None:
         case = inventory.ColdReadCase("t4", "t4-striped", 8, 4, 2)
-        header = "cache,pass,blocks,in_flight,read_bytes,seconds,gb_per_s,source_gets,misses,wrong,p50_us,p99_us,max_us\n"
+        header = (
+            "cache,pass,blocks,in_flight,read_bytes,seconds,gb_per_s,source_gets,misses,wrong,p50_us,p99_us,max_us\n"
+        )
         first = "t4,0,8,4,1048576,1,3,0,0,0,1,2,3\n"
         last = "T4,1,8,4,1048576,1,4,0,0,0,1,2,3\n"
         with tempfile.TemporaryDirectory() as tmp:
@@ -316,8 +332,10 @@ class TestCsvAndJsonParsers(unittest.TestCase):
             path.write_text(header + first + last)
             self.assertEqual(parsers.parse_cold_reads_csv(path, case)[0]["value"], 4)
             for rows, error in (
-                (first, "passes"), (first + last + last, "passes"),
-                (last + first, "pass="), (first + first, "pass="),
+                (first, "passes"),
+                (first + last + last, "passes"),
+                (last + first, "pass="),
+                (first + first, "pass="),
                 (first.replace(",8,", ",9,") + last, "blocks"),
                 (first.replace(",4,", ",5,") + last, "in_flight"),
                 (first.replace("1048576", "4096") + last, "read_bytes"),
@@ -335,8 +353,10 @@ class TestCsvAndJsonParsers(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "restart.csv"
             for rows, error in (
-                (first + last + last, "restarts"), (last + first, "restart="),
-                (first + first, "restart="), (first.replace(",8,", ",9,") + last, "blocks"),
+                (first + last + last, "restarts"),
+                (last + first, "restart="),
+                (first + first, "restart="),
+                (first.replace(",8,", ",9,") + last, "blocks"),
                 (first + last.replace(",4,", ",5,"), "file_blocks"),
             ):
                 with self.subTest(rows=rows), self.assertRaisesRegex(RuntimeError, error):
@@ -374,12 +394,8 @@ class TestCsvAndJsonParsers(unittest.TestCase):
                 },
             )
             # 16384 * 1048576 = 17.179869184 GB -> 0.429497 / 17.179869184 = 0.025 s/GB.
-            self.assertAlmostEqual(
-                tp_by_id["nvme/cold_reads/t4/cpu_s_per_gb"]["value"], 0.025, places=4
-            )
-            self.assertFalse(
-                inventory.is_informational_record(tp_by_id["nvme/cold_reads/t4/cpu_s_per_gb"])
-            )
+            self.assertAlmostEqual(tp_by_id["nvme/cold_reads/t4/cpu_s_per_gb"]["value"], 0.025, places=4)
+            self.assertFalse(inventory.is_informational_record(tp_by_id["nvme/cold_reads/t4/cpu_s_per_gb"]))
 
             # 2. Legacy fe898a0/v0.3.2 CSV with user_cpu_ms + system_cpu_ms (no cpu_seconds column)
             # must NOT synthesize an incommensurable cpu_s_per_gb from 10 ms /proc/self/stat ticks.
@@ -406,19 +422,18 @@ class TestCsvAndJsonParsers(unittest.TestCase):
             qd1_by_id = {r["id"]: r for r in parsers.parse_cold_reads_csv(qd1, case)}
             self.assertEqual(
                 set(qd1_by_id),
-                {"nvme/cold_reads/t4-qd1-4k/p50_ns", "nvme/cold_reads/t4-qd1-4k/p99_us",
-                 "nvme/cold_reads/t4-qd1-4k/cpu_s_per_gb"},
+                {
+                    "nvme/cold_reads/t4-qd1-4k/p50_ns",
+                    "nvme/cold_reads/t4-qd1-4k/p99_us",
+                    "nvme/cold_reads/t4-qd1-4k/cpu_s_per_gb",
+                },
             )
             cpu = qd1_by_id["nvme/cold_reads/t4-qd1-4k/cpu_s_per_gb"]
             self.assertAlmostEqual(cpu["value"], 0.0041e9 / (512 * 4096), places=6)
             self.assertTrue(inventory.is_informational_record(cpu))
             self.assertEqual(qd1_by_id["nvme/cold_reads/t4-qd1-4k/p50_ns"]["value"], 62400.0)
-            self.assertEqual(
-                qd1_by_id["nvme/cold_reads/t4-qd1-4k/p50_ns"]["details"]["mean_ns"], 64800.0
-            )
-            self.assertFalse(
-                inventory.is_informational_record(qd1_by_id["nvme/cold_reads/t4-qd1-4k/p50_ns"])
-            )
+            self.assertEqual(qd1_by_id["nvme/cold_reads/t4-qd1-4k/p50_ns"]["details"]["mean_ns"], 64800.0)
+            self.assertFalse(inventory.is_informational_record(qd1_by_id["nvme/cold_reads/t4-qd1-4k/p50_ns"]))
 
             # 4. Integrity failures (`misses`, `wrong`, `source_gets` on T4) fail closed.
             for misses, wrong, gets in ((1, 0, 0), (0, 1, 0), (0, 0, 1)):
@@ -437,13 +452,19 @@ class TestCsvAndJsonParsers(unittest.TestCase):
             path = Path(tmp) / "wl.json"
             path.write_text(json.dumps([row]), encoding="utf-8")
             records = parsers.parse_tier_workload_json(path)
-            self.assertEqual(inventory.SCHEMA_V3_ADDED_IDS, {
-                r["id"] for r in records if not inventory.is_informational_record(r)
-            })
+            self.assertEqual(
+                inventory.SCHEMA_V3_ADDED_IDS, {r["id"] for r in records if not inventory.is_informational_record(r)}
+            )
             for invalid in (
-                {"resident_paths": 0}, {"resident_paths": 129}, {"durable_gb_per_s": None},
-                {"durable_gb_per_s": 1.8}, {"p99_ns": 0}, {"shutdown_ms": None},
-                {"source_gets": 127}, {"fetched_bytes": 1}, {"asked_bytes": 0, "fetched_bytes": 0},
+                {"resident_paths": 0},
+                {"resident_paths": 129},
+                {"durable_gb_per_s": None},
+                {"durable_gb_per_s": 1.8},
+                {"p99_ns": 0},
+                {"shutdown_ms": None},
+                {"source_gets": 127},
+                {"fetched_bytes": 1},
+                {"asked_bytes": 0, "fetched_bytes": 0},
             ):
                 with self.subTest(invalid=invalid), self.assertRaises(ValueError):
                     path.write_text(json.dumps([row | invalid]), encoding="utf-8")
@@ -481,12 +502,8 @@ class TestCsvAndJsonParsers(unittest.TestCase):
             by_id = {r["id"]: r for r in parsers.parse_tier_workload_json(p)}
             self.assertEqual(by_id["workloads/compaction_path_churn/durable_gb_per_s"]["value"], 1.436)
             self.assertEqual(by_id["workloads/compaction_path_churn/shutdown_ms"]["value"], 3.456789)
-            self.assertFalse(
-                inventory.is_informational_record(by_id["workloads/net_straggler_raced/p99_ns"])
-            )
-            self.assertTrue(
-                inventory.is_informational_record(by_id["workloads/compaction_path_churn/p99_ns"])
-            )
+            self.assertFalse(inventory.is_informational_record(by_id["workloads/net_straggler_raced/p99_ns"]))
+            self.assertTrue(inventory.is_informational_record(by_id["workloads/compaction_path_churn/p99_ns"]))
 
             empty = tmp_path / "empty.json"
             empty.write_text("[]", encoding="utf-8")
@@ -516,30 +533,55 @@ class TestCsvAndJsonParsers(unittest.TestCase):
 class TestWorkflowPolicy(unittest.TestCase):
     def test_paths_for_production_and_harness_runs(self) -> None:
         for path in (
-            "src/cache/t4_caching/file_handle.rs", "src/lib.rs", "src/io/file_system.rs",
-            "src/simulator.rs", "src/cache/test_waker_impl.rs", "src/io/test_schedule_extra/run.rs",
-            "src/cache/fuzzing_support.rs", "src/cache/tests_support/helpers.rs", "Cargo.toml", "Cargo.lock",
+            "src/cache/t4_caching/file_handle.rs",
+            "src/lib.rs",
+            "src/io/file_system.rs",
+            "src/simulator.rs",
+            "src/cache/test_waker_impl.rs",
+            "src/io/test_schedule_extra/run.rs",
+            "src/cache/fuzzing_support.rs",
+            "src/cache/tests_support/helpers.rs",
+            "Cargo.toml",
+            "Cargo.lock",
         ):
             with self.subTest(path=path):
                 self.assertTrue(workflow_policy.is_bench_relevant_path(path))
                 self.assertFalse(workflow_policy.is_bench_harness_path(path))
         for path in (
-            "bench/src/bin/disk_restart.rs", "bench/ci/run-suite.py", "bench/ci/workflow_policy.py",
-            "bench/ci/test_setup.sh", "bench/benches/cache_paths.rs", ".github/workflows/benchmarks.yml",
+            "bench/src/bin/disk_restart.rs",
+            "bench/ci/run-suite.py",
+            "bench/ci/workflow_policy.py",
+            "bench/ci/test_setup.sh",
+            "bench/benches/cache_paths.rs",
+            ".github/workflows/benchmarks.yml",
         ):
             with self.subTest(path=path):
                 self.assertTrue(workflow_policy.is_bench_relevant_path(path))
                 self.assertTrue(workflow_policy.is_bench_harness_path(path))
         for path in (
-            "README.md", "tests/integration.rs", "fuzz/Cargo.toml", ".github/workflows/benchmarks-trigger.yml",
-            "bench/baselines/c781563-v0.3.2.json", "bench/ci/test_run_suite.py", "bench/ci/test_new.py",
-            "src/sim/driver.rs", "src/io/file_system/simulated.rs", "src/io/simulated.rs",
-            "src/io/test_schedule/mod.rs", "src/cache/t4_caching/shared_scenario/run.rs",
-            "src/cache/t4_caching/shared_fuzzing/sub/run.rs", "src/cache/test_waker.rs",
-            "src/cache/storage/persistence/tests.rs", "src/cache/foo/loom_tests.rs",
-            "src/cache/storage/memory/shuttle_tests.rs", "src/cache/any_tests.rs",
-            "src/cache/storage/cache_store/fuzzing.rs", "src/cache/storage/persistence/replay_oracle.rs",
-            "src/cache/t4_caching/tests/reads.rs", "src/cache/remote_tests/api.rs", "src/cache/fuzzing/input.rs",
+            "README.md",
+            "tests/integration.rs",
+            "fuzz/Cargo.toml",
+            ".github/workflows/benchmarks-trigger.yml",
+            "bench/baselines/c781563-v0.3.2.json",
+            "bench/ci/test_run_suite.py",
+            "bench/ci/test_new.py",
+            "src/sim/driver.rs",
+            "src/io/file_system/simulated.rs",
+            "src/io/simulated.rs",
+            "src/io/test_schedule/mod.rs",
+            "src/cache/t4_caching/shared_scenario/run.rs",
+            "src/cache/t4_caching/shared_fuzzing/sub/run.rs",
+            "src/cache/test_waker.rs",
+            "src/cache/storage/persistence/tests.rs",
+            "src/cache/foo/loom_tests.rs",
+            "src/cache/storage/memory/shuttle_tests.rs",
+            "src/cache/any_tests.rs",
+            "src/cache/storage/cache_store/fuzzing.rs",
+            "src/cache/storage/persistence/replay_oracle.rs",
+            "src/cache/t4_caching/tests/reads.rs",
+            "src/cache/remote_tests/api.rs",
+            "src/cache/fuzzing/input.rs",
         ):
             with self.subTest(path=path):
                 self.assertFalse(workflow_policy.is_bench_relevant_path(path))
@@ -567,19 +609,41 @@ class TestWorkflowPolicy(unittest.TestCase):
             args = run_suite.build_parser().parse_args(argv)
             source = '{"files":[{"filename":"src/lib.rs"}]}'
             for raw, expected in (("broken JSON", "true"), (source, "false" if harness_only else "true")):
-                with mock.patch.object(sys, "stdin", io.StringIO(raw)), contextlib.redirect_stdout(io.StringIO()) as out:
+                with (
+                    mock.patch.object(sys, "stdin", io.StringIO(raw)),
+                    contextlib.redirect_stdout(io.StringIO()) as out,
+                ):
                     self.assertEqual(args.func(args), 0)
                 self.assertEqual(out.getvalue().strip(), expected)
 
     def test_only_exact_stable_release_names_reach_git_describe(self) -> None:
-        tags = ["v0.4.0", "v10.21.32", "v1.0", "v1.0.0-rc1", "v1.0.0-alpha", "v1.0.0-beta.2",
-                "v1.0.0+build", "version", "v1x0x0", "v1.2.3.4"]
+        tags = [
+            "v0.4.0",
+            "v10.21.32",
+            "v1.0",
+            "v1.0.0-rc1",
+            "v1.0.0-alpha",
+            "v1.0.0-beta.2",
+            "v1.0.0+build",
+            "version",
+            "v1x0x0",
+            "v1.2.3.4",
+        ]
         with mock.patch.object(subprocess, "check_output", side_effect=["\n".join(tags), "v0.4.0\n"]) as git:
             self.assertEqual(workflow_policy.resolve_release_tag("main"), "v0.4.0")
         self.assertEqual(git.call_args_list[0].args[0], ["git", "tag", "--merged", "main", "--list", "v*"])
-        self.assertEqual(git.call_args.args[0], [
-            "git", "describe", "--tags", "--abbrev=0", "--match=v0.4.0", "--match=v10.21.32", "main",
-        ])
+        self.assertEqual(
+            git.call_args.args[0],
+            [
+                "git",
+                "describe",
+                "--tags",
+                "--abbrev=0",
+                "--match=v0.4.0",
+                "--match=v10.21.32",
+                "main",
+            ],
+        )
 
     @unittest.skipUnless(shutil.which("git"), "Git is absent from some Nix environments")
     def test_release_cli_prefers_nearest_reachable_stable_tag(self) -> None:
@@ -587,13 +651,19 @@ class TestWorkflowPolicy(unittest.TestCase):
             env = {"PATH": os.environ["PATH"], "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
 
             def git(*args: str) -> None:
-                subprocess.run(["git", "-c", "user.name=Test", "-c", "user.email=test@example.org", *args],
-                               cwd=tmp, env=env, check=True)
+                subprocess.run(
+                    ["git", "-c", "user.name=Test", "-c", "user.email=test@example.org", *args],
+                    cwd=tmp,
+                    env=env,
+                    check=True,
+                )
 
             def release(ref: str) -> str:
                 return subprocess.check_output(
                     [sys.executable, "-B", str(RUN_SUITE_PATH), "resolve-release-tag", ref],
-                    text=True, cwd=tmp, env=env,
+                    text=True,
+                    cwd=tmp,
+                    env=env,
                 ).strip()
 
             git("init", "-q")
@@ -606,7 +676,9 @@ class TestWorkflowPolicy(unittest.TestCase):
             self.assertEqual(release("HEAD~3"), "v1.0.0-rc1")
             self.assertEqual(release("HEAD~5"), "")
 
-    @unittest.skipUnless((CI_DIR.parent.parent / ".github/workflows/benchmarks.yml").is_file(), "requires repo workflow files")
+    @unittest.skipUnless(
+        (CI_DIR.parent.parent / ".github/workflows/benchmarks.yml").is_file(), "requires repo workflow files"
+    )
     def test_workflows_share_policy_and_retain_all_phases(self) -> None:
         workflows = CI_DIR.parent.parent / ".github/workflows"
         main = (workflows / "benchmarks.yml").read_text()
@@ -617,7 +689,7 @@ class TestWorkflowPolicy(unittest.TestCase):
         self.assertIn('anchor_ref="latest-release"', main)
         self.assertIn("sparse-checkout: bench/ci", main)
         self.assertIn("--include-preconditioning", main)
-        phases = main[main.index("- name: Precondition paired"):main.index("- name: Clean up paired")]
+        phases = main[main.index("- name: Precondition paired") : main.index("- name: Clean up paired")]
         self.assertEqual(phases.count("--keep-temp-dirs"), 3)
         self.assertNotIn("rm -rf", phases)
 

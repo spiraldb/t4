@@ -1,14 +1,20 @@
 use std::collections::VecDeque;
 
-use super::super::publication::{PinnedBlock, Victim};
-use super::{LandedBlock, PendingWrite, Tiers};
+use super::super::publication::PinnedBlock;
+use super::super::publication::Victim;
+use super::LandedBlock;
+use super::PendingWrite;
+use super::Tiers;
 use crate::cache::BlockKey;
-use crate::cache::policy::{PlacementPolicy, Tier};
-use crate::cache::storage::disk::{
-    CacheFiles, DiskBatchHeadroom, DiskChunkReader, DiskChunkWriter,
-};
+use crate::cache::policy::PlacementPolicy;
+use crate::cache::policy::Tier;
+use crate::cache::storage::disk::CacheFiles;
+use crate::cache::storage::disk::DiskBatchHeadroom;
+use crate::cache::storage::disk::DiskChunkReader;
+use crate::cache::storage::disk::DiskChunkWriter;
 use crate::cache::storage::index::BlockTable;
-use crate::cache::storage::memory::{MemoryChunkReader, MemoryPool};
+use crate::cache::storage::memory::MemoryChunkReader;
+use crate::cache::storage::memory::MemoryPool;
 use crate::io::aligned_buf::AlignedBuf;
 use crate::io::io_task::PageWrite;
 use crate::io::sync::Arc;
@@ -83,7 +89,7 @@ impl Tiers {
         // On unwind the log guard must drop before a retired victim calls the policy.
         let mut retired = Vec::new();
         let flushed = files.flush_batch_paths(&self.paths, |ensure_path| {
-            retired.extend(moves.extract_if(.., |(moving, _, _, _)| {
+            retired.extend(moves.extract_if(.., |(moving, ..)| {
                 !ensure_path(moving.block().file_version())
             }));
         });

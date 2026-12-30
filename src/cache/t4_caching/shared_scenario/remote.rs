@@ -1,30 +1,46 @@
 //! The store every process reads, each through a view of its own that can hold its GETs, and
 //! that counts the blocks the caches fetch.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
+use std::collections::HashSet;
 use std::fmt;
 use std::future::poll_fn;
 use std::ops::Range;
-use std::task::{Poll, Waker};
+use std::task::Poll;
+use std::task::Waker;
 
-use super::Condition;
-use crate::cache::T4Caching;
-use crate::cache::t4_caching::known_files::KnownFiles;
-use crate::io::sync::mpsc;
 use async_trait::async_trait;
 use bytes::Bytes;
-use futures_util::{StreamExt, TryStreamExt, stream::BoxStream};
+use futures_util::StreamExt;
+use futures_util::TryStreamExt;
+use futures_util::stream::BoxStream;
+use object_store::CopyOptions;
+use object_store::GetOptions;
+use object_store::GetResult;
+use object_store::ListResult;
+use object_store::MultipartUpload;
+use object_store::ObjectMeta;
+use object_store::ObjectStore;
+use object_store::ObjectStoreExt;
+use object_store::PutMultipartOptions;
+use object_store::PutOptions;
+use object_store::PutPayload;
+use object_store::PutResult;
+use object_store::RenameOptions;
 use object_store::memory::InMemory;
 use object_store::path::Path;
-use object_store::{
-    CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
-    ObjectStoreExt, PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions,
-};
 use shuttle::future::block_on;
 
-use super::model::{Content, Model, Version};
+use super::Condition;
+use super::model::Content;
+use super::model::Model;
+use super::model::Version;
 use crate::cache::BLOCK_SIZE_U64;
-use crate::io::sync::{Arc, Mutex};
+use crate::cache::T4Caching;
+use crate::cache::t4_caching::known_files::KnownFiles;
+use crate::io::sync::Arc;
+use crate::io::sync::Mutex;
+use crate::io::sync::mpsc;
 
 type FetchCounts = Arc<Mutex<BTreeMap<(String, u64), u32>>>;
 
@@ -481,10 +497,9 @@ impl Drop for Timer {
 
 impl Remote {
     pub(super) async fn sleep(clock: crate::io::time::Clock, delay: std::time::Duration) {
-        use crate::io::sync::{
-            atomic::{AtomicBool, Ordering},
-            thread,
-        };
+        use crate::io::sync::atomic::AtomicBool;
+        use crate::io::sync::atomic::Ordering;
+        use crate::io::sync::thread;
         let deadline = clock.now() + delay;
         let done = Arc::new(crate::io::io_task::TaskCompletion::new());
         let signal = Arc::clone(&done);
@@ -514,7 +529,8 @@ impl Remote {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::io::{sync::thread, test_schedule::TestSchedule};
+    use crate::io::sync::thread;
+    use crate::io::test_schedule::TestSchedule;
 
     #[test]
     fn list_cannot_observe_an_untagged_put_before_its_tag_is_hidden() {

@@ -4,8 +4,8 @@ on:
   push:
     branches:
       - main
-  pull_request:
-  workflow_dispatch:
+  pull_request: null
+  workflow_dispatch: null
   merge_group:
     types: [checks_requested]
 
@@ -36,7 +36,7 @@ jobs:
     timeout-minutes: 20
     steps:
       - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
 
       - name: Install Nix
         uses: ./.github/actions/nix
@@ -46,7 +46,7 @@ jobs:
         run: nix build --max-jobs auto --keep-going -L .#fmt .#clippy .#tests .#loom .#proofs .#deslop --no-link
 
       - name: Install pinned stable Rust toolchain
-        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31  # master
         with:
           toolchain: "1.100.1"
 
@@ -70,7 +70,7 @@ jobs:
     timeout-minutes: 20
     steps:
       - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
 
       - name: Install Nix
         uses: ./.github/actions/nix
@@ -89,9 +89,9 @@ jobs:
     timeout-minutes: 15
     steps:
       - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
       - name: Install pinned Rust toolchain
-        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31  # master
         with:
           toolchain: "1.100.1"
           components: clippy
@@ -147,7 +147,7 @@ jobs:
     timeout-minutes: 30
     steps:
       - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
       - name: Install Nix
         uses: ./.github/actions/nix
       - name: Run every shuttle test
@@ -165,7 +165,7 @@ jobs:
     timeout-minutes: 20
     steps:
       - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
       - name: Install Nix
         uses: ./.github/actions/nix
       - name: Run Miri
@@ -214,7 +214,7 @@ jobs:
       deep_verify: ${{ steps.paths.outputs.deep_verify }}
     steps:
       - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
         with:
           # A PR's merge commit and its first parent, the base branch.
           fetch-depth: 2
@@ -256,7 +256,7 @@ jobs:
     timeout-minutes: 30
     steps:
       - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
 
       - name: Install Nix
         uses: ./.github/actions/nix
@@ -285,49 +285,49 @@ jobs:
       TMPDIR: /dev/shm
     steps:
       - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
 
       - name: Install Nix
         uses: ./.github/actions/nix
 
       # Only the nightly workflow writes these caches.
       - name: Restore cache_equivalence corpus
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         with:
           path: fuzz/corpus/cache_equivalence
           key: fuzz-corpus-Linux-cache_equivalence-${{ github.run_id }}
           restore-keys: fuzz-corpus-Linux-cache_equivalence-
 
       - name: Restore frames corpus
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         with:
           path: fuzz/corpus/frames
           key: fuzz-corpus-Linux-frames-${{ github.run_id }}
           restore-keys: fuzz-corpus-Linux-frames-
 
       - name: Restore log_base corpus
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         with:
           path: fuzz/corpus/log_base
           key: fuzz-corpus-Linux-log_base-${{ github.run_id }}
           restore-keys: fuzz-corpus-Linux-log_base-
 
       - name: Restore log_records corpus
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         with:
           path: fuzz/corpus/log_records
           key: fuzz-corpus-Linux-log_records-${{ github.run_id }}
           restore-keys: fuzz-corpus-Linux-log_records-
 
       - name: Restore shared_owner corpus
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         with:
           path: fuzz/corpus/shared_owner
           key: fuzz-corpus-Linux-shared_owner-${{ github.run_id }}
           restore-keys: fuzz-corpus-Linux-shared_owner-
 
       - name: Restore shared_mode corpus
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         with:
           path: fuzz/corpus/shared_mode
           key: fuzz-corpus-Linux-shared_mode-${{ github.run_id }}
@@ -412,7 +412,7 @@ jobs:
       actions: write
     steps:
       - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
 
       - name: Install Nix
         id: nix
@@ -450,7 +450,7 @@ jobs:
       actions: read
       issues: write
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
       - uses: ./.github/actions/report-ci-failure
         with:
           marker: "<!-- t4-main-ci-failure -->"

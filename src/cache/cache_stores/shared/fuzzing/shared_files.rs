@@ -1,9 +1,11 @@
 use std::ops::Range;
 
 use bytes::Bytes;
+use object_store::ObjectMeta;
+use object_store::ObjectStore;
+use object_store::ObjectStoreExt;
 use object_store::memory::InMemory;
 use object_store::path::Path;
-use object_store::{ObjectMeta, ObjectStore, ObjectStoreExt};
 use shuttle::future::block_on;
 
 use crate::PAGE_SIZE_U64;

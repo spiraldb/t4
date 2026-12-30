@@ -2,12 +2,20 @@ use std::num::NonZeroU8;
 use std::ops::Range;
 use std::time::Duration;
 
-use arbitrary::{Arbitrary, Unstructured};
+use arbitrary::Arbitrary;
+use arbitrary::Unstructured;
 #[cfg(test)]
 use arbtest::arbitrary;
 
-use super::{FuzzedHello, FuzzedPath, FuzzedRead, FuzzedSession, FuzzedSpan, FuzzedStep};
-use crate::cache::policy::{PlannedGet, ReadIntent, ReadPlan};
+use super::FuzzedHello;
+use super::FuzzedPath;
+use super::FuzzedRead;
+use super::FuzzedSession;
+use super::FuzzedSpan;
+use super::FuzzedStep;
+use crate::cache::policy::PlannedGet;
+use crate::cache::policy::ReadIntent;
+use crate::cache::policy::ReadPlan;
 
 const MIB: u64 = 1 << 20;
 

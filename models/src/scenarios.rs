@@ -1,8 +1,15 @@
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
 
-use arbitrary::{Arbitrary, Unstructured};
+use arbitrary::Arbitrary;
+use arbitrary::Unstructured;
 
-use crate::{BLOCK_SIZE, ByteRange, FileName, FileSize, PAGE_SIZE, ReadRequest};
+use crate::BLOCK_SIZE;
+use crate::ByteRange;
+use crate::FileName;
+use crate::FileSize;
+use crate::PAGE_SIZE;
+use crate::ReadRequest;
 
 /// Policy configuration for placement decisions in generated scenarios.
 #[derive(Clone, Debug, PartialEq, Eq)]

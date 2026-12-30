@@ -1,7 +1,10 @@
-use super::{LogReader, LogWriter};
-use crate::cache::storage::cache_file_owner::CacheFileOwner;
-use crate::io::file_system::{FileIdentity, OpenFile};
 use std::time::Duration;
+
+use super::LogReader;
+use super::LogWriter;
+use crate::cache::storage::cache_file_owner::CacheFileOwner;
+use crate::io::file_system::FileIdentity;
+use crate::io::file_system::OpenFile;
 
 /// Creation times too: a file made again may reuse the inode. Owners too: a build of other files
 /// may have written these since, claiming them first.

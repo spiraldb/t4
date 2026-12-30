@@ -5,10 +5,17 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use futures_util::stream;
 use pollster::block_on;
-use t4::{RemoteByteStream, RemoteCache, RemoteResult, RemoteStorage};
-use t4_models::{
-    BLOCK_SIZE, ByteRange, ModelPlannedGet, ObjectContent, PAGE_SIZE, PageAlignment, ReadPlanOracle,
-};
+use t4::RemoteByteStream;
+use t4::RemoteCache;
+use t4::RemoteResult;
+use t4::RemoteStorage;
+use t4_models::BLOCK_SIZE;
+use t4_models::ByteRange;
+use t4_models::ModelPlannedGet;
+use t4_models::ObjectContent;
+use t4_models::PAGE_SIZE;
+use t4_models::PageAlignment;
+use t4_models::ReadPlanOracle;
 
 struct SingleObjectSource {
     content: ObjectContent,
@@ -122,8 +129,11 @@ fn regression_zero_byte_object() {
     // T4Caching (memory-only & disk-backed) under object-store feature.
     #[cfg(feature = "object-store")]
     {
+        use object_store::GetOptions;
+        use object_store::GetRange;
+        use object_store::ObjectStore;
+        use object_store::ObjectStoreExt;
         use object_store::path::Path;
-        use object_store::{GetOptions, GetRange, ObjectStore, ObjectStoreExt};
 
         let path = Path::from("zero");
         for (_dir, store, cache) in RegressionRunner::build_t4_caches(1) {
@@ -283,7 +293,11 @@ fn regression_caller_pins_exhaustion_and_interleaved_reads() {
 fn regression_alternating_v1_v2_path_replacements() {
     use object_store::ObjectStoreExt;
     use object_store::path::Path;
-    use t4_models::{FileName, FileSize, ReadOutcome, ReadRequest, ReferenceStore};
+    use t4_models::FileName;
+    use t4_models::FileSize;
+    use t4_models::ReadOutcome;
+    use t4_models::ReadRequest;
+    use t4_models::ReferenceStore;
 
     for (_dir, store, cache) in RegressionRunner::build_t4_caches(2) {
         let f0 = FileName::new(0);
@@ -456,7 +470,10 @@ fn regression_alternating_v1_v2_path_replacements() {
 fn regression_repeated_copy_invalidates_prior_etag() {
     use object_store::ObjectStoreExt;
     use object_store::path::Path;
-    use t4_models::{FileName, FileSize, ReadOutcome, ReferenceStore};
+    use t4_models::FileName;
+    use t4_models::FileSize;
+    use t4_models::ReadOutcome;
+    use t4_models::ReferenceStore;
 
     for (_dir, store, cache) in RegressionRunner::build_t4_caches(2) {
         let src = FileName::new(0);

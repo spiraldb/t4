@@ -1,9 +1,19 @@
 use std::fmt;
-use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
+use std::num::NonZeroU32;
+use std::num::NonZeroU64;
+use std::num::NonZeroUsize;
 use std::ops::Range;
 use std::path::PathBuf;
-use std::task::{Context, Poll};
+use std::task::Context;
+use std::task::Poll;
 use std::time::Duration;
+
+use bytes::Bytes;
+use futures_util::future::BoxFuture;
+#[cfg(all(unix, test, feature = "shuttle", feature = "object-store"))]
+use futures_util::future::join;
+#[cfg(all(unix, test, feature = "object-store"))]
+use futures_util::future::join_all;
 
 use super::BLOCK_SIZE_U64;
 #[cfg(any(
@@ -13,30 +23,33 @@ use super::BLOCK_SIZE_U64;
 ))]
 use super::ChunkId;
 use super::Sleep;
+use super::cache_stores::CacheStore;
+use super::cache_stores::InProcessCacheStore;
+use super::cache_stores::PlacementMaker;
+use super::cache_stores::RoundEnd;
+use super::cache_stores::RoundFetches;
 #[cfg(unix)]
 use super::cache_stores::SharedCacheStore;
-use super::cache_stores::{
-    CacheStore, InProcessCacheStore, PlacementMaker, RoundEnd, RoundFetches, TierSettings,
-};
-use super::network::{Network, RangeReader};
+use super::cache_stores::TierSettings;
+use super::network::Network;
+use super::network::RangeReader;
+use super::policy::FetchRuns;
+use super::policy::PlacementPolicy;
+use super::policy::RaceStragglers;
+use super::policy::ReadIntent;
+use super::policy::ReadPolicy;
 #[cfg(any(
     all(test, feature = "shuttle"),
     feature = "__fuzz",
     feature = "simulation"
 ))]
 use super::policy::Tier;
-use super::policy::{
-    FetchRuns, PlacementPolicy, RaceStragglers, ReadIntent, ReadPolicy, TierSizes,
-};
-use super::storage::{DiskFile, ObjectCache, PathTable};
+use super::policy::TierSizes;
+use super::storage::DiskFile;
+use super::storage::ObjectCache;
+use super::storage::PathTable;
 use crate::io::file_system::FileSystem;
 use crate::io::sync::Arc;
-use bytes::Bytes;
-use futures_util::future::BoxFuture;
-#[cfg(all(unix, test, feature = "shuttle", feature = "object-store"))]
-use futures_util::future::join;
-#[cfg(all(unix, test, feature = "object-store"))]
-use futures_util::future::join_all;
 
 struct Cache {
     /// Inline handle for in-process caches (`None` in shared mode), declared before `cache_store`
@@ -738,8 +751,13 @@ mod write_staging;
 #[cfg(feature = "object-store")]
 pub use file_handle::FileHandle;
 #[cfg(feature = "object-store")]
-pub use object_store_integration::{T4Caching, T4CachingBuilder};
-pub use remote::{RemoteCache, RemoteCacheBuilder, RemoteFile, RemoteStorage};
+pub use object_store_integration::T4Caching;
+#[cfg(feature = "object-store")]
+pub use object_store_integration::T4CachingBuilder;
+pub use remote::RemoteCache;
+pub use remote::RemoteCacheBuilder;
+pub use remote::RemoteFile;
+pub use remote::RemoteStorage;
 #[cfg(all(
     unix,
     feature = "__fuzz",
@@ -747,9 +765,7 @@ pub use remote::{RemoteCache, RemoteCacheBuilder, RemoteFile, RemoteStorage};
     feature = "object-store",
     t4_simulated
 ))]
-pub use shared_fuzzing::{
-    FuzzedHello, FuzzedPath, FuzzedRead, FuzzedSession, FuzzedSpan, FuzzedStep,
-};
+pub use shared_fuzzing::FuzzedHello;
 #[cfg(all(
     unix,
     feature = "__fuzz",
@@ -757,7 +773,71 @@ pub use shared_fuzzing::{
     feature = "object-store",
     t4_simulated
 ))]
-pub use shared_scenario::{ScenarioRead, SharedOperation, SharedScenario, SharedSettings};
+pub use shared_fuzzing::FuzzedPath;
+#[cfg(all(
+    unix,
+    feature = "__fuzz",
+    feature = "shuttle",
+    feature = "object-store",
+    t4_simulated
+))]
+pub use shared_fuzzing::FuzzedRead;
+#[cfg(all(
+    unix,
+    feature = "__fuzz",
+    feature = "shuttle",
+    feature = "object-store",
+    t4_simulated
+))]
+pub use shared_fuzzing::FuzzedSession;
+#[cfg(all(
+    unix,
+    feature = "__fuzz",
+    feature = "shuttle",
+    feature = "object-store",
+    t4_simulated
+))]
+pub use shared_fuzzing::FuzzedSpan;
+#[cfg(all(
+    unix,
+    feature = "__fuzz",
+    feature = "shuttle",
+    feature = "object-store",
+    t4_simulated
+))]
+pub use shared_fuzzing::FuzzedStep;
+#[cfg(all(
+    unix,
+    feature = "__fuzz",
+    feature = "shuttle",
+    feature = "object-store",
+    t4_simulated
+))]
+pub use shared_scenario::ScenarioRead;
+#[cfg(all(
+    unix,
+    feature = "__fuzz",
+    feature = "shuttle",
+    feature = "object-store",
+    t4_simulated
+))]
+pub use shared_scenario::SharedOperation;
+#[cfg(all(
+    unix,
+    feature = "__fuzz",
+    feature = "shuttle",
+    feature = "object-store",
+    t4_simulated
+))]
+pub use shared_scenario::SharedScenario;
+#[cfg(all(
+    unix,
+    feature = "__fuzz",
+    feature = "shuttle",
+    feature = "object-store",
+    t4_simulated
+))]
+pub use shared_scenario::SharedSettings;
 
 #[cfg(all(
     test,
@@ -765,8 +845,11 @@ pub use shared_scenario::{ScenarioRead, SharedOperation, SharedScenario, SharedS
 ))]
 mod test_support {
     use std::future::poll_fn;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::task::{Poll, Wake, Waker};
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering;
+    use std::task::Poll;
+    use std::task::Wake;
+    use std::task::Waker;
 
     use crate::io::sync::Mutex;
 

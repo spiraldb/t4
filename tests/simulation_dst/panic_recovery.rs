@@ -1,9 +1,14 @@
 use std::sync::atomic::AtomicBool;
 
-use t4::policy::{
-    BlockKey, BlockRead, BlockWrite, ChunkId, ClockPolicy, DiskHit, MemoryVictim, PlacementPolicy,
-    Tier,
-};
+use t4::policy::BlockKey;
+use t4::policy::BlockRead;
+use t4::policy::BlockWrite;
+use t4::policy::ChunkId;
+use t4::policy::ClockPolicy;
+use t4::policy::DiskHit;
+use t4::policy::MemoryVictim;
+use t4::policy::PlacementPolicy;
+use t4::policy::Tier;
 
 use super::*;
 

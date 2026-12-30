@@ -1,12 +1,24 @@
 use std::future::Future;
 use std::sync::PoisonError;
 #[cfg(feature = "shuttle")]
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
+use std::sync::atomic::AtomicBool;
+#[cfg(feature = "shuttle")]
+use std::sync::atomic::Ordering;
+use std::task::Context;
+use std::task::Poll;
+use std::task::RawWaker;
+use std::task::RawWakerVTable;
+use std::task::Waker;
 #[cfg(not(feature = "shuttle"))]
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(not(feature = "shuttle"))]
+use std::time::Instant;
 
-use crate::io::sync::{Arc, Condvar, Mutex, MutexGuard, thread};
+use crate::io::sync::Arc;
+use crate::io::sync::Condvar;
+use crate::io::sync::Mutex;
+use crate::io::sync::MutexGuard;
+use crate::io::sync::thread;
 
 #[cfg(feature = "shuttle")]
 pub(in crate::cache) struct ReentrantWaker {
@@ -496,7 +508,8 @@ impl Drop for TaskLockGuard<'_> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::Ordering;
 
     use super::*;
 

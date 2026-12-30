@@ -1,18 +1,22 @@
-use std::collections::hash_map::{Entry, OccupiedEntry};
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
+use std::collections::VecDeque;
+use std::collections::hash_map::Entry;
+use std::collections::hash_map::OccupiedEntry;
 use std::mem::ManuallyDrop;
 use std::task::Waker;
 
+use super::io_task::FilePosition;
+use super::io_task::PageWrite;
+use super::io_task::PendingReadCompletion;
+use super::io_task::PendingWriteCompletion;
+use super::io_task::WorkerRequest;
 use crate::io::aligned_buf::AlignedBuf;
-use crate::io::error::{Error, Result};
+use crate::io::error::Error;
+use crate::io::error::Result;
 use crate::io::file_system::UnlockOnDrop;
 use crate::io::sync::Arc;
 use crate::io::sync::mpsc;
 use crate::io::waker_relay::WakerRelay;
-
-use super::io_task::{
-    FilePosition, PageWrite, PendingReadCompletion, PendingWriteCompletion, WorkerRequest,
-};
 
 impl Error {
     fn worker_failed(message: impl Into<String>) -> Self {
@@ -947,12 +951,14 @@ impl<D: IoDriver> Drop for BackendLoop<D> {
 #[cfg(all(unix, test))]
 #[test]
 fn successive_single_reads_wake_only_marked_tasks_on_the_worker() {
-    use crate::io::io_worker::IoWorker;
-    use crate::io::sync::thread;
     use std::future::Future;
     use std::pin::Pin;
     use std::sync::Arc as StdArc;
-    use std::task::{Context, Wake};
+    use std::task::Context;
+    use std::task::Wake;
+
+    use crate::io::io_worker::IoWorker;
+    use crate::io::sync::thread;
 
     struct RecordThread(mpsc::Sender<String>);
 
@@ -1287,17 +1293,19 @@ mod scripted_tests {
 
 #[cfg(all(test, feature = "shuttle"))]
 mod tests {
-    use crate::io::sync::{Arc, Mutex};
     use std::collections::VecDeque;
     use std::future::Future;
     use std::pin::Pin;
-    use std::task::{Context, Waker};
+    use std::task::Context;
+    use std::task::Waker;
 
     use shuttle::future::block_on;
 
     use super::*;
     use crate::PAGE_SIZE_NZ_U32;
     use crate::io::io_task::FileReadTask;
+    use crate::io::sync::Arc;
+    use crate::io::sync::Mutex;
 
     struct BufferCountedLease {
         _buf: std::sync::Mutex<AlignedBuf>,
@@ -1474,7 +1482,7 @@ mod tests {
         fn pop_completion(&mut self) -> Option<CompletionEvent> {
             self.with(|s| {
                 let ev = s.completed.pop_front()?;
-                s.taken.retain(|&(ud, _, _)| ud != ev.user_data);
+                s.taken.retain(|&(ud, ..)| ud != ev.user_data);
                 if s.arm_tail_checks > 0 {
                     s.arm_tail_checks -= 1;
                     s.pending_tails += 1;
@@ -1552,7 +1560,7 @@ mod tests {
             driver.with(|s| {
                 s.arm_tail_checks = 2;
                 let snapshot = s.taken.clone();
-                for (user_data, _, _) in snapshot {
+                for (user_data, ..) in snapshot {
                     s.completed.push_back(CompletionEvent {
                         user_data,
                         result: 2048,
@@ -1597,7 +1605,7 @@ mod tests {
             driver.wait_until(|s| s.completed.is_empty() && s.taken.len() == 1);
             drop(tx);
             driver.with(|s| {
-                let &(user_data, _, _) = s.taken.last().unwrap();
+                let &(user_data, ..) = s.taken.last().unwrap();
                 s.completed.push_back(CompletionEvent {
                     user_data,
                     result: 2048,
@@ -1651,7 +1659,7 @@ mod tests {
             read_wake.poll_pending(&mut bad_read);
             driver.wait_until(|s| s.completed.is_empty() && s.taken.len() == 1);
             driver.with(|s| {
-                let &(user_data, _, _) = s.taken.last().unwrap();
+                let &(user_data, ..) = s.taken.last().unwrap();
                 s.completed.push_back(CompletionEvent {
                     user_data,
                     result: CompletionEvent::encode_io_result(Err(std::io::Error::other(
@@ -1692,7 +1700,7 @@ mod tests {
             driver.with(|s| {
                 assert_eq!(s.queued.len(), 1);
                 assert_eq!(s.queued[0].2, 4096);
-                let (user_data, _, _) = s.taken[0];
+                let (user_data, ..) = s.taken[0];
                 s.completed.push_back(CompletionEvent {
                     user_data,
                     result: CompletionEvent::encode_io_result(Err(std::io::Error::other(

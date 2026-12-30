@@ -1,15 +1,23 @@
 mod boot_id;
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
+use std::collections::HashSet;
 
+pub(super) use boot_id::BootId;
 #[cfg(verus_only)]
 use vstd::prelude::*;
 
-pub(super) use boot_id::BootId;
-
-use super::{CacheLayout, LogBase, LogReader, LogWriter, VersionOnDisk};
-use crate::cache::storage::index::{FileVersion, PathTable};
-use crate::cache::{BLOCK_SIZE_U64, BlockKey, ChunkId, FileVersionId};
+use super::CacheLayout;
+use super::LogBase;
+use super::LogReader;
+use super::LogWriter;
+use super::VersionOnDisk;
+use crate::cache::BLOCK_SIZE_U64;
+use crate::cache::BlockKey;
+use crate::cache::ChunkId;
+use crate::cache::FileVersionId;
+use crate::cache::storage::index::FileVersion;
+use crate::cache::storage::index::PathTable;
 
 pub(super) struct DiskLog;
 

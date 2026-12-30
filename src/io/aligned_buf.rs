@@ -1,5 +1,9 @@
 #[cfg(any(test, feature = "__fuzz"))]
-use std::alloc::{Layout, alloc_zeroed, dealloc};
+use std::alloc::Layout;
+#[cfg(any(test, feature = "__fuzz"))]
+use std::alloc::alloc_zeroed;
+#[cfg(any(test, feature = "__fuzz"))]
+use std::alloc::dealloc;
 use std::any::Any;
 use std::num::NonZeroU32;
 use std::ptr::NonNull;
@@ -7,7 +11,9 @@ use std::sync::Arc;
 
 use crate::PAGE_SIZE;
 #[cfg(any(test, feature = "__fuzz"))]
-use crate::io::error::{Error, Result};
+use crate::io::error::Error;
+#[cfg(any(test, feature = "__fuzz"))]
+use crate::io::error::Result;
 
 #[derive(Debug)]
 pub(crate) struct AlignedBuf {
@@ -132,7 +138,8 @@ impl Drop for AlignedBuf {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::Ordering;
 
     use super::*;
 

@@ -292,8 +292,9 @@ fn the_check_at_rest_finds_held_free_and_unnamed_chunks() {
 
 #[test]
 fn chunk_invariant_mapping_is_non_transient_and_cancelled_read_buffer_release_quiesces() {
-    use crate::cache::storage::chunks::ChunkAtRestError;
     use std::num::NonZeroU32;
+
+    use crate::cache::storage::chunks::ChunkAtRestError;
 
     crate::io::test_schedule::TestSchedule::once(|| {
         let held = AtRestError::from_chunk(Tier::Memory, ChunkAtRestError::Held(ChunkId::new(0)));

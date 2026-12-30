@@ -1,8 +1,15 @@
 use std::time::Duration;
 
-use super::read::{FetchRuns, Io, IoEvent, IoPhase, LocatedRead, ReadPlan, ReadPolicy};
+use super::read::FetchRuns;
+use super::read::Io;
+use super::read::IoEvent;
+use super::read::IoPhase;
+use super::read::LocatedRead;
+use super::read::ReadPlan;
+use super::read::ReadPolicy;
 use crate::cache::BLOCK_SIZE_U64;
-use crate::io::sync::{Mutex, MutexGuard};
+use crate::io::sync::Mutex;
+use crate::io::sync::MutexGuard;
 
 /// Races normal and latency GETs once after a size-dependent delay.
 /// Bulk GETs contribute samples but never race.
@@ -183,7 +190,8 @@ impl HeardTimes {
 mod tests {
     use super::*;
     use crate::cache::BLOCK_SIZE_U64;
-    use crate::cache::policy::{BlockSource, ReadIntent};
+    use crate::cache::policy::BlockSource;
+    use crate::cache::policy::ReadIntent;
 
     fn landed_get(bytes: u64, answered: Duration, received: Duration) -> IoEvent<'static> {
         IoEvent::new(

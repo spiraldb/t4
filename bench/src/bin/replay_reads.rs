@@ -8,7 +8,9 @@
 //! ```
 
 use std::fs::File;
-use std::io::{BufReader, BufWriter, Write};
+use std::io::BufReader;
+use std::io::BufWriter;
+use std::io::Write;
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -16,11 +18,18 @@ use std::time::Duration;
 
 use clap::Parser;
 use t4_bench::Error;
-use t4_bench::host_counters::{CgroupMemory, HostCounters, HostProbe};
+use t4_bench::host_counters::CgroupMemory;
+use t4_bench::host_counters::HostCounters;
+use t4_bench::host_counters::HostProbe;
 use t4_bench::io_latency::LatencySummary;
-use t4_bench::replay::{CallSize, QueryReplay, ReplayPlan, Replayer};
+use t4_bench::replay::CallSize;
+use t4_bench::replay::QueryReplay;
+use t4_bench::replay::ReplayPlan;
+use t4_bench::replay::Replayer;
 use t4_bench::request_trace::RecordedRequest;
-use t4_bench::table_store::{CacheOptions, HttpOptions, TableLocation};
+use t4_bench::table_store::CacheOptions;
+use t4_bench::table_store::HttpOptions;
+use t4_bench::table_store::TableLocation;
 
 #[cfg(feature = "mimalloc")]
 #[global_allocator]

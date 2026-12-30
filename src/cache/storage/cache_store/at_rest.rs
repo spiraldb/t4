@@ -1,16 +1,20 @@
+use std::time::Duration;
+use std::time::Instant;
+
+use super::ObjectCache;
+use crate::PAGE_SIZE;
+use crate::PAGE_SIZE_U64;
+use crate::cache::BLOCK_SIZE;
+use crate::cache::BLOCK_SIZE_U64;
+use crate::cache::ChunkId;
+use crate::cache::policy::Tier;
+use crate::cache::storage::chunks::ChunkAtRestError;
 #[cfg(all(
     feature = "object-store",
     any(all(unix, test, feature = "shuttle"), feature = "__fuzz")
 ))]
 use crate::cache::storage::disk::VersionBytes;
-use std::time::{Duration, Instant};
-
-use super::ObjectCache;
-use crate::cache::policy::Tier;
-use crate::cache::storage::chunks::ChunkAtRestError;
 use crate::cache::storage::index::Location;
-use crate::cache::{BLOCK_SIZE, BLOCK_SIZE_U64, ChunkId};
-use crate::{PAGE_SIZE, PAGE_SIZE_U64};
 
 #[derive(Debug, PartialEq, Eq)]
 pub(in crate::cache) enum AtRestError {

@@ -1,32 +1,66 @@
-use crate::io::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use crate::io::sync::{Mutex, mpsc, thread};
-use futures_util::stream::{BoxStream, StreamExt};
-use object_store::{Extensions, GetRange, ObjectMeta, ObjectStore, path::Path};
 use std::collections::VecDeque;
 use std::future::poll_fn;
 use std::sync::PoisonError;
 use std::task::Poll;
 
 use async_trait::async_trait;
+use futures_util::FutureExt;
+use futures_util::TryStreamExt;
 use futures_util::future::pending;
-use futures_util::{FutureExt, TryStreamExt, stream};
+use futures_util::stream;
+use futures_util::stream::BoxStream;
+use futures_util::stream::StreamExt;
+use object_store::CopyOptions;
+use object_store::Extensions;
+use object_store::GetOptions;
+use object_store::GetRange;
+use object_store::GetResult;
+use object_store::GetResultPayload;
+use object_store::ListResult;
+use object_store::MultipartUpload;
+use object_store::ObjectMeta;
+use object_store::ObjectStore;
+use object_store::ObjectStoreExt;
+use object_store::PutMultipartOptions;
+use object_store::PutOptions;
+use object_store::PutPayload;
+use object_store::PutResult;
+use object_store::UploadPart;
 use object_store::memory::InMemory;
-use object_store::{
-    CopyOptions, GetOptions, GetResult, GetResultPayload, ListResult, MultipartUpload,
-    ObjectStoreExt, PutMultipartOptions, PutOptions, PutPayload, PutResult, UploadPart,
-};
+use object_store::path::Path;
 #[cfg(not(feature = "shuttle"))]
 use pollster::block_on;
 #[cfg(feature = "shuttle")]
-use shuttle::future::{block_on, yield_now};
+use shuttle::future::block_on;
+#[cfg(feature = "shuttle")]
+use shuttle::future::yield_now;
 
-use super::test_support::{CountingWaker, ManualGate};
+use super::test_support::CountingWaker;
+use super::test_support::ManualGate;
 use super::*;
-use crate::cache::policy::{
-    Admit, BlockKey, BlockRead, BlockWrite, ChunkId, ClockPolicy, DiskHit, FetchRuns,
-    FixedPlacementPolicy, Io, IoEvent, IoPhase, LocatedRead, MemoryVictim, PlannedGet, ReadPlan,
-    Tier,
-};
+use crate::cache::policy::Admit;
+use crate::cache::policy::BlockKey;
+use crate::cache::policy::BlockRead;
+use crate::cache::policy::BlockWrite;
+use crate::cache::policy::ChunkId;
+use crate::cache::policy::ClockPolicy;
+use crate::cache::policy::DiskHit;
+use crate::cache::policy::FetchRuns;
+use crate::cache::policy::FixedPlacementPolicy;
+use crate::cache::policy::Io;
+use crate::cache::policy::IoEvent;
+use crate::cache::policy::IoPhase;
+use crate::cache::policy::LocatedRead;
+use crate::cache::policy::MemoryVictim;
+use crate::cache::policy::PlannedGet;
+use crate::cache::policy::ReadPlan;
+use crate::cache::policy::Tier;
+use crate::io::sync::Mutex;
+use crate::io::sync::atomic::AtomicBool;
+use crate::io::sync::atomic::AtomicUsize;
+use crate::io::sync::atomic::Ordering;
+use crate::io::sync::mpsc;
+use crate::io::sync::thread;
 
 const MIB: u64 = BLOCK_SIZE_U64;
 

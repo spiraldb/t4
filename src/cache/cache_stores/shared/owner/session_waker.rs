@@ -1,11 +1,15 @@
-use std::io::{self, Read, Write};
+use std::io::Read;
+use std::io::Write;
+use std::io::{self};
 use std::os::unix::net::UnixStream;
 use std::task::Wake;
-use std::thread::{self, ThreadId};
+use std::thread::ThreadId;
+use std::thread::{self};
 use std::time::Duration;
 
 use crate::cache::cache_stores::shared::protocol::FrameSocket;
-use crate::io::sync::atomic::{AtomicBool, Ordering};
+use crate::io::sync::atomic::AtomicBool;
+use crate::io::sync::atomic::Ordering;
 
 struct BellLatch {
     rung: AtomicBool,

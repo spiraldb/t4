@@ -1,10 +1,10 @@
 //! Owner and client in one process: the lock conflicts within a process too.
 
-use crate::io::sync::mpsc;
 use std::time::Duration;
 
 use super::*;
 use crate::cache::policy::FixedPlacementPolicy;
+use crate::io::sync::mpsc;
 
 mod timeouts;
 
@@ -202,7 +202,7 @@ fn a_clients_read_whose_owner_goes_mid_get_reads_from_its_store() {
         let path = Path::from("a");
         let data = file_bytes(MIB, 7);
         let shared = |inner: &Arc<CountingStore>| sharing_builder(inner, &dir, &transport);
-        let (owner, _, _) = process(&path, &data, shared);
+        let (owner, ..) = process(&path, &data, shared);
         let (client, clients, clients_meta) = process(&path, &data, shared);
         let open = clients.gate_next_get();
         let read = read_on_thread(client, clients_meta, 0..MIB);
@@ -287,7 +287,7 @@ fn a_clients_read_waiting_on_another_when_the_owner_goes_reads_from_its_store() 
         let path = Path::from("a");
         let data = file_bytes(MIB, 8);
         let shared = |inner: &Arc<CountingStore>| sharing_builder(inner, &dir, &transport);
-        let (owner, _, _) = process(&path, &data, shared);
+        let (owner, ..) = process(&path, &data, shared);
         let (fetching, fetchings, fetchings_meta) = process(&path, &data, shared);
         let (waiting, waitings, waitings_meta) = process(&path, &data, shared);
         let open = fetchings.gate_next_get();
@@ -322,7 +322,7 @@ fn direct_reads_share_the_client_budget_after_owner_disconnect() {
         let shared = |inner: &Arc<CountingStore>| {
             sharing_builder(inner, &dir, &transport).with_network_rate(64, Duration::from_secs(1))
         };
-        let (owner, _, _) = process(&path, &data, shared);
+        let (owner, ..) = process(&path, &data, shared);
         let (client, store, _) = process(&path, &data, shared);
         let handle = block_on(client.open(&path)).unwrap();
         assert!(handle.meta().e_tag.is_some());
@@ -379,7 +379,7 @@ fn a_client_whose_owner_went_comes_to_own_the_cache() {
         let path = Path::from("a");
         let data = file_bytes(MIB, 9);
         let shared = |inner: &Arc<CountingStore>| sharing_builder(inner, &dir, &transport);
-        let (owner, _, _) = process(&path, &data, shared);
+        let (owner, ..) = process(&path, &data, shared);
         let (client, clients, clients_meta) = process(&path, &data, shared);
 
         drop(owner);
@@ -413,7 +413,7 @@ fn two_clients_whose_owner_went_one_owns_and_the_other_reads_through_it() {
         let path = Path::from("a");
         let data = file_bytes(MIB, 10);
         let shared = |inner: &Arc<CountingStore>| sharing_builder(inner, &dir, &transport);
-        let (owner, _, _) = process(&path, &data, shared);
+        let (owner, ..) = process(&path, &data, shared);
         let (first, firsts, firsts_meta) = process(&path, &data, shared);
         let (second, seconds, seconds_meta) = process(&path, &data, shared);
 
@@ -463,7 +463,7 @@ fn a_get_waiting_as_its_owner_goes_merges_with_none_of_the_next_cache() {
             sharing_builder(inner, &dir, &transport)
                 .with_network_rate(2 * MIB, Duration::from_secs(1))
         };
-        let (owner, _, _) = process(&b, &b_data, shared);
+        let (owner, ..) = process(&b, &b_data, shared);
         let (client, clients, b_meta) = process(&b, &b_data, shared);
         put(clients.as_ref(), &c, &c_data);
         let c_meta = listed(&clients, &c);
@@ -580,7 +580,7 @@ fn a_client_that_finds_no_owner_reads_from_its_store_without_waiting() {
         let path = Path::from("a");
         let data = file_bytes(MIB, 12);
         let shared = |inner: &Arc<CountingStore>| sharing_builder(inner, &dir, &transport);
-        let (owner, _, _) = process(&path, &data, shared);
+        let (owner, ..) = process(&path, &data, shared);
         let (client, clients, clients_meta) = process(&path, &data, shared);
         drop(owner);
         // Another test's child process may hold the dropped owner's lock until it execs.
@@ -627,7 +627,7 @@ fn a_clients_reads_are_served_in_its_region() {
         let path = Path::from("a");
         let data = file_bytes(3 * MIB, 21);
         let shared = |inner: &Arc<CountingStore>| sharing_builder(inner, &dir, &transport);
-        let (_owner, _, _) = process(&path, &data, shared);
+        let (_owner, ..) = process(&path, &data, shared);
         let (client, _, clients_meta) = process(&path, &data, shared);
         let all = region_free_pages(&client);
 
@@ -660,7 +660,7 @@ fn a_clients_lent_spans_stay_taken_once_its_owner_goes() {
         let path = Path::from("a");
         let data = file_bytes(MIB, 22);
         let shared = |inner: &Arc<CountingStore>| sharing_builder(inner, &dir, &transport);
-        let (owner, _, _) = process(&path, &data, shared);
+        let (owner, ..) = process(&path, &data, shared);
         let (client, clients, clients_meta) = process(&path, &data, shared);
         // The retry can take ownership. Inspect the region of the original connection.
         let connection = client.cache_store().owner_connection().unwrap();
@@ -689,7 +689,7 @@ fn a_fetch_dropped_after_its_read_gives_its_span_back() {
         let path = Path::from("a");
         let data = file_bytes(MIB, 23);
         let shared = |inner: &Arc<CountingStore>| sharing_builder(inner, &dir, &transport);
-        let (_owner, _, _) = process(&path, &data, shared);
+        let (_owner, ..) = process(&path, &data, shared);
         let (client, _, meta) = process(&path, &data, shared);
         let all = region_free_pages(&client);
         let cache_store = client.cache_store();
@@ -850,7 +850,7 @@ fn a_clients_failed_get_abandons_its_fetch() {
         let path = Path::from("a");
         let data = file_bytes(MIB, 15);
         let shared = |inner: &Arc<CountingStore>| sharing_builder(inner, &dir, &transport);
-        let (_owner, _, _) = process(&path, &data, shared);
+        let (_owner, ..) = process(&path, &data, shared);
         let (client, clients, clients_meta) = process(&path, &data, shared);
         put(clients.as_ref(), &path, &file_bytes(MIB, 16));
 
@@ -1130,7 +1130,8 @@ fn a_clients_forget_path_delete_and_put_retire_its_owners_path_table() {
 
 #[test]
 fn a_ready_delete_batch_confirms_retirements_once_before_the_first_result() {
-    use super::super::known_files::{InFlightDeletes, KnownFiles};
+    use super::super::known_files::InFlightDeletes;
+    use super::super::known_files::KnownFiles;
     use crate::cache::storage::PathRetirement;
 
     crate::io::test_schedule::TestSchedule::check(|| {
@@ -1455,7 +1456,8 @@ fn large_list_drains_confirmed_retirements_and_preserves_warm_cache_across_recon
 #[test]
 fn client_invalidation_revokes_owners_delayed_write_through_admission() {
     use std::pin::pin;
-    use std::task::{Context, Waker};
+    use std::task::Context;
+    use std::task::Waker;
 
     crate::io::test_schedule::TestSchedule::check(|| {
         let dir = CacheDirectory::new();
@@ -1500,7 +1502,8 @@ fn client_invalidation_revokes_owners_delayed_write_through_admission() {
 
 #[test]
 fn panicking_policy_releases_read_queue_and_keeps_connection_healthy() {
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::Ordering;
     struct PanicOnce(Arc<AtomicBool>, Arc<Mutex<Vec<Heard>>>);
     impl ReadPolicy for PanicOnce {
         fn plan(&self, read: &LocatedRead<'_>) -> ReadPlan {

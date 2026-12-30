@@ -1,10 +1,13 @@
 use super::*;
 use crate::cache::FileVersionId;
 #[cfg(feature = "shuttle")]
-use crate::{
-    cache::storage::chunks::ChunkTable,
-    io::sync::{Arc, Barrier, thread},
-};
+use crate::cache::storage::chunks::ChunkTable;
+#[cfg(feature = "shuttle")]
+use crate::io::sync::Arc;
+#[cfg(feature = "shuttle")]
+use crate::io::sync::Barrier;
+#[cfg(feature = "shuttle")]
+use crate::io::sync::thread;
 
 fn block(id: u64) -> BlockKey {
     BlockKey::new(FileVersionId::new(id), 0)
@@ -121,9 +124,11 @@ fn release_for_test(pins: &CallerPins, stripe: u8, chunk: ChunkId, table_holds: 
 #[cfg(not(feature = "shuttle"))]
 #[test]
 fn striped_slice_drops_race_pool_teardown_and_the_last_drain() {
-    use crate::cache::storage::memory::MemoryPool;
     use std::num::NonZeroU32;
-    use std::sync::{Arc, Barrier};
+    use std::sync::Arc;
+    use std::sync::Barrier;
+
+    use crate::cache::storage::memory::MemoryPool;
 
     let pool = MemoryPool::new(NonZeroU32::new(2).unwrap()).unwrap();
     let mut writer = pool.allocate().unwrap();

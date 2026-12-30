@@ -1,20 +1,29 @@
-use crate::io::aligned_buf::AlignedBuf;
-#[cfg(any(unix, all(feature = "shuttle", any(test, t4_simulated))))]
-use crate::io::backend_loop::{BackendLoop, IoDriver};
-#[cfg(feature = "simulation")]
-use crate::io::io_task::SimTaskHandle;
-use crate::io::io_task::{FilePosition, FileReadTask, FileWriteTask, PageWrite, WorkerRequest};
-use crate::io::sync::Arc;
-use crate::io::sync::mpsc;
-use crate::io::sync::thread::{self, JoinHandle};
-use crate::io::waker_relay::WakerRelay;
-use crate::{Error, Result};
 use core::fmt;
 use std::num::NonZeroU32;
 
-use crate::io::file_system::{OpenFile, UnlockOnDrop};
+use crate::Error;
+use crate::Result;
+use crate::io::aligned_buf::AlignedBuf;
+#[cfg(any(unix, all(feature = "shuttle", any(test, t4_simulated))))]
+use crate::io::backend_loop::BackendLoop;
+#[cfg(any(unix, all(feature = "shuttle", any(test, t4_simulated))))]
+use crate::io::backend_loop::IoDriver;
+use crate::io::file_system::OpenFile;
+use crate::io::file_system::UnlockOnDrop;
+use crate::io::io_task::FilePosition;
+use crate::io::io_task::FileReadTask;
+use crate::io::io_task::FileWriteTask;
+use crate::io::io_task::PageWrite;
+#[cfg(feature = "simulation")]
+use crate::io::io_task::SimTaskHandle;
+use crate::io::io_task::WorkerRequest;
 #[cfg(any(unix, all(feature = "shuttle", any(test, t4_simulated))))]
 use crate::io::new_backend;
+use crate::io::sync::Arc;
+use crate::io::sync::mpsc;
+use crate::io::sync::thread::JoinHandle;
+use crate::io::sync::thread::{self};
+use crate::io::waker_relay::WakerRelay;
 
 cfg_if::cfg_if! {
     if #[cfg(all(target_os = "linux", feature = "io-uring", not(all(feature = "shuttle", any(test, t4_simulated)))))] {
@@ -339,21 +348,25 @@ mod test {
     use std::path::Path;
     use std::ptr::NonNull;
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::Ordering;
 
     #[cfg(not(feature = "shuttle"))]
     use pollster::block_on;
     #[cfg(feature = "shuttle")]
     use shuttle::future::block_on;
 
+    use super::IoWorker;
+    use crate::Error;
+    use crate::PAGE_SIZE;
+    use crate::PAGE_SIZE_NZ_U32;
+    use crate::PAGE_SIZE_U64;
     use crate::io::aligned_buf::AlignedBuf;
     #[cfg(feature = "shuttle")]
     use crate::io::file_system::FileSystem;
     use crate::io::file_system::OpenFile;
-    use crate::io::io_task::{FilePosition, PageWrite};
-    use crate::{Error, PAGE_SIZE, PAGE_SIZE_NZ_U32, PAGE_SIZE_U64};
-
-    use super::IoWorker;
+    use crate::io::io_task::FilePosition;
+    use crate::io::io_task::PageWrite;
 
     #[repr(C, align(4096))]
     struct UninitPage {
@@ -407,13 +420,22 @@ mod test {
         use std::pin::Pin;
         use std::sync::Mutex;
         use std::sync::atomic::AtomicUsize;
-        use std::task::{Context, Poll, Wake, Waker};
+        use std::task::Context;
+        use std::task::Poll;
+        use std::task::Wake;
+        use std::task::Waker;
 
         use super::*;
         use crate::Result;
-        use crate::io::backend_loop::{BackendLoop, CompletionEvent, IoDriver, SubmissionEntry};
-        use crate::io::file_system::{FileSystem, UnlockOnDrop};
-        use crate::io::io_task::{FileReadTask, FileWriteTask, WorkerRequest};
+        use crate::io::backend_loop::BackendLoop;
+        use crate::io::backend_loop::CompletionEvent;
+        use crate::io::backend_loop::IoDriver;
+        use crate::io::backend_loop::SubmissionEntry;
+        use crate::io::file_system::FileSystem;
+        use crate::io::file_system::UnlockOnDrop;
+        use crate::io::io_task::FileReadTask;
+        use crate::io::io_task::FileWriteTask;
+        use crate::io::io_task::WorkerRequest;
         use crate::io::sync::mpsc;
 
         struct FatalWaitDriver {
@@ -835,7 +857,10 @@ mod test {
     #[cfg(unix)]
     #[test]
     fn early_worker_exit_keeps_file_lock_until_owner_drops() {
-        use crate::io::backend_loop::{BackendLoop, CompletionEvent, IoDriver, SubmissionEntry};
+        use crate::io::backend_loop::BackendLoop;
+        use crate::io::backend_loop::CompletionEvent;
+        use crate::io::backend_loop::IoDriver;
+        use crate::io::backend_loop::SubmissionEntry;
         use crate::io::file_system::FileSystem;
         use crate::io::io_task::WorkerRequest;
         use crate::io::sync::mpsc;
@@ -962,10 +987,17 @@ mod test {
         use std::future::Future;
         use std::pin::Pin;
         use std::sync::Mutex as StdMutex;
-        use std::task::{Context, Poll, Wake, Waker};
-        use std::time::{Duration, Instant};
+        use std::task::Context;
+        use std::task::Poll;
+        use std::task::Wake;
+        use std::task::Waker;
+        use std::time::Duration;
+        use std::time::Instant;
 
-        use crate::io::backend_loop::{BackendLoop, CompletionEvent, IoDriver, SubmissionEntry};
+        use crate::io::backend_loop::BackendLoop;
+        use crate::io::backend_loop::CompletionEvent;
+        use crate::io::backend_loop::IoDriver;
+        use crate::io::backend_loop::SubmissionEntry;
         use crate::io::file_system::FileSystem;
         use crate::io::io_task::WorkerRequest;
         use crate::io::sync::mpsc;
@@ -1087,8 +1119,11 @@ mod test {
     fn final_worker_drop_under_executor_lock_never_deadlocks_with_inflight_read_waker() {
         use std::future::Future;
         use std::pin::Pin;
-        use std::sync::{Mutex as StdMutex, mpsc as std_mpsc};
-        use std::task::{Context, Wake, Waker};
+        use std::sync::Mutex as StdMutex;
+        use std::sync::mpsc as std_mpsc;
+        use std::task::Context;
+        use std::task::Wake;
+        use std::task::Waker;
         use std::time::Duration;
 
         use crate::io::file_system::FileSystem;
@@ -1180,8 +1215,11 @@ mod test {
     fn orphaned_channel_read_dropped_with_receiver_dispatches_foreign_waker_on_relay() {
         use std::future::Future;
         use std::pin::Pin;
-        use std::sync::{Mutex as StdMutex, mpsc as std_mpsc};
-        use std::task::{Context, Wake, Waker};
+        use std::sync::Mutex as StdMutex;
+        use std::sync::mpsc as std_mpsc;
+        use std::task::Context;
+        use std::task::Wake;
+        use std::task::Waker;
         use std::time::Duration;
 
         use crate::io::io_task::FileReadTask;

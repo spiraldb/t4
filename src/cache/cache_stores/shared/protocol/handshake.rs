@@ -1,4 +1,3 @@
-use super::region::{ClientRegion, RegionDescriptor};
 #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
 use std::fs::File;
 #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
@@ -13,12 +12,20 @@ use std::time::Duration;
 
 use bytes::Bytes;
 #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
-use rustix::net::{SendAncillaryBuffer, SendAncillaryMessage};
+use rustix::net::SendAncillaryBuffer;
+#[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
+use rustix::net::SendAncillaryMessage;
 
 use super::frame_socket::FrameSocket;
-use super::frames::{ClientFrame, FrameReader, PROTOCOL_VERSION};
-use crate::io::error::{Error, Result};
-use crate::io::file_system::{FileIdentity, OpenFile};
+use super::frames::ClientFrame;
+use super::frames::FrameReader;
+use super::frames::PROTOCOL_VERSION;
+use super::region::ClientRegion;
+use super::region::RegionDescriptor;
+use crate::io::error::Error;
+use crate::io::error::Result;
+use crate::io::file_system::FileIdentity;
+use crate::io::file_system::OpenFile;
 
 /// Admission is by write access to the first cache file: whoever may write it may use the cache.
 pub(in crate::cache::cache_stores::shared) struct Hello {
@@ -224,16 +231,23 @@ impl Hello {
 mod tests {
     use std::io::Read;
 
-    use super::{FrameSocket, Hello};
-    use crate::cache::cache_stores::shared::protocol::frames::{ClientFrame, PROTOCOL_VERSION};
+    use super::FrameSocket;
+    use super::Hello;
+    use crate::cache::cache_stores::shared::protocol::frames::ClientFrame;
+    use crate::cache::cache_stores::shared::protocol::frames::PROTOCOL_VERSION;
 
     #[test]
     fn second_hello_fragment_rejects_and_closes_extra_descriptors() {
-        use rustix::net::{SendAncillaryBuffer, SendAncillaryMessage, SendFlags, sendmsg};
-        use std::io::{self, IoSlice};
+        use std::io::IoSlice;
+        use std::io::{self};
         use std::mem::MaybeUninit;
         use std::os::fd::AsFd;
         use std::os::unix::net::UnixStream;
+
+        use rustix::net::SendAncillaryBuffer;
+        use rustix::net::SendAncillaryMessage;
+        use rustix::net::SendFlags;
+        use rustix::net::sendmsg;
 
         let frame = ClientFrame::Hello {
             version: PROTOCOL_VERSION,

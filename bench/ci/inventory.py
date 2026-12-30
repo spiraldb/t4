@@ -34,41 +34,45 @@ INFORMATIONAL_METRICS = frozenset(k for k, spec in METRIC_SPECS.items() if spec.
 GATED_TAIL_IDS = frozenset({"workloads/net_straggler_raced/p99_ns"})
 
 
-SINGLE_BLOCK_WARM_RAM_6PCT_IDS = frozenset({
-    "micro/cache_paths/warm_ram_read/4096",
-    "micro/cache_paths/warm_ram_read/65536",
-    "micro/cache_paths/warm_ram_read/1048576",
-    "micro/cache_paths/remote_warm_ram_read/4096",
-    "micro/cache_paths/remote_warm_ram_read/1048576",
-    "micro/cache_paths/remote_immutable_warm_ram_read/4096",
-    "micro/cache_paths/remote_immutable_warm_ram_read/1048576",
-    "micro/cache_paths/contended_warm_ram_read/4096/t=1",
-    "micro/cache_paths/contended_warm_ram_read/1048576/t=1",
-    "micro/cache_paths/object_store_get_range_warm/4096",
-    "micro/cache_paths/object_store_get_range_warm/1048576",
-    "micro/cache_paths/object_store_trait_get_range_warm/4096",
-    "micro/cache_paths/object_store_trait_get_range_warm/1048576",
-    "micro/shared_reads/owner_reads_hot/4096",
-    "micro/shared_reads/owner_reads_hot/1048576",
-    "micro/shared_reads/unshared_reads_hot/4096",
-    "micro/shared_reads/unshared_reads_hot/1048576",
-})
-SINGLE_BLOCK_TRY_READ_8PCT_IDS = frozenset({
-    "micro/cache_paths/try_read_memory_hit/64",
-    "micro/cache_paths/try_read_memory_hit/4096",
-    "micro/cache_paths/try_read_memory_hit/1048576",
-    "micro/cache_paths/remote_try_read_memory_hit/64",
-    "micro/cache_paths/remote_try_read_memory_hit/4096",
-    "micro/cache_paths/remote_try_read_memory_hit/1048576",
-    "micro/cache_paths/remote_immutable_try_read_memory_hit/64",
-    "micro/cache_paths/remote_immutable_try_read_memory_hit/4096",
-    "micro/cache_paths/remote_immutable_try_read_memory_hit/1048576",
-    "micro/cache_paths/contended_try_read_memory_hit/4096/t=1",
-    "micro/cache_paths/contended_try_read_memory_hit/1048576/t=1",
-    "micro/cache_paths/distinct_try_read_memory_hit/4096/t=1",
-    "micro/cache_paths/distinct_try_read_memory_hit/1048576/t=1",
-    "micro/cache_paths/full_pool_try_read_memory_hit/4096/t=1",
-})
+SINGLE_BLOCK_WARM_RAM_6PCT_IDS = frozenset(
+    {
+        "micro/cache_paths/warm_ram_read/4096",
+        "micro/cache_paths/warm_ram_read/65536",
+        "micro/cache_paths/warm_ram_read/1048576",
+        "micro/cache_paths/remote_warm_ram_read/4096",
+        "micro/cache_paths/remote_warm_ram_read/1048576",
+        "micro/cache_paths/remote_immutable_warm_ram_read/4096",
+        "micro/cache_paths/remote_immutable_warm_ram_read/1048576",
+        "micro/cache_paths/contended_warm_ram_read/4096/t=1",
+        "micro/cache_paths/contended_warm_ram_read/1048576/t=1",
+        "micro/cache_paths/object_store_get_range_warm/4096",
+        "micro/cache_paths/object_store_get_range_warm/1048576",
+        "micro/cache_paths/object_store_trait_get_range_warm/4096",
+        "micro/cache_paths/object_store_trait_get_range_warm/1048576",
+        "micro/shared_reads/owner_reads_hot/4096",
+        "micro/shared_reads/owner_reads_hot/1048576",
+        "micro/shared_reads/unshared_reads_hot/4096",
+        "micro/shared_reads/unshared_reads_hot/1048576",
+    }
+)
+SINGLE_BLOCK_TRY_READ_8PCT_IDS = frozenset(
+    {
+        "micro/cache_paths/try_read_memory_hit/64",
+        "micro/cache_paths/try_read_memory_hit/4096",
+        "micro/cache_paths/try_read_memory_hit/1048576",
+        "micro/cache_paths/remote_try_read_memory_hit/64",
+        "micro/cache_paths/remote_try_read_memory_hit/4096",
+        "micro/cache_paths/remote_try_read_memory_hit/1048576",
+        "micro/cache_paths/remote_immutable_try_read_memory_hit/64",
+        "micro/cache_paths/remote_immutable_try_read_memory_hit/4096",
+        "micro/cache_paths/remote_immutable_try_read_memory_hit/1048576",
+        "micro/cache_paths/contended_try_read_memory_hit/4096/t=1",
+        "micro/cache_paths/contended_try_read_memory_hit/1048576/t=1",
+        "micro/cache_paths/distinct_try_read_memory_hit/4096/t=1",
+        "micro/cache_paths/distinct_try_read_memory_hit/1048576/t=1",
+        "micro/cache_paths/full_pool_try_read_memory_hit/4096/t=1",
+    }
+)
 
 
 def regression_threshold_pct(rec_id: str, override: float | None = None) -> float:
@@ -114,8 +118,7 @@ SCHEMA_V1_RETIRED_IDS: frozenset[str] = frozenset(
 # 0-block `LogEntry::Path` entries were wiped by compaction; schema v3 versions the post-#276
 # lazy-path series so `v0.4.0` release-anchor checks do not compare 67%-written vs 83%-written runs.
 SCHEMA_V2_RETIRED_IDS: frozenset[str] = frozenset(
-    f"workloads/compaction_path_churn/{metric}"
-    for metric in ("gb_per_s", "durable_gb_per_s", "p99_ns", "shutdown_ms")
+    f"workloads/compaction_path_churn/{metric}" for metric in ("gb_per_s", "durable_gb_per_s", "p99_ns", "shutdown_ms")
 )
 
 RETIRED_BENCHMARK_IDS: frozenset[str] = SCHEMA_V1_RETIRED_IDS | SCHEMA_V2_RETIRED_IDS
@@ -150,24 +153,30 @@ SCHEMA_V4_ADDED_IDS = frozenset(
     f"micro/cache_paths/full_pool_try_read_memory_hit/4096/t={threads}" for threads in (1, 16)
 )
 
-SCHEMA_V5_CACHE_PATHS = frozenset({
-    "micro/cache_paths/known_files_open_64k",
-    "micro/cache_paths/object_store_trait_get_range_warm/4096",
-    "micro/cache_paths/object_store_trait_get_range_warm/1048576",
-})
-SCHEMA_V5_SHARED_READS = frozenset({
-    "micro/shared_reads/client_reads_cold_staged",
-    "micro/shared_reads/client_reads_hot/2097152",
-    "micro/shared_reads/client_reads_hot_retained",
-})
+SCHEMA_V5_CACHE_PATHS = frozenset(
+    {
+        "micro/cache_paths/known_files_open_64k",
+        "micro/cache_paths/object_store_trait_get_range_warm/4096",
+        "micro/cache_paths/object_store_trait_get_range_warm/1048576",
+    }
+)
+SCHEMA_V5_SHARED_READS = frozenset(
+    {
+        "micro/shared_reads/client_reads_cold_staged",
+        "micro/shared_reads/client_reads_hot/2097152",
+        "micro/shared_reads/client_reads_hot_retained",
+    }
+)
 SCHEMA_V5_WORKLOADS = frozenset({"workloads/clock_hot_scan/gb_per_s"})
 SCHEMA_V5_ADDED_IDS = SCHEMA_V5_CACHE_PATHS | SCHEMA_V5_SHARED_READS | SCHEMA_V5_WORKLOADS
 
-SCHEMA_V6_ADDED_IDS = frozenset({
-    "micro/cache_paths/clock_evict/sparse",
-    "micro/cache_paths/clock_evict/dense",
-    "micro/cache_paths/object_store_get_stream_warm_33m",
-})
+SCHEMA_V6_ADDED_IDS = frozenset(
+    {
+        "micro/cache_paths/clock_evict/sparse",
+        "micro/cache_paths/clock_evict/dense",
+        "micro/cache_paths/object_store_get_stream_warm_33m",
+    }
+)
 
 SCHEMA_ADDED_BY_VERSION: dict[int, frozenset[str]] = {
     2: SCHEMA_V2_ADDED_IDS,
@@ -179,7 +188,10 @@ SCHEMA_ADDED_BY_VERSION: dict[int, frozenset[str]] = {
 WORKLOAD_SCHEMA_VERSION = max(SCHEMA_ADDED_BY_VERSION)
 
 EXPECTED_MICRO_IDS_BY_BENCH: dict[str, frozenset[str]] = {
-    "cache_paths": SCHEMA_V4_ADDED_IDS | SCHEMA_V5_CACHE_PATHS | SCHEMA_V6_ADDED_IDS | frozenset(
+    "cache_paths": SCHEMA_V4_ADDED_IDS
+    | SCHEMA_V5_CACHE_PATHS
+    | SCHEMA_V6_ADDED_IDS
+    | frozenset(
         f"micro/cache_paths/{suffix}"
         for suffix in (
             "cold_point_read_bypass/4096",
@@ -229,7 +241,8 @@ EXPECTED_MICRO_IDS_BY_BENCH: dict[str, frozenset[str]] = {
             "warm_ram_read/2097152",
         )
     ),
-    "shared_reads": SCHEMA_V5_SHARED_READS | frozenset(
+    "shared_reads": SCHEMA_V5_SHARED_READS
+    | frozenset(
         f"micro/shared_reads/{name}/{size}"
         for name in (
             "client_reads_hot",
@@ -312,9 +325,7 @@ def validate_suite_completeness(
             raise ValueError(f"{label} payload system.{flag_name} must be boolean, got {flag_val!r}")
     schema_raw = system.get("workload_schema_version")
     if schema_raw is not None and (isinstance(schema_raw, bool) or not isinstance(schema_raw, int)):
-        raise ValueError(
-            f"{label} payload system.workload_schema_version must be int, got {schema_raw!r}"
-        )
+        raise ValueError(f"{label} payload system.workload_schema_version must be int, got {schema_raw!r}")
 
     smoke = bool(system.get("smoke", False))
     include_competitors = bool(system.get("include_competitors", False))
@@ -325,13 +336,12 @@ def validate_suite_completeness(
     if raw_skipped is not None and (
         not isinstance(raw_skipped, list) or not all(isinstance(s, str) for s in raw_skipped)
     ):
-        raise ValueError(
-            f"{label} payload system.skipped_missing_targets must be list[str], got {raw_skipped!r}"
-        )
+        raise ValueError(f"{label} payload system.skipped_missing_targets must be list[str], got {raw_skipped!r}")
     skipped_targets = set(raw_skipped or ()) if allow_missing else set()
 
     exempt_ids = {
-        rec_id for ver, added in SCHEMA_ADDED_BY_VERSION.items()
+        rec_id
+        for ver, added in SCHEMA_ADDED_BY_VERSION.items()
         if not ignore_allow_missing and ver > schema_version
         for rec_id in added
     }
@@ -345,9 +355,7 @@ def validate_suite_completeness(
     present_ids = {rec["id"] for rec in records}
     missing_suites = sorted(expected_suites - {rec["suite"] for rec in records})
     if missing_suites:
-        raise ValueError(
-            f"{label} payload for suite {suite!r} is missing required suite(s): {missing_suites}"
-        )
+        raise ValueError(f"{label} payload for suite {suite!r} is missing required suite(s): {missing_suites}")
 
     missing_ids: set[str] = set()
     if "micro" in expected_suites:
@@ -367,19 +375,14 @@ def validate_suite_completeness(
         for skipped in skipped_targets:
             if skipped.startswith("nvme/cold_reads/"):
                 case_label = skipped.removeprefix("nvme/cold_reads/")
-                nvme_expected = {
-                    rid for rid in nvme_expected if not rid.startswith(f"nvme/cold_reads/{case_label}/")
-                }
+                nvme_expected = {rid for rid in nvme_expected if not rid.startswith(f"nvme/cold_reads/{case_label}/")}
             elif skipped.startswith("nvme/disk_restart/"):
                 case_name = skipped.removeprefix("nvme/disk_restart/")
-                nvme_expected = {
-                    rid for rid in nvme_expected if not rid.startswith(f"nvme/disk_restart/{case_name}/")
-                }
+                nvme_expected = {rid for rid in nvme_expected if not rid.startswith(f"nvme/disk_restart/{case_name}/")}
         missing_ids.update((nvme_expected - exempt_ids) - present_ids)
     if missing_ids:
         raise ValueError(
-            f"{label} payload for suite {suite!r} is missing expected benchmark record(s): "
-            f"{sorted(missing_ids)}"
+            f"{label} payload for suite {suite!r} is missing expected benchmark record(s): {sorted(missing_ids)}"
         )
 
 

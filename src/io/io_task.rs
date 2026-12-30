@@ -1,12 +1,19 @@
 use std::future::Future;
 use std::pin::Pin;
-use std::task::{Context, Poll, Waker};
+use std::task::Context;
+use std::task::Poll;
+use std::task::Waker;
 
 use crate::io::aligned_buf::AlignedBuf;
-use crate::io::error::{Error, Result};
-use crate::io::sync::atomic::{AtomicBool, Ordering};
+use crate::io::error::Error;
+use crate::io::error::Result;
+use crate::io::sync::Arc;
+use crate::io::sync::Mutex;
+use crate::io::sync::atomic::AtomicBool;
+use crate::io::sync::atomic::Ordering;
+use crate::io::sync::catch_foreign_unwind;
+use crate::io::sync::cooperative_yield;
 use crate::io::sync::mpsc;
-use crate::io::sync::{Arc, Mutex, catch_foreign_unwind, cooperative_yield};
 use crate::io::waker_relay::WakerRelay;
 
 pub(crate) type PendingReadCompletion = PendingCompletion<(AlignedBuf, usize)>;
@@ -479,7 +486,8 @@ impl Future for FileWriteTask {
 #[cfg(test)]
 mod tests {
     use std::sync::Arc as StdArc;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::Ordering;
     use std::task::Wake;
 
     use super::*;
@@ -608,11 +616,13 @@ mod tests {
 
 #[cfg(all(loom, test, not(feature = "shuttle")))]
 mod loom_tests {
-    use super::*;
-    use crate::io::waker_relay::loom_tests::CountingWaker;
-    use loom::thread;
     use std::io::ErrorKind;
     use std::sync::Arc as StdArc;
+
+    use loom::thread;
+
+    use super::*;
+    use crate::io::waker_relay::loom_tests::CountingWaker;
 
     #[test]
     fn loom_poll_waker_replacement_races_complete_without_lost_wakeup() {

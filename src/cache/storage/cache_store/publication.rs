@@ -1,10 +1,16 @@
-use super::{ChangesGuard, Tiers};
-use crate::cache::policy::{PlacementPolicy, Tier};
+use super::ChangesGuard;
+use super::Tiers;
+use crate::cache::BlockKey;
+use crate::cache::ChunkId;
+use crate::cache::policy::PlacementPolicy;
+use crate::cache::policy::Tier;
 use crate::cache::storage::disk::DiskChunkReader;
-use crate::cache::storage::index::{BlockTable, Location};
-use crate::cache::storage::memory::{MemoryChunkReader, MemoryPool};
-use crate::cache::{BlockKey, ChunkId};
-use crate::io::sync::atomic::{Ordering, fence};
+use crate::cache::storage::index::BlockTable;
+use crate::cache::storage::index::Location;
+use crate::cache::storage::memory::MemoryChunkReader;
+use crate::cache::storage::memory::MemoryPool;
+use crate::io::sync::atomic::Ordering;
+use crate::io::sync::atomic::fence;
 use crate::io::sync::catch_foreign_unwind;
 
 impl Tiers {

@@ -3,28 +3,48 @@ use std::num::NonZeroU8;
 use std::ops::Range;
 use std::time::Duration;
 
-use futures_util::future::{BoxFuture, join, join_all, try_join};
-use futures_util::{FutureExt, StreamExt, stream::FuturesUnordered};
+use futures_util::FutureExt;
+use futures_util::StreamExt;
+use futures_util::future::BoxFuture;
+use futures_util::future::join;
+use futures_util::future::join_all;
+use futures_util::future::try_join;
+use futures_util::stream::FuturesUnordered;
 
+use super::BlocksToFetch;
+use super::CacheableFile;
+use super::ObjectCache;
+use super::Tiers;
+use super::eviction::Promotion;
+use super::locate::HeldBlock;
+use super::locate::Located;
+use super::located_run::LocatedRun;
+use super::partial_read::BlockFate;
+use super::partial_read::FetchBlockPlan;
+use super::partial_read::PartialRead;
 use crate::cache::BlockKey;
 use crate::cache::io_report::IoReport;
-use crate::cache::policy::{
-    Admit, BlockRead, BlockSource, DiskHit, FetchRuns, Io, ReadIntent, ReadPlan, ReadPolicy,
-};
+use crate::cache::policy::Admit;
+use crate::cache::policy::BlockRead;
+use crate::cache::policy::BlockSource;
+use crate::cache::policy::DiskHit;
+use crate::cache::policy::FetchRuns;
+use crate::cache::policy::Io;
+use crate::cache::policy::ReadIntent;
+use crate::cache::policy::ReadPlan;
+use crate::cache::policy::ReadPolicy;
 use crate::cache::read_output::ReadOutput;
 use crate::cache::storage::disk::DiskChunkReader;
-use crate::cache::storage::in_flight::{BlockFetch, FetchClaim, FetchEnd, InFlight, WaitTimer};
+use crate::cache::storage::in_flight::BlockFetch;
+use crate::cache::storage::in_flight::FetchClaim;
+use crate::cache::storage::in_flight::FetchEnd;
+use crate::cache::storage::in_flight::InFlight;
+use crate::cache::storage::in_flight::WaitTimer;
 use crate::cache::storage::index::PlannedBlock;
 use crate::cache::storage::memory::MemoryChunkReader;
 use crate::io::error::Result;
 use crate::io::sync::Arc;
 use crate::io::time::Clock;
-
-use super::eviction::Promotion;
-use super::locate::{HeldBlock, Located};
-use super::located_run::LocatedRun;
-use super::partial_read::{BlockFate, FetchBlockPlan, PartialRead};
-use super::{BlocksToFetch, CacheableFile, ObjectCache, Tiers};
 
 impl Tiers {
     /// Submitted now, so reads started together run at once.
@@ -450,7 +470,9 @@ mod tests {
     use super::super::test_policy::TestPolicy;
     use super::*;
     use crate::cache::BLOCK_SIZE_U64 as MIB;
-    use crate::cache::policy::{IoEvent, LocatedRead, PlannedGet};
+    use crate::cache::policy::IoEvent;
+    use crate::cache::policy::LocatedRead;
+    use crate::cache::policy::PlannedGet;
     use crate::cache::storage::index::ReadPlan as IndexReadPlan;
     use crate::io::test_schedule::TestSchedule;
 
@@ -459,8 +481,9 @@ mod tests {
         use std::path::Path;
 
         use crate::cache::policy::IoPhase;
+        use crate::cache::storage::CacheFiles;
+        use crate::cache::storage::DiskFile;
         use crate::cache::storage::index::Location;
-        use crate::cache::storage::{CacheFiles, DiskFile};
         use crate::io::file_system::FileSystem;
         use crate::io::sync::Mutex;
 
@@ -1021,7 +1044,7 @@ mod tests {
                                     .then(|| u64::from(s) * MIB..u64::from(e + 1) * MIB)
                             })
                             .collect();
-                        let actual: Vec<_> = gets.iter().map(|(r, _, _)| r.clone()).collect();
+                        let actual: Vec<_> = gets.iter().map(|(r, ..)| r.clone()).collect();
                         assert_eq!(actual, expected);
                     }
                 }

@@ -1,4 +1,6 @@
-use crate::io::sync::atomic::{AtomicU8, Ordering, fence};
+use crate::io::sync::atomic::AtomicU8;
+use crate::io::sync::atomic::Ordering;
+use crate::io::sync::atomic::fence;
 
 #[derive(Default)]
 pub(super) struct SubmissionBell {
@@ -92,10 +94,12 @@ fn disconnected_empty_channel_cannot_arm_a_wait() {
 
 #[cfg(all(loom, test, not(feature = "shuttle")))]
 mod tests {
-    use super::*;
+    use std::sync::Arc;
+
     use loom::sync::atomic::AtomicBool;
     use loom::thread;
-    use std::sync::Arc;
+
+    use super::*;
 
     #[test]
     fn loom_submission_bell_close_cannot_miss_or_be_overwritten_by_prepare_wait() {

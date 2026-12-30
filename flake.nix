@@ -187,6 +187,24 @@
             let
               craneLib = (crane.mkLib pkgs).overrideToolchain ciRustToolchain;
               src = craneLib.cleanCargoSource ./.;
+              fmtSrc = pkgs.lib.cleanSourceWith {
+                src = ./.;
+                filter =
+                  path: type:
+                  let
+                    rel = pkgs.lib.removePrefix "${toString ./.}/" (toString path);
+                  in
+                  rel != "target"
+                  && (
+                    rel == ".yamllint.yaml"
+                    || builtins.match "[^/]+[.]toml" rel != null
+                    || rel == ".github"
+                    || pkgs.lib.hasPrefix ".github/" rel
+                    || rel == "bench/ci"
+                    || pkgs.lib.hasPrefix "bench/ci/" rel
+                    || craneLib.filterCargoSources path type
+                  );
+              };
               deslopSrc = pkgs.lib.cleanSourceWith {
                 src = ./.;
                 filter =
@@ -286,11 +304,25 @@
               };
             in
             {
-              fmt = craneLib.cargoFmt {
-                inherit src;
-                cargoExtraArgs = "--all";
-                doInstallCargoArtifacts = false;
-              };
+              fmt =
+                pkgs.runCommand "t4-fmt"
+                  {
+                    nativeBuildInputs = [
+                      ciRustToolchain
+                      pkgs.ruff
+                      pkgs.taplo
+                      pkgs.yamllint
+                    ];
+                  }
+                  ''
+                    cd "${fmtSrc}"
+                    cargo fmt --all -- --check
+                    find . -name '*.rs' -exec rustfmt --edition 2024 --check {} +
+                    taplo fmt --check
+                    yamllint -c .yamllint.yaml .github .yamllint.yaml
+                    ruff format --no-cache --check bench/ci
+                    touch "$out"
+                  '';
               deslop =
                 pkgs.runCommand "t4-deslop"
                   {
@@ -486,6 +518,9 @@
           devShells.ci = pkgs.mkShell {
             packages = [
               ciRustToolchain
+              pkgs.ruff
+              pkgs.taplo
+              pkgs.yamllint
               deslop-please
               verus
             ];
@@ -501,6 +536,9 @@
           devShells.default = pkgs.mkShell {
             packages = [
               rustToolchain
+              pkgs.ruff
+              pkgs.taplo
+              pkgs.yamllint
               pkgs.pkg-config
               pkgs.cargo-fuzz
               llvmPackages.llvm

@@ -1,10 +1,12 @@
 //! Both Shuttle tests and the fuzz target decode scripts here.
 
-use super::*;
 use SharedOperation::*;
-use arbitrary::{Arbitrary, Unstructured};
+use arbitrary::Arbitrary;
+use arbitrary::Unstructured;
 #[cfg(test)]
 use arbtest::arbitrary;
+
+use super::*;
 
 const BLOCK: u64 = crate::cache::BLOCK_SIZE_U64;
 const PAGE: u64 = crate::PAGE_SIZE_U64;

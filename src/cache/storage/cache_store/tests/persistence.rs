@@ -1,5 +1,6 @@
-use super::*;
 use shuttle::rand::Rng;
+
+use super::*;
 
 #[cfg(all(unix, feature = "object-store"))]
 #[test]

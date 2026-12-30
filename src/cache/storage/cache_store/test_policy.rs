@@ -1,11 +1,21 @@
 use std::collections::VecDeque;
 use std::num::NonZeroU8;
 
-use crate::cache::policy::{
-    Admit, BlockRead, BlockSource, DiskHit, IoEvent, LocatedRead, MemoryVictim, PlacementPolicy,
-    PlannedGet, ReadPlan, ReadPolicy, Tier, VictimAction,
-};
-use crate::cache::{BlockKey, ChunkId};
+use crate::cache::BlockKey;
+use crate::cache::ChunkId;
+use crate::cache::policy::Admit;
+use crate::cache::policy::BlockRead;
+use crate::cache::policy::BlockSource;
+use crate::cache::policy::DiskHit;
+use crate::cache::policy::IoEvent;
+use crate::cache::policy::LocatedRead;
+use crate::cache::policy::MemoryVictim;
+use crate::cache::policy::PlacementPolicy;
+use crate::cache::policy::PlannedGet;
+use crate::cache::policy::ReadPlan;
+use crate::cache::policy::ReadPolicy;
+use crate::cache::policy::Tier;
+use crate::cache::policy::VictimAction;
 use crate::io::sync::Mutex;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

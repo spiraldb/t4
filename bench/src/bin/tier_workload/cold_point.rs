@@ -1,23 +1,32 @@
 use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use std::time::Instant;
 
+use object_store::ObjectStore;
+use object_store::ObjectStoreExt;
 use object_store::path::Path;
-use object_store::{ObjectStore, ObjectStoreExt};
+use t4::FileHandle;
+use t4::T4Caching;
 use t4::policy::ClockPolicy;
-use t4::{FileHandle, T4Caching};
 use t4_bench::Error;
 use t4_bench::host_counters::HostProbe;
-use t4_bench::request_cost::{CountedStore, RequestCounter};
+use t4_bench::request_cost::CountedStore;
+use t4_bench::request_cost::RequestCounter;
 use t4_bench::synthetic_objects::SyntheticObjects;
 
-use super::pinned_workers::{CpuAffinity, MeasuredRun, PinnedWorkers};
+use super::BLOCK_BYTES;
+use super::CaseResult;
+use super::MeasurementWindow;
+use super::POINT_BYTES;
+use super::ScopedCacheFiles;
+use super::WorkloadConfig;
+use super::WorkloadRunner;
+use super::pinned_workers::CpuAffinity;
+use super::pinned_workers::MeasuredRun;
+use super::pinned_workers::PinnedWorkers;
 use super::read_batch::ReadBatch;
-use super::{
-    BLOCK_BYTES, CaseResult, MeasurementWindow, POINT_BYTES, ScopedCacheFiles, WorkloadConfig,
-    WorkloadRunner,
-};
 
 const UNALIGNED_OFFSET: u64 = 137;
 

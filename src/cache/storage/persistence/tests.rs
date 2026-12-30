@@ -2,7 +2,8 @@ use std::path::Path;
 
 use super::*;
 use crate::cache::storage::cache_file_owner::CacheFileOwner;
-use crate::io::file_system::{FileSystem, OpenFile};
+use crate::io::file_system::FileSystem;
+use crate::io::file_system::OpenFile;
 
 const MIB: u64 = 1 << 20;
 
@@ -58,8 +59,10 @@ fn a_log_is_replayed_and_rebased_on_each_build() {
 
 #[test]
 fn a_failed_temporary_base_preserves_the_old_owners_and_warm_replay() {
-    use crate::cache::storage::disk::{CacheFiles, DiskFile};
     use std::num::NonZeroU32;
+
+    use crate::cache::storage::disk::CacheFiles;
+    use crate::cache::storage::disk::DiskFile;
 
     let dir = tempfile::tempdir().unwrap();
     let fs = FileSystem::default();
@@ -1203,11 +1206,18 @@ fn mark_failed_releases_pending_metadata_and_latches_failure() {
 
 #[test]
 fn warm_rebase_invalidates_an_offline_hard_link_before_chunk_reuse() {
-    use crate::policy::{Admit, FixedPlacementPolicy};
-    use crate::{RemoteByteStream, RemoteCache, RemoteResult, RemoteStorage};
-    use bytes::Bytes;
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering;
+
+    use bytes::Bytes;
+
+    use crate::RemoteByteStream;
+    use crate::RemoteCache;
+    use crate::RemoteResult;
+    use crate::RemoteStorage;
+    use crate::policy::Admit;
+    use crate::policy::FixedPlacementPolicy;
 
     #[derive(Debug)]
     struct Source(AtomicUsize);

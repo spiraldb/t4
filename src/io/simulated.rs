@@ -2,12 +2,18 @@
 
 use std::collections::VecDeque;
 
-use shuttle::rand::{Rng, thread_rng};
+use shuttle::rand::Rng;
+use shuttle::rand::thread_rng;
 
-use crate::io::backend_loop::{BackendLoop, CompletionEvent, IoDriver, SubmissionEntry};
-use crate::io::error::{Error, Result};
+use crate::io::backend_loop::BackendLoop;
+use crate::io::backend_loop::CompletionEvent;
+use crate::io::backend_loop::IoDriver;
+use crate::io::backend_loop::SubmissionEntry;
+use crate::io::error::Error;
+use crate::io::error::Result;
 use crate::io::file_system::OpenFile;
-use crate::io::io_task::{FilePosition, WorkerRequest};
+use crate::io::io_task::FilePosition;
+use crate::io::io_task::WorkerRequest;
 use crate::io::sync::mpsc;
 
 const MAX_WAITS: u32 = 8;

@@ -1,13 +1,16 @@
 //! Shuttle's park token models the socket bell without losing a wake between checks.
-use super::super::protocol::FrameSocket;
-use crate::io::sync::{
-    atomic::{AtomicBool, Ordering},
-    thread::{self, Thread},
-};
 use std::io;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::PoisonError;
 use std::task::Wake;
 use std::time::Duration;
+
+use super::super::protocol::FrameSocket;
+use crate::io::sync::atomic::AtomicBool;
+use crate::io::sync::atomic::Ordering;
+use crate::io::sync::thread::Thread;
+use crate::io::sync::thread::{self};
 
 pub(super) struct SessionWaker {
     session: Thread,

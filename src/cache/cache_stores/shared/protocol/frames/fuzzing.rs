@@ -1,9 +1,12 @@
 use std::fmt::Debug;
 
-use super::super::{FrameReceiver, FrameSocket};
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
+use bytes::BytesMut;
 
-use super::{ClientFrame, OwnerFrame};
+use super::super::FrameReceiver;
+use super::super::FrameSocket;
+use super::ClientFrame;
+use super::OwnerFrame;
 
 pub struct FuzzedFrame {
     body: Bytes,

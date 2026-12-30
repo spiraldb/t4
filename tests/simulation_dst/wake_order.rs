@@ -1,7 +1,13 @@
 use std::sync::atomic::AtomicBool;
 use std::task::Wake;
 
-use t4::policy::{FetchRuns, Io, IoEvent, IoPhase, LocatedRead, ReadPlan, ReadPolicy};
+use t4::policy::FetchRuns;
+use t4::policy::Io;
+use t4::policy::IoEvent;
+use t4::policy::IoPhase;
+use t4::policy::LocatedRead;
+use t4::policy::ReadPlan;
+use t4::policy::ReadPolicy;
 
 use super::*;
 
@@ -745,7 +751,8 @@ fn reentrant_full_queue_enqueue_landed_from_read_waker_in_auto_mode_does_not_spi
 
 #[test]
 fn custom_raw_waker_clone_and_drop_reentering_sim_never_deadlock() {
-    use std::task::{RawWaker, RawWakerVTable};
+    use std::task::RawWaker;
+    use std::task::RawWakerVTable;
 
     struct RawProbeState {
         sim: Simulation,

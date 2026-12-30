@@ -1,24 +1,37 @@
-use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
+use std::num::NonZeroU32;
+use std::num::NonZeroU64;
+use std::num::NonZeroUsize;
 use std::ops::Range;
 #[cfg(unix)]
 use std::path::Path;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use super::{RoundEnd, StoreRound};
+use super::RoundEnd;
+use super::StoreRound;
 use crate::cache::Sleep;
-use crate::cache::policy::{
-    ClockPolicy, PlacementPolicy, ReadIntent, ReadPlan, ReadPolicy, TierSizes,
-};
+use crate::cache::policy::ClockPolicy;
+use crate::cache::policy::PlacementPolicy;
+use crate::cache::policy::ReadIntent;
+use crate::cache::policy::ReadPlan;
+use crate::cache::policy::ReadPolicy;
+use crate::cache::policy::TierSizes;
 #[cfg(unix)]
 use crate::cache::read_output::ReadOutput;
+use crate::cache::storage::CacheFiles;
+use crate::cache::storage::CacheableFile;
+use crate::cache::storage::DiskFile;
+use crate::cache::storage::FetchedBlocks;
+use crate::cache::storage::HeldRun;
+use crate::cache::storage::ObjectCache;
+use crate::cache::storage::PartialRead;
+use crate::cache::storage::ProvisionalRead;
+use crate::cache::storage::TierWork;
 #[cfg(unix)]
 use crate::cache::storage::WaitDeadline;
-use crate::cache::storage::{
-    CacheFiles, CacheableFile, DiskFile, FetchedBlocks, HeldRun, ObjectCache, PartialRead,
-    ProvisionalRead, TierWork, WaitTimer,
-};
-use crate::io::error::{Error, Result};
+use crate::cache::storage::WaitTimer;
+use crate::io::error::Error;
+use crate::io::error::Result;
 #[cfg(unix)]
 use crate::io::file_system::FileIdentity;
 use crate::io::file_system::FileSystem;
@@ -425,11 +438,13 @@ impl<'s> FetchingRound<'s> {
 mod tests {
     use std::num::NonZeroU32;
 
-    use super::{InProcessCacheStore, TierSettings};
+    use super::InProcessCacheStore;
+    use super::TierSettings;
     use crate::cache::policy::ClockPolicy;
     use crate::io::file_system::FileSystem;
     use crate::io::sync::Arc;
-    use crate::io::sync::atomic::{AtomicUsize, Ordering};
+    use crate::io::sync::atomic::AtomicUsize;
+    use crate::io::sync::atomic::Ordering;
 
     #[test]
     fn placement_maker_survives_failed_open_and_is_reused_on_retry() {
@@ -474,7 +489,9 @@ mod tests {
     fn fragmented_fetch_transfer_releases_every_claim_on_output_error() {
         use super::InProcessRound;
         use crate::cache::BLOCK_SIZE_U64 as MIB;
-        use crate::cache::policy::{FetchRuns, PlannedGet, ReadPlan};
+        use crate::cache::policy::FetchRuns;
+        use crate::cache::policy::PlannedGet;
+        use crate::cache::policy::ReadPlan;
         use crate::cache::storage::ObjectCache;
 
         crate::io::test_schedule::TestSchedule::once(|| {
@@ -518,14 +535,20 @@ mod tests {
     #[cfg(feature = "shuttle")]
     #[test]
     fn in_process_plans_both_sparse_runs_without_cross_run_widening() {
-        use super::{FetchingRound, InProcessRound, RoundEnd};
+        use shuttle::future::block_on;
+
+        use super::FetchingRound;
+        use super::InProcessRound;
+        use super::RoundEnd;
         use crate::cache::BLOCK_SIZE_U64 as MIB;
         use crate::cache::cache_stores::CacheStoreFetch;
-        use crate::cache::policy::{
-            FetchRuns, IoEvent, LocatedRead, PlannedGet, ReadPlan, ReadPolicy,
-        };
+        use crate::cache::policy::FetchRuns;
+        use crate::cache::policy::IoEvent;
+        use crate::cache::policy::LocatedRead;
+        use crate::cache::policy::PlannedGet;
+        use crate::cache::policy::ReadPlan;
+        use crate::cache::policy::ReadPolicy;
         use crate::cache::storage::ObjectCache;
-        use shuttle::future::block_on;
 
         struct Widen;
         impl ReadPolicy for Widen {

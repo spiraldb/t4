@@ -50,7 +50,9 @@ mod regressions;
 #[cfg(feature = "object-store")]
 #[test]
 fn failed_if_match_retires_only_the_rejected_tag() {
-    use t4_models::{FileName, FileSize, ReferenceStore};
+    use t4_models::FileName;
+    use t4_models::FileSize;
+    use t4_models::ReferenceStore;
     let mut model = ReferenceStore::default();
     let file = FileName::new(0);
     for tag in ["old", "rejected", "current"] {
@@ -73,16 +75,26 @@ mod untagged_and_list_fence_tests {
     use arbtest::arbitrary::Unstructured;
     use bytes::Bytes;
     use futures_util::TryStreamExt;
+    use object_store::ObjectMeta;
+    use object_store::ObjectStore;
+    use object_store::ObjectStoreExt;
     use object_store::memory::InMemory;
     use object_store::path::Path;
-    use object_store::{ObjectMeta, ObjectStore, ObjectStoreExt};
     use t4::T4Caching;
-    use t4_models::{
-        BLOCK_SIZE, ByteRange, FileName, FileSize, Op, PAGE_SIZE, ReadOutcome, ReadRequest,
-        ReferenceStore, Scenario,
-    };
+    use t4_models::BLOCK_SIZE;
+    use t4_models::ByteRange;
+    use t4_models::FileName;
+    use t4_models::FileSize;
+    use t4_models::Op;
+    use t4_models::PAGE_SIZE;
+    use t4_models::ReadOutcome;
+    use t4_models::ReadRequest;
+    use t4_models::ReferenceStore;
+    use t4_models::Scenario;
 
-    use super::equivalence::{EquivalenceHarness, NoopCacheInspector, PathReadResult};
+    use super::equivalence::EquivalenceHarness;
+    use super::equivalence::NoopCacheInspector;
+    use super::equivalence::PathReadResult;
 
     fn seeded_harness() -> (
         EquivalenceHarness<NoopCacheInspector>,

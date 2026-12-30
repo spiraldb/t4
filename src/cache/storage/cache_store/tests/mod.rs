@@ -1,21 +1,37 @@
-use crate::io::sync::{Arc, Mutex};
-
 use std::path::Path;
 
 use shuttle::future::block_on;
 
 use super::locate::HeldBlock;
-use super::test_policy::{Heard, RacesInFlight, TestPolicy};
+use super::test_policy::Heard;
+use super::test_policy::RacesInFlight;
+use super::test_policy::TestPolicy;
 use super::*;
-use crate::cache::policy::{
-    Admit, BlockRead, BlockSource, ClockPolicy, DiskHit, FetchRuns, FixedPlacementPolicy, IoEvent,
-    LocatedRead, MemoryVictim, PlannedGet, ReadPlan, Tier, TierSizes, VictimAction,
-};
+use crate::cache::BLOCK_SIZE_U64;
+use crate::cache::BlockKey;
+use crate::cache::ChunkId;
+use crate::cache::policy::Admit;
+use crate::cache::policy::BlockRead;
+use crate::cache::policy::BlockSource;
+use crate::cache::policy::ClockPolicy;
+use crate::cache::policy::DiskHit;
+use crate::cache::policy::FetchRuns;
+use crate::cache::policy::FixedPlacementPolicy;
+use crate::cache::policy::IoEvent;
+use crate::cache::policy::LocatedRead;
+use crate::cache::policy::MemoryVictim;
+use crate::cache::policy::PlannedGet;
+use crate::cache::policy::ReadPlan;
+use crate::cache::policy::Tier;
+use crate::cache::policy::TierSizes;
+use crate::cache::policy::VictimAction;
 use crate::cache::storage::DiskFile;
-use crate::cache::storage::index::{self, Location};
-use crate::cache::{BLOCK_SIZE_U64, BlockKey, ChunkId};
+use crate::cache::storage::index::Location;
+use crate::cache::storage::index::{self};
 use crate::io::file_system::FileSystem;
 use crate::io::io_worker::IoWorker;
+use crate::io::sync::Arc;
+use crate::io::sync::Mutex;
 
 mod fetches;
 mod persistence;

@@ -1,6 +1,9 @@
 use std::io;
 
-use super::backend_loop::{BackendLoop, CompletionEvent, IoDriver, SubmissionEntry};
+use super::backend_loop::BackendLoop;
+use super::backend_loop::CompletionEvent;
+use super::backend_loop::IoDriver;
+use super::backend_loop::SubmissionEntry;
 use super::error::Result;
 use super::file_system::OpenFile;
 use super::generic::GenericIoDriver;

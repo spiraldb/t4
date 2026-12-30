@@ -1,7 +1,8 @@
 use std::fmt;
 use std::ops::Range;
 
-use arbitrary::{Arbitrary, Unstructured};
+use arbitrary::Arbitrary;
+use arbitrary::Unstructured;
 
 /// Cache block size in bytes (1 MiB), matching `t4`'s fixed block geometry.
 pub const BLOCK_SIZE: u64 = 1 << 20;

@@ -1,18 +1,28 @@
-use super::layout::CacheLayout;
 use std::collections::HashMap;
-use std::hash::{BuildHasherDefault, Hasher};
+use std::hash::BuildHasherDefault;
+use std::hash::Hasher;
 use std::io;
 use std::num::NonZeroU64;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+use std::path::PathBuf;
 
-use super::log::{BootId, DiskLog, LogEntry};
-use super::{LogBase, VersionOnDisk};
+use super::LogBase;
+use super::VersionOnDisk;
+use super::layout::CacheLayout;
+use super::log::BootId;
+use super::log::DiskLog;
+use super::log::LogEntry;
+use crate::cache::BlockKey;
+use crate::cache::ChunkId;
+use crate::cache::FileVersionId;
 use crate::cache::storage::FileVersion;
 use crate::cache::storage::cache_file_owner::CacheFileOwner;
 use crate::cache::storage::index::PathTable;
-use crate::cache::{BlockKey, ChunkId, FileVersionId};
-use crate::io::file_system::{FileIdentity, FileSystem, OpenFile};
-use crate::io::sync::{Mutex, MutexGuard};
+use crate::io::file_system::FileIdentity;
+use crate::io::file_system::FileSystem;
+use crate::io::file_system::OpenFile;
+use crate::io::sync::Mutex;
+use crate::io::sync::MutexGuard;
 
 pub(in crate::cache::storage) struct PersistenceLog {
     file_system: FileSystem,

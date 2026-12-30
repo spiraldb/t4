@@ -7,4 +7,8 @@ mod free_chunks;
     feature = "simulation"
 ))]
 pub(super) use chunk_table::ChunkAtRestError;
-pub(super) use chunk_table::{ChunkLease, ChunkPin, ChunkTable, ChunkTier, OwnedChunkHold};
+pub(super) use chunk_table::ChunkLease;
+pub(super) use chunk_table::ChunkPin;
+pub(super) use chunk_table::ChunkTable;
+pub(super) use chunk_table::ChunkTier;
+pub(super) use chunk_table::OwnedChunkHold;

@@ -1,15 +1,25 @@
 use std::pin::pin;
-use std::task::{Context, Poll, Waker};
+use std::task::Context;
+use std::task::Poll;
+use std::task::Waker;
 
 use bytes::Bytes;
 use futures_util::StreamExt;
 use futures_util::future::join_all;
-use object_store::{ObjectStore, ObjectStoreExt};
+use object_store::ObjectStore;
+use object_store::ObjectStoreExt;
 use shuttle::future::block_on;
 
 use super::super::SharedDiskFault;
 use super::super::remote::ConditionalOutcome;
-use super::{Answer, HeldSlice, Model, Remote, ScenarioRun, SharedOperation, SpawnAction, Ticker};
+use super::Answer;
+use super::HeldSlice;
+use super::Model;
+use super::Remote;
+use super::ScenarioRun;
+use super::SharedOperation;
+use super::SpawnAction;
+use super::Ticker;
 use crate::cache::BLOCK_SIZE_U64;
 use crate::io::sync::thread;
 

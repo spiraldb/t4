@@ -111,9 +111,11 @@ impl<T: RoundLifecycle> Drop for FixtureLease<'_, T> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering;
 
-    use super::{FixturePool, RoundLifecycle};
+    use super::FixturePool;
+    use super::RoundLifecycle;
 
     impl<const N: usize> RoundLifecycle for [u8; N] {}
 

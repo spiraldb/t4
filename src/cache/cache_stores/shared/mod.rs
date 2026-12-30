@@ -1,23 +1,32 @@
 #[cfg(feature = "object-store")]
 use std::collections::HashMap;
 use std::ops::Range;
-use std::sync::{OnceLock, PoisonError};
-use std::task::{Poll, Waker};
+use std::sync::OnceLock;
+use std::sync::PoisonError;
+use std::task::Poll;
+use std::task::Waker;
 use std::time::Duration;
 
 #[cfg(feature = "object-store")]
 use futures_util::future::BoxFuture;
 
-use super::{InProcessCacheStore, StoreRound, TierSettings};
-use crate::cache::policy::{ReadIntent, ReadPolicy};
+use super::InProcessCacheStore;
+use super::StoreRound;
+use super::TierSettings;
+use crate::cache::policy::ReadIntent;
+use crate::cache::policy::ReadPolicy;
 use crate::cache::storage::ObjectCache;
-use crate::io::error::{Error, Result};
+use crate::io::error::Error;
+use crate::io::error::Result;
 #[cfg(feature = "object-store")]
-use crate::io::sync::{
-    Arc,
-    atomic::{AtomicU64, Ordering},
-};
-use crate::io::sync::{Mutex, RwLock, thread};
+use crate::io::sync::Arc;
+use crate::io::sync::Mutex;
+use crate::io::sync::RwLock;
+#[cfg(feature = "object-store")]
+use crate::io::sync::atomic::AtomicU64;
+#[cfg(feature = "object-store")]
+use crate::io::sync::atomic::Ordering;
+use crate::io::sync::thread;
 
 mod client;
 #[cfg(all(
@@ -30,12 +39,14 @@ mod owner;
 mod protocol;
 mod spin_wait;
 
+pub(super) use client::ClientFetch;
+pub(super) use client::ClientOutput;
+use client::ClientRead;
+pub(super) use client::ClientRound;
+pub(super) use client::OwnerConnection;
+use owner::OwnerListener;
 #[cfg(feature = "__fuzz")]
 pub use protocol::FuzzedFrame;
-
-use client::ClientRead;
-pub(super) use client::{ClientFetch, ClientOutput, ClientRound, OwnerConnection};
-use owner::OwnerListener;
 
 pub(in crate::cache) struct SharedCacheStore {
     role: std::sync::Arc<CacheRole>,

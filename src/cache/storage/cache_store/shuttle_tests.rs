@@ -3,19 +3,30 @@
 use std::num::NonZeroU32;
 use std::path::Path;
 
-use crate::io::test_schedule::TestSchedule;
 use futures_util::FutureExt;
 use shuttle::future::block_on;
 
-use super::test_policy::{RacesInFlight, TestPolicy};
-use super::{CacheableFile, ObjectCache};
-use crate::cache::policy::{Admit, ClockPolicy, DiskHit, FetchRuns, PlacementPolicy, Tier};
+use super::CacheableFile;
+use super::ObjectCache;
+use super::test_policy::RacesInFlight;
+use super::test_policy::TestPolicy;
+use crate::cache::BlockKey;
+use crate::cache::ChunkId;
+use crate::cache::policy::Admit;
+use crate::cache::policy::ClockPolicy;
+use crate::cache::policy::DiskHit;
+use crate::cache::policy::FetchRuns;
+use crate::cache::policy::PlacementPolicy;
+use crate::cache::policy::Tier;
 use crate::cache::storage::CacheFiles;
 use crate::cache::storage::index::Location;
-use crate::cache::{BlockKey, ChunkId};
-use crate::io::file_system::{FileSystem, WritePause};
+use crate::io::file_system::FileSystem;
+use crate::io::file_system::WritePause;
 use crate::io::io_worker::IoWorker;
-use crate::io::sync::{Arc, Barrier, thread};
+use crate::io::sync::Arc;
+use crate::io::sync::Barrier;
+use crate::io::sync::thread;
+use crate::io::test_schedule::TestSchedule;
 
 /// Enough to tell files apart, little to copy.
 const FILE_SIZE: u64 = 64;
@@ -1328,8 +1339,12 @@ fn concurrent_bypass_and_caching_reads_agree_with_file_bytes() {
 
 #[test]
 fn memory_only_cache_handles_to_disk_victims_bypass_and_full_memory_fallback() {
-    use crate::cache::policy::{BlockRead, MemoryVictim, Tier, VictimAction};
-    use crate::io::sync::atomic::{AtomicBool, Ordering};
+    use crate::cache::policy::BlockRead;
+    use crate::cache::policy::MemoryVictim;
+    use crate::cache::policy::Tier;
+    use crate::cache::policy::VictimAction;
+    use crate::io::sync::atomic::AtomicBool;
+    use crate::io::sync::atomic::Ordering;
 
     struct DisklessPolicy {
         admit: crate::io::sync::Mutex<Admit>,
@@ -1570,7 +1585,10 @@ fn concurrent_multi_piece_discarded_reads_handle_mid_stream_cancellation() {
 
 #[test]
 fn promotion_versus_memory_eviction_leaves_no_stale_index_entry() {
-    use crate::cache::policy::{BlockRead, MemoryVictim, Tier, VictimAction};
+    use crate::cache::policy::BlockRead;
+    use crate::cache::policy::MemoryVictim;
+    use crate::cache::policy::Tier;
+    use crate::cache::policy::VictimAction;
 
     struct Zero;
     impl PlacementPolicy for Zero {

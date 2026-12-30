@@ -4,12 +4,20 @@ use std::time::Duration;
 
 use bytes::Bytes;
 
-use super::frame_socket::{Header, Outbound};
+use super::frame_socket::Header;
+use super::frame_socket::Outbound;
 use super::region::SpanName;
-use crate::cache::policy::{BlockSource, IoPhase, PlannedGet, ReadIntent, ReadPlan};
-use crate::cache::storage::{FileVersion, LocatedRun};
-use crate::cache::{BlockKey, FileVersionId};
-use crate::io::error::{Error, Result};
+use crate::cache::BlockKey;
+use crate::cache::FileVersionId;
+use crate::cache::policy::BlockSource;
+use crate::cache::policy::IoPhase;
+use crate::cache::policy::PlannedGet;
+use crate::cache::policy::ReadIntent;
+use crate::cache::policy::ReadPlan;
+use crate::cache::storage::FileVersion;
+use crate::cache::storage::LocatedRun;
+use crate::io::error::Error;
+use crate::io::error::Result;
 
 /// `Hello` and `Welcome` stay the same in every version, so that peers of different versions
 /// learn each other's; a version that needs more handshake adds frames after the welcome.

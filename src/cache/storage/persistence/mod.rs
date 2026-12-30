@@ -7,14 +7,19 @@ mod replay_oracle;
 use std::collections::HashSet;
 
 use layout::CacheLayout;
-pub(in crate::cache::storage) use log_file::{LogChanges, PersistenceLog};
+pub(in crate::cache::storage) use log_file::LogChanges;
+pub(in crate::cache::storage) use log_file::PersistenceLog;
 #[cfg(all(unix, feature = "__fuzz"))]
 pub(in crate::cache::storage) use replay_oracle::CommittedLogPrefixes;
 #[cfg(all(unix, feature = "__fuzz"))]
 pub(in crate::cache::storage) use replay_oracle::LogMutation;
 
-use super::index::{FileVersion, PathTable};
-use crate::cache::{BLOCK_SIZE, BLOCK_SIZE_U64, ChunkId, FileVersionId};
+use super::index::FileVersion;
+use super::index::PathTable;
+use crate::cache::BLOCK_SIZE;
+use crate::cache::BLOCK_SIZE_U64;
+use crate::cache::ChunkId;
+use crate::cache::FileVersionId;
 
 /// Keeps `next_id` so that no id is given twice across a restart.
 #[derive(Debug, PartialEq, Eq)]

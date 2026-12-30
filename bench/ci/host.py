@@ -283,7 +283,12 @@ def probe_linux_storage_metadata(
         ec2_nvmes: list[Path] = []
         for disk_dir in nvme_candidates:
             with contextlib.suppress(OSError):
-                model = (disk_dir / "device/model").read_text(encoding="utf-8", errors="replace").replace("\x00", "").strip()
+                model = (
+                    (disk_dir / "device/model")
+                    .read_text(encoding="utf-8", errors="replace")
+                    .replace("\x00", "")
+                    .strip()
+                )
                 if model == "Amazon EC2 NVMe Instance Storage":
                     ec2_nvmes.append(disk_dir)
         selected_nvmes = ec2_nvmes or nvme_candidates
@@ -293,10 +298,14 @@ def probe_linux_storage_metadata(
         md_chunks: set[str] = set()
         for disk_dir in selected_nvmes:
             with contextlib.suppress(OSError):
-                if fw := _sanitize_sysfs_token((disk_dir / "device/firmware_rev").read_text(encoding="utf-8", errors="replace")):
+                if fw := _sanitize_sysfs_token(
+                    (disk_dir / "device/firmware_rev").read_text(encoding="utf-8", errors="replace")
+                ):
                     firmwares.add(fw)
             with contextlib.suppress(OSError):
-                if wc := _sanitize_sysfs_token((disk_dir / "queue/write_cache").read_text(encoding="utf-8", errors="replace")):
+                if wc := _sanitize_sysfs_token(
+                    (disk_dir / "queue/write_cache").read_text(encoding="utf-8", errors="replace")
+                ):
                     write_caches.add(wc)
             with contextlib.suppress(OSError):
                 for holder_chunk in sorted(disk_dir.glob("holders/md*/md/chunk_size")):
@@ -347,9 +356,7 @@ def probe_linux_storage_metadata(
     return metadata
 
 
-def collect_system_info(
-    nvme_dirs: list[str], nvme_backed: bool, bench_cpus: str | None, commit: str
-) -> dict[str, Any]:
+def collect_system_info(nvme_dirs: list[str], nvme_backed: bool, bench_cpus: str | None, commit: str) -> dict[str, Any]:
     cpu_model = platform.processor() or "unknown"
     mem_gib: float | None = None
     if Path("/proc/cpuinfo").is_file():

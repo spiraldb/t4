@@ -259,14 +259,21 @@ fn waiting_gets_of_adjacent_bytes_go_as_one() {
 }
 
 mod late_race {
+    use std::future::pending;
+
     use super::*;
     use crate::cache::cache_stores::CacheStoreFetch;
-    use crate::cache::network::{Network, RangeReader};
-    use crate::cache::policy::{
-        BlockSource, FetchRuns, Io, IoEvent, IoPhase, LocatedRead, PlannedGet, RaceStragglers,
-        ReadPolicy,
-    };
-    use std::future::pending;
+    use crate::cache::network::Network;
+    use crate::cache::network::RangeReader;
+    use crate::cache::policy::BlockSource;
+    use crate::cache::policy::FetchRuns;
+    use crate::cache::policy::Io;
+    use crate::cache::policy::IoEvent;
+    use crate::cache::policy::IoPhase;
+    use crate::cache::policy::LocatedRead;
+    use crate::cache::policy::PlannedGet;
+    use crate::cache::policy::RaceStragglers;
+    use crate::cache::policy::ReadPolicy;
 
     // Keep the first request pending so the network must arm its late timer.
     #[derive(Default)]
@@ -405,8 +412,10 @@ mod late_race {
     #[cfg(all(unix, feature = "shuttle"))]
     #[test]
     fn repeated_hedge_wins_exclude_the_primary_delay_from_the_next_trigger() {
+        use futures_util::stream::BoxStream;
+        use futures_util::stream::{self};
+
         use crate::io::time::Clock;
-        use futures_util::stream::{self, BoxStream};
 
         const SIZE: u64 = 4 * MIB;
         const TTFB: Duration = Duration::from_millis(10);
@@ -1373,8 +1382,12 @@ fn repeated_cancellations_behind_blocked_front_waiter_keep_order_bounded() {
 #[cfg(not(any(feature = "shuttle", loom)))]
 #[test]
 fn permit_dropped_under_task_lock_does_not_deadlock_or_starve_second_notification() {
-    use std::sync::{Arc as StdArc, Mutex as StdMutex, mpsc};
-    use std::task::{Context, Wake, Waker};
+    use std::sync::Arc as StdArc;
+    use std::sync::Mutex as StdMutex;
+    use std::sync::mpsc;
+    use std::task::Context;
+    use std::task::Wake;
+    use std::task::Waker;
 
     struct TaskWaker {
         lock: StdArc<StdMutex<()>>,
@@ -1457,9 +1470,11 @@ fn permit_dropped_under_task_lock_does_not_deadlock_or_starve_second_notificatio
 
 #[cfg(not(any(feature = "shuttle", loom)))]
 mod joined_wakes {
-    use super::*;
     use std::sync::mpsc;
-    use std::thread::{self, ThreadId};
+    use std::thread::ThreadId;
+    use std::thread::{self};
+
+    use super::*;
 
     struct WakeThread(mpsc::Sender<ThreadId>);
 
