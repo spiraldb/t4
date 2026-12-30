@@ -295,6 +295,11 @@ impl IoWorker {
         }
     }
 
+    #[cfg(all(test, feature = "shuttle"))]
+    pub(crate) fn fail_read_relay_start(&self) {
+        self.read_waker.set_fail_spawn(true);
+    }
+
     pub(crate) fn read_at(&self, buf: AlignedBuf, at: FilePosition) -> Result<FileReadTask> {
         match self.read_waker.try_start() {
             Ok(true) => {}
@@ -648,6 +653,43 @@ mod test {
         #[cfg(not(feature = "shuttle"))]
         let open = |_| OpenFile::from(tempfile::tempfile().unwrap());
         (0..count).map(open).collect()
+    }
+
+    #[cfg(feature = "simulation")]
+    #[test]
+    fn simulation_drains_cancelled_reads_and_executes_abandoned_writes() {
+        TestSchedule::once(|| {
+            let sim = crate::sim::Simulation::manual(23);
+            let file = sim
+                .file_system()
+                .open_cache_file("cache".as_ref(), false)
+                .unwrap();
+            let worker = IoWorker::new(NonZero::<u32>::MIN, vec![file]).unwrap();
+            let at = FilePosition::new(0, 0);
+            let cancel_read = || drop(worker.read_at(page_of(""), at).unwrap());
+            cancel_read();
+            cancel_read();
+            assert_eq!(sim.pending_io_count(), 2);
+            assert_eq!(sim.run_until_idle(), 0);
+            assert!(!sim.has_pending_work());
+
+            cancel_read();
+            drop(
+                worker
+                    .write(vec![PageWrite {
+                        buf: page_of("data"),
+                        at,
+                    }])
+                    .unwrap(),
+            );
+            cancel_read();
+            assert_eq!(sim.pending_io_count(), 3);
+            assert_eq!(sim.run_until_idle(), 1);
+            assert!(!sim.has_pending_work());
+            assert_eq!(sim.io_stats().chunk_reads(), 0);
+            assert_eq!(sim.io_stats().chunk_writes(), 1);
+            assert_eq!(&sim.read_file("cache").unwrap()[..4], b"data");
+        });
     }
 
     #[test]

@@ -659,6 +659,13 @@ impl<D: IoDriver> BackendLoop<D> {
                     }
                 },
             };
+            // The channel count includes skipped reads. A request that waited for
+            // a slot can also lose its consumer. Writes must always run.
+            if let WorkerRequest::Read { completion, .. } = &request
+                && completion.is_cancelled()
+            {
+                continue;
+            }
             let op_count = request.op_count();
             assert!(op_count > 0, "request has no operations");
             if op_count > self.queue_depth {
@@ -1566,6 +1573,66 @@ mod tests {
             thread::yield_now();
             Ok(())
         }
+    }
+
+    #[test]
+    fn cancelled_reads_return_loans_before_submission_even_after_a_slot_wait() {
+        use crate::io::io_task::FileWriteTask;
+
+        TestSchedule::once(|| {
+            let driver = ContendedDriver(Arc::new(Mutex::new(ContendedSlotState::new(1, 1))));
+            let (tx, rx) = mpsc::channel();
+            let mut backend = BackendLoop::new(1, rx, driver.clone());
+            let live = Arc::new(AtomicUsize::new(0));
+            let read = || {
+                FileReadTask::new(
+                    tx.clone(),
+                    BufferCountedLease::page(&live),
+                    FilePosition::new(0, 0),
+                )
+                .unwrap()
+            };
+            drop(read());
+            drop(read());
+            assert_eq!(live.load(Ordering::Acquire), 2);
+            assert_eq!(backend.submit_requests().unwrap(), 2);
+            assert_eq!(live.load(Ordering::Acquire), 0);
+            assert_eq!(backend.next_request_id, 0);
+            assert!(backend.batch_requests.is_empty());
+
+            drop(read());
+            let write = FileWriteTask::submit(
+                &tx,
+                #[cfg(feature = "simulation")]
+                None,
+                vec![PageWrite {
+                    buf: BufferCountedLease::page(&live),
+                    at: FilePosition::new(0, 4096),
+                }],
+            )
+            .unwrap();
+            drop(write);
+            let waiting = read();
+            assert_eq!(backend.submit_requests().unwrap(), 3);
+            assert!(backend.pending_request.is_some());
+            drop(waiting);
+            assert_eq!(backend.submit_requests().unwrap(), 0);
+            assert!(backend.pending_request.is_none());
+            assert_eq!(live.load(Ordering::Acquire), 1);
+            driver.with(|state| {
+                let &[(user_data, len, 4096)] = state.taken.as_slice() else {
+                    panic!("only the write must reach the driver");
+                };
+                state.completed.push_back(CompletionEvent {
+                    user_data,
+                    result: i32::try_from(len).unwrap(),
+                });
+            });
+            backend.poll_completions(true);
+            backend.flush_completions();
+            assert!(backend.inflight_requests.is_empty());
+            assert_eq!(live.load(Ordering::Acquire), 0);
+        });
     }
 
     #[test]

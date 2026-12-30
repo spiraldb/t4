@@ -56,6 +56,14 @@ impl<T> PendingCompletion<T> {
 }
 
 impl PendingReadCompletion {
+    pub(super) fn is_cancelled(&self) -> bool {
+        // Only the queued request and its consumer own this completion.
+        // Skip the mutex while the consumer still holds its reference.
+        self.completion
+            .as_ref()
+            .is_some_and(|task| Arc::strong_count(task) == 1 && task.is_cancelled())
+    }
+
     pub(super) fn complete_read(
         self,
         buf: AlignedBuf,
@@ -82,7 +90,9 @@ impl PendingReadCompletion {
 
 impl<T> Drop for PendingCompletion<T> {
     fn drop(&mut self) {
-        if let Some(completion) = self.completion.take() {
+        if let Some(completion) = self.completion.take()
+            && Arc::strong_count(&completion) > 1
+        {
             let err = Err(Error::worker_disconnected());
             if let Some(relay) = self.relay.take() {
                 if let Some(waker) = completion.complete_taking_waker(err) {
@@ -139,6 +149,7 @@ enum TaskCompletionState<T> {
     Pending(Option<Waker>),
     Ready(Result<T>),
     Consumed,
+    Cancelled,
 }
 
 impl<T> TaskCompletion<T> {
@@ -166,10 +177,16 @@ impl<T> TaskCompletion<T> {
             .inner
             .lock()
             .expect("task completion mutex poisoned while completing");
-        match std::mem::replace(&mut *inner, TaskCompletionState::Ready(result)) {
+        match &mut *inner {
             TaskCompletionState::Pending(waker) => {
+                let waker = waker.take();
+                *inner = TaskCompletionState::Ready(result);
                 self.ready.store(true, Ordering::Release);
                 waker
+            }
+            TaskCompletionState::Cancelled => {
+                drop(inner);
+                None
             }
             TaskCompletionState::Ready(_) => panic!("task completion completed twice"),
             TaskCompletionState::Consumed => {
@@ -190,16 +207,36 @@ impl<T> TaskCompletion<T> {
         self.ready.load(Ordering::Acquire)
     }
 
+    fn is_cancelled(&self) -> bool {
+        matches!(
+            *self
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            TaskCompletionState::Cancelled
+        )
+    }
+
+    // Shared waiters cancel only their waker. GetQueue::hand_all must retain
+    // each permit until all sibling turns have a result.
     pub(crate) fn cancel(&self) {
+        self.cancel_pending(false);
+    }
+
+    fn cancel_pending(&self, discard_result: bool) {
         let waker = {
             let mut inner = self
                 .inner
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            match &mut *inner {
-                TaskCompletionState::Pending(waker) => waker.take(),
-                TaskCompletionState::Ready(_) | TaskCompletionState::Consumed => None,
+            let TaskCompletionState::Pending(waker) = &mut *inner else {
+                return;
+            };
+            let waker = waker.take();
+            if discard_result {
+                *inner = TaskCompletionState::Cancelled;
             }
+            waker
         };
         drop(waker);
     }
@@ -233,6 +270,9 @@ impl<T> TaskCompletion<T> {
                 };
                 self.ready.store(false, Ordering::Release);
                 Poll::Ready(result)
+            }
+            TaskCompletionState::Cancelled => {
+                Poll::Ready(Err(Error::Io(std::io::ErrorKind::Interrupted.into())))
             }
             TaskCompletionState::Consumed => {
                 drop(inner);
@@ -402,7 +442,7 @@ impl<T> WorkerTask<T> {
 impl<T> Drop for WorkerTask<T> {
     fn drop(&mut self) {
         if let Some(completion) = self.completion.take() {
-            completion.cancel();
+            completion.cancel_pending(true);
         }
     }
 }
@@ -567,7 +607,7 @@ mod tests {
         TestSchedule::once(|| {
             // 1. Cancelling a pending task extracts and drops its waker on the caller thread so
             //    a subsequent completion never invokes the cancelled waker.
-            let completion = Arc::new(TaskCompletion::<usize>::new());
+            let completion = Arc::new(TaskCompletion::new());
             let mut task = WorkerTask {
                 completion: Some(Arc::clone(&completion)),
                 #[cfg(feature = "simulation")]
@@ -600,7 +640,15 @@ mod tests {
                 Some(std::thread::current().id())
             );
 
-            completion.complete(Ok(7));
+            assert!(completion.is_cancelled());
+            let result = StdArc::new(7);
+            assert!(
+                completion
+                    .complete_taking_waker(Ok(StdArc::clone(&result)))
+                    .is_none()
+            );
+            assert_eq!(StdArc::strong_count(&result), 1);
+            assert!(!completion.is_ready());
             assert_eq!(
                 wakes.load(Ordering::Acquire),
                 0,
@@ -608,7 +656,7 @@ mod tests {
             );
             assert!(matches!(
                 completion.poll_result(&mut Context::from_waker(Waker::noop())),
-                Poll::Ready(Ok(7))
+                Poll::Ready(Err(Error::Io(err))) if err.kind() == std::io::ErrorKind::Interrupted
             ));
 
             // 2. Cancelling an already-ready task leaves Ready(_) intact without overwriting it.
@@ -691,7 +739,12 @@ mod loom_tests {
 
     #[test]
     fn loom_poll_and_cancel_race_complete_with_relay() {
-        loom::model(|| {
+        poll_and_cancel_race(false);
+        poll_and_cancel_race(true);
+    }
+
+    fn poll_and_cancel_race(discard_result: bool) {
+        loom::model(move || {
             let relay = Arc::new(WakerRelay::inline());
             let completion = Arc::new(TaskCompletion::<usize>::new());
             let (tracker, waker) = CountingWaker::new();
@@ -701,7 +754,7 @@ mod loom_tests {
                 match caller_completion.poll_result(&mut Context::from_waker(&waker)) {
                     Poll::Ready(res) => Some(res.expect("expected Ok result")),
                     Poll::Pending => {
-                        caller_completion.cancel();
+                        caller_completion.cancel_pending(discard_result);
                         None
                     }
                 }
@@ -722,8 +775,16 @@ mod loom_tests {
                     assert_eq!(value, 77);
                     assert_eq!(tracker.wakes(), 0);
                 }
+                None if completion.is_cancelled() => {
+                    assert!(discard_result);
+                    assert_eq!(tracker.wakes(), 0);
+                    assert!(!completion.is_ready());
+                }
                 None => {
                     assert!(tracker.wakes() <= 1);
+                    if discard_result {
+                        assert_eq!(tracker.wakes(), 1);
+                    }
                     let final_poll =
                         completion.poll_result(&mut Context::from_waker(Waker::noop()));
                     assert!(matches!(final_poll, Poll::Ready(Ok(77))));
