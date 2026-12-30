@@ -39,6 +39,7 @@ use object_store::ObjectStore;
 use remote::Remote;
 use run::ScenarioRun;
 
+use crate::cache::FileHandle;
 use crate::cache::T4Caching;
 use crate::cache::policy::FetchRuns;
 use crate::cache::policy::IoEvent;
@@ -105,6 +106,18 @@ pub enum SharedOperation {
     List { process: usize, delimiter: bool },
     /// Queries cached metadata size, confirming any queued retirements first.
     KnownSize { process: usize, file: usize },
+    /// Keeps a nonempty, tagged file from a store listing or a path open.
+    Retain {
+        process: usize,
+        file: usize,
+        listed: bool,
+    },
+    /// Reads the handle that this process retained for the file.
+    ReadRetained {
+        process: usize,
+        file: usize,
+        range: Range<u64>,
+    },
     /// Reads through `open_listed` using either a current or older listed `ObjectMeta`.
     ReadListed {
         process: usize,
@@ -212,6 +225,10 @@ pub enum SharedDiskFault {
 #[derive(Clone, Debug)]
 pub enum SpawnAction {
     Read(ScenarioRead),
+    ReadRetained {
+        file: usize,
+        range: Range<u64>,
+    },
     ReadListed {
         file: usize,
         stale: bool,
@@ -246,6 +263,7 @@ pub enum Condition {
 pub struct ScenarioRead {
     file: usize,
     range: Option<GetRange>,
+    pin: Option<usize>,
 }
 
 impl SharedScenario {
@@ -270,11 +288,19 @@ impl SharedScenario {
 
     /// Each schedule on a disk of its own: one schedule's log would warm the next.
     fn play(&self) {
+        self.run_operations().finish(self.operations.len() + 1);
+    }
+
+    fn operations(&self) -> &[SharedOperation] {
+        &self.operations
+    }
+
+    fn run_operations(&self) -> ScenarioRun<'_> {
         let mut run = ScenarioRun::start(&self.settings);
-        for (index, operation) in self.operations.iter().enumerate() {
+        for (index, operation) in self.operations().iter().enumerate() {
             run.apply(index + 1, operation);
         }
-        run.finish(self.operations.len() + 1);
+        run
     }
 }
 
@@ -411,7 +437,23 @@ impl SharedSettings {
 
 impl ScenarioRead {
     pub fn new(file: usize, range: Option<GetRange>) -> Self {
-        Self { file, range }
+        Self {
+            file,
+            range,
+            pin: None,
+        }
+    }
+
+    fn pinned(file: usize, range: Range<u64>, step: usize) -> Self {
+        Self {
+            file,
+            range: Some(GetRange::Bounded(range)),
+            pin: Some(step),
+        }
+    }
+
+    fn pin(&self) -> Option<usize> {
+        self.pin
     }
 
     fn file(&self) -> usize {
@@ -500,11 +542,16 @@ impl ScenarioRead {
     }
 }
 
+enum PinnedFile {
+    Listed(ObjectMeta),
+    Retained(FileHandle),
+}
+
 enum Outcome {
     Read(ScenarioRead, Answer),
-    Listed {
+    Rejected {
         file: usize,
-        rejection: Option<usize>,
+        version: usize,
     },
     Size(usize, Option<u64>),
     List(Vec<ObjectMeta>),
@@ -531,9 +578,8 @@ impl SpawnAction {
         self,
         cache: &T4Caching,
         store: &remote::ProcessStore,
-        listed: Option<(model::Version, ObjectMeta)>,
+        pin: Option<(model::Version, PinnedFile)>,
         version: Option<model::Version>,
-        floor: usize,
     ) -> Outcome {
         match self {
             Self::Read(read) => {
@@ -547,40 +593,38 @@ impl SpawnAction {
                 Remote::apply(cache, file % Model::FILES, version.as_ref()).await;
                 Outcome::Write(file % Model::FILES)
             }
-            Self::ReadListed { file, range, .. } => {
-                let (version, meta) = listed.unwrap();
+            Self::ReadListed { file, range, .. } | Self::ReadRetained { file, range } => {
+                let (version, pin) = pin.unwrap();
                 let file = file % Model::FILES;
-                let rejection = {
-                    let range = listed_range(&range, meta.size);
-                    let handle = cache.open_listed(meta);
-                    let result = handle.read(range.clone(), None).await;
-                    match result {
-                        Ok(bytes) => {
-                            assert!(
-                                version.step() >= floor,
-                                "served retired version {version:?} below {floor}"
-                            );
-                            assert_eq!(
-                                bytes,
-                                version
-                                    .bytes()
-                                    .slice(range.start as usize..range.end as usize)
-                            );
-                            None
-                        }
-                        Err(
-                            object_store::Error::Precondition { .. }
-                            | object_store::Error::NotFound { .. },
-                        ) => {
-                            store
-                                .check_rejection(file, handle.meta().e_tag.as_deref())
-                                .await;
-                            Some(version.step())
-                        }
-                        Err(error) => panic!("listed read of {version:?}: {error}"),
-                    }
+                let handle = match pin {
+                    PinnedFile::Listed(meta) => cache.open_listed(meta),
+                    PinnedFile::Retained(handle) => handle,
                 };
-                Outcome::Listed { file, rejection }
+                let range = listed_range(&range, version.content().size());
+                match handle.read(range.clone(), None).await {
+                    Ok(bytes) => Outcome::Read(
+                        ScenarioRead::pinned(file, range.clone(), version.step()),
+                        Answer::Bytes {
+                            size: handle.meta().size,
+                            range,
+                            bytes,
+                            e_tag: handle.meta().e_tag.clone(),
+                        },
+                    ),
+                    Err(
+                        object_store::Error::Precondition { .. }
+                        | object_store::Error::NotFound { .. },
+                    ) => {
+                        store
+                            .check_rejection(file, handle.meta().e_tag.as_deref())
+                            .await;
+                        Outcome::Rejected {
+                            file,
+                            version: version.step(),
+                        }
+                    }
+                    Err(error) => panic!("pinned read of {version:?}: {error}"),
+                }
             }
             Self::List { delimiter } => {
                 let objects = if delimiter {

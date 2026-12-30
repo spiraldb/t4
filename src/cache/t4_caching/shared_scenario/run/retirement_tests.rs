@@ -1,4 +1,5 @@
 use super::*;
+use crate::io::sync::mpsc;
 use crate::io::test_schedule::TestSchedule;
 
 #[test]
@@ -14,7 +15,8 @@ fn completed_read_advances_the_floor_before_join() {
         run.carry_out(1, &write(64));
         let source = run.remote.process_store();
         let old = block_on(read.answer(&source));
-        run.slots[0].store.hold();
+        let (release, wait) = mpsc::channel();
+        run.before_next_spawn(move |_| wait.recv().unwrap());
         run.carry_out(
             2,
             &SharedOperation::Spawn {
@@ -24,7 +26,7 @@ fn completed_read_advances_the_floor_before_join() {
         );
         run.carry_out(3, &write(128));
         let flush = run.begin_read(0).unwrap();
-        let new = block_on(read.answer(&source));
+        let new = block_on(read.answer(&run.process_cache(0)));
         run.check_and_record_answer(&flush, &read, run.read_bounds(0, 0, 4), &new, true);
 
         let regression = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -41,6 +43,7 @@ fn completed_read_advances_the_floor_before_join() {
         let earlier = earlier.flush;
         run.check_and_record_answer(&earlier, &read, bounds, &old, true);
         assert_eq!(run.process(0).unwrap().witnessed[0], 3);
+        release.send(()).unwrap();
         run.join_spawned();
         assert_eq!(run.process(0).unwrap().witnessed[0], 3);
     });
@@ -408,6 +411,36 @@ fn self_rename_leaves_no_live_version_at_the_retirement_floor() {
 }
 
 #[test]
+fn a_concurrent_list_only_witnesses_verified_entries() {
+    use SharedOperation::*;
+
+    TestSchedule::check(|| {
+        let settings = SharedSettings::new(2).with_max_tracked_paths(1);
+        let mut run = ScenarioRun::start(&settings);
+        for file in 0..2 {
+            run.apply(
+                file + 1,
+                &WriteBehind {
+                    file,
+                    size: Some(64),
+                },
+            );
+        }
+        run.apply(
+            3,
+            &Spawn {
+                process: 1,
+                action: SpawnAction::List { delimiter: true },
+            },
+        );
+        run.apply(4, &Join);
+        assert_eq!(run.witnessed(1, 0), 0);
+        assert_eq!(run.witnessed(1, 1), 2);
+        run.finish(5);
+    });
+}
+
+#[test]
 fn concurrent_forwarded_match_only_witnesses_the_returned_version() {
     use SharedOperation::*;
 
@@ -425,11 +458,7 @@ fn concurrent_forwarded_match_only_witnesses_the_returned_version() {
             3,
             &Spawn {
                 process: 1,
-                action: SpawnAction::ReadListed {
-                    file: 0,
-                    stale: true,
-                    range: 0..64,
-                },
+                action: SpawnAction::KnownSize { file: 0 },
             },
         );
         run.apply(

@@ -27,8 +27,7 @@ pub(in crate::cache) trait SlotIndex<V> {
         false
     }
     fn record_current(&self, _observed_gen: u64) {}
-    fn record_evicted(&self, _header: &Self::Header, _cleared_references: bool) {}
-    fn record_evicted_value(&self, _value: &V) {}
+    fn record_evicted(&self, header: &Self::Header, value: &V, cleared_references: bool);
 }
 
 #[cfg(any(test, feature = "object-store"))]
@@ -67,7 +66,7 @@ impl<V: AsRef<Observations>> SlotIndex<V> for ObservationCounters {
         self.current.store(observed_gen, Ordering::Release);
     }
 
-    fn record_evicted_value(&self, value: &V) {
+    fn record_evicted(&self, _: &(), value: &V, _: bool) {
         self.max_evicted.fetch_max(
             value.as_ref().observed_gen.load(Ordering::Relaxed),
             Ordering::Release,
@@ -558,8 +557,7 @@ impl<V, I: SlotIndex<V>> BoundedPathMap<V, I> {
                         }
                         // A reader on another stripe must see the fence if it sees a miss.
                         self.index
-                            .record_evicted(&slot.header, chances != state.live);
-                        self.index.record_evicted_value(&slot.value);
+                            .record_evicted(&slot.header, &slot.value, chances != state.live);
                         self.index.on_remove(&slot.value);
                         true
                     })

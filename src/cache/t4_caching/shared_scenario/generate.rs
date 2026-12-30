@@ -20,7 +20,7 @@ impl SharedScenario {
 
 impl<'a> Arbitrary<'a> for SharedScenario {
     fn arbitrary(u: &mut Unstructured<'a>) -> arbitrary::Result<Self> {
-        Self::decode(u, 47)
+        Self::decode(u, 51)
     }
 }
 
@@ -44,7 +44,7 @@ impl SharedScenario {
             })
             .collect::<arbitrary::Result<Vec<_>>>()?;
         while !u.is_empty() && operations.len() < Self::MOST_OPERATIONS {
-            operations.push(Self::operation(u, operation_count)?);
+            operations.push(Self::operation(u, operation_count, &operations)?);
         }
         Ok(Self::new(settings, operations))
     }
@@ -103,6 +103,7 @@ impl SharedScenario {
     fn operation(
         u: &mut Unstructured<'_>,
         operation_count: usize,
+        operations: &[SharedOperation],
     ) -> arbitrary::Result<SharedOperation> {
         let process = u.choose_index(Self::PROCESSES)?;
         Ok(match u.choose_index(operation_count)? {
@@ -242,6 +243,38 @@ impl SharedScenario {
                 size: Self::size(u)?,
                 abort: u.ratio(1, 4)?,
             },
+            47 | 48 => Retain {
+                process,
+                file: u.choose_index(Self::FILES)?,
+                listed: u.arbitrary()?,
+            },
+            tag @ (49 | 50) => {
+                // Target a prior open so that a short script can use the same handle twice.
+                let Some(&Retain { process, file, .. }) = operations
+                    .iter()
+                    .rev()
+                    .find(|op| matches!(op, Retain { .. }))
+                else {
+                    return Ok(Retain {
+                        process,
+                        file: u.choose_index(Self::FILES)?,
+                        listed: true,
+                    });
+                };
+                let range = Self::listed_range(u)?;
+                if tag == 49 {
+                    ReadRetained {
+                        process,
+                        file,
+                        range,
+                    }
+                } else {
+                    Spawn {
+                        process,
+                        action: SpawnAction::ReadRetained { file, range },
+                    }
+                }
+            }
             _ => Settle,
         })
     }

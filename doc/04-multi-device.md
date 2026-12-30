@@ -106,8 +106,13 @@ Array of Independent Disks).
      the `eventfd` poll and finds no new requests.
      A separate completion wait uses `min_complete = 1` with `IORING_ENTER_GETEVENTS`.
      It can submit the wake poll but never submits leftover user operations
-     after a failed submission. When no I/O remains, `BackendLoop` waits on
-     `receiver.recv()`.
+     after a failed submission.
+   - **Idle waits.** When no request is pending or in flight, `BackendLoop`
+     waits for the next request through `parked_messages`. The `WakerRelay`
+     thread uses the same helper for its first message in each batch.
+     Each thread reuses its own Crossbeam `Select`. It checks the channel
+     once before it registers a waiter. This avoids the spin and yield
+     loop in `Receiver::recv`. Shuttle uses channel iterators instead.
    - **Safe DMA drain and `flock` teardown:** On worker shutdown or unwind,
      `BackendLoop::drop` drains all kernel-submitted operations before dropping
      any `AlignedBuf` or `ReadOutput` pages. After `t4-io-worker` joins, the

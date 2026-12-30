@@ -55,17 +55,10 @@ type FetchCounts = Arc<Mutex<BTreeMap<(String, u64), u32>>>;
 struct RemoteAnswer;
 
 pub(super) enum ConditionalOutcome {
-    Matched {
-        e_tag: Option<String>,
-        forwarded: bool,
-    },
-    NotModified {
-        e_tag: String,
-    },
+    Matched { meta: ObjectMeta, forwarded: bool },
+    NotModified { e_tag: String },
     NotFound,
-    Precondition {
-        retired_all: bool,
-    },
+    Precondition { retired_all: bool },
 }
 
 #[derive(Debug, Default)]
@@ -123,6 +116,24 @@ impl Remote {
         }
     }
 
+    pub(super) fn pinned_version(
+        &self,
+        file: usize,
+        meta: &ObjectMeta,
+        since: usize,
+    ) -> Option<Version> {
+        let tag = meta.e_tag.as_ref()?;
+        let versions = self.versions.lock().unwrap();
+        let (index, version, stored) = &versions[tag];
+        assert_eq!(*index, file);
+        assert_eq!(meta, stored);
+        assert!(
+            version.step() >= since,
+            "open predates the process observation"
+        );
+        (meta.size > 0).then(|| version.clone())
+    }
+
     pub(super) fn listed(
         &self,
         file: usize,
@@ -152,7 +163,7 @@ impl Remote {
         let mut seen = [false; Model::FILES];
         let mut listed = Vec::new();
         for meta in objects {
-            let (file, version) = self.listed_step(meta, current);
+            let (file, version) = self.metadata_step(meta, current);
             assert!(!seen[file], "duplicate LIST entry for file {file}");
             assert!(
                 (current[file]..=end[file]).contains(&version),
@@ -173,7 +184,11 @@ impl Remote {
         listed
     }
 
-    fn listed_step(&self, meta: &ObjectMeta, current: &[usize; Model::FILES]) -> (usize, usize) {
+    pub(super) fn metadata_step(
+        &self,
+        meta: &ObjectMeta,
+        current: &[usize; Model::FILES],
+    ) -> (usize, usize) {
         if let Some(tag) = meta.e_tag.as_ref() {
             let versions = self.versions.lock().unwrap();
             let (file, version, stored) = &versions[tag];
@@ -181,7 +196,7 @@ impl Remote {
             (*file, version.step())
         } else {
             // Two writes can share a timestamp and size. Only the first match
-            // since LIST started sets a lower bound on the version it saw.
+            // since the earliest eligible step sets a lower bound.
             let (file, version, _) = self
                 .untagged_versions
                 .iter()
@@ -219,11 +234,11 @@ impl Remote {
             (Ok(expected), Ok(got)) => {
                 assert_eq!(expected.meta, got.meta);
                 let forwarded = got.extensions.get::<RemoteAnswer>().is_some();
-                let e_tag = got.meta.e_tag.clone();
+                let meta = got.meta.clone();
                 if !head {
                     assert_eq!(expected.bytes().await.unwrap(), got.bytes().await.unwrap());
                 }
-                ConditionalOutcome::Matched { e_tag, forwarded }
+                ConditionalOutcome::Matched { meta, forwarded }
             }
             (Err(expected), Err(got)) => {
                 assert_eq!(
@@ -305,7 +320,7 @@ impl Remote {
             gate: Mutex::default(),
             applied: Default::default(),
             #[cfg(test)]
-            pause_list: Default::default(),
+            pause_observation: Default::default(),
         }
     }
 }
@@ -319,7 +334,7 @@ pub(super) struct ProcessStore {
     gate: Mutex<Gate>,
     applied: Mutex<Option<mpsc::Sender<()>>>,
     #[cfg(test)]
-    pause_list: std::sync::Mutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>>,
+    pause_observation: std::sync::Mutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>>,
 }
 
 #[derive(Debug, Default)]
@@ -379,11 +394,20 @@ impl ProcessStore {
     }
 
     #[cfg(test)]
-    pub(super) fn pause_next_list(&self) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
+    pub(super) fn pause_next_observation(&self) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
         let (entered, wait) = mpsc::channel();
         let (release, resume) = mpsc::channel();
-        *self.pause_list.lock().unwrap() = Some((entered, resume));
+        *self.pause_observation.lock().unwrap() = Some((entered, resume));
         (wait, release)
+    }
+
+    #[cfg(test)]
+    fn pause_if_requested(&self) {
+        let pause = self.pause_observation.lock().unwrap().take();
+        if let Some((entered, resume)) = pause {
+            entered.send(()).unwrap();
+            resume.recv().unwrap();
+        }
     }
 
     pub(super) fn hold(&self) {
@@ -460,6 +484,8 @@ impl ObjectStore for ProcessStore {
         if !options.head {
             self.pass().await;
         }
+        #[cfg(test)]
+        self.pause_if_requested();
         self.gate.lock().unwrap().observations += 1;
         // An untagged version has `meta.e_tag == None`: `If-Match` against it fails Precondition,
         // while `If-None-Match` against any specific ETag succeeds (`200 OK`).
@@ -518,12 +544,7 @@ impl ObjectStore for ProcessStore {
 
     async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<ListResult> {
         #[cfg(test)]
-        let pause = self.pause_list.lock().unwrap().take();
-        #[cfg(test)]
-        if let Some((entered, resume)) = pause {
-            entered.send(()).unwrap();
-            resume.recv().unwrap();
-        }
+        self.pause_if_requested();
         let mut listed = self.store.list_with_delimiter(prefix).await?;
         for meta in &mut listed.objects {
             Self::strip_untagged(&self.untagged_etags, meta);
@@ -628,7 +649,7 @@ mod tests {
             }
             let mut current = [0; Model::FILES];
             current[1] = 2;
-            assert_eq!(remote.listed_step(&meta, &current), (1, 2));
+            assert_eq!(remote.metadata_step(&meta, &current), (1, 2));
         });
     }
 }

@@ -1225,6 +1225,45 @@ fn standalone_heads_and_forwarded_reads_confirm_only_superseded_versions() {
     });
 }
 
+#[test]
+fn a_listed_handle_tracks_retirements_after_verification() {
+    use super::super::known_files::KnownFiles;
+
+    TestSchedule::check(|| {
+        let dir = CacheDirectory::new();
+        let transport = TestTransport::default();
+        let inner = Arc::new(CountingStore::default());
+        let build = || sharing_builder(&inner, &dir, &transport).build().unwrap();
+        let _owner = build();
+        let client = build();
+        let store = client.cache_store();
+        let known = KnownFiles::new(NonZeroUsize::MIN, Arc::downgrade(&store));
+        let path = Path::from("listed");
+        put(inner.as_ref(), &path, &file_bytes(64, 1));
+        let listed = known.remember_listed(listed(&inner, &path));
+        assert!(!listed.needs_retirement_sync(&store));
+
+        let before = known.before(&path);
+        let head = block_on(inner.get_opts(&path, GetOptions::new().with_head(true))).unwrap();
+        let verified = known.remember_answer(&path, &head, &before);
+        assert!(listed.is_live_verified());
+        let check_barrier = || {
+            assert!(verified.needs_retirement_sync(&store));
+            assert!(listed.needs_retirement_sync(&store));
+            block_on(listed.sync_retirement(&store));
+            assert!(!listed.needs_retirement_sync(&store));
+            assert!(!verified.needs_retirement_sync(&store));
+        };
+        check_barrier();
+
+        // A late error for another version advances the same lease again.
+        let mut rejected = head.meta;
+        rejected.e_tag = Some("rejected".into());
+        known.forget_rejected_read(&rejected);
+        check_barrier();
+    });
+}
+
 // Model cancellation between remember_answer and sync_forgets.
 fn interrupt_head(client: &T4Caching, inner: &CountingStore, path: &Path) {
     use super::super::known_files::KnownFiles;
