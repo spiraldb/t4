@@ -1,7 +1,6 @@
-//! What a read may answer. A process's cache trusts the first version of a path it heard, so a
-//! read may answer any version current since the process was built (`doc/03-cache.md`,
-//! decision 11); a path's absence is never remembered, so only a read that ran while the file was
-//! gone may fail.
+//! A process can answer with any version current since its build (`doc/03-cache.md`, decision 11).
+//! The cache never remembers absence. Only a read that overlaps an absence can return NotFound.
+//! A later window can fail if a mutation invalidates the pinned ETag.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -71,6 +70,11 @@ pub(super) enum Answer {
         bytes: Bytes,
         e_tag: Option<String>,
     },
+    StreamPrecondition {
+        size: u64,
+        range: Range<u64>,
+        e_tag: Option<String>,
+    },
     NotFound,
     InvalidRange,
     Other,
@@ -79,16 +83,13 @@ pub(super) enum Answer {
 impl Answer {
     pub(super) fn e_tag(&self) -> Option<&str> {
         match self {
-            Self::Bytes { e_tag, .. } => e_tag.as_deref(),
+            Self::Bytes { e_tag, .. } | Self::StreamPrecondition { e_tag, .. } => e_tag.as_deref(),
             _ => None,
         }
     }
 
     /// Whether `version` read over `asked` answers this.
-    fn is_of(&self, version: Option<&Version>, asked: Option<&GetRange>) -> bool {
-        let Some(version) = version else {
-            return *self == Self::NotFound;
-        };
+    fn is_of(&self, version: &Version, tagged: bool, asked: Option<&GetRange>) -> bool {
         let size = version.content.size;
         let range = match asked {
             None => Ok(0..size),
@@ -100,13 +101,27 @@ impl Answer {
                     size: reported,
                     range,
                     bytes,
-                    ..
+                    e_tag,
                 },
                 Ok(expected),
             ) => {
-                *reported == size
+                e_tag.is_some() == tagged
+                    && *reported == size
                     && *range == expected
                     && version.bytes[range.start as usize..range.end as usize] == bytes[..]
+            }
+            (
+                Self::StreamPrecondition {
+                    size: reported,
+                    range,
+                    e_tag: Some(_),
+                },
+                Ok(expected),
+            ) => {
+                tagged
+                    && *reported == size
+                    && *range == expected
+                    && range.end - range.start > 32 * BLOCK_SIZE_U64
             }
             (Self::InvalidRange, Err(_)) => true,
             _ => false,
@@ -129,6 +144,12 @@ impl fmt::Debug for Answer {
                 .field("e_tag", e_tag)
                 .field("head", &&bytes[..bytes.len().min(16)])
                 .finish(),
+            Self::StreamPrecondition { size, range, e_tag } => f
+                .debug_struct("StreamPrecondition")
+                .field("size", size)
+                .field("range", range)
+                .field("e_tag", e_tag)
+                .finish(),
             Self::NotFound => f.write_str("NotFound"),
             Self::InvalidRange => f.write_str("InvalidRange"),
             Self::Other => f.write_str("Other"),
@@ -149,12 +170,28 @@ pub(super) struct Model {
 struct Written {
     step: usize,
     version: Option<Version>,
+    tagged: bool,
 }
 
 impl Model {
     pub(super) const FILES: usize = 4;
 
     pub(super) fn write(&mut self, file: usize, step: usize, size: Option<u64>) -> Option<Version> {
+        self.write_with_tag(file, step, size, true)
+    }
+
+    pub(super) fn write_untagged(&mut self, file: usize, step: usize, size: u64) -> Version {
+        self.write_with_tag(file, step, Some(size), false)
+            .expect("Some(size) produces a Version")
+    }
+
+    fn write_with_tag(
+        &mut self,
+        file: usize,
+        step: usize,
+        size: Option<u64>,
+        tagged: bool,
+    ) -> Option<Version> {
         let version = size.map(|size| {
             self.next_id += 1;
             Version::of(
@@ -168,9 +205,25 @@ impl Model {
         let written = Written {
             step,
             version: version.clone(),
+            tagged,
         };
         self.files[file].push(written);
         version
+    }
+
+    pub(super) fn copy_from(&mut self, from: usize, to: usize, step: usize) -> Option<Version> {
+        let source = self.files[from].last()?.version.as_ref()?;
+        let copied = Version {
+            step,
+            content: source.content,
+            bytes: source.bytes.clone(),
+        };
+        self.files[to].push(Written {
+            step,
+            version: Some(copied.clone()),
+            tagged: true,
+        });
+        Some(copied)
     }
 
     pub(super) fn current_steps(&self) -> [usize; Self::FILES] {
@@ -221,6 +274,23 @@ impl Model {
         self.files[file].last()?.content()
     }
 
+    /// The version at the start and each replacement before the read ends.
+    pub(super) fn contents_during(
+        &self,
+        file: usize,
+        started: usize,
+        through: usize,
+    ) -> impl Iterator<Item = Content> {
+        let versions = &self.files[file];
+        let first = versions
+            .partition_point(|w| w.step <= started)
+            .saturating_sub(1);
+        versions[first..]
+            .iter()
+            .take_while(move |w| w.step <= through)
+            .filter_map(Written::content)
+    }
+
     /// The blocks of the largest version of `file` written so far.
     pub(super) fn most_blocks(&self, file: usize) -> u64 {
         (self.files[file].iter())
@@ -230,8 +300,16 @@ impl Model {
             .unwrap_or(0)
     }
 
-    /// What a read that started at `started`, by a process built at `built` that has already
-    /// witnessed version step `witnessed` for `file`, may answer.
+    fn needs_refresh(asked: Option<&GetRange>, size: u64) -> bool {
+        match asked {
+            Some(GetRange::Bounded(range)) => !range.is_empty() && range.end > size,
+            Some(GetRange::Offset(start)) => *start >= size,
+            Some(GetRange::Suffix(n)) => *n > size || size == 0,
+            None => false,
+        }
+    }
+
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(super) fn allows(
         &self,
@@ -241,62 +319,37 @@ impl Model {
         started: usize,
         asked: Option<&GetRange>,
         answer: &Answer,
-        observed_content: Option<Content>,
+        observed_step: Option<usize>,
     ) -> bool {
-        let versions = &self.files[file];
-        // The version current at a step is the last written by then: none before the first.
-        let current_at = |step: usize| versions.iter().rposition(|written| written.step <= step);
-        let floor_step = built.max(witnessed);
-        let since_floor = current_at(floor_step).unwrap_or(0);
-        // A range past a cached EOF forces a refresh. Only a version current
-        // during the read can justify a short result or a range error.
-        let at_start = current_at(started);
-        let known = versions
-            .iter()
-            .enumerate()
-            .skip(since_floor)
-            .any(|(index, written)| {
-                let Some(version) = &written.version else {
-                    return false;
-                };
-                let size = version.content.size;
-                let needs_refresh = match asked {
-                    Some(GetRange::Bounded(range)) => !range.is_empty() && range.end > size,
-                    Some(GetRange::Offset(start)) => *start >= size,
-                    _ => false,
-                };
-                (!needs_refresh || index >= at_start.unwrap_or(0))
-                    && observed_content.is_none_or(|content| content == version.content())
-                    && answer.is_of(Some(version), asked)
-            });
-        let gone = match at_start {
-            None => true,
-            Some(at) => versions[at..]
-                .iter()
-                .any(|written| written.version.is_none()),
-        };
-        known || (gone && answer.is_of(None, asked))
+        self.witnessed_step(
+            file,
+            built,
+            witnessed,
+            started,
+            asked,
+            answer,
+            observed_step,
+        )
+        .is_some()
     }
 
     /// Returns the minimum write step witnessed by a completed path read, if any.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn witnessed_step(
         &self,
         file: usize,
+        built: usize,
+        witnessed: usize,
         started: usize,
+        asked: Option<&GetRange>,
         answer: &Answer,
-        observed_content: Option<Content>,
+        observed_step: Option<usize>,
     ) -> Option<usize> {
         let versions = &self.files[file];
-        if let Some(content) = observed_content {
-            return versions
-                .iter()
-                .find(|written| written.content() == Some(content))
-                .map(|written| written.step);
-        }
+        let current_at = |step: usize| versions.iter().rposition(|written| written.step <= step);
+        let at_start = current_at(started);
         if *answer == Answer::NotFound {
-            let current_at =
-                |step: usize| versions.iter().rposition(|written| written.step <= step);
-            return match current_at(started) {
+            return match at_start {
                 None => Some(0),
                 Some(at) => versions[at..]
                     .iter()
@@ -304,16 +357,30 @@ impl Model {
                     .map(|written| written.step),
             };
         }
-        None
+        let since_floor = current_at(built.max(witnessed)).unwrap_or(0);
+        versions
+            .iter()
+            .enumerate()
+            .skip(since_floor)
+            .find(|&(index, written)| {
+                // Only a later write or delete can invalidate the first window's ETag.
+                (!matches!(answer, Answer::StreamPrecondition { .. }) || index + 1 < versions.len())
+                    && written.matches_read(index, at_start, asked, answer, observed_step)
+            })
+            .map(|(_, written)| written.step)
     }
 
-    /// When `content` was written, if its file was written that once: the owner holds a path's
-    /// one version, which a read of another version of the file replaces.
+    /// When `content` was written, if its file was written that once (and never copied to another
+    /// file): the owner holds a path's one version, which a read of another version replaces.
     pub(super) fn written_once(&self, content: Content) -> Option<usize> {
-        let file = (self.files.iter()).find(|file| {
+        let mut matching = self.files.iter().filter(|file| {
             file.iter()
                 .any(|written| written.content() == Some(content))
-        })?;
+        });
+        let file = matching.next()?;
+        if matching.next().is_some() {
+            return None;
+        }
         match file.as_slice() {
             [written] => Some(written.step),
             _ => None,
@@ -324,5 +391,22 @@ impl Model {
 impl Written {
     fn content(&self) -> Option<Content> {
         self.version.as_ref().map(Version::content)
+    }
+
+    fn matches_read(
+        &self,
+        index: usize,
+        at_start: Option<usize>,
+        asked: Option<&GetRange>,
+        answer: &Answer,
+        observed_step: Option<usize>,
+    ) -> bool {
+        let Some(version) = &self.version else {
+            return false;
+        };
+        let needs_refresh = !self.tagged || Model::needs_refresh(asked, version.content.size);
+        (!needs_refresh || index >= at_start.unwrap_or(0))
+            && observed_step.is_none_or(|step| self.step == step)
+            && answer.is_of(version, self.tagged, asked)
     }
 }

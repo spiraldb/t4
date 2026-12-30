@@ -18,6 +18,17 @@ impl SharedScenario {
 
 impl<'a> Arbitrary<'a> for SharedScenario {
     fn arbitrary(u: &mut Unstructured<'a>) -> arbitrary::Result<Self> {
+        Self::decode(u, 47)
+    }
+}
+
+impl SharedScenario {
+    // The selector uses the operation count as its modulus. Replay old seeds with
+    // their original count so that new operations do not change earlier scripts.
+    pub(super) fn decode(
+        u: &mut Unstructured<'_>,
+        operation_count: usize,
+    ) -> arbitrary::Result<Self> {
         if u.ratio(1, 4)? {
             return Self::compact(u);
         }
@@ -31,7 +42,7 @@ impl<'a> Arbitrary<'a> for SharedScenario {
             })
             .collect::<arbitrary::Result<Vec<_>>>()?;
         while !u.is_empty() && operations.len() < Self::MOST_OPERATIONS {
-            operations.push(Self::operation(u)?);
+            operations.push(Self::operation(u, operation_count)?);
         }
         Ok(Self::new(settings, operations))
     }
@@ -87,9 +98,12 @@ impl SharedScenario {
     }
 
     /// Reads two times in five, many on threads of their own.
-    fn operation(u: &mut Unstructured<'_>) -> arbitrary::Result<SharedOperation> {
+    fn operation(
+        u: &mut Unstructured<'_>,
+        operation_count: usize,
+    ) -> arbitrary::Result<SharedOperation> {
         let process = u.choose_index(Self::PROCESSES)?;
-        Ok(match u.choose_index(42)? {
+        Ok(match u.choose_index(operation_count)? {
             0..=2 => SharedOperation::Read {
                 process,
                 read: Self::read(u)?,
@@ -198,6 +212,34 @@ impl SharedScenario {
                 SharedDiskFault::RestoreSpace,
             ])?),
             41 => RebootHost,
+            42 => WriteBehindUntagged {
+                file: u.choose_index(Self::FILES)?,
+                size: Self::size(u)?,
+            },
+            43 => Copy {
+                process,
+                from: u.choose_index(Self::FILES)?,
+                to: u.choose_index(Self::FILES)?,
+                if_not_exists: u.arbitrary()?,
+            },
+            44 => Rename {
+                process,
+                from: u.choose_index(Self::FILES)?,
+                to: u.choose_index(Self::FILES)?,
+                if_not_exists: u.arbitrary()?,
+            },
+            45 => DeleteStream {
+                process,
+                files: (0..u.int_in_range(1..=3)?)
+                    .map(|_| u.choose_index(Self::FILES))
+                    .collect::<arbitrary::Result<_>>()?,
+            },
+            46 => PutMultipart {
+                process,
+                file: u.choose_index(Self::FILES)?,
+                size: Self::size(u)?,
+                abort: u.ratio(1, 4)?,
+            },
             _ => SharedOperation::Settle,
         })
     }

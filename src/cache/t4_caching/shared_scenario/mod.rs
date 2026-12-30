@@ -4,6 +4,8 @@
 
 mod generate;
 mod model;
+#[cfg(test)]
+mod oracle_tests;
 mod remote;
 mod run;
 #[cfg(test)]
@@ -116,11 +118,36 @@ pub enum SharedOperation {
     },
     /// Straight to the store, behind every cache's back; `None` deletes.
     WriteBehind { file: usize, size: Option<u64> },
+    /// Straight to the store without an ETag, behind every cache's back.
+    WriteBehindUntagged { file: usize, size: u64 },
     /// A put or delete through the process also retires its cached metadata.
     Write {
         process: usize,
         file: usize,
         size: Option<u64>,
+    },
+    /// Copies `from` to `to` (or `copy_if_not_exists` when `if_not_exists` is true).
+    Copy {
+        process: usize,
+        from: usize,
+        to: usize,
+        if_not_exists: bool,
+    },
+    /// Renames `from` to `to` (or `rename_if_not_exists` when `if_not_exists` is true).
+    Rename {
+        process: usize,
+        from: usize,
+        to: usize,
+        if_not_exists: bool,
+    },
+    /// Deletes a batch of files through `ObjectStore::delete_stream`.
+    DeleteStream { process: usize, files: Vec<usize> },
+    /// Uploads (or aborts) a multi-part write through `ObjectStore::put_multipart`.
+    PutMultipart {
+        process: usize,
+        file: usize,
+        size: u64,
+        abort: bool,
     },
     /// Retires one file's cached metadata and waits for confirmation.
     Forget { process: usize, file: usize },
@@ -423,6 +450,9 @@ impl ScenarioRead {
                 bytes,
                 e_tag,
             },
+            Err(object_store::Error::Precondition { .. }) => {
+                Answer::StreamPrecondition { size, range, e_tag }
+            }
             Err(error) => Self::classify_error(&error),
         }
     }
@@ -434,8 +464,21 @@ enum Outcome {
     Size(usize, Option<u64>),
     List(Vec<ObjectMeta>),
     Write(usize),
-    Forget(usize, bool),
+    Forget {
+        file: usize,
+        all: bool,
+        connected: bool,
+    },
     Shutdown(crate::Result<()>, Option<T4Caching>),
+}
+
+fn connected(store: &crate::cache::cache_stores::CacheStore) -> bool {
+    store.local_cache().is_some() || store.owner_connection().is_some_and(|o| !o.owner_gone())
+}
+
+fn listed_range(range: &Range<u64>, size: u64) -> Range<u64> {
+    let start = range.start.min(size - 1);
+    start..range.end.clamp(start + 1, size)
 }
 
 impl SpawnAction {
@@ -457,8 +500,7 @@ impl SpawnAction {
             }
             Self::ReadListed { file, range, .. } => {
                 if let Some((version, meta)) = listed {
-                    let start = range.start.min(meta.size - 1);
-                    let range = start..range.end.clamp(start + 1, meta.size);
+                    let range = listed_range(&range, meta.size);
                     let handle = cache.open_listed(meta);
                     let result = handle.read(range.clone(), None).await;
                     match result {
@@ -506,7 +548,12 @@ impl SpawnAction {
                         crate::cache::storage::PathRetirement::All,
                     );
                 }
-                Outcome::Forget(file, all)
+                // The script can drop or reuse this slot before Join.
+                Outcome::Forget {
+                    file,
+                    all,
+                    connected: connected(&store),
+                }
             }
             Self::Shutdown => {
                 let result = cache.shutdown().await;
