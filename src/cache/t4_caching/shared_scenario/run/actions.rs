@@ -1,0 +1,337 @@
+use shuttle::future::block_on;
+
+use super::super::fetches::ReadRequest;
+use super::super::{listed_range, model};
+use super::{ActionStart, Flush, Model, Outcome, Retirement, ScenarioRun, SpawnAction, Spawned};
+use crate::cache::BLOCK_SIZE_U64;
+use crate::io::sync::thread;
+
+impl ScenarioRun<'_> {
+    pub(super) fn join_spawned(&mut self, step: usize) {
+        self.release_gets();
+        // Keep later actions visible to a shutdown that completes before them.
+        self.spawned.reverse();
+        while let Some(spawned) = self.spawned.pop() {
+            let outcome = spawned.thread.join().expect("a spawned action panicked");
+            self.complete(spawned.start, outcome, step);
+        }
+        self.check_log_fault();
+    }
+
+    pub(super) fn action(&mut self, step: usize, process: usize, action: SpawnAction, spawn: bool) {
+        if !spawn
+            && matches!(
+                action,
+                SpawnAction::ReadListed { .. } | SpawnAction::Shutdown
+            )
+        {
+            self.release_gets();
+        }
+        let slot = self.slot(process);
+        let Some(proc_snapshot) = self.process(slot) else {
+            return;
+        };
+        let current = self.model.current_steps();
+        let mut floor = 0;
+        let mut listed = None;
+        if let SpawnAction::ReadListed { file, stale, .. } = &action {
+            let file = file % Model::FILES;
+            floor = self.model.floor(file);
+            listed = self.remote.listed(file, current[file], floor, *stale);
+            // Without a listed version there is no call that can flush retirements.
+            if listed.is_none() {
+                return;
+            }
+        }
+        let connected = proc_snapshot.connected();
+        let closed_client = proc_snapshot.is_closed_client();
+        let through = if spawn { usize::MAX } else { step };
+        if let SpawnAction::Read(read) = &action {
+            self.note_read(slot, read, step, through);
+        } else if let (SpawnAction::ReadListed { file, range, .. }, Some((version, _))) =
+            (&action, &listed)
+        {
+            let content = version.content();
+            let range = listed_range(range, content.size());
+            self.note_fetch(
+                slot,
+                file % Model::FILES,
+                ReadRequest::Listed(content, range),
+                step,
+                through,
+            );
+        }
+        let barrier = matches!(action, SpawnAction::Shutdown).then(|| self.barrier(slot));
+        let flush = match action {
+            SpawnAction::Read(_) | SpawnAction::ReadListed { .. } => self.begin_read(slot),
+            SpawnAction::ForgetUnsynced { .. } => self.begin_flush_with(slot, connected),
+            SpawnAction::KnownSize { .. } => self.begin_flush_with(slot, !closed_client),
+            _ => self.begin_flush(slot),
+        }
+        .unwrap();
+        let retirement = match &action {
+            SpawnAction::ForgetUnsynced { file, all } => {
+                let files = (0..Model::FILES).filter(|&index| *all || index == file % Model::FILES);
+                self.note_paths(slot, step, files, true);
+                Retirement::Forget
+            }
+            SpawnAction::Write { file, .. } => {
+                self.note_paths(slot, step, [file % Model::FILES], false);
+                Retirement::Mutation
+            }
+            // Only the returned objects identify which paths this LIST can retire.
+            SpawnAction::List { .. } => Retirement::Mutation,
+            _ => Retirement::None,
+        };
+        if !matches!(retirement, Retirement::None) {
+            self.note_shutdown_overlap(slot);
+        }
+        let peer_can_flush = barrier.is_some() && self.spawned_can_flush((slot, flush.built));
+        let owner = self.local_owner();
+        let held = &mut self.slots[slot];
+        let proc = held.process.as_mut().unwrap();
+        let is_owner = proc.cache.cache_store().local_cache().is_some();
+        if matches!(action, SpawnAction::Shutdown) {
+            proc.shutdown_started = true;
+            if is_owner && peer_can_flush {
+                proc.retirement_after_shutdown = true;
+            }
+        }
+        let cache = proc.cache.clone();
+        let mut version = None;
+        let mut applied = None;
+        let mut size_pending = [0; Model::FILES];
+        let mut witnessed = 0;
+        match &action {
+            SpawnAction::Write { file, size } => {
+                let file = file % Model::FILES;
+                version = self
+                    .model
+                    .write(file, step, size.map(|n| n.min(Self::MOST_FILE_BYTES)));
+                if spawn {
+                    applied = Some((file, held.store.next_mutation()));
+                }
+            }
+            SpawnAction::Read(read) => witnessed = proc.witnessed[read.file()],
+            SpawnAction::KnownSize { file } => {
+                floor = self.model.floor(file % Model::FILES);
+                if !is_owner && connected {
+                    size_pending = proc.pending;
+                }
+            }
+            _ => {}
+        }
+        let start = ActionStart {
+            concurrent: spawn || !self.spawned.is_empty(),
+            flush,
+            started: step,
+            witnessed,
+            current,
+            floor,
+            size_pending,
+            connected,
+            owner,
+            retirement,
+            barrier,
+        };
+        let written = version.clone();
+        let future = async move { action.execute(&cache, listed, version, floor).await };
+        if spawn {
+            self.slots[slot].process.as_mut().unwrap().unsynced = true;
+            #[cfg(test)]
+            let before = self.before_spawn.take();
+            let thread = thread::spawn(move || {
+                #[cfg(test)]
+                if let Some(wait) = before {
+                    wait();
+                }
+                block_on(future)
+            });
+            self.spawned.push(Spawned { start, thread });
+            if let Some((file, applied)) = applied {
+                applied.recv().unwrap();
+                self.record_write(slot, file, written, is_owner);
+            }
+        } else {
+            let outcome = self.drive(slot, future);
+            if let Outcome::Write(file) = outcome {
+                self.record_write(slot, file, written, is_owner);
+            }
+            self.complete(start, outcome, step);
+        }
+    }
+
+    fn record_write(
+        &mut self,
+        slot: usize,
+        file: usize,
+        version: Option<model::Version>,
+        is_owner: bool,
+    ) {
+        // A peer read can promote this handle before put_opts stages the payload.
+        let cache = &self.process(slot).unwrap().cache;
+        if self.settings.is_write_through()
+            && (is_owner || cache.cache_store().local_cache().is_some())
+            && let Some(version) = &version
+        {
+            self.written_paths[file] = true;
+            self.other_chunks += version.content().size().div_ceil(BLOCK_SIZE_U64);
+        }
+        block_on(self.remote.record(file, version));
+    }
+
+    fn complete(&mut self, start: ActionStart, outcome: Outcome, step: usize) {
+        self.finish_flush(&start.flush);
+        if matches!(outcome, Outcome::Listed(Some(_)) | Outcome::Write(_))
+            || matches!(outcome, Outcome::Forget { connected, .. } if connected || start.connected)
+            || matches!(&outcome, Outcome::List(objects) if !objects.is_empty())
+        {
+            // A live sender can reconnect, disconnect, or drop before Join observes its result.
+            self.note_owner_retirement();
+        }
+        let ActionStart {
+            concurrent,
+            flush: Flush { slot, built, .. },
+            started,
+            witnessed,
+            current,
+            floor,
+            size_pending,
+            connected,
+            owner,
+            barrier,
+            ..
+        } = start;
+        if let Outcome::Read(read, answer) = outcome {
+            self.check_and_record_answer(slot, &read, built, witnessed, started, &answer);
+            return;
+        }
+        if let Outcome::Size(file, Some(size)) = outcome {
+            // The owner processes earlier forgets before the size request. A later
+            // mutation can precede Join but cannot constrain this answer.
+            if started > self.last_kill {
+                self.model.retire(size_pending);
+            }
+            self.model.check_size(file, floor, size_pending[file], size);
+        }
+        if let Outcome::Shutdown(result, client) = outcome {
+            if client.is_some() {
+                self.allow_direct(started, Some(slot));
+            } else if self.settings.on_disk {
+                self.allow_uncached(started, |_| true);
+            }
+            self.finish_shutdown(slot, barrier.unwrap(), result, client);
+            self.disruptions.push((started, None));
+            return;
+        }
+        // A dropped sender can still retire the owner's blocks before Join.
+        if let Outcome::Forget { file, all, .. } = outcome {
+            self.allow_uncached(started, |read| all || file == read.file);
+            self.disruptions.push((started, None));
+        }
+        // LIST can see new paths after spawn, even after the script drops its client.
+        let mut listed = Vec::new();
+        if let Outcome::List(objects) = &outcome {
+            for meta in objects {
+                let (file, version) = self.remote.listed_step(meta, &current);
+                assert!(version >= current[file]);
+                listed.push((file, version));
+            }
+            if owner != Some((slot, built)) {
+                self.note_client_paths(
+                    (slot, built),
+                    started,
+                    step,
+                    listed.iter().map(|&(file, _)| file),
+                    false,
+                );
+            }
+        }
+        if self.process(slot).is_none_or(|proc| proc.built != built) {
+            return;
+        }
+        let same_owner = owner.is_some() && owner == self.local_owner();
+        let proc = self.slots[slot].process.as_mut().unwrap();
+        let mut retired = [0; Model::FILES];
+        match outcome {
+            Outcome::Read(..) => unreachable!(),
+            Outcome::Listed(rejected) => {
+                if let Some((file, step)) = rejected {
+                    assert!(
+                        step < self.model.current_steps()[file],
+                        "rejected the current listed version of file {file}"
+                    );
+                }
+                proc.unsynced = true;
+                return;
+            }
+            Outcome::Size(_, size) => {
+                if !concurrent && proc.shutdown && proc.cache.cache_store().local_cache().is_none()
+                {
+                    assert_eq!(size, None);
+                }
+            }
+            Outcome::Forget { file, all, .. } => {
+                proc.unsynced = true;
+                for (index, step) in current.into_iter().enumerate() {
+                    if all || file == index {
+                        proc.pending[index] = proc.pending[index].max(step);
+                    }
+                }
+                return;
+            }
+            Outcome::List(objects) => {
+                let can_evict = self
+                    .settings
+                    .max_tracked_paths
+                    .is_some_and(|n| n < Model::FILES);
+                for (meta, (file, step)) in objects.into_iter().zip(listed) {
+                    proc.witnessed[file] = proc.witnessed[file].max(step);
+                    // FIFO eviction can fence out a later LIST result, or evict an earlier
+                    // entry before LIST returns. Post-LIST inspection skips both: the caller
+                    // sees every listed version, while only entries still verified at the end
+                    // are required to have retired on the owner.
+                    if !can_evict || proc.verified_list_entry(meta) {
+                        retired[file] = step;
+                    }
+                }
+            }
+            Outcome::Write(file) => {
+                if !concurrent && same_owner {
+                    assert_eq!(
+                        proc.unconfirmed(),
+                        0,
+                        "write from slot {slot} missed the owner"
+                    );
+                }
+                proc.witnessed[file] = proc.witnessed[file].max(started);
+                retired[file] = started;
+            }
+            Outcome::Shutdown(..) => unreachable!(),
+        }
+        // Retain queued retirements in `proc.pending` whenever a post-shutdown or disconnected
+        // client's `deliver_once` had no live owner to reach, retiring once a barrier confirms.
+        if started > self.last_kill {
+            let proc = self.slots[slot].process.as_mut().unwrap();
+            for (pending, floor) in proc.pending.iter_mut().zip(retired) {
+                *pending = (*pending).max(floor);
+            }
+            let owner_now = self.local_owner();
+            let proc = self.slots[slot].process.as_mut().unwrap();
+            let delivered = proc.connected()
+                || (proc.shutdown
+                    && (connected
+                        || (same_owner && proc.unconfirmed() == 0)
+                        || (owner_now.is_some() && !concurrent && proc.unconfirmed() == 0)));
+            if delivered {
+                self.model.retire(retired);
+                if !concurrent {
+                    self.model.retire(std::mem::take(&mut proc.pending));
+                    proc.unsynced = false;
+                }
+            } else {
+                proc.unsynced = true;
+            }
+        }
+    }
+}
