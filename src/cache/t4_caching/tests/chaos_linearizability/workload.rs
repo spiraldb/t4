@@ -269,7 +269,7 @@ impl ChaosWorkload {
         for handle in handles {
             handle.join().unwrap();
         }
-        self.verify_settled_and_converged(&store);
+        self.verify_settled_and_converged(&store, 0);
     }
 
     pub(super) fn run_shared_takeover_scenario(&self, steps_per_worker: usize) {
@@ -372,10 +372,10 @@ impl ChaosWorkload {
             "shared client takes over cache ownership after mid-run owner drop",
         );
 
-        self.verify_settled_and_converged(&client);
+        self.verify_settled_and_converged(&client, 1);
     }
 
-    fn verify_settled_and_converged(&self, store: &T4Caching) {
+    fn verify_settled_and_converged(&self, store: &T4Caching, actor_id: usize) {
         self.chaos.set_chaos(false);
         self.chaos.clear_faults();
 
@@ -425,7 +425,7 @@ impl ChaosWorkload {
             .expect("post-chaos listing succeeds");
         for meta in &listed {
             if let Some(path_idx) = self.oracle.catalog().path_index(&meta.location) {
-                let (_, floor_meta) = self.oracle.floors(0, path_idx);
+                let (_, floor_meta) = self.oracle.floors(actor_id, path_idx);
                 self.oracle
                     .verify_meta(path_idx, meta, floor_meta, "final list");
             }
@@ -547,7 +547,11 @@ impl ChaosOp {
     fn touches_other_paths(self) -> bool {
         matches!(
             self,
-            Self::List | Self::CancelMidPoll | Self::Copy | Self::DeleteStream
+            Self::List
+                | Self::CancelMidPoll
+                | Self::Copy
+                | Self::DeleteStream
+                | Self::TimestampRead
         )
     }
 }
@@ -709,7 +713,6 @@ impl ChaosWorker {
     fn copy(&self, store: &T4Caching, actor: usize, from: usize, to: usize) {
         let catalog = self.oracle.catalog();
         self.head(store, actor, to);
-        let before = self.oracle.highest_seq(to);
         let source = catalog.path(from);
         let destination = catalog.path(to);
         if self.rng.chance(1, 2) {
@@ -725,7 +728,7 @@ impl ChaosWorker {
             self.exec.drive(store.copy(source, destination))
         };
         match result {
-            Ok(()) => self.oracle.note_completed_local_mutation(actor, to, before),
+            Ok(()) => self.oracle.note_completed_local_mutation(actor, to),
             Err(object_store::Error::NotFound { .. }) => {
                 self.oracle.note_missing_source(actor, from, source_before);
             }
@@ -858,7 +861,6 @@ impl ChaosWorker {
         self.exec
             .drive(upload.put_part(payload.slice(512..).into()))
             .unwrap();
-        let before = self.oracle.highest_seq(idx);
         if self.rng.chance(1, 2) {
             let (_, other) = self.oracle.allocate_next_payload(idx);
             let (multipart, put) = self
@@ -869,8 +871,7 @@ impl ChaosWorker {
         } else {
             self.exec.drive(upload.complete()).unwrap();
         }
-        self.oracle
-            .note_completed_local_mutation(actor, idx, before);
+        self.oracle.note_completed_local_mutation(actor, idx);
     }
 
     fn delete_stream(&self, store: &T4Caching, actor: usize, idx: usize) {
@@ -891,22 +892,18 @@ impl ChaosWorker {
         ];
         let mut results = store.delete_stream(stream::iter(items).boxed());
         for target in [idx, other] {
-            let before = self.oracle.highest_seq(target);
             let deleted = self.exec.drive(results.next()).unwrap().unwrap();
             assert_eq!(&deleted, catalog.path(target));
-            self.oracle
-                .note_completed_local_mutation(actor, target, before);
+            self.oracle.note_completed_local_mutation(actor, target);
             if target == idx {
                 assert!(matches!(
                     self.exec.drive(results.next()),
                     Some(Err(object_store::Error::Generic { store: "input", .. }))
                 ));
                 if self.rng.chance(1, 2) {
-                    let before = self.oracle.highest_seq(other);
                     if let Some(result) = self.exec.cancel_after_polls(results.next(), 1) {
                         assert_eq!(&result.unwrap().unwrap(), catalog.path(other));
-                        self.oracle
-                            .note_completed_local_mutation(actor, other, before);
+                        self.oracle.note_completed_local_mutation(actor, other);
                     }
                     return;
                 }
@@ -1128,7 +1125,6 @@ impl ChaosWorker {
             }
             // Local `store.put` (with attributes half the time)
             ChaosOp::Put => {
-                let seq_before = self.oracle.highest_seq(path_idx);
                 let (version_index, payload) = self.oracle.allocate_next_payload(path_idx);
                 let opts: PutOptions = if version_index.is_multiple_of(2) {
                     Attributes::from_iter([(
@@ -1147,14 +1143,15 @@ impl ChaosWorker {
                     .drive(store.put_opts(&path, payload.into(), opts))
                     .expect("local put succeeds");
                 self.oracle
-                    .note_completed_local_mutation(actor_id, path_idx, seq_before);
+                    .note_completed_local_mutation(actor_id, path_idx);
             }
             // Local `store.delete`
             ChaosOp::Delete => {
-                let seq_before = self.oracle.highest_seq(path_idx);
-                drop(self.exec.drive(store.delete(&path)));
+                self.exec
+                    .drive(store.delete(&path))
+                    .expect("local delete succeeds");
                 self.oracle
-                    .note_completed_local_mutation(actor_id, path_idx, seq_before);
+                    .note_completed_local_mutation(actor_id, path_idx);
             }
             // External `write_behind`
             ChaosOp::WriteBehind => {

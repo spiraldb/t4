@@ -2,7 +2,115 @@
     clippy::cast_possible_truncation,
     reason = "The test fixtures use bounded ranges and low bytes for data patterns."
 )]
+use std::collections::BTreeSet;
+use std::sync::Mutex;
+
 use super::*;
+
+/// Only the last version and size for each path can survive a process crash.
+struct FetchedVersion {
+    version: String,
+    size: u64,
+    blocks: BTreeSet<u64>,
+}
+
+impl FetchedVersion {
+    fn new(handle: &t4::RemoteFile) -> Self {
+        Self {
+            version: handle.version().unwrap().to_owned(),
+            size: handle.size(),
+            blocks: BTreeSet::new(),
+        }
+    }
+
+    fn matches(&self, handle: &t4::RemoteFile) -> bool {
+        Some(self.version.as_str()) == handle.version() && self.size == handle.size()
+    }
+
+    fn covers(&self, range: &Range<u64>) -> bool {
+        (range.start / BLOCK..=(range.end - 1) / BLOCK).all(|block| self.blocks.contains(&block))
+    }
+
+    fn record_get(&mut self, version: Option<&str>, range: Range<u64>) {
+        assert_eq!(version, Some(self.version.as_str()));
+        self.blocks
+            .extend(range.start / BLOCK..=(range.end - 1) / BLOCK);
+    }
+}
+
+/// Track each GET range because a sibling request in the same batch can also increment `gets`.
+struct ReplayStore {
+    source: Arc<ReferenceStore>,
+    fetched: Mutex<BTreeMap<String, FetchedVersion>>,
+}
+
+impl ReplayStore {
+    fn new(source: Arc<ReferenceStore>) -> Arc<Self> {
+        Arc::new(Self {
+            source,
+            fetched: Mutex::default(),
+        })
+    }
+
+    fn reboot_host(&self, sim: &Simulation) {
+        sim.reboot_host();
+        self.fetched.lock().unwrap().clear();
+    }
+
+    fn fetched_range(&self, handle: &t4::RemoteFile, range: &Range<u64>) -> bool {
+        self.fetched
+            .lock()
+            .unwrap()
+            .get(handle.path())
+            .is_some_and(|file| file.matches(handle) && file.covers(range))
+    }
+
+    async fn read(&self, handle: &t4::RemoteFile, range: Range<u64>) -> Bytes {
+        // GET lacks the file size. Each batch reads distinct paths, so the handle
+        // identifies the version for every GET until this read completes.
+        let needs_get = {
+            let mut fetched = self.fetched.lock().unwrap();
+            let file = fetched
+                .entry(handle.path().to_owned())
+                .or_insert_with(|| FetchedVersion::new(handle));
+            if !file.matches(handle) {
+                *file = FetchedVersion::new(handle);
+            }
+            !file.covers(&range)
+        };
+        let before = self.source.gets();
+        let bytes = handle.read(range.clone(), None).await.unwrap();
+        if needs_get {
+            assert!(
+                self.source.gets() > before && self.fetched_range(handle, &range),
+                "missing GET for {} {:?} size {} {range:?} after retirement",
+                handle.path(),
+                handle.version(),
+                handle.size(),
+            );
+        }
+        bytes
+    }
+}
+
+#[async_trait]
+impl RemoteStorage for ReplayStore {
+    async fn get(
+        &self,
+        path: &str,
+        version: Option<&str>,
+        range: Range<u64>,
+    ) -> RemoteResult<RemoteByteStream> {
+        let body = self.source.get(path, version, range.clone()).await?;
+        self.fetched
+            .lock()
+            .unwrap()
+            .get_mut(path)
+            .unwrap()
+            .record_get(version, range);
+        Ok(body)
+    }
+}
 
 #[derive(Debug, PartialEq, Eq)]
 struct ReplayTranscript {
@@ -47,6 +155,7 @@ impl ReplayTranscript {
         let file_len = (BLOCKS_PER_FILE * BLOCK) as usize;
         let paths: Vec<String> = (0..PATH_COUNT).map(|i| format!("obj_{i}")).collect();
         let store = ReferenceStore::new(entries.iter().cloned());
+        let replay = ReplayStore::new(Arc::clone(&store));
 
         let memory_blocks = 1 + rng.next_usize(2) as u64;
         let bounded = rng.next_usize(2) == 1;
@@ -57,7 +166,7 @@ impl ReplayTranscript {
                 .collect::<Vec<_>>()
         };
         let build = || {
-            let builder = RemoteCache::builder(Arc::<ReferenceStore>::clone(&store))
+            let builder = RemoteCache::builder(Arc::<ReplayStore>::clone(&replay))
                 .with_memory_capacity(memory_blocks * BLOCK)
                 .with_disk_file("nvme0.cache", 2 * BLOCK)
                 .with_disk_file("nvme1.cache", 2 * BLOCK)
@@ -70,7 +179,7 @@ impl ReplayTranscript {
             };
             let cache = builder.build().unwrap();
             assert!(matches!(
-                RemoteCache::builder(Arc::<ReferenceStore>::clone(&store))
+                RemoteCache::builder(Arc::<ReplayStore>::clone(&replay))
                     .with_memory_capacity(BLOCK)
                     .with_disk_file("nvme1.cache", 2 * BLOCK)
                     .with_simulation(&sim)
@@ -102,13 +211,14 @@ impl ReplayTranscript {
             let range = offset..(offset + len).min(file_len as u64);
             let handle = &handles[path_idx][ver_idx];
             if let Some(bytes) = handle.try_read_memory(range.clone()) {
+                assert!(replay.fetched_range(handle, &range));
                 assert_eq!(bytes, store.expected(path, Some(version), range.clone()));
             }
             let expected = store.expected(path, Some(version), range.clone());
             let (mut batch_reads, wakes) = exec
-                .drive_all_recording(vec![Box::pin(async move {
-                    handle.read(range, None).await.unwrap()
-                }) as BoxFuture<'_, Bytes>]);
+                .drive_all_recording(vec![
+                    Box::pin(replay.read(handle, range)) as BoxFuture<'_, Bytes>
+                ]);
             let got = batch_reads.pop().unwrap();
             assert_eq!(got, expected);
             reads.push(got);
@@ -151,7 +261,6 @@ impl ReplayTranscript {
 
         // Verify torn-tail replay preserves the committed prefix across both 12-byte record
         // header cuts and record body cuts rather than falling back to a cold start.
-        let committed_base_len = sim.file_size("t4.log").unwrap();
         for idx in 0..1 + memory_blocks as usize {
             verify_read(
                 &handles,
@@ -163,8 +272,9 @@ impl ReplayTranscript {
                 &mut wake_orders,
             );
         }
-        // Step the writer once so `flush_batch_paths` appends the record while its chunk writes
-        // stay pending in flight (before overwriting any committed chunk on disk).
+        // The reads can append a Free for obj_2/v1. Preserve that record.
+        // Tear only the next writer append before its chunk writes reach disk.
+        let committed_base_len = sim.file_size("t4.log").unwrap();
         assert!(sim.step());
         assert!(sim.pending_io_count() > 0);
         let grown_len = sim.file_size("t4.log").unwrap();
@@ -212,7 +322,7 @@ impl ReplayTranscript {
             let before_shorter = store.gets();
             let disk_reads_before_shorter = sim.io_stats().chunk_reads();
             assert_eq!(
-                exec.drive(shorter.read(BLOCK..BLOCK + 512, None)).unwrap(),
+                exec.drive(replay.read(&shorter, BLOCK..BLOCK + 512)),
                 store.expected(&paths[0], Some("v1"), BLOCK..BLOCK + 512)
             );
             assert_eq!(store.gets(), before_shorter + 1);
@@ -309,9 +419,8 @@ impl ReplayTranscript {
                         let range = offset..(offset + len).min(file_len as u64);
                         expected_slices.push(store.expected(path, Some(version), range.clone()));
                         let handle = handles[path_idx][active_version[path_idx]].clone();
-                        futs.push(Box::pin(
-                            async move { handle.read(range, None).await.unwrap() },
-                        ));
+                        let replay = &replay;
+                        futs.push(Box::pin(async move { replay.read(&handle, range).await }));
                     }
                     let (got_batch, wakes) = exec.drive_all_recording(futs);
                     assert_eq!(got_batch, expected_slices);
@@ -393,7 +502,7 @@ impl ReplayTranscript {
                         } else if restart == 12 {
                             sim.crash_process();
                         } else {
-                            sim.reboot_host();
+                            replay.reboot_host(&sim);
                         }
                         dead_caches.push((step + 2 + usize::from(op % 3), cache));
                     }
@@ -462,7 +571,9 @@ impl ReplayTranscript {
 
 #[test]
 fn seeded_replay_is_bit_for_bit_deterministic_across_seeded_workloads() {
-    const SEEDS: [u64; 8] = [1, 2, 3, 7, 42, 99, 2025, 0x5eed_cafe];
+    // Seed 11 revisits obj_2/v1 after the torn tail. Seed 535 reads retired
+    // obj_0/v1 in a cross-block batch after a crash.
+    const SEEDS: [u64; 10] = [1, 2, 3, 7, 11, 42, 99, 535, 2025, 0x5eed_cafe];
 
     let file_len = (3 * BLOCK) as usize;
     let entries: Vec<(String, Option<String>, Bytes)> = (0..4usize)

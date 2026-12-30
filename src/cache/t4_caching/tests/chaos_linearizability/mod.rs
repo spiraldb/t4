@@ -3,6 +3,7 @@
     reason = "An unexpected result fails the scenario."
 )]
 use std::collections::BTreeMap;
+use std::collections::HashMap;
 use std::collections::VecDeque;
 use std::fmt;
 use std::future::Future;
@@ -302,6 +303,7 @@ impl VersionRecord {
 #[derive(Default)]
 struct PathHistory {
     latest_seq: u64,
+    local_mutations: HashMap<thread::ThreadId, u64>,
     active_steps: usize,
     step_entries: u64,
     contended: bool,
@@ -312,6 +314,20 @@ struct PathHistory {
     by_seq: BTreeMap<u64, VersionRecord>,
     retired_below_byte_seq: u64,
     retired_below_meta_seq: [u64; LinearizabilityOracle::MAX_ACTORS],
+}
+
+impl PathHistory {
+    fn record_mutation(&mut self, origin: MutationOrigin) -> u64 {
+        self.latest_seq += 1;
+        self.last_origin = Some(origin);
+        if origin == MutationOrigin::LocalCache {
+            // Each worker polls its own requests. A multipart/PUT pair completes
+            // together, so the later commit sets the floor for both.
+            self.local_mutations
+                .insert(thread::current().id(), self.latest_seq);
+        }
+        self.latest_seq
+    }
 }
 
 /// Per-path monotonicity, retirement, and byte-integrity oracle shared across concurrent actors.
@@ -361,9 +377,12 @@ impl LinearizabilityOracle {
         )
     }
 
-    fn note_completed_local_mutation(&self, actor_id: usize, path_idx: usize, seq_before: u64) {
-        let retired_floor = seq_before + 1;
+    fn note_completed_local_mutation(&self, actor_id: usize, path_idx: usize) {
         let mut hist = self.lock_path(path_idx);
+        let retired_floor = hist
+            .local_mutations
+            .remove(&thread::current().id())
+            .expect("the worker must commit its mutation before completion");
         hist.retired_below_byte_seq = hist.retired_below_byte_seq.max(retired_floor);
         hist.retired_below_meta_seq[actor_id] =
             hist.retired_below_meta_seq[actor_id].max(retired_floor);
@@ -407,22 +426,19 @@ impl LinearizabilityOracle {
 
     fn record_store_put(&self, path_idx: usize, mut record: VersionRecord, origin: MutationOrigin) {
         let mut hist = self.lock_path(path_idx);
-        hist.latest_seq += 1;
-        let seq = hist.latest_seq;
+        let seq = hist.record_mutation(origin);
         if origin != MutationOrigin::Rollback {
             record.meta.last_modified = (std::time::UNIX_EPOCH + Duration::from_secs(seq)).into();
             record.meta.version = Some(seq.to_string());
         }
         hist.current_seq = Some(seq);
-        hist.last_origin = Some(origin);
         hist.by_seq.insert(seq, record);
     }
 
     fn record_store_delete(&self, path_idx: usize, origin: MutationOrigin) {
         let mut hist = self.lock_path(path_idx);
-        hist.latest_seq += 1;
+        hist.record_mutation(origin);
         hist.current_seq = None;
-        hist.last_origin = Some(origin);
     }
 
     fn pick_known_meta(&self, path_idx: usize, pick_latest: bool) -> ObjectMeta {
@@ -505,7 +521,10 @@ impl LinearizabilityOracle {
     }
 
     fn leave_step(&self, idx: usize) {
-        self.lock_path(idx).active_steps -= 1;
+        let mut hist = self.lock_path(idx);
+        hist.active_steps -= 1;
+        // A delete stream can stop after the store commits but before it returns.
+        hist.local_mutations.remove(&thread::current().id());
     }
 
     fn note_store_get(&self, idx: usize) {
@@ -1356,6 +1375,37 @@ impl AtRestCheck {
             .wait_until_at_rest(Duration::from_secs(5))
             .unwrap_or_else(|error| panic!("cache did not quiesce for check_at_rest: {error}"));
     }
+}
+
+#[test]
+fn mutation_floors_follow_commit_order_when_responses_race() {
+    let catalog = VersionCatalog::build_with_paths(vec![Path::from("key")]);
+    TestSchedule::check(move || {
+        let oracle = LinearizabilityOracle::new(Arc::clone(&catalog));
+        let store = ChaosObjectStore::with_oracle(0, Arc::clone(&oracle));
+        store.set_chaos(false);
+        let path = catalog.path(0);
+        store.write_behind(path, catalog.payload(0, 1).clone());
+        block_on(store.put(path, catalog.payload(0, 2).clone().into())).unwrap();
+
+        // Both workers report completion after the external overwrite.
+        // The order of their reports must not affect either floor.
+        let (overwritten, ready) = mpsc::channel();
+        let peer = Arc::clone(&oracle);
+        let worker = thread::spawn(move || {
+            let path = peer.catalog().path(0);
+            block_on(store.delete(path)).unwrap();
+            store.write_behind(path, peer.catalog().payload(0, 3).clone());
+            overwritten.send(()).unwrap();
+            peer.note_completed_local_mutation(1, 0);
+        });
+
+        ready.recv().unwrap();
+        oracle.note_completed_local_mutation(0, 0);
+        worker.join().unwrap();
+        assert_eq!(oracle.floors(0, 0), (3, 2));
+        assert_eq!(oracle.floors(1, 0), (3, 3));
+    });
 }
 
 #[test]
