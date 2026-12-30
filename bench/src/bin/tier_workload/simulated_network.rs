@@ -353,7 +353,7 @@ fn straggler_config(smoke: bool) -> super::WorkloadConfig {
 async fn only_smoke_credits_late_responses_above_the_get_limit() {
     use t4_bench::synthetic_objects::SyntheticObjects;
 
-    for (smoke, limit) in [(false, 172), (true, 64)] {
+    for (smoke, limit) in [(false, 172), (true, 129)] {
         let config = straggler_config(smoke);
         let runner = WorkloadRunner::new(&config, super::ScenarioFilter::SimulatedNetwork);
         let block = Path::from("block");
