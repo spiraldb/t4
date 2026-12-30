@@ -696,23 +696,25 @@ impl KnownFiles {
             return KnownFile::snapshot(location, meta, attributes, None, 0);
         }
         let compatible = current
-            .map(|(_, entry)| entry)
-            .filter(|entry| entry.file.has_bytes_of(meta));
-        let barrier_gen = if compatible.as_ref().is_none_or(|entry| !entry.file.verified) {
+            .as_ref()
+            .map(|(_, entry)| entry.file.as_ref())
+            .filter(|file| file.has_bytes_of(meta));
+        let barrier_gen = if compatible.is_none_or(|file| !file.verified) {
             self.retire_cache_paths(Some((key, Self::other_versions(meta))))
         } else {
             0
         };
-        let file = KnownFile::snapshot(
-            location,
-            meta,
-            attributes,
-            compatible.as_ref().map(|entry| entry.file.as_ref()),
-            barrier_gen,
-        );
+        let file = KnownFile::snapshot(location, meta, attributes, compatible, barrier_gen);
+        if let Some((_, previous)) = &current
+            && !previous.file.has_strong_etag
+            && !file.has_strong_etag
+            && previous.file.matches_untagged(meta)
+        {
+            file.slot.inherit_lineage(&previous.file.slot);
+        }
         // Transfer ownership before insertion. Another stripe can evict either entry.
         let entry = KnownEntry::new(&file);
-        drop(compatible);
+        drop(current);
         self.metas.insert_observed(key, |obs| {
             entry.publish(obs);
             entry
@@ -851,11 +853,16 @@ impl KnownFiles {
     pub(super) fn forget_if_current(&self, file: &Arc<KnownFile>) -> bool {
         let key = Self::key(&file.meta.location);
         let mut writes = self.stripe_for(key).writes.lock();
+        let Some(lineage) = file.slot.lineage() else {
+            return false;
+        };
         let action = match self.metas.read(key, |entry| {
-            (
-                Arc::ptr_eq(&entry.file, file) || entry.file.matches_untagged(&file.meta),
-                entry.file.verified,
-            )
+            // Only an explicit version can connect snapshots across a removal.
+            let same = entry.file.slot.lineage() == Some(lineage)
+                || (file.meta.version.is_some()
+                    && entry.file.meta.version == file.meta.version
+                    && entry.file.matches_untagged(&file.meta));
+            (same, entry.file.verified)
         }) {
             Some((false, verified)) => MetasMutation::BumpCompatibleObservation { verified },
             Some((true, _)) | None => MetasMutation::Remove,

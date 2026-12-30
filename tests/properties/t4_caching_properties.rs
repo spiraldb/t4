@@ -1,6 +1,7 @@
 #[cfg(feature = "__fuzz")]
 use std::time::Duration;
 
+use arbtest::arbitrary;
 use arbtest::arbtest;
 use pollster::block_on;
 #[cfg(feature = "__fuzz")]
@@ -12,6 +13,7 @@ use t4_models::Scenario;
 
 use super::PropertyBudget;
 use super::equivalence::EquivalenceHarness;
+use super::equivalence::WriteIdentity;
 use super::equivalence::{self};
 
 #[cfg(feature = "__fuzz")]
@@ -53,9 +55,20 @@ impl T4CachingRunner {
         block_on(EquivalenceHarness::<ActiveInspector>::new(&scenario).run(ops));
     }
 
-    fn run(scenario: &Scenario) {
-        let mut harness = EquivalenceHarness::<ActiveInspector>::new(scenario);
+    fn run(scenario: &Scenario, u: &mut arbitrary::Unstructured<'_>) -> arbitrary::Result<()> {
+        let mut writes = Vec::new();
+        for op in scenario.operations() {
+            if matches!(op, Op::Put { .. } | Op::PutBehind { .. }) {
+                writes.push(*u.choose(&[
+                    WriteIdentity::ETag,
+                    WriteIdentity::Version,
+                    WriteIdentity::Untagged,
+                ])?);
+            }
+        }
+        let mut harness = EquivalenceHarness::<ActiveInspector>::with_writes(scenario, writes);
         block_on(harness.run(scenario.operations()));
+        Ok(())
     }
 }
 
@@ -64,7 +77,7 @@ fn t4_caching_matches_reference_model() {
     let mut completed = 0usize;
     arbtest(|u| {
         let scenario = Scenario::arbitrary_bounded(u, 2, 16, true)?;
-        T4CachingRunner::run(&scenario);
+        T4CachingRunner::run(&scenario, u)?;
         completed += 1;
         Ok(())
     })
@@ -113,6 +126,74 @@ fn untagged_versioned_spans_forget_deleted_metadata_after_a_failed_retry() {
 }
 
 #[test]
+fn invalid_range_after_shrink_can_leave_untagged_metadata_for_head() {
+    use t4_models::ByteRange;
+    use t4_models::FileName;
+    use t4_models::FileSize;
+    use t4_models::ReadRequest;
+
+    let scenario =
+        Scenario::arbitrary_bounded(&mut arbitrary::Unstructured::new(&[5; 64]), 1, 0, true)
+            .unwrap();
+    let file = FileName::new(0);
+    for identity in [WriteIdentity::Version, WriteIdentity::Untagged] {
+        for range in [ByteRange::Bounded(80..90), ByteRange::Offset(80)] {
+            // The store rejects the range, but it fits the size that the cache knows.
+            let ops = [
+                Op::Put {
+                    file,
+                    size: FileSize::new(100),
+                },
+                Op::PutBehind {
+                    file,
+                    size: FileSize::new(64),
+                },
+                Op::Get(ReadRequest::new(file, range)),
+                Op::Head { file },
+            ];
+            let writes = vec![identity, WriteIdentity::ETag];
+            block_on(
+                EquivalenceHarness::<ActiveInspector>::with_writes(&scenario, writes).run(&ops),
+            );
+        }
+    }
+}
+
+#[test]
+fn mixed_writes_retire_the_missing_pin_before_the_next_head() {
+    use t4_models::FileName;
+    use t4_models::FileSize;
+
+    let scenario =
+        Scenario::arbitrary_bounded(&mut arbitrary::Unstructured::new(&[5; 64]), 1, 0, true)
+            .unwrap();
+    let file = FileName::new(0);
+    let size = FileSize::new(64);
+    let ops = [
+        // Step zero opens and lists the first version. The overwrite preserves its size.
+        Op::Put { file, size },
+        Op::PutBehind { file, size },
+        Op::GetRanges {
+            file,
+            spans: [0..8, 8..16],
+        },
+        Op::Head { file },
+        Op::PutBehind { file, size },
+        Op::GetRanges {
+            file,
+            spans: [0..8, 64..65],
+        },
+        Op::Head { file },
+    ];
+    let writes = vec![
+        WriteIdentity::Version,
+        WriteIdentity::Untagged,
+        WriteIdentity::ETag,
+    ];
+    block_on(EquivalenceHarness::<ActiveInspector>::with_writes(&scenario, writes).run(&ops));
+}
+
+#[test]
 fn t4_caching_deterministic_seeds() {
     let mut completed = 0usize;
     let mut saw_memory_only = false;
@@ -143,7 +224,7 @@ fn t4_caching_deterministic_seeds() {
                 .operations()
                 .iter()
                 .any(|op| matches!(op, Op::Kill { .. }));
-            T4CachingRunner::run(&scenario);
+            T4CachingRunner::run(&scenario, u)?;
             completed += 1;
             Ok(())
         })
