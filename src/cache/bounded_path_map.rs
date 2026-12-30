@@ -48,7 +48,7 @@ pub(in crate::cache) struct Observations {
     lineage_gen: StdAtomicU64,
 }
 
-#[cfg(any(test, feature = "object-store"))]
+#[cfg(feature = "object-store")]
 impl Observations {
     pub(in crate::cache) fn inherit_lineage(&self, previous: &Self) {
         if let Some(lineage) = previous.lineage() {
