@@ -11,7 +11,7 @@
 | **Miri** | Undefined behavior, aliasing, and alignment in pure-Rust unit tests | CI-only (see [Miri](#undefined-behavior-checking-miri)) | PR, `merge_group`, push to `main` (`miri` job) |
 | **Shuttle** | Multi-threaded races and deadlocks under Probabilistic Concurrency Testing (PCT) schedules (`12-seeded-concurrency-tests.md`) | `cargo test --locked --features shuttle` | PR and push to `main` (Linux + macOS). `merge_group` (Linux). Nightly fresh seeds |
 | **Deterministic simulation (`t4::sim`)** | Zero-thread virtual clock, I/O reordering, disk/log faults, crash, and reboot | `cargo test --locked --features simulation,__fuzz --test simulation_dst` | PR, `merge_group`, push to `main` (Linux, macOS, Windows). Nightly 4096-seed sweep |
-| **Properties (`t4-models` + `arbtest`)** | Reference-model equivalence, at-rest/kill invariants, compaction, write-through | `cargo test --locked --features __fuzz --lib --test properties` | PR, `merge_group`, push to `main` (`.#tests`). Nightly 30 s budget + chaos sweep |
+| **Properties (`t4-models` + `arbtest`)** | Reference-model equivalence, at-rest/kill invariants, compaction, write-through | `cargo test --locked --features __fuzz --lib --test properties` | PR, `merge_group`, push to `main` (Linux and macOS via `.#tests`, Windows via Cargo). Nightly 30 s budget + chaos sweep |
 | **Transparency (`t4-ephyra`)** | Shrunk `ObjectStore` transparency tests (conditional reads, `HEAD`, listings) | `cargo test --locked -p t4-ephyra` | PR, `merge_group`, push to `main` (fixed seed). Nightly fresh seed |
 | **Fuzzing (`t4-fuzz`)** | Coverage-guided fuzzing across 6 targets (cache, log, frames, shared mode) | `TMPDIR=/dev/shm cargo fuzz run <target> -- -timeout=10` | PR compile check (`.#workspace`). Nightly 25-minute run per target |
 
@@ -34,6 +34,7 @@ Enabling `--features simulation` exposes `t4::sim` (`src/sim/`). Pass a `&Simula
   - Chunk I/O fault injectors include `fail_next_chunk_read(kind)`, `short_read_next_chunk(max_bytes)`, and `fail_next_chunk_write(kind)`.
   - Log fault injectors include `fail_next_log_append(kind)` and `tear_next_log_append(keep_bytes)` (writes `keep_bytes`, then returns `WriteZero`).
   - Space and file helpers include `set_free_space(Option<u64>)`, `truncate_file(path, size)`, `file_size(path)`, and `read_file(path)`.
+  - `set_device_overwrites_allocate_blocks(device, true)` models [copy-on-write allocation](13-persistence.md) on one device. Other devices retain their own modes.
   - Inspection helpers expose `boot_id()` and `io_stats()`. `SimIoStats` tracks chunk reads, chunk writes, log appends, bytes read, and bytes written.
 - Crash and reboot lifecycles:
   - `crash_process()` simulates `SIGKILL`. It advances `process_epoch`, releases simulated `flock` locks, aborts live workers and writers in that epoch, and discards unlanded in-flight I/Os and unflushed log records. It preserves `boot_id` and landed disk and log bytes.
@@ -106,7 +107,10 @@ CI runs `nix build -L .#loom` (Clippy with `-D warnings` plus the Loom test suit
 
 ## Undefined behavior checking (Miri)
 
-Miri runs in CI only. The workflow in `.github/workflows/rust-ci.yml` runs both nextest profiles from `.github/miri-nextest.toml`.
+Miri runs in CI only. The Linux job uses `nix develop .#miri` to enter the shell that `devShells.miri` defines.
+This shell supplies the Miri toolchain and `cargo-nextest`.
+
+The workflow runs both nextest profiles from `.github/miri-nextest.toml`.
 Both profiles disable default features. The `default` profile uses no extra features. The `simulation` profile enables the `simulation` feature.
 
 The default profile runs `concurrent_pins_and_owned_holds_delay_reuse` directly on `ChunkTable`.
@@ -188,14 +192,26 @@ PR CI compiles all `t4-fuzz` binaries with `RUSTFLAGS="--cfg t4_simulated"` in `
 
 ## CI and benchmark gates
 
-- `.github/workflows/rust-ci.yml` runs on PR, `merge_group`, and push to `main`:
-  - The Linux `ci` job builds `.#fmt`, `.#clippy`, `.#tests`, `.#loom`, `.#proofs`, and `.#deslop`.
-  - `nix build -L .#deslop` runs `deslop-please` in ten configurations across targets, features, and custom Rust flags. Each run uses `.deslop-please.allow`.
-  - `macos` builds `.#clippy` and `.#tests` on all three events.
-  - `windows` runs Clippy and the platform tests on all three events. Its matrix includes `t4-models`, default features, no default features, simulation, and Shuttle.
-  - `shuttle` builds `.#shuttle` on Linux and macOS for PR and push to `main`, and on Linux only for `merge_group`.
+- `.github/workflows/rust-ci.yml` runs on PRs and merge groups. Pushes to `main` and manual dispatches also start the workflow.
+  - The Linux `ci` job builds `.#fmt` and `.#lint` alongside the Rust checks.
+    - `.#fmt` checks Rust with `rustfmt` and TOML with `taplo`. It runs `yamllint` on the workflow configuration and `ruff format --check` on `bench/ci`.
+    - `.#lint` runs `typos` and `ruff check`. Ruff checks the Python code in `bench/ci`.
+    - The Rust checks include `.#clippy` and `.#tests`. Linux also builds `.#loom` and `.#proofs`.
+    - `.#deslop` runs `deslop-please` in ten configurations. Each run uses `.deslop-please.allow`.
+  - `macos` builds `.#clippy` and `.#tests`.
+  - `windows` runs Clippy and tests with and without default features. It also tests `t4-models` and Shuttle.
+    The simulation suite runs unit tests and `--test simulation_dst`. It also runs `cargo test --locked -p t4 --features simulation,__fuzz --test properties`.
+  - `shuttle` builds `.#shuttle` on Linux and macOS. For merge groups, it runs only on Linux.
   - `miri` runs the Linux Miri check with the zero-match filter guard.
-  - `workspace` is path-filtered on PR and `merge_group`, and always runs on push to `main`. It builds `.#workspace` (workspace check, `t4-fuzz` simulated check, fixed-seed `t4-ephyra`) and `.#bench-smoke` (Python harness unit tests plus dev-profile smoke runs of `tier_workload`, `cold_reads`, and `disk_restart`).
+  - `workspace` uses path filters on PRs and merge groups. It always runs on pushes to `main` and manual dispatches.
+    - `.#workspace` runs Clippy across the workspace and tests the `object-store` feature without defaults. It also tests `query-bench` and runs `t4-ephyra` with a fixed seed.
+    - The same check runs Clippy on simulated `t4-fuzz` targets. It runs `cargo-deny` with the rules in `deny.toml` for bans, licenses, and sources.
+    - `.#bench-smoke` runs Python tests and smoke tests for `tier_workload`, `cold_reads`, and `disk_restart`.
+  - `mq-deep-verify` runs on every merge group and manual dispatch. It also runs on internal PRs that change `fuzz/` or `.github/workflows/rust-ci.yml`.
+    - It replays native and simulated fuzz corpora. It requires nonempty corpora.
+    - It runs 512 simulation seeds and eight fixed property seeds.
+    - It checks linearizability with 16 workload seeds and runs Ephyra with `EPHYRA_TESTS=100000`.
+    - It runs concurrent Shuttle tests with an extra seed and twice the usual budget.
   - `nix-store` warms Nix build caches on push to `main`.
   - `required` is the single branch-ruleset gate aggregating all jobs above.
 - `.github/workflows/fuzz.yml` runs nightly at 10:00 UTC (and on `workflow_dispatch`) for the 6 libFuzzer targets, `dst-and-chaos-sweep`, `shuttle-fresh-seeds`, and `ephyra-fresh-seed`, reporting failures through `.github/actions/report-ci-failure`.
@@ -227,4 +243,4 @@ PR CI compiles all `t4-fuzz` binaries with `RUSTFLAGS="--cfg t4_simulated"` in `
 - `fuzz/fuzz_targets/` — libFuzzer targets (`cache_equivalence`, `frames`, `log_base`, `log_records`, `shared_owner`, `shared_mode`).
 - `.github/miri-nextest.toml` — Miri test filter list.
 - `.github/workflows/rust-ci.yml`, `fuzz.yml`, `benchmarks.yml`, `benchmarks-trigger.yml` — CI verification and benchmark workflows.
-- `flake.nix` — Nix derivations for `.#fmt`, `.#clippy`, `.#tests`, `.#loom`, `.#proofs`, `.#deslop`, `.#shuttle`, `.#workspace`, `.#bench-smoke`, and `.#miri`.
+- `flake.nix` — `ciChecks` supplies the Nix checks and their corresponding packages. `devShells.miri` defines a separate shell for the Miri job.

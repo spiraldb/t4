@@ -56,8 +56,6 @@ pub(super) struct KnownFile {
     has_strong_etag: bool,
     /// A caller hint that conflicts with a verified slot bypasses block widening.
     detached_hint: AtomicBool,
-    /// The owner must confirm this retirement before a reader uses this snapshot.
-    barrier_gen: AtomicU64,
     version_hint: VersionHint,
     meta: ObjectMeta,
     /// LIST responses omit attributes.
@@ -79,21 +77,22 @@ impl KnownFile {
         compatible: Option<&Self>,
         barrier_gen: u64,
     ) -> Arc<Self> {
+        let lease = compatible
+            .map(|file| Arc::clone(&file.lease))
+            .unwrap_or_default();
+        if barrier_gen != 0 {
+            lease.barrier_gen.fetch_max(barrier_gen, Ordering::Release);
+        }
         Arc::new(Self {
             slot: Observations::default(),
             verified: true,
-            lease: compatible
-                .map(|file| Arc::clone(&file.lease))
-                .unwrap_or_default(),
+            lease,
             meta: ObjectMeta {
                 location: location.clone(),
                 ..meta.clone()
             },
             has_strong_etag: meta.e_tag.as_deref().is_some_and(Self::is_strong_etag),
             attributes: attributes.cloned(),
-            barrier_gen: AtomicU64::new(compatible.map_or(barrier_gen, |file| {
-                file.barrier_gen.load(Ordering::Acquire).max(barrier_gen)
-            })),
             detached_hint: AtomicBool::new(false),
             version_hint: compatible
                 .map_or_else(VersionHint::new, |file| file.version_hint.clone()),
@@ -103,10 +102,10 @@ impl KnownFile {
     #[inline]
     pub(super) fn needs_retirement_sync(&self, store: &CacheStore) -> bool {
         if matches!(store, CacheStore::InProcess(..)) {
-            debug_assert_eq!(self.barrier_gen.load(Ordering::Relaxed), 0);
+            debug_assert_eq!(self.lease.barrier_gen.load(Ordering::Relaxed), 0);
             return false;
         }
-        let generation = self.barrier_gen.load(Ordering::Acquire);
+        let generation = self.lease.barrier_gen.load(Ordering::Acquire);
         generation != 0 && store.confirmed_generation() < generation
     }
 
@@ -187,6 +186,8 @@ impl KnownFile {
 /// temporary writer copies count as owners. Reader handles never delay revocation.
 #[derive(Debug, Default)]
 struct SlotLease {
+    /// The owner must confirm this retirement for every compatible snapshot.
+    barrier_gen: AtomicU64,
     observation: AtomicU64,
     // A writer can clone an entry under the leaf latch. This counter must never yield.
     owners: StdAtomicUsize,
@@ -740,7 +741,6 @@ impl KnownFiles {
             meta,
             attributes: None,
             lease: Arc::default(),
-            barrier_gen: AtomicU64::new(0),
             version_hint: VersionHint::new(),
             detached_hint: AtomicBool::new(detached_hint),
         });
@@ -807,7 +807,11 @@ impl KnownFiles {
         let generation = retirement.map_or(0, |scope| self.retire_cache_paths(Some((key, scope))));
         if let Some((obs, entry)) = bumped {
             if generation != 0 {
-                entry.file.barrier_gen.store(generation, Ordering::Release);
+                entry
+                    .file
+                    .lease
+                    .barrier_gen
+                    .fetch_max(generation, Ordering::Release);
             }
             entry.publish(obs);
         }

@@ -302,7 +302,7 @@ impl SlotIndex<Arc<FileEntry>> for LiveVersionIds {
         entry.take_reference()
     }
 
-    fn record_evicted(&self, _: &u64, cleared_references: bool) {
+    fn record_evicted(&self, _: &u64, _: &Arc<FileEntry>, cleared_references: bool) {
         if cleared_references {
             self.eviction_pass.fetch_add(1, Ordering::Relaxed);
         }

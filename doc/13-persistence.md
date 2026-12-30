@@ -315,13 +315,22 @@ If the write to `<log>.tmp` fails before the rename, the previous owner stamps a
       within one cache. At 66 MiB, one 1 MiB reservation leaves 65 MiB and
       blocks the next allocation on that device. Other writers can still consume that space.
 
-      A low estimate or failed probe restricts only that device to writes
-      that fit existing in-place extents. On Linux ext4, XFS, tmpfs, and the
-      simulated disk, these writes need no reservation. Cache files must
-      remain free of reflink clones because a shared XFS extent can require new space.
-      Larger writes and filesystems with unknown or copy-on-write behavior require a full reservation.
+      A low estimate or a failed probe restricts only that device to writes
+      that fit existing in-place extents. Larger writes need a full reservation.
+      On Linux, the cache permits in-place writes on ext4 and tmpfs.
+      It also permits them on XFS. Cache files must remain free of reflink
+      clones because a shared XFS extent can require new space.
+      On copy-on-write (CoW) or unknown filesystems, each overwrite needs
+      a full reservation, even for a chunk that already holds data.
 
-      The cache records the longest prefix of each chunk after successful writes.
+      Simulated devices use in-place writes by default.
+      `Simulation::set_device_overwrites_allocate_blocks(device, true)` selects CoW for one device.
+      `Simulation::set_overwrites_allocate_blocks(true)` selects CoW for device 0.
+      Both methods panic if a file is open on the target device.
+      A CoW write needs temporary space for every page that it touches.
+      Only new pages reduce free space after the write.
+
+      For in-place files, the cache records the longest prefix of each chunk after successful writes.
       Replay restores the lengths of retained blocks. The writer can reuse
       a free extent or evict a disk block whose extent fits the write.
       It returns shorter blocks to the policy without eviction.
