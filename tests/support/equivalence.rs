@@ -13,6 +13,8 @@ use std::pin::pin;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::MutexGuard;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 use std::task::Context;
 use std::task::Poll;
 use std::task::Waker;
@@ -149,14 +151,18 @@ impl PathReadResult {
 /// A marked PUT and each multipart step suspend once before the store can commit.
 /// The fuzz crate lacks async-trait, so these methods use the trait's boxed signatures.
 #[derive(Debug, Default)]
-struct RaceStore(InMemory);
+struct RaceStore {
+    inner: InMemory,
+    /// In version-only mode a missing span causes one transient HEAD failure.
+    fail_retry_head: Option<AtomicBool>,
+}
 
 #[derive(Clone)]
 struct YieldAfterCommit(bool);
 
 impl std::fmt::Display for RaceStore {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        self.0.fmt(f)
+        self.inner.fmt(f)
     }
 }
 
@@ -208,7 +214,7 @@ impl ObjectStore for RaceStore {
     ) -> BoxFuture<'f, object_store::Result<PutResult>> {
         Box::pin(async move {
             let after = opts.extensions.get::<YieldAfterCommit>().map(|flag| flag.0);
-            let put = self.0.put_opts(path, payload, opts);
+            let put = self.inner.put_opts(path, payload, opts);
             match after {
                 Some(false) => {
                     Self::pause().await;
@@ -230,7 +236,7 @@ impl ObjectStore for RaceStore {
         opts: PutMultipartOptions,
     ) -> BoxFuture<'f, object_store::Result<Box<dyn MultipartUpload>>> {
         Box::pin(async move {
-            let upload = self.0.put_multipart_opts(path, opts).await?;
+            let upload = self.inner.put_multipart_opts(path, opts).await?;
             Ok(Box::new(RaceUpload(upload)) as Box<dyn MultipartUpload>)
         })
     }
@@ -240,25 +246,53 @@ impl ObjectStore for RaceStore {
         path: &'p Path,
         opts: GetOptions,
     ) -> BoxFuture<'f, object_store::Result<GetResult>> {
-        self.0.get_opts(path, opts)
+        let Some(fail_head) = &self.fail_retry_head else {
+            return self.inner.get_opts(path, opts);
+        };
+        Box::pin(async move {
+            if opts.head && fail_head.swap(false, Ordering::Relaxed) {
+                return Err(object_store::Error::Generic {
+                    store: "retry HEAD",
+                    source: "transient failure".into(),
+                });
+            }
+            let pinned = opts.version.is_some();
+            if pinned {
+                Self::pause().await;
+            }
+            let mut answer = self.inner.get_opts(path, opts).await.inspect_err(|error| {
+                if pinned && matches!(error, object_store::Error::NotFound { .. }) {
+                    fail_head.store(true, Ordering::Relaxed);
+                }
+            })?;
+            answer.meta.version = answer.meta.e_tag.take();
+            Ok(answer)
+        })
     }
 
     fn delete_stream(
         &self,
         paths: BoxStream<'static, object_store::Result<Path>>,
     ) -> BoxStream<'static, object_store::Result<Path>> {
-        self.0.delete_stream(paths)
+        self.inner.delete_stream(paths)
     }
 
     fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
-        self.0.list(prefix)
+        let objects = self.inner.list(prefix);
+        if self.fail_retry_head.is_none() {
+            return objects;
+        }
+        Box::pin(objects.map_ok(|mut meta| {
+            meta.version = meta.e_tag.take();
+            meta
+        }))
     }
 
     fn list_with_delimiter<'s: 'f, 'p: 'f, 'f>(
         &'s self,
         prefix: Option<&'p Path>,
     ) -> BoxFuture<'f, object_store::Result<ListResult>> {
-        self.0.list_with_delimiter(prefix)
+        self.inner.list_with_delimiter(prefix)
     }
 
     fn copy_opts<'s: 'f, 'a: 'f, 'b: 'f, 'f>(
@@ -267,7 +301,7 @@ impl ObjectStore for RaceStore {
         to: &'b Path,
         opts: CopyOptions,
     ) -> BoxFuture<'f, object_store::Result<()>> {
-        self.0.copy_opts(from, to, opts)
+        self.inner.copy_opts(from, to, opts)
     }
 }
 
@@ -628,6 +662,51 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
                 "after {after:?}, {chunk:?} in {tier:?} holds a block the policy can't pick"
             );
         }
+    }
+
+    /// A pinned span pauses while HEAD adds attributes and the origin deletes the object.
+    #[cfg(test)]
+    #[allow(dead_code, reason = "The fuzz crate also includes this module.")]
+    pub(super) async fn check_untagged_delete(
+        scenario: &Scenario,
+        file: FileName,
+        size: t4_models::FileSize,
+        spans: &[Range<u64>],
+    ) {
+        let mut harness = Self::unbuilt(scenario);
+        Arc::get_mut(&mut harness.store).unwrap().fail_retry_head = Some(AtomicBool::new(false));
+        harness.build().unwrap();
+        harness.apply(0, &Op::PutBehind { file, size }).await;
+        let path = StoreAdapter::path(file);
+        let cache = harness.cache().clone();
+        let listed: Vec<_> = cache.list(None).try_collect().await.unwrap();
+        assert_eq!(listed.len(), 1);
+        assert!(listed[0].e_tag.is_none() && listed[0].version.is_some());
+        assert!(harness.model.allows_head_size(file, Some(listed[0].size)));
+        harness.model.mark_observed(file);
+
+        let mut read = pin!(cache.get_ranges(&path, spans));
+        assert!(Self::poll_budget(read.as_mut(), 1).is_none());
+        assert_eq!(cache.head(&path).await.unwrap(), listed[0]);
+        harness.apply(1, &Op::DeleteBehind { file }).await;
+        assert!(matches!(
+            read.await,
+            Err(object_store::Error::Generic {
+                store: "retry HEAD",
+                ..
+            })
+        ));
+        // The span saw NotFound even though the retry hid it from the caller.
+        harness.model.observe_not_found(file);
+        let size = match cache.head(&path).await {
+            Ok(meta) => Some(meta.size),
+            Err(object_store::Error::NotFound { .. }) => None,
+            Err(error) => panic!("unexpected HEAD error: {error}"),
+        };
+        assert!(
+            harness.model.allows_head_size(file, size),
+            "{file:?}: stale HEAD {size:?}"
+        );
     }
 
     async fn check_ranges(&mut self, file: FileName, spans: &[Range<u64>]) {
@@ -1080,7 +1159,10 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
                 let rename = matches!(operation, Op::Rename { .. });
                 let (source, dest) = (StoreAdapter::path(from), StoreAdapter::path(to));
                 // A fork preserves the pre-operation state even for a rename to the same path.
-                let reference = RaceStore(self.store.0.fork());
+                let reference = RaceStore {
+                    inner: self.store.inner.fork(),
+                    ..Default::default()
+                };
                 let mutate =
                     async |store: &dyn ObjectStore, create_only| match (rename, create_only) {
                         (false, false) => store.copy(&source, &dest).await,

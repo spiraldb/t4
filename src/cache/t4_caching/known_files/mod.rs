@@ -846,15 +846,23 @@ impl KnownFiles {
         self.forget_write(location, Some(PathRetirement::All));
     }
 
-    /// An untagged snapshot owns no blocks. A late error cannot invalidate its successor.
+    /// HEAD can replace a LIST snapshot of the same version. An untagged snapshot owns no blocks.
+    /// Fence earlier probes even if FIFO eviction left the slot empty or a distinct version won.
     pub(super) fn forget_if_current(&self, file: &Arc<KnownFile>) -> bool {
         let key = Self::key(&file.meta.location);
         let mut writes = self.stripe_for(key).writes.lock();
-        let current = self.metas.read(key, |entry| Arc::ptr_eq(&entry.file, file)) == Some(true);
-        if current {
-            self.apply_path_invalidation(&mut writes, key, MetasMutation::Remove, None);
-        }
-        current
+        let action = match self.metas.read(key, |entry| {
+            (
+                Arc::ptr_eq(&entry.file, file) || entry.file.matches_untagged(&file.meta),
+                entry.file.verified,
+            )
+        }) {
+            Some((false, verified)) => MetasMutation::BumpCompatibleObservation { verified },
+            Some((true, _)) | None => MetasMutation::Remove,
+        };
+        let remove = matches!(action, MetasMutation::Remove);
+        self.apply_path_invalidation(&mut writes, key, action, None);
+        remove
     }
 
     pub(super) fn single_etag(raw: Option<&str>) -> Option<&str> {

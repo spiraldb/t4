@@ -76,6 +76,43 @@ fn t4_caching_matches_reference_model() {
 }
 
 #[test]
+fn untagged_versioned_spans_forget_deleted_metadata_after_a_failed_retry() {
+    use object_store::OBJECT_STORE_COALESCE_DEFAULT;
+    use t4_models::FileName;
+    use t4_models::FileSize;
+    use t4_models::PAGE_SIZE;
+
+    let mut completed = 0;
+    arbtest(|u| {
+        let scenario = Scenario::arbitrary_bounded(u, 2, 0, true)?;
+        let file = FileName::arbitrary_within(u, scenario.config().active_file_count())?;
+        let size = u.int_in_range(2..=2 * PAGE_SIZE)?;
+        let split = u.int_in_range(1..=size - 1)?;
+        // Pause either a single merged span or two independent spans.
+        let gap = if u.arbitrary()? {
+            OBJECT_STORE_COALESCE_DEFAULT + 1
+        } else {
+            0
+        };
+        block_on(
+            EquivalenceHarness::<ActiveInspector>::check_untagged_delete(
+                &scenario,
+                file,
+                FileSize::new(size + gap),
+                &[0..split, split + gap..size + gap],
+            ),
+        );
+        completed += 1;
+        Ok(())
+    })
+    .budget_ms(PropertyBudget::ms(250))
+    .size_min(64)
+    .size_max(256)
+    .run();
+    assert!(completed > 0);
+}
+
+#[test]
 fn t4_caching_deterministic_seeds() {
     let mut completed = 0usize;
     let mut saw_memory_only = false;
