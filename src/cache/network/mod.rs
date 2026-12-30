@@ -85,8 +85,30 @@ pub(super) trait RangeReader: Sync {
         &self,
         range: Range<u64>,
     ) -> impl Future<Output = Result<Self::Body<'_>, Self::Error>> + Send;
+
     fn cache_error(error: io_error::Error) -> Self::Error;
     fn wrong_length(message: String) -> Self::Error;
+}
+
+/// A ready stream of empty pieces must return control to the executor.
+#[derive(Default)]
+pub(super) struct BodyProgress {
+    empty: u8,
+}
+
+impl BodyProgress {
+    const MAX_CONSECUTIVE_EMPTY_PIECES: u8 = 64;
+
+    pub(super) fn check(&mut self, piece: &Bytes) -> Result<(), &'static str> {
+        if !piece.is_empty() {
+            self.empty = 0;
+        } else if self.empty == Self::MAX_CONSECUTIVE_EMPTY_PIECES {
+            return Err("the inner store returned too many consecutive empty pieces");
+        } else {
+            self.empty += 1;
+        }
+        Ok(())
+    }
 }
 
 struct RangeCollector;
@@ -109,7 +131,11 @@ impl RangeCollector {
                 "the inner store's body for {range:?} held other bytes"
             ))
         };
+        let mut progress = BodyProgress::default();
         while let Some(piece) = body.try_next().await? {
+            progress
+                .check(&piece)
+                .map_err(|reason| R::wrong_length(reason.into()))?;
             if piece.len() as u64 > range.end - at {
                 return Err(wrong_length());
             }

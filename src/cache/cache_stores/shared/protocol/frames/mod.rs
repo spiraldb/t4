@@ -22,7 +22,7 @@ use crate::io::error::Result;
 
 /// `Hello` and `Welcome` stay the same in every version, so that peers of different versions
 /// learn each other's; a version that needs more handshake adds frames after the welcome.
-pub(in crate::cache::cache_stores::shared) const PROTOCOL_VERSION: u32 = 8;
+pub(in crate::cache::cache_stores::shared) const PROTOCOL_VERSION: u32 = 9;
 
 /// A read's bytes come back in one frame, which holds 2 GiB, or in a span of a 1 GiB region: a
 /// client asks for no more, and its owner serves no more.
@@ -69,6 +69,11 @@ pub(in crate::cache::cache_stores::shared) enum ClientFrame {
         call: u64,
         read: u64,
         fetch: u32,
+    },
+    /// Cancel the read and retire its version. Failed acknowledges the rollback.
+    Oversized {
+        call: u64,
+        read: u64,
     },
     Abandon {
         read: u64,
@@ -201,6 +206,7 @@ impl ClientFrame {
     const KNOWN_SIZE: u8 = 10;
     const FORGET_PATH: u8 = 11;
     const FORGET_ALL_PATHS: u8 = 12;
+    const OVERSIZED: u8 = 13;
 
     const MAGIC: [u8; 4] = *b"t4sh";
 
@@ -336,6 +342,12 @@ impl ClientFrame {
                 frame.u32(*fetch);
                 frame.finish()
             }
+            Self::Oversized { call, read } => {
+                let mut frame = FrameWriter::new(Self::OVERSIZED);
+                frame.u64(*call);
+                frame.u64(*read);
+                frame.finish()
+            }
             Self::Abandon { read, fetch } => {
                 let mut frame = FrameWriter::new(Self::ABANDON);
                 frame.u64(*read);
@@ -408,6 +420,10 @@ impl ClientFrame {
                 call: frame.u64()?,
                 read: frame.u64()?,
                 fetch: frame.u32()?,
+            },
+            Self::OVERSIZED => Self::Oversized {
+                call: frame.u64()?,
+                read: frame.u64()?,
             },
             Self::ABANDON => Self::Abandon {
                 read: frame.u64()?,

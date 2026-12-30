@@ -77,18 +77,19 @@ impl ClientFetch {
         reason = "The response offset lies within the allocated span."
     )]
     pub(in crate::cache::cache_stores) async fn land(&mut self, mut piece: Bytes) -> Result<()> {
+        let range = self.spec.bytes();
+        let expected = range.end - range.start;
+        let at = self.landed;
+        if piece.len() as u64 > expected - at {
+            self.abort_oversized(false).await;
+            return Err(self.wrong_length());
+        }
+        if piece.is_empty() {
+            return Ok(());
+        }
+        self.landed += piece.len() as u64;
         if let Some(span) = &mut self.staged {
-            let range = self.spec.bytes();
-            let expected = range.end - range.start;
-            let at = self.landed;
-            if piece.len() as u64 > expected - at {
-                return Err(self.wrong_length());
-            }
-            if piece.is_empty() {
-                return Ok(());
-            }
             span.copy_in(at as usize, &piece);
-            self.landed += piece.len() as u64;
             // A stalled owner can drain the socket into its inbox. Bound the
             // frame count by complete blocks plus one tail per fetch.
             let block = BLOCK_SIZE as u64;
@@ -110,6 +111,16 @@ impl ClientFetch {
             self.read.land(self.fetch, chunk).await;
         }
         Ok(())
+    }
+
+    pub(in crate::cache::cache_stores) async fn abort_oversized(&mut self, merged: bool) {
+        let range = self.spec.bytes();
+        let block = BLOCK_SIZE as u64;
+        let first_end = (range.start / block + 1) * block;
+        if merged || (first_end < range.end && range.start + self.landed >= first_end) {
+            self.settled = true;
+            self.read.abort_oversized().await;
+        }
     }
 
     /// An owner gone is no error here: the read finds it, and goes to the remote.

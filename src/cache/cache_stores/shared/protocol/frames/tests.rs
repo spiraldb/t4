@@ -80,6 +80,7 @@ fn client_frames() -> Vec<ClientFrame> {
             read: 2,
             fetch: 1,
         },
+        ClientFrame::Oversized { call: 10, read: 2 },
         ClientFrame::Abandon { read: 2, fetch: 0 },
         ClientFrame::Finish { call: 8, read: 2 },
         ClientFrame::EndRead { read: u64::MAX },

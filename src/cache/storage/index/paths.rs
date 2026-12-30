@@ -670,6 +670,23 @@ impl PathTable {
             .read(&id.get(), |_, entry| Arc::clone(entry))
     }
 
+    /// A joined read can still hold a provisional lease. Revoke only this ID,
+    /// even if a new write already reused the same path and tag.
+    pub(in crate::cache::storage) fn forget_version(
+        &self,
+        id: FileVersionId,
+        provisional_path: Option<&[u8]>,
+    ) {
+        let mut staged = self.lock_provisional();
+        if let Some(path) = provisional_path {
+            staged.take(path, |entry| entry.id == id);
+        }
+        if let Some(entry) = self.version_meta(id) {
+            self.paths
+                .remove_if(entry.path(), |current| current.id == id);
+        }
+    }
+
     /// The log lock protects the persisted identity until both indexes publish it.
     pub(in crate::cache::storage) fn adopt(
         &self,

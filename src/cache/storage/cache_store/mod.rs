@@ -398,6 +398,11 @@ impl ObjectCache {
         self.tiers.paths.write_admission_tracks()
     }
 
+    #[cfg(unix)]
+    pub(in crate::cache) fn retire_oversized_fetch(&self, id: FileVersionId, path: &[u8]) {
+        self.tiers.retire_oversized_fetch(id, Some(path));
+    }
+
     #[cfg(any(unix, feature = "object-store"))]
     pub(in crate::cache) fn forget_path(&self, path: &[u8], scope: PathRetirement<'_>) {
         self.tiers.forget_path(path, scope);
@@ -744,6 +749,13 @@ impl Tiers {
         if !retired.as_slice().is_empty() {
             self.retire_versions_locked(retired.as_slice(), changes);
         }
+    }
+
+    /// A queued disk write must lose both names for the ID before it can publish.
+    fn retire_oversized_fetch(&self, id: FileVersionId, provisional_path: Option<&[u8]>) {
+        let changes = self.changes_lock();
+        self.paths.forget_version(id, provisional_path);
+        self.retire_versions_locked(&[id], changes);
     }
 
     /// A log reset can remove the last name of an earlier capacity victim.

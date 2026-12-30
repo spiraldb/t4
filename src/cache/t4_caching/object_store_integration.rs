@@ -469,14 +469,7 @@ impl T4Caching {
             {
                 return Err(mismatch("object version changed between spans".into()));
             }
-            let bytes = answer.bytes().await?;
-            if bytes.len() as u64 != merged.end - merged.start {
-                return Err(mismatch(format!(
-                    "inner store returned {} bytes for range {merged:?}",
-                    bytes.len()
-                )));
-            }
-            Ok(bytes)
+            KnownFiles::checked_span(answer).bytes().await
         }
         .await;
         if let Err(error) = &result {
@@ -566,7 +559,22 @@ impl T4Caching {
         // A historical GET cannot establish the current version or prove its absence.
         let before = options.version.is_none().then(|| known.before(location));
         let conditions = options.clone();
-        let answer = match self.backend.inner.get_opts(location, options).await {
+        let response = self.backend.inner.get_opts(location, options).await;
+        let answer = match response.and_then(|answer| {
+            if let Some(condition) = &conditions.if_match
+                && !Self::matches_etag(condition, answer.meta.e_tag.as_deref())
+            {
+                return Err(object_store::Error::Precondition {
+                    path: location.to_string(),
+                    source: format!(
+                        "ETag {:?} does not match If-Match {condition}",
+                        answer.meta.e_tag
+                    )
+                    .into(),
+                });
+            }
+            Ok(answer)
+        }) {
             Ok(answer) => answer,
             Err(error) => {
                 if before.is_some() && known.forget_on_error(location, &conditions, &error) {
@@ -587,12 +595,37 @@ impl T4Caching {
                 }
             })?;
         }
-        let Some(before) = before else {
-            return Ok(answer);
-        };
-        known.remember_answer(location, &answer, &before);
-        known.sync_forgets().await;
+        if let Some(before) = before {
+            known.remember_answer(location, &answer, &before);
+            known.sync_forgets().await;
+        }
         Ok(known.observe_answer_stream(location, conditions, answer))
+    }
+
+    /// A comma inside a quoted entity tag is part of the tag. Some stores use bare tags.
+    fn matches_etag(condition: &str, response: Option<&str>) -> bool {
+        if condition.trim_ascii() == "*" {
+            return true;
+        }
+        let Some(tag) = response else {
+            return false;
+        };
+        if let Some(opaque) = tag.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+            if opaque.bytes().any(|b| b <= b' ' || b == b'"' || b == 127) {
+                return false;
+            }
+        } else if KnownFiles::single_etag(Some(tag)).is_none() || tag.contains('"') {
+            return false;
+        }
+        let mut quoted = false;
+        condition
+            .split(|ch| {
+                if ch == '"' {
+                    quoted = !quoted;
+                }
+                ch == ',' && !quoted
+            })
+            .any(|candidate| candidate.trim_ascii() == tag)
     }
 }
 

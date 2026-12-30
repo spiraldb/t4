@@ -13,6 +13,7 @@ use futures_util::future::select;
 use futures_util::future::select_ok;
 use futures_util::stream::TryStreamExt;
 
+use super::BodyProgress;
 use super::Network;
 use super::RangeCollector;
 use super::RangeReader;
@@ -64,6 +65,7 @@ impl<'f, F: CacheStoreFetch> BodyLanding<'f, F> {
     /// counting bytes the blocks never took.
     async fn land_first<'a, R: RangeReader + 'a, Late>(
         &mut self,
+        bytes: &Range<u64>,
         first: impl Future<Output = Result<(R::Body<'a>, IoReport<'a>), R::Error>>,
         mut late: Pin<&mut impl Future<Output = Late>>,
     ) -> Result<Either<IoReport<'a>, Late>, R::Error> {
@@ -72,10 +74,28 @@ impl<'f, F: CacheStoreFetch> BodyLanding<'f, F> {
             Either::Right((late, _)) => return Ok(Either::Right(late)),
         };
         let mut pieces = answer;
+        let mut remaining = bytes.end - bytes.start;
+        let mut progress = BodyProgress::default();
         let received = async {
             loop {
                 match select(pieces.try_next(), late.as_mut()).await {
-                    Either::Left((Ok(Some(piece)), _)) => self.land::<R>(piece).await?,
+                    Either::Left((Ok(Some(piece)), _)) => {
+                        progress
+                            .check(&piece)
+                            .map_err(|reason| R::wrong_length(reason.into()))?;
+                        let len = piece.len() as u64;
+                        if len > remaining {
+                            let merged = bytes.start != self.blocks.range().start;
+                            self.blocks.abort_oversized(merged).await;
+                            return Err(R::wrong_length(format!(
+                                "the response exceeded {bytes:?}"
+                            )));
+                        }
+                        if len != 0 {
+                            self.land::<R>(piece).await?;
+                            remaining -= len;
+                        }
+                    }
                     Either::Left((Ok(None), _)) => return Ok(None),
                     Either::Left((Err(error), _)) => return Err(error),
                     Either::Right((late, _)) => return Ok(Some(late)),
@@ -90,27 +110,6 @@ impl<'f, F: CacheStoreFetch> BodyLanding<'f, F> {
                 Err(error)
             }
         }
-    }
-
-    async fn land_rest<R: RangeReader>(
-        &mut self,
-        bytes: &Range<u64>,
-        from: u64,
-        rest: Bytes,
-    ) -> Result<(), R::Error> {
-        let skip = bytes
-            .start
-            .checked_add(self.landed.load(Ordering::Relaxed))
-            .and_then(|landed| landed.checked_sub(from))
-            .and_then(|offset| usize::try_from(offset).ok())
-            .filter(|&skip| skip <= rest.len())
-            .ok_or_else(|| {
-                R::wrong_length(format!(
-                    "the inner store's body for {bytes:?} landed past late range {from}..{}",
-                    bytes.end
-                ))
-            })?;
-        self.land::<R>(rest.slice(skip..)).await
     }
 
     async fn land<R: RangeReader>(&mut self, mut piece: Bytes) -> Result<(), R::Error> {
@@ -194,20 +193,28 @@ impl Network {
             if elapsed < after {
                 sleep(after - elapsed).await;
             }
-            let from = bytes.start.saturating_add(landed.load(Ordering::Relaxed));
-            let racer = racers.get();
-            let rest = from..bytes.end;
-            match self.late_answer(reader, path, rest, racer, &place).await {
-                Some(answer) => answer,
-                None => pending().await,
-            }
+            let before = landed.load(Ordering::Relaxed);
+            let rest = (bytes.start + before)..bytes.end;
+            let Some((body, report)) = self
+                .late_answer(reader, path, rest, racers.get(), &place)
+                .await
+            else {
+                return pending().await;
+            };
+            // Only complete primary pieces advance the count. The collector checked the
+            // entire suffix, so the overlap fits in its buffer even if the primary finished.
+            let overlap = landed.load(Ordering::Relaxed) - before;
+            let Ok(skip) = usize::try_from(overlap) else {
+                report.failed();
+                return pending().await;
+            };
+            (body.slice(skip..), report)
         };
         let first = self.first_answer(reader, path, &bytes, racers);
-        let report = match body.land_first::<R, _>(first, pin!(late)).await? {
+        let report = match body.land_first::<R, _>(&bytes, first, pin!(late)).await? {
             Either::Left(report) => report,
-            // The first request may have landed more since the late one asked.
-            Either::Right((from, rest, report)) => {
-                if let Err(error) = body.land_rest::<R>(&bytes, from, rest).await {
+            Either::Right((rest, report)) => {
+                if let Err(error) = body.land::<R>(rest).await {
                     report.failed();
                     return Err(error);
                 }
@@ -323,13 +330,13 @@ impl Network {
         rest: Range<u64>,
         racer: u8,
         place: &GetPlace,
-    ) -> Option<(u64, Bytes, IoReport<'a>)> {
+    ) -> Option<(Bytes, IoReport<'a>)> {
         if rest.is_empty() {
             return None;
         }
         let (answer, report) = self.start_racer(reader, path, &rest, racer).await.ok()?;
-        match RangeCollector::collect::<R>(answer, rest.clone(), place, ReadOutput::copy_in).await {
-            Ok(body) => Some((rest.start, body, report)),
+        match RangeCollector::collect::<R>(answer, rest, place, ReadOutput::copy_in).await {
+            Ok(body) => Some((body, report)),
             Err(_) => {
                 report.failed();
                 None
