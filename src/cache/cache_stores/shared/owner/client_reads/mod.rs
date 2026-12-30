@@ -992,3 +992,6 @@ impl LandingFetch<'_> {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;
