@@ -1,3 +1,7 @@
+#![expect(
+    clippy::cast_possible_truncation,
+    reason = "The test fixtures use bounded ranges and low bytes for data patterns."
+)]
 use std::io::Write;
 use std::num::NonZeroU8;
 use std::ops::Range;
@@ -58,6 +62,7 @@ use crate::io::file_system::FileSystem;
 use crate::io::file_system::OpenFile;
 use crate::io::sync::Arc;
 use crate::io::sync::mpsc;
+use crate::io::sync::thread;
 
 mod backpressure;
 mod frames;
@@ -76,7 +81,7 @@ fn shared(inner: &Arc<InMemory>, dir: &TestDirectory) -> T4CachingBuilder {
 /// No deadline: shuttle fails a schedule that stalls here.
 fn wait_until(done: impl Fn() -> bool) {
     while !done() {
-        crate::io::sync::thread::yield_now();
+        thread::yield_now();
     }
 }
 
@@ -99,7 +104,7 @@ impl RawClient {
         Self::admitted_with_region(dir).0
     }
 
-    fn admitted_with_region(dir: &TestDirectory) -> (Self, std::sync::Arc<ClientRegion>) {
+    fn admitted_with_region(dir: &TestDirectory) -> (Self, Arc<ClientRegion>) {
         let region = ClientRegion::make().unwrap();
         (Self::admitted_with(dir, Some(&region)), region)
     }
@@ -266,7 +271,7 @@ struct TestDirectory {
     directory: tempfile::TempDir,
     file_system: FileSystem,
     #[cfg(feature = "shuttle")]
-    transport: super::protocol::Transport,
+    transport: protocol::Transport,
 }
 impl TestDirectory {
     fn configure<T>(&self, builder: CacheBuilder<T>) -> CacheBuilder<T> {

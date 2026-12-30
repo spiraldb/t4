@@ -1,3 +1,11 @@
+#![expect(
+    clippy::cast_possible_truncation,
+    reason = "The workload uses bounded sizes and low bits for sample data."
+)]
+#![expect(
+    clippy::expect_used,
+    reason = "The benchmark must stop if a fixture or measurement fails."
+)]
 //! Self-contained multi-tier async workload benchmarks and structural guardrails over `SyntheticObjects`:
 //!
 //! - `spillover-scan`: scans larger than RAM with default `ClockPolicy`, verifying 0 refetches on
@@ -274,7 +282,7 @@ impl<'a> ScopedCacheFiles<'a> {
 impl Drop for ScopedCacheFiles<'_> {
     fn drop(&mut self) {
         if self.armed {
-            let _ = self.config.finish_files(&self.files);
+            drop(self.config.finish_files(&self.files));
         }
     }
 }
@@ -302,7 +310,7 @@ impl JsonFields {
     }
     fn nullable_f64(&mut self, k: &str, v: Option<f64>, prec: usize) {
         match v {
-            Some(x) => self.f64_field(k, x, prec),
+            Some(value) => self.f64_field(k, value, prec),
             None => self.0.push(format!("\"{k}\":null")),
         }
     }
@@ -710,9 +718,12 @@ impl<'a> WorkloadRunner<'a> {
             vec![disk.clone(), log.clone(), dir.join("t4-clock.log.tmp")],
         )?;
         let counter = Arc::new(RequestCounter::default());
-        let store = Arc::new(CountedStore::new(self.objects.clone(), counter.clone()));
+        let store = Arc::new(CountedStore::new(
+            Arc::<SyntheticObjects>::clone(&self.objects),
+            Arc::clone(&counter),
+        ));
         let builder = || {
-            T4Caching::builder(store.clone())
+            T4Caching::builder(Arc::<CountedStore>::clone(&store))
                 .with_memory_capacity(ram * BLOCK_BYTES)
                 .with_disk_file(&disk, (blocks + 8) * BLOCK_BYTES)
                 .with_direct_io(self.config.direct_io)
@@ -887,30 +898,6 @@ impl<'a> WorkloadRunner<'a> {
         drop(cache);
         scoped.finish(measured)
     }
-}
-
-#[tokio::test]
-async fn clock_scan_promotes_on_hit_two_without_refetches() {
-    let dir = tempfile::tempdir().unwrap();
-    let args = Args::parse_from([
-        "tier_workload",
-        "--scenario",
-        "clock-hot-scan",
-        "--dir",
-        dir.path().to_str().unwrap(),
-        "--smoke",
-        "--no-direct-io",
-    ]);
-    let config = WorkloadConfig::from_args(&args);
-    let result = WorkloadRunner::new(&config, args.scenario)
-        .run_clock_hot_scan()
-        .await
-        .unwrap();
-    assert_eq!(result.ops, 28);
-    assert_eq!(result.asked_bytes, result.ops * BLOCK_BYTES);
-    assert_eq!((result.source_gets, result.fetched_bytes), (0, 0));
-    assert!(result.cpu_seconds.unwrap() > 0.0);
-    assert_eq!(dir.path().read_dir().unwrap().count(), 0);
 }
 
 struct ReportWriter;

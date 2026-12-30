@@ -113,9 +113,7 @@ fn pinned_workers_propagate_setup_and_coordinator_panics_without_deadlocking() {
             &probe,
             0,
             |id, _| {
-                if id == 1 {
-                    panic!("worker panic");
-                }
+                assert!(id != 1, "worker panic");
                 Ok(())
             },
             || Ok(()),
@@ -130,14 +128,14 @@ fn pinned_workers_propagate_setup_and_coordinator_panics_without_deadlocking() {
     assert_eq!(measured_ran.load(Ordering::Relaxed), 0);
 
     let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let _ = PinnedWorkers::new("coord_panic", 4, &affinity).run(
+        drop(PinnedWorkers::new("coord_panic", 4, &affinity).run(
             &counter,
             &probe,
             0,
             |_, _| Ok(()),
             || -> Result<(), Error> { panic!("coord panic") },
             |_, _, _, _| Ok(()),
-        );
+        ));
     }));
     assert!(unwind.is_err());
 }
@@ -240,4 +238,28 @@ async fn indexed_batch_drains_remaining_workers_after_early_error() {
     .unwrap_err();
     assert!(err.to_string().contains("idx 0 failed"));
     assert_eq!(completed.load(Ordering::Acquire), 15);
+}
+
+#[tokio::test]
+async fn clock_scan_promotes_on_hit_two_without_refetches() {
+    let dir = tempfile::tempdir().unwrap();
+    let args = Args::parse_from([
+        "tier_workload",
+        "--scenario",
+        "clock-hot-scan",
+        "--dir",
+        dir.path().to_str().unwrap(),
+        "--smoke",
+        "--no-direct-io",
+    ]);
+    let config = WorkloadConfig::from_args(&args);
+    let result = WorkloadRunner::new(&config, args.scenario)
+        .run_clock_hot_scan()
+        .await
+        .unwrap();
+    assert_eq!(result.ops, 28);
+    assert_eq!(result.asked_bytes, result.ops * BLOCK_BYTES);
+    assert_eq!((result.source_gets, result.fetched_bytes), (0, 0));
+    assert!(result.cpu_seconds.unwrap() > 0.0);
+    assert_eq!(dir.path().read_dir().unwrap().count(), 0);
 }

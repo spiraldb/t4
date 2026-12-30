@@ -12,7 +12,9 @@ use futures_util::TryStreamExt;
 use super::Sleep;
 use super::policy::ReadPolicy;
 use super::read_output::ReadOutput;
+use crate::io::error as io_error;
 use crate::io::sync::Arc;
+use crate::io::time::Clock;
 
 mod get;
 mod get_queue;
@@ -21,7 +23,7 @@ use get_queue::GetQueue;
 
 #[derive(Clone)]
 pub(super) struct Network {
-    clock: crate::io::time::Clock,
+    clock: Clock,
     reads: Arc<dyn ReadPolicy>,
     gets: Arc<GetQueue>,
     sleep: Option<Sleep>,
@@ -35,7 +37,7 @@ impl Network {
         merged_up_to: u64,
         sleep: Option<Sleep>,
         wait_timeout: Option<Duration>,
-        clock: crate::io::time::Clock,
+        clock: Clock,
     ) -> Self {
         Self {
             reads,
@@ -83,13 +85,17 @@ pub(super) trait RangeReader: Sync {
         &self,
         range: Range<u64>,
     ) -> impl Future<Output = Result<Self::Body<'_>, Self::Error>> + Send;
-    fn cache_error(error: crate::io::error::Error) -> Self::Error;
+    fn cache_error(error: io_error::Error) -> Self::Error;
     fn wrong_length(message: String) -> Self::Error;
 }
 
 struct RangeCollector;
 
 impl RangeCollector {
+    #[expect(
+        clippy::expect_used,
+        reason = "The caller owns the full output because it lent no buffer."
+    )]
     async fn collect<R: RangeReader>(
         mut body: R::Body<'_>,
         range: Range<u64>,

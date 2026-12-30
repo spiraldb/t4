@@ -1,3 +1,11 @@
+#![expect(
+    clippy::expect_used,
+    reason = "The benchmark must stop if a fixture or measurement fails."
+)]
+#![expect(
+    clippy::cast_possible_truncation,
+    reason = "The workload uses bounded sizes and low bits for sample data."
+)]
 use std::fmt;
 use std::io::Write;
 use std::io::{self};

@@ -1,7 +1,13 @@
+#![expect(
+    clippy::cast_possible_truncation,
+    reason = "The test fixtures use bounded ranges and low bytes for data patterns."
+)]
 #[cfg(not(feature = "shuttle"))]
 use std::sync::atomic::AtomicUsize;
 #[cfg(not(feature = "shuttle"))]
 use std::sync::atomic::Ordering;
+#[cfg(not(feature = "shuttle"))]
+use std::sync::mpsc as std_mpsc;
 
 use futures_util::stream;
 #[cfg(not(feature = "shuttle"))]
@@ -174,7 +180,7 @@ impl TestStorage {
     #[cfg(not(feature = "shuttle"))]
     fn multi_piece_gated(
         data: Bytes,
-        gate: (std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>),
+        gate: (std_mpsc::Sender<()>, std_mpsc::Receiver<()>),
     ) -> Arc<Self> {
         let gate = Mutex::new(Some(gate));
         Self::new(move |_, _, range| {
@@ -201,7 +207,7 @@ impl TestStorage {
 
     #[cfg(not(feature = "shuttle"))]
     fn builder(self: &Arc<Self>) -> RemoteCacheBuilder {
-        RemoteCache::builder(self.clone()).with_memory_capacity(8 << 20)
+        RemoteCache::builder(Arc::<TestStorage>::clone(self)).with_memory_capacity(8 << 20)
     }
 
     #[cfg(all(unix, not(feature = "shuttle")))]

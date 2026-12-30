@@ -1,3 +1,5 @@
+use std::os::fd::RawFd;
+
 use crate::io::backend_loop::CompletionEvent;
 use crate::io::backend_loop::SubmissionEntry;
 use crate::io::file_system::OpenFile;
@@ -6,6 +8,10 @@ use crate::io::io_task::FilePosition;
 impl SubmissionEntry {
     /// One transfer returns a byte count or a negated errno, as in `io_uring`.
     /// Only `EINTR` retries here. `BackendLoop` resumes partial transfers.
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "The I/O completion ABI uses a signed 32-bit byte count."
+    )]
     pub(crate) fn execute(&self, files: &[OpenFile]) -> CompletionEvent {
         let (user_data, result) = match *self {
             Self::Read {
@@ -76,7 +82,7 @@ impl SubmissionEntry {
     fn transfer(
         file: &OpenFile,
         offset: u64,
-        mut syscall: impl FnMut(std::os::fd::RawFd, libc::off_t) -> libc::ssize_t,
+        mut syscall: impl FnMut(RawFd, libc::off_t) -> libc::ssize_t,
     ) -> std::io::Result<usize> {
         use std::os::fd::AsFd;
         use std::os::fd::AsRawFd;

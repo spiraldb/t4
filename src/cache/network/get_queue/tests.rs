@@ -1,3 +1,7 @@
+#![expect(
+    clippy::cast_possible_truncation,
+    reason = "The test fixtures use bounded ranges and low bytes for data patterns."
+)]
 use std::task::Context;
 
 use futures_util::FutureExt;
@@ -7,7 +11,15 @@ use futures_util::task::noop_waker_ref;
 use super::*;
 use crate::cache::FileVersionId;
 use crate::cache::cache_stores::VersionIdSource;
+#[cfg(not(any(feature = "shuttle", loom)))]
+use crate::cache::network::Network;
+#[cfg(not(any(feature = "shuttle", loom)))]
+use crate::cache::policy::FetchRuns;
+use crate::io::sync::atomic::AtomicBool;
 use crate::io::sync::mpsc;
+use crate::io::sync::thread;
+use crate::io::test_schedule::TestSchedule;
+use crate::io::time::Clock;
 
 const MIB: u64 = 1 << 20;
 pub(super) const ONE: NonZeroU8 = NonZeroU8::MIN;
@@ -17,7 +29,7 @@ fn queue(most: u64, merged_up_to: u64) -> Arc<GetQueue> {
         NonZeroU64::new(most).unwrap(),
         merged_up_to,
         false,
-        crate::io::time::Clock::default().is_simulated(),
+        Clock::default().is_simulated(),
     ))
 }
 
@@ -26,7 +38,7 @@ fn tracked_queue(most: u64, merged_up_to: u64) -> Arc<GetQueue> {
         NonZeroU64::new(most).unwrap(),
         merged_up_to,
         true,
-        crate::io::time::Clock::default().is_simulated(),
+        Clock::default().is_simulated(),
     ))
 }
 
@@ -89,7 +101,7 @@ pub(super) fn concatenated(pieces: Vec<Bytes>) -> Bytes {
 
 #[test]
 fn gets_past_the_cap_wait_their_turn_first_come_first_served() {
-    crate::io::test_schedule::TestSchedule::once(|| {
+    TestSchedule::once(|| {
         let queue = queue(2 * MIB, 0);
         let first = at_once(&queue, file(1), 0..MIB);
         let second = at_once(&queue, file(1), 4 * MIB..5 * MIB);
@@ -114,7 +126,7 @@ fn gets_past_the_cap_wait_their_turn_first_come_first_served() {
 
 #[test]
 fn direct_gets_wait_with_cached_gets_but_never_merge() {
-    crate::io::test_schedule::TestSchedule::once(|| {
+    TestSchedule::once(|| {
         let queue = queue(3, 3);
         let busy = at_once(&queue, file(1), 0..3);
         let mut first = queue.take_direct(0..1, None).boxed();
@@ -139,7 +151,7 @@ fn direct_gets_wait_with_cached_gets_but_never_merge() {
 
 #[test]
 fn a_stalled_oversized_direct_get_frees_the_cap_until_progress() {
-    crate::io::test_schedule::TestSchedule::once(|| {
+    TestSchedule::once(|| {
         let queue = tracked_queue(2, 0);
         let busy = at_once(&queue, file(1), 0..1);
         let mut oversized = queue.take_direct(0..3, None).boxed();
@@ -166,7 +178,7 @@ fn a_stalled_oversized_direct_get_frees_the_cap_until_progress() {
 /// Also: a GET bigger than the cap goes once nothing is in flight.
 #[test]
 fn a_gets_bytes_count_once_for_each_racer() {
-    crate::io::test_schedule::TestSchedule::once(|| {
+    TestSchedule::once(|| {
         let two = NonZeroU8::new(2).unwrap();
         let queue = queue(3 * MIB, 0);
         let first = sent(
@@ -190,7 +202,7 @@ fn a_gets_bytes_count_once_for_each_racer() {
 
 #[test]
 fn a_get_given_up_on_leaves_the_queue_or_gives_its_place_back() {
-    crate::io::test_schedule::TestSchedule::once(|| {
+    TestSchedule::once(|| {
         let queue = queue(MIB, 0);
         let first = at_once(&queue, file(1), 0..MIB);
         let mut second = queue.turn(file(1), MIB..2 * MIB, ONE, true, None).boxed();
@@ -212,7 +224,7 @@ fn a_get_given_up_on_leaves_the_queue_or_gives_its_place_back() {
 
 #[test]
 fn waiting_gets_of_adjacent_bytes_go_as_one() {
-    crate::io::test_schedule::TestSchedule::once(|| {
+    TestSchedule::once(|| {
         let queue = queue(4 * MIB, 4 * MIB);
         let first = at_once(&queue, file(9), 0..4 * MIB);
         let mut middle = queue.turn(file(1), MIB..2 * MIB, ONE, true, None).boxed();
@@ -274,6 +286,8 @@ mod late_race {
     use crate::cache::policy::PlannedGet;
     use crate::cache::policy::RaceStragglers;
     use crate::cache::policy::ReadPolicy;
+    use crate::io::test_schedule::TestSchedule;
+    use crate::io::time::Clock;
 
     // Keep the first request pending so the network must arm its late timer.
     #[derive(Default)]
@@ -341,7 +355,7 @@ mod late_race {
                 2 * MIB,
                 timed.then_some(sleep),
                 None,
-                crate::io::time::Clock::default(),
+                Clock::default(),
             );
             let reader = PendingReader::default();
             let blocker = at_once(&network.gets, file(2), 0..2 * MIB);
@@ -390,7 +404,7 @@ mod late_race {
 
     #[test]
     fn adjacent_gets_share_the_earliest_timer_only_if_both_race() {
-        crate::io::test_schedule::TestSchedule::once(|| {
+        TestSchedule::once(|| {
             let soon = Duration::from_millis(5);
             let later = Duration::from_millis(50);
             let low = PlannedGet::once(0..1);
@@ -457,7 +471,7 @@ mod late_race {
             }
         }
 
-        crate::io::test_schedule::TestSchedule::once(|| {
+        TestSchedule::once(|| {
             let reader = StalledPrimary {
                 clock: Clock::default(),
                 requests: AtomicUsize::new(0),
@@ -466,7 +480,7 @@ mod late_race {
             let timer = reader.clock.clone();
             let policy = Arc::new(RaceStragglers::default());
             let network = Network::new(
-                policy.clone(),
+                Arc::<RaceStragglers>::clone(&policy),
                 NonZeroU64::new(SIZE).unwrap(),
                 SIZE,
                 Some(Arc::new(move |delay| {
@@ -503,7 +517,7 @@ mod late_race {
 
     #[test]
     fn adjacent_plans_still_merge_after_a_p90_change() {
-        crate::io::test_schedule::TestSchedule::once(|| {
+        TestSchedule::once(|| {
             let policy = RaceStragglers::default();
             let learn = |us| {
                 let total = Duration::from_micros(us);
@@ -551,7 +565,7 @@ mod late_race {
 
 #[test]
 fn canceling_a_duplicate_keeps_both_adjacent_merges() {
-    crate::io::test_schedule::TestSchedule::once(|| {
+    TestSchedule::once(|| {
         for cancel_first in [false, true] {
             let queue = queue(3, 4);
             let busy = at_once(&queue, file(2), 0..3);
@@ -607,7 +621,7 @@ fn canceling_a_duplicate_keeps_both_adjacent_merges() {
 
 #[test]
 fn waiting_gets_merge_up_to_a_size_and_the_room_left() {
-    crate::io::test_schedule::TestSchedule::once(|| {
+    TestSchedule::once(|| {
         for (most, merged_up_to) in [(4 * MIB, 2 * MIB), (2 * MIB, 4 * MIB)] {
             let queue = queue(most, merged_up_to);
             let first = at_once(&queue, file(9), 0..most);
@@ -657,7 +671,7 @@ fn waiting_gets_merge_up_to_a_size_and_the_room_left() {
 
 #[test]
 fn a_merged_get_given_up_on_leaves_its_joined_gets_to_wait_again() {
-    crate::io::test_schedule::TestSchedule::once(|| {
+    TestSchedule::once(|| {
         for taken in [true, false] {
             let queue = queue(2 * MIB, 4 * MIB);
             let first = at_once(&queue, file(9), 0..2 * MIB);
@@ -684,7 +698,7 @@ fn a_merged_get_given_up_on_leaves_its_joined_gets_to_wait_again() {
 
 #[test]
 fn a_merged_get_waits_for_room_for_all_its_bytes() {
-    crate::io::test_schedule::TestSchedule::once(|| {
+    TestSchedule::once(|| {
         let queue = queue(4 * MIB, 4 * MIB);
         let big = at_once(&queue, file(9), 0..3 * MIB);
         let small = at_once(&queue, file(9), 3 * MIB..4 * MIB);
@@ -707,7 +721,7 @@ fn a_merged_get_waits_for_room_for_all_its_bytes() {
 
 #[test]
 fn waiting_turn_and_joined_get_require_zero_progress_and_bound_recovery() {
-    crate::io::test_schedule::TestSchedule::once(|| {
+    TestSchedule::once(|| {
         let timeout = Duration::from_millis(25);
         let panic_sleep: Sleep = Arc::new(|_| panic!("fast path must not invoke sleep"));
 
@@ -720,15 +734,13 @@ fn waiting_turn_and_joined_get_require_zero_progress_and_bound_recovery() {
                 .expect("room free"),
         );
 
-        let gates = Arc::new(Mutex::new(VecDeque::<
-            Arc<crate::io::sync::atomic::AtomicBool>,
-        >::new()));
+        let gates = Arc::new(Mutex::new(VecDeque::<Arc<AtomicBool>>::new()));
         let sleep_gates = Arc::clone(&gates);
         let sleep: Sleep = Arc::new(move |_| {
-            let fired = Arc::new(crate::io::sync::atomic::AtomicBool::new(false));
+            let fired = Arc::new(AtomicBool::new(false));
             sleep_gates.lock().unwrap().push_back(Arc::clone(&fired));
             Box::pin(poll_fn(move |_| {
-                if fired.load(crate::io::sync::atomic::Ordering::Acquire) {
+                if fired.load(Ordering::Acquire) {
                     Poll::Ready(())
                 } else {
                     Poll::Pending
@@ -760,13 +772,13 @@ fn waiting_turn_and_joined_get_require_zero_progress_and_bound_recovery() {
             .unwrap()
             .pop_front()
             .unwrap()
-            .store(true, crate::io::sync::atomic::Ordering::Release);
+            .store(true, Ordering::Release);
         gates
             .lock()
             .unwrap()
             .pop_front()
             .unwrap()
-            .store(true, crate::io::sync::atomic::Ordering::Release);
+            .store(true, Ordering::Release);
         assert!(polled(&mut second).is_none());
         assert!(polled(&mut third).is_none());
         assert_eq!(capped.stalled_in_flight(), 0);
@@ -775,7 +787,7 @@ fn waiting_turn_and_joined_get_require_zero_progress_and_bound_recovery() {
         // Zero progress across a full timeout marks `first` stalled and admits `second`.
         let second_retry_gate = gates.lock().unwrap().pop_front().unwrap();
         let third_retry_gate = gates.lock().unwrap().pop_front().unwrap();
-        second_retry_gate.store(true, crate::io::sync::atomic::Ordering::Release);
+        second_retry_gate.store(true, Ordering::Release);
         let (second_place, _) = sent(polled(&mut second).expect("bounded recovery admitted"));
         assert_eq!(
             (
@@ -787,7 +799,7 @@ fn waiting_turn_and_joined_get_require_zero_progress_and_bound_recovery() {
         );
 
         // `first` is already frozen, so `third`'s sweep is a no-op and `third` arms a fresh window without stampeding.
-        third_retry_gate.store(true, crate::io::sync::atomic::Ordering::Release);
+        third_retry_gate.store(true, Ordering::Release);
         assert!(polled(&mut third).is_none());
         assert_eq!((capped.in_flight(), capped.stalled_in_flight()), (MIB, MIB));
 
@@ -839,7 +851,7 @@ fn waiting_turn_and_joined_get_require_zero_progress_and_bound_recovery() {
             .unwrap()
             .pop_front()
             .unwrap()
-            .store(true, crate::io::sync::atomic::Ordering::Release);
+            .store(true, Ordering::Release);
         assert!(polled(&mut mid_wait).is_none(), "progress reset wait timer");
         assert_eq!(gates.lock().unwrap().len(), 1);
 
@@ -851,7 +863,7 @@ fn waiting_turn_and_joined_get_require_zero_progress_and_bound_recovery() {
             .unwrap()
             .pop_front()
             .unwrap()
-            .store(true, crate::io::sync::atomic::Ordering::Release);
+            .store(true, Ordering::Release);
         assert!(matches!(
             polled(&mut mid_wait),
             Some(JoinedOutcome::TimedOut)
@@ -874,7 +886,7 @@ fn waiting_turn_and_joined_get_require_zero_progress_and_bound_recovery() {
 
 #[test]
 fn later_timer_recovers_past_a_canceled_timer_and_an_idle_head() {
-    crate::io::test_schedule::TestSchedule::once(|| {
+    TestSchedule::once(|| {
         let queue = tracked_queue(3, 0);
         let hung = at_once(&queue, file(1), 0..1);
         let live = at_once(&queue, file(2), 0..1);
@@ -929,21 +941,19 @@ fn later_timer_recovers_past_a_canceled_timer_and_an_idle_head() {
 
 #[test]
 fn stalled_get_is_frozen_while_trickling_sibling_stays_unfrozen() {
-    crate::io::test_schedule::TestSchedule::once(|| {
+    TestSchedule::once(|| {
         let timeout = Duration::from_millis(25);
         let queue = tracked_queue(200 * MIB, 0);
         let hung = at_once(&queue, file(1), 0..199 * MIB);
         let trickling = at_once(&queue, file(2), 0..MIB);
 
-        let gates = Arc::new(Mutex::new(VecDeque::<
-            Arc<crate::io::sync::atomic::AtomicBool>,
-        >::new()));
+        let gates = Arc::new(Mutex::new(VecDeque::<Arc<AtomicBool>>::new()));
         let sleep_gates = Arc::clone(&gates);
         let sleep: Sleep = Arc::new(move |_| {
-            let fired = Arc::new(crate::io::sync::atomic::AtomicBool::new(false));
+            let fired = Arc::new(AtomicBool::new(false));
             sleep_gates.lock().unwrap().push_back(Arc::clone(&fired));
             Box::pin(poll_fn(move |_| {
-                if fired.load(crate::io::sync::atomic::Ordering::Acquire) {
+                if fired.load(Ordering::Acquire) {
                     Poll::Ready(())
                 } else {
                     Poll::Pending
@@ -966,7 +976,7 @@ fn stalled_get_is_frozen_while_trickling_sibling_stays_unfrozen() {
             .unwrap()
             .pop_front()
             .unwrap()
-            .store(true, crate::io::sync::atomic::Ordering::Release);
+            .store(true, Ordering::Release);
         let admitted = sent(polled(&mut waiter).expect("hung GET frozen while sibling trickles"));
         assert_eq!(
             (
@@ -1000,7 +1010,7 @@ fn stalled_get_is_frozen_while_trickling_sibling_stays_unfrozen() {
             .unwrap()
             .pop_front()
             .unwrap()
-            .store(true, crate::io::sync::atomic::Ordering::Release);
+            .store(true, Ordering::Release);
         let admitted = sent(polled(&mut w).expect("g0 and g3 frozen to admit 2 MiB waiter"));
         assert_eq!(
             (
@@ -1035,19 +1045,19 @@ fn stalled_get_is_frozen_while_trickling_sibling_stays_unfrozen() {
 fn panicking_waker_is_isolated_in_turn_completion_and_handoff() {
     struct PanicWaker;
     impl std::task::Wake for PanicWaker {
-        fn wake(self: std::sync::Arc<Self>) {
+        fn wake(self: Arc<Self>) {
             panic!("injected get_queue waker panic");
         }
     }
 
-    crate::io::test_schedule::TestSchedule::once(|| {
+    TestSchedule::once(|| {
         // The relay isolates a panicking waker so subsequent waiters still receive turns.
         let capped = queue(2 * MIB, 0);
         let blocker = at_once(&capped, file(9), 0..2 * MIB);
         let mut first = capped.turn(file(1), 0..MIB, ONE, false, None).boxed();
         let mut second = capped.turn(file(2), 0..MIB, ONE, false, None).boxed();
 
-        let panic_waker = Waker::from(std::sync::Arc::new(PanicWaker));
+        let panic_waker = Waker::from(Arc::new(PanicWaker));
         let (sibling_waker, woke) = SignalWaker::channel();
         assert!(
             first
@@ -1115,12 +1125,12 @@ pub(super) struct SignalWaker(mpsc::Sender<()>);
 impl SignalWaker {
     pub(super) fn channel() -> (Waker, mpsc::Receiver<()>) {
         let (tx, rx) = mpsc::channel();
-        (Waker::from(std::sync::Arc::new(Self(tx))), rx)
+        (Waker::from(Arc::new(Self(tx))), rx)
     }
 }
 
 impl std::task::Wake for SignalWaker {
-    fn wake(self: std::sync::Arc<Self>) {
+    fn wake(self: Arc<Self>) {
         let _ = self.0.send(());
     }
 }
@@ -1130,7 +1140,7 @@ impl std::task::Wake for SignalWaker {
 fn reentrant_waker_clone_and_drop_do_not_deadlock_waiting_turn() {
     use crate::cache::test_waker::ReentrantWaker;
 
-    crate::io::test_schedule::TestSchedule::once(|| {
+    TestSchedule::once(|| {
         // 1. Reentrant `RawWaker::clone` dropping the active `GetPlace` delivers the turn
         //    immediately without deadlocking on the completion lock.
         let capped = queue(MIB, 0);
@@ -1175,7 +1185,7 @@ fn reentrant_waker_clone_and_drop_do_not_deadlock_waiting_turn() {
 fn reentrant_waker_clone_and_drop_do_not_deadlock_handoff() {
     use crate::cache::test_waker::ReentrantWaker;
 
-    crate::io::test_schedule::TestSchedule::once(|| {
+    TestSchedule::once(|| {
         // 1. Reentrant `RawWaker::clone` dropping the merged sender completes as `Abandoned`
         //    without deadlocking on `Handoff::state`.
         let merged = queue(2 * MIB, 2 * MIB);
@@ -1227,28 +1237,28 @@ fn reentrant_waker_clone_and_drop_do_not_deadlock_handoff() {
 #[test]
 fn blocked_first_waker_does_not_prevent_second_admitted_turn_delivery() {
     struct BlockingWaker {
-        entered: crate::io::sync::mpsc::Sender<()>,
-        release: crate::io::sync::Mutex<crate::io::sync::mpsc::Receiver<()>>,
+        entered: mpsc::Sender<()>,
+        release: Mutex<mpsc::Receiver<()>>,
     }
 
     impl std::task::Wake for BlockingWaker {
-        fn wake(self: std::sync::Arc<Self>) {
+        fn wake(self: Arc<Self>) {
             let _ = self.entered.send(());
             let _ = self.release.lock().unwrap().recv();
         }
     }
 
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         let capped = queue(2 * MIB, 0);
         let blocker = at_once(&capped, file(9), 0..2 * MIB);
         let mut first = capped.turn(file(1), 0..MIB, ONE, false, None).boxed();
         let mut second = capped.turn(file(2), 0..MIB, ONE, false, None).boxed();
 
-        let (entered_tx, entered_rx) = crate::io::sync::mpsc::channel();
-        let (release_tx, release_rx) = crate::io::sync::mpsc::channel();
-        let first_waker = Waker::from(std::sync::Arc::new(BlockingWaker {
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let first_waker = Waker::from(Arc::new(BlockingWaker {
             entered: entered_tx,
-            release: crate::io::sync::Mutex::new(release_rx),
+            release: Mutex::new(release_rx),
         }));
         let (second_waker, woke) = SignalWaker::channel();
         assert!(
@@ -1264,7 +1274,7 @@ fn blocked_first_waker_does_not_prevent_second_admitted_turn_delivery() {
                 .is_pending()
         );
 
-        let releaser = crate::io::sync::thread::spawn(move || {
+        let releaser = thread::spawn(move || {
             drop(blocker);
         });
         entered_rx.recv().unwrap();
@@ -1291,7 +1301,7 @@ fn cancelled_earlier_waiter_does_not_reenter_before_sibling_turn_is_stored() {
     struct Observe(Arc<TaskCompletion<GetTurn>>, mpsc::Sender<bool>);
 
     impl std::task::Wake for Observe {
-        fn wake(self: std::sync::Arc<Self>) {
+        fn wake(self: Arc<Self>) {
             let stored = self
                 .0
                 .poll_result(&mut Context::from_waker(noop_waker_ref()))
@@ -1300,15 +1310,15 @@ fn cancelled_earlier_waiter_does_not_reenter_before_sibling_turn_is_stored() {
         }
     }
 
-    crate::io::test_schedule::TestSchedule::once(|| {
+    TestSchedule::once(|| {
         let q = tracked_queue(2 * MIB, 0);
         let blocker = at_once(&q, file(9), 0..2 * MIB);
         let mut first = q.turn(file(1), 0..MIB, ONE, false, None).boxed();
         let mut second = q.turn(file(2), 0..MIB, ONE, false, None).boxed();
         let mut third = q.turn(file(3), 0..MIB, ONE, false, None).boxed();
         let (tx, _rx) = mpsc::channel();
-        let task = std::sync::Arc::new(SignalWaker(tx));
-        let waker = Waker::from(task.clone());
+        let task = Arc::new(SignalWaker(tx));
+        let waker = Waker::from(Arc::clone(&task));
         assert!(
             first
                 .as_mut()
@@ -1316,14 +1326,14 @@ fn cancelled_earlier_waiter_does_not_reenter_before_sibling_turn_is_stored() {
                 .is_pending()
         );
         drop(waker);
-        assert_eq!(std::sync::Arc::strong_count(&task), 2);
+        assert_eq!(Arc::strong_count(&task), 2);
         assert!(polled(&mut second).is_none());
         let slot = {
             let state = q.state();
             Arc::clone(&state.waiting[&state.order[1]].turn)
         };
         let (tx, observed) = mpsc::channel();
-        let waker = Waker::from(std::sync::Arc::new(Observe(slot, tx)));
+        let waker = Waker::from(Arc::new(Observe(slot, tx)));
         assert!(
             third
                 .as_mut()
@@ -1338,7 +1348,7 @@ fn cancelled_earlier_waiter_does_not_reenter_before_sibling_turn_is_stored() {
         assert_eq!(turns.len(), 2);
         drop(first);
         assert_eq!(
-            std::sync::Arc::strong_count(&task),
+            Arc::strong_count(&task),
             1,
             "cancellation must release the task before hand_all"
         );
@@ -1353,7 +1363,7 @@ fn cancelled_earlier_waiter_does_not_reenter_before_sibling_turn_is_stored() {
 
 #[test]
 fn repeated_cancellations_behind_blocked_front_waiter_keep_order_bounded() {
-    crate::io::test_schedule::TestSchedule::once(|| {
+    TestSchedule::once(|| {
         let q = queue(MIB, 0);
         let active = at_once(&q, file(1), 0..MIB);
         let mut front = q.turn(file(2), 0..MIB, ONE, false, None).boxed();
@@ -1402,13 +1412,13 @@ fn permit_dropped_under_task_lock_does_not_deadlock_or_starve_second_notificatio
         }
     }
 
-    let q = crate::cache::network::Network::new(
-        Arc::new(crate::cache::policy::FetchRuns::default()),
+    let q = Network::new(
+        Arc::new(FetchRuns::default()),
         NonZeroU64::new(2 * MIB).unwrap(),
         0,
         None,
         None,
-        crate::io::time::Clock::default(),
+        Clock::default(),
     )
     .gets;
     let active = at_once(&q, file(9), 0..2 * MIB);
@@ -1441,7 +1451,7 @@ fn permit_dropped_under_task_lock_does_not_deadlock_or_starve_second_notificatio
     let (drop_done_tx, drop_done_rx) = mpsc::channel();
     let (release_lock_tx, release_lock_rx) = mpsc::channel();
     let task_lock_for_drop = StdArc::clone(&task_lock);
-    let releaser = std::thread::spawn(move || {
+    let releaser = thread::spawn(move || {
         let _task_guard = task_lock_for_drop.lock().unwrap();
         drop(active);
         drop_done_tx.send(()).unwrap();
@@ -1624,7 +1634,7 @@ mod joined_wakes {
 
 #[test]
 fn an_empty_waiter_never_indexes_itself() {
-    crate::io::test_schedule::TestSchedule::once(|| {
+    TestSchedule::once(|| {
         let queue = queue(8, 8);
         let busy = at_once(&queue, file(1), 0..9);
         let mut empty = queue.turn(file(1), 4..4, ONE, true, None).boxed();
@@ -1640,7 +1650,7 @@ fn an_empty_waiter_never_indexes_itself() {
 
 #[test]
 fn huge_races_saturate_and_high_offsets_merge_by_length() {
-    crate::io::test_schedule::TestSchedule::once(|| {
+    TestSchedule::once(|| {
         let queue = queue(8, 8);
         let end = u64::MAX;
         let (busy, _) = sent(
@@ -1668,7 +1678,7 @@ fn huge_races_saturate_and_high_offsets_merge_by_length() {
 
 #[test]
 fn tiny_fragments_switch_to_one_contiguous_buffer() {
-    crate::io::test_schedule::TestSchedule::once(|| {
+    TestSchedule::once(|| {
         let queue = queue(1024, 1024);
         let busy = at_once(&queue, file(2), 0..1024);
         let mut low = queue.turn(file(1), 0..900, ONE, true, None).boxed();

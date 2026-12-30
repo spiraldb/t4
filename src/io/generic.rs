@@ -14,7 +14,6 @@ use crate::io::error::Result;
 use crate::io::file_system::OpenFile;
 use crate::io::io_task::WorkerRequest;
 use crate::io::sync::catch_foreign_unwind;
-use crate::io::sync::mpsc;
 
 struct IoJob {
     files: Arc<[OpenFile]>,
@@ -85,7 +84,7 @@ impl Drop for IoThreadPool {
     fn drop(&mut self) {
         for thread in self.0.drain(..) {
             // A panic on a pool thread was reported where it happened.
-            let _ = thread.join();
+            drop(thread.join());
         }
     }
 }
@@ -137,10 +136,7 @@ impl IoDriver for GenericIoDriver {
         }
     }
 
-    fn wait_for_progress(
-        &mut self,
-        request_rx: Option<&mpsc::Receiver<WorkerRequest>>,
-    ) -> Result<()> {
+    fn wait_for_progress(&mut self, request_rx: Option<&Receiver<WorkerRequest>>) -> Result<()> {
         let mut sel = Select::new();
         if let Some(rx) = request_rx {
             sel.recv(rx);
@@ -174,7 +170,7 @@ impl IoJob {
 pub(super) fn new_backend(
     files: Vec<OpenFile>,
     queue_depth: u32,
-    rx: mpsc::Receiver<WorkerRequest>,
+    rx: Receiver<WorkerRequest>,
 ) -> Result<super::backend_loop::BackendLoop<GenericIoDriver>> {
     let queue_depth = queue_depth as usize;
     let driver = GenericIoDriver::new(files, queue_depth)?;
@@ -191,6 +187,7 @@ mod tests {
     use std::sync::atomic::Ordering;
 
     use super::*;
+    use crate::io::io_task::FilePosition;
 
     #[test]
     fn pool_spawn_failure_joins_started_threads_and_returns_os_error() {
@@ -216,7 +213,7 @@ mod tests {
         ) else {
             panic!("third pool thread refusal must fail driver creation");
         };
-        assert!(matches!(err, Error::Io(ref e) if e.raw_os_error() == Some(libc::EAGAIN)));
+        assert!(matches!(&err, Error::Io(e) if e.raw_os_error() == Some(libc::EAGAIN)));
         assert_eq!(exited.load(Ordering::Acquire), 2);
     }
 
@@ -227,7 +224,7 @@ mod tests {
             entry: SubmissionEntry::Read {
                 buf_ptr: std::ptr::null_mut(),
                 buf_len: 0,
-                at: crate::io::io_task::FilePosition::new(0, 0),
+                at: FilePosition::new(0, 0),
                 user_data: 0xDEAD_BEEF,
             },
         };

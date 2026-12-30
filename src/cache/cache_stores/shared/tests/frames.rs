@@ -1,9 +1,11 @@
 use super::*;
+use crate::io::sync::thread;
+use crate::io::test_schedule::TestSchedule;
 
 /// Among them a frame longer than the receiver reads ahead.
 #[test]
 fn frames_cross_a_socket_whole() {
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         let (one, other) = UnixStream::pair().unwrap();
         let one = FrameSocket::new(one).unwrap();
         let mut other = FrameReceiver::new(FrameSocket::new(other).unwrap());
@@ -21,7 +23,7 @@ fn frames_cross_a_socket_whole() {
             ClientFrame::Finish { call: 4, read: 3 },
         ];
         let sent = frames.clone();
-        let sending = crate::io::sync::thread::spawn(move || {
+        let sending = thread::spawn(move || {
             let encoded = sent.map(ClientFrame::into_parts);
             one.send_parts(&encoded[..2], 0).unwrap();
             one.send_parts(&encoded[2..], 0).unwrap();
@@ -51,7 +53,7 @@ fn frames_cross_a_socket_whole() {
 #[cfg(feature = "shuttle")]
 #[test]
 fn frames_sent_together_are_taken_from_one_read() {
-    crate::io::test_schedule::TestSchedule::once(|| {
+    TestSchedule::once(|| {
         let (one, other) = UnixStream::pair().unwrap();
         let one = FrameSocket::new(one).unwrap();
         let mut other = FrameReceiver::new(FrameSocket::new(other).unwrap());
@@ -83,7 +85,7 @@ fn frames_sent_together_are_taken_from_one_read() {
 #[cfg(feature = "shuttle")]
 #[test]
 fn a_frame_half_come_is_held_till_the_rest_comes() {
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         let (mut one, other) = UnixStream::pair().unwrap();
         let mut other = FrameReceiver::new(FrameSocket::new(other).unwrap());
         let frame = ClientFrame::Land {
@@ -99,7 +101,7 @@ fn a_frame_half_come_is_held_till_the_rest_comes() {
             assert!(other.next_frame(FrameSocket::MOST_BYTES).unwrap().is_none());
             other
         };
-        let sending = crate::io::sync::thread::spawn(move || {
+        let sending = thread::spawn(move || {
             one.write_all(&encoded[5..]).unwrap();
             one
         });
@@ -118,7 +120,7 @@ fn a_frame_half_come_is_held_till_the_rest_comes() {
 #[cfg(feature = "shuttle")]
 #[test]
 fn a_senders_frames_go_in_order_whoever_writes_them() {
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         let (one, other) = UnixStream::pair().unwrap();
         let sender = FrameSender::start(FrameSocket::new(one).unwrap()).unwrap();
         let mut other = FrameReceiver::new(FrameSocket::new(other).unwrap());
@@ -162,10 +164,9 @@ fn a_senders_frames_go_in_order_whoever_writes_them() {
 #[cfg(feature = "shuttle")]
 #[test]
 fn a_caller_waiting_for_room_holds_up_no_other() {
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         let (one, other) = UnixStream::pair().unwrap();
-        let sender =
-            std::sync::Arc::new(FrameSender::start(FrameSocket::new(one).unwrap()).unwrap());
+        let sender = Arc::new(FrameSender::start(FrameSocket::new(one).unwrap()).unwrap());
         let mut other = FrameReceiver::new(FrameSocket::new(other).unwrap());
         // Far more than the socket holds unread: its caller waits for room.
         let first = ClientFrame::Land {
@@ -175,9 +176,9 @@ fn a_caller_waiting_for_room_holds_up_no_other() {
         };
         let then = ClientFrame::EndRead { read: 1 };
 
-        let waiting = std::sync::Arc::clone(&sender);
+        let waiting = Arc::clone(&sender);
         let encoded = first.encode();
-        let first_sent = crate::io::sync::thread::spawn(move || waiting.send(vec![encoded]));
+        let first_sent = thread::spawn(move || waiting.send(vec![encoded]));
         first_sent.join().unwrap();
         sender.send(vec![then.encode()]);
 
@@ -192,7 +193,7 @@ fn a_caller_waiting_for_room_holds_up_no_other() {
 #[cfg(feature = "shuttle")]
 #[test]
 fn a_callers_send_waits_for_no_room_on_linux() {
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         let (one, _other) = UnixStream::pair().unwrap();
         let sender = FrameSender::start(FrameSocket::new(one).unwrap()).unwrap();
         let frame = ClientFrame::Land {
@@ -210,7 +211,7 @@ fn a_callers_send_waits_for_no_room_on_linux() {
 
 #[test]
 fn a_batch_longer_than_a_write_takes_goes_whole() {
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         let (one, other) = UnixStream::pair().unwrap();
         let one = FrameSocket::new(one).unwrap();
         let mut other = FrameReceiver::new(FrameSocket::new(other).unwrap());
@@ -218,7 +219,7 @@ fn a_batch_longer_than_a_write_takes_goes_whole() {
             .map(|read| ClientFrame::EndRead { read })
             .collect();
         let sent = frames.clone();
-        let sending = crate::io::sync::thread::spawn(move || {
+        let sending = thread::spawn(move || {
             let encoded: Vec<Vec<u8>> = sent.iter().map(ClientFrame::encode).collect();
             one.send_all(&encoded).unwrap();
             one
@@ -240,7 +241,7 @@ fn take_gets_budget_matches_the_wire_at_the_late_race_boundary() {
     // - `(300_001, 149_284)` -> `4_194_303 = MAX_BODY_BYTES - 1`
     // - `(300_002, 149_283)` -> `4_194_305 = MAX_BODY_BYTES + 1`
     // - `419_428 = ROOM / 10` (plain-only shortcut)
-    for (len, lates, expected_fits) in [
+    for (len, late_count, expected_fits) in [
         (233_015, 233_015, true),
         (233_016, 233_015, true),
         (233_016, 233_016, false),
@@ -251,7 +252,7 @@ fn take_gets_budget_matches_the_wire_at_the_late_race_boundary() {
         (419_429, 0, false),
     ] {
         let mut gets = Vec::with_capacity(len);
-        gets.resize(lates, late.clone());
+        gets.resize(late_count, late.clone());
         gets.resize(len, plain.clone());
         let plan = ReadPlan::new(gets);
         let fits = ClientFrame::plan_fits(&plan);
@@ -266,16 +267,16 @@ fn take_gets_budget_matches_the_wire_at_the_late_race_boundary() {
             u64::from_le_bytes(len_prefix.try_into().unwrap()),
             wire_body.len() as u64
         );
-        assert_eq!(wire_body.len(), 21 + 10 * len + 8 * lates);
+        assert_eq!(wire_body.len(), 21 + 10 * len + 8 * late_count);
         assert_eq!(fits, wire_body.len() as u64 <= ClientFrame::MAX_BODY_BYTES);
-        assert_eq!(fits, expected_fits, "len={len}, lates={lates}");
+        assert_eq!(fits, expected_fits, "len={len}, late_count={late_count}");
     }
 }
 
 #[test]
 fn vectored_batches_resume_inside_headers_and_payloads() {
     use std::io::Read;
-    crate::io::test_schedule::TestSchedule::once(|| {
+    TestSchedule::once(|| {
         let frames: Vec<_> = (0..12)
             .map(|call| OwnerFrame::Served {
                 call,

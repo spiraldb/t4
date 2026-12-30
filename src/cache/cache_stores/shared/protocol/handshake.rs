@@ -135,6 +135,11 @@ impl Hello {
         }
     }
 
+    #[expect(
+        clippy::expect_used,
+        clippy::unwrap_in_result,
+        reason = "The handshake checks the length and descriptor count first."
+    )]
     pub(in crate::cache::cache_stores::shared) fn receive(socket: &FrameSocket) -> Result<Self> {
         let mut frame = [0; Self::FRAME_BYTES];
         #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
@@ -227,7 +232,8 @@ impl Hello {
     }
 }
 
-#[cfg(all(test, not(feature = "shuttle")))]
+#[cfg(test)]
+#[cfg(not(feature = "shuttle"))]
 mod tests {
     use std::io::Read;
 
@@ -235,6 +241,7 @@ mod tests {
     use super::Hello;
     use crate::cache::cache_stores::shared::protocol::frames::ClientFrame;
     use crate::cache::cache_stores::shared::protocol::frames::PROTOCOL_VERSION;
+    use crate::io::error as io_error;
 
     #[test]
     fn second_hello_fragment_rejects_and_closes_extra_descriptors() {
@@ -278,7 +285,7 @@ mod tests {
         drop(writer);
         assert!(matches!(
             Hello::receive(&owner),
-            Err(crate::io::error::Error::Io(error)) if error.kind() == io::ErrorKind::InvalidData
+            Err(io_error::Error::Io(error)) if error.kind() == io::ErrorKind::InvalidData
         ));
         assert_eq!(reader.read(&mut [0]).unwrap(), 0);
     }

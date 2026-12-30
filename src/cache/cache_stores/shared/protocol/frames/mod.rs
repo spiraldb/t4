@@ -16,6 +16,7 @@ use crate::cache::policy::ReadIntent;
 use crate::cache::policy::ReadPlan;
 use crate::cache::storage::FileVersion;
 use crate::cache::storage::LocatedRun;
+use crate::cache::storage::PathRetirementScope;
 use crate::io::error::Error;
 use crate::io::error::Result;
 
@@ -94,8 +95,7 @@ pub(in crate::cache::cache_stores::shared) enum ClientFrame {
     ForgetAllPaths,
 }
 
-pub(in crate::cache::cache_stores::shared) type OwnedPathRetirement =
-    crate::cache::storage::PathRetirementScope<Box<str>>;
+pub(in crate::cache::cache_stores::shared) type OwnedPathRetirement = PathRetirementScope<Box<str>>;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::cache::cache_stores::shared) enum OwnerFrame {
@@ -208,6 +208,10 @@ impl ClientFrame {
 
     pub(in crate::cache::cache_stores::shared) fn plan_fits(plan: &ReadPlan) -> bool {
         // Exclude the tag, call, read and count from the body budget.
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "The frame limit is four MiB."
+        )]
         const ROOM: usize = ClientFrame::MAX_BODY_BYTES as usize - (1 + 8 + 8 + 4);
         const GET: usize = 4 + 4 + 1 + 1; // Two block numbers, race and late-race flag.
         const DURATION: usize = 8;
@@ -622,6 +626,10 @@ pub(in crate::cache::cache_stores::shared) struct FrameWriter {
 impl FrameWriter {
     const LENGTH_BYTES: usize = size_of::<u64>();
 
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "The inline header length fits one byte."
+    )]
     fn new(tag: u8) -> Self {
         let mut bytes = [0; Header::INLINE_BYTES];
         bytes[Self::LENGTH_BYTES] = tag;
@@ -661,6 +669,10 @@ impl FrameWriter {
         self.frame
     }
 
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "The inline frame buffer bounds the length to one byte."
+    )]
     fn raw(&mut self, data: &[u8]) {
         self.frame.reserve(data.len());
         match &mut self.frame {
@@ -740,6 +752,7 @@ impl FrameWriter {
         }
     }
 
+    #[expect(clippy::expect_used, reason = "The block count for one run fits u32.")]
     pub(in crate::cache::cache_stores::shared) fn sources(&mut self, sources: &[BlockSource]) {
         self.frame.reserve(4 + 5 * sources.len());
         self.u32(u32::try_from(sources.len()).expect("a run's blocks fit a u32"));
@@ -756,6 +769,10 @@ impl FrameWriter {
         }
     }
 
+    #[expect(
+        clippy::expect_used,
+        reason = "The file size limit bounds the block count to u32."
+    )]
     fn plan(&mut self, plan: &ReadPlan) {
         let gets = plan.gets();
         self.u32(u32::try_from(gets.len()).expect("a plan's GETs fit a u32"));
@@ -784,6 +801,10 @@ impl FrameWriter {
         self.sources(run.sources());
     }
 
+    #[expect(
+        clippy::expect_used,
+        reason = "The block count bounds the number of GETs."
+    )]
     fn next_step(&mut self, next: &NextStep) {
         match next {
             NextStep::Plan(run) => {
@@ -873,6 +894,11 @@ impl<'a> FrameReader<'a> {
         Ok(taken)
     }
 
+    #[expect(
+        clippy::expect_used,
+        clippy::unwrap_in_result,
+        reason = "The reader returns exactly N bytes on success."
+    )]
     fn array<const N: usize>(&mut self) -> Result<[u8; N]> {
         Ok(self.take(N)?.try_into().expect("taken N bytes"))
     }
@@ -1065,5 +1091,6 @@ mod fuzzing;
 #[cfg(feature = "__fuzz")]
 pub use fuzzing::FuzzedFrame;
 
-#[cfg(all(test, not(feature = "shuttle")))]
+#[cfg(test)]
+#[cfg(not(feature = "shuttle"))]
 mod tests;

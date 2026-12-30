@@ -1,10 +1,26 @@
+#![expect(
+    clippy::cast_possible_truncation,
+    reason = "The test fixtures use bounded ranges and low bytes for data patterns."
+)]
 use std::future::poll_fn;
+use std::sync::atomic::AtomicBool as StdAtomicBool;
+use std::sync::atomic::Ordering as StdOrdering;
 
 use futures_util::FutureExt;
 
 use super::*;
 use crate::cache::ChunkId;
 use crate::cache::FileVersionId;
+#[cfg(all(unix, feature = "shuttle"))]
+use crate::cache::policy::ClockPolicy;
+#[cfg(all(unix, feature = "shuttle"))]
+use crate::cache::storage::ObjectCache;
+use crate::io::sync::atomic::AtomicBool;
+use crate::io::sync::atomic::AtomicUsize;
+use crate::io::sync::atomic::Ordering;
+#[cfg(feature = "shuttle")]
+use crate::io::sync::thread;
+use crate::io::test_schedule::TestSchedule;
 
 fn key(index: u32) -> BlockKey {
     BlockKey::new(FileVersionId::new(1), index)
@@ -16,7 +32,7 @@ fn memory(chunk: u32) -> Location {
 
 #[test]
 fn a_block_is_claimed_once_until_its_fetch_ends() {
-    crate::io::test_schedule::TestSchedule::once(|| {
+    TestSchedule::once(|| {
         let in_flight = Arc::new(InFlight::default());
         let claim = in_flight.claim(key(0), Admit::Memory).unwrap();
         let fetch = in_flight.claim(key(0), Admit::Disk).unwrap_err();
@@ -42,7 +58,7 @@ fn a_block_is_claimed_once_until_its_fetch_ends() {
 
 #[test]
 fn joined_waiter_keeps_landed_bytes_after_disk_success_or_failure() {
-    crate::io::test_schedule::TestSchedule::once(|| {
+    TestSchedule::once(|| {
         let in_flight = Arc::new(InFlight::default());
         let bytes = Bytes::from_static(b"downloaded");
         for location in [Some(Location::Disk(ChunkId::new(3))), None] {
@@ -61,7 +77,7 @@ fn joined_waiter_keeps_landed_bytes_after_disk_success_or_failure() {
 
 #[test]
 fn progress_during_expiry_rearms_the_batch_before_any_abandonment() {
-    crate::io::test_schedule::TestSchedule::once(|| {
+    TestSchedule::once(|| {
         let in_flight = Arc::new(InFlight::default());
         let clock = Clock::default();
         let sibling = in_flight.claim(key(0), Admit::Memory).unwrap();
@@ -103,7 +119,7 @@ fn progress_during_expiry_rearms_the_batch_before_any_abandonment() {
 
 #[test]
 fn a_discarded_blocks_fetch_passes_its_bytes_to_its_waiters() {
-    crate::io::test_schedule::TestSchedule::once(|| {
+    TestSchedule::once(|| {
         let in_flight = Arc::new(InFlight::default());
         let claim = in_flight.claim(key(0), Admit::Discard).unwrap();
         let fetch = in_flight.get(key(0)).unwrap();
@@ -119,7 +135,7 @@ fn a_discarded_blocks_fetch_passes_its_bytes_to_its_waiters() {
 
 #[test]
 fn the_last_request_to_end_without_the_block_abandons_the_fetch() {
-    crate::io::test_schedule::TestSchedule::once(|| {
+    TestSchedule::once(|| {
         let in_flight = Arc::new(InFlight::default());
         let mut claim = in_flight.claim(key(0), Admit::Memory).unwrap();
         claim.fetched_by(NonZeroU8::new(2).unwrap());
@@ -138,7 +154,7 @@ fn the_last_request_to_end_without_the_block_abandons_the_fetch() {
 
 #[test]
 fn the_first_request_to_cache_the_block_ends_the_fetch() {
-    crate::io::test_schedule::TestSchedule::once(|| {
+    TestSchedule::once(|| {
         let in_flight = Arc::new(InFlight::default());
         let claim = in_flight.claim(key(0), Admit::Memory).unwrap();
         let fetch = in_flight.get(key(0)).unwrap();
@@ -158,7 +174,7 @@ fn a_losing_discarded_racer_drops_its_bytes_outside_the_fetch_lock() {
     struct LockCheckOwner {
         bytes: [u8; 6],
         fetch: Arc<BlockFetch>,
-        dropped_unlocked: Arc<std::sync::atomic::AtomicBool>,
+        dropped_unlocked: Arc<StdAtomicBool>,
     }
 
     impl AsRef<[u8]> for LockCheckOwner {
@@ -170,12 +186,11 @@ fn a_losing_discarded_racer_drops_its_bytes_outside_the_fetch_lock() {
     impl Drop for LockCheckOwner {
         fn drop(&mut self) {
             let unlocked = self.fetch.state.try_lock().is_ok();
-            self.dropped_unlocked
-                .store(unlocked, std::sync::atomic::Ordering::Release);
+            self.dropped_unlocked.store(unlocked, StdOrdering::Release);
         }
     }
 
-    crate::io::test_schedule::TestSchedule::once(|| {
+    TestSchedule::once(|| {
         let in_flight = Arc::new(InFlight::default());
         let claim = in_flight.claim(key(0), Admit::Discard).unwrap();
         let fetch = in_flight.get(key(0)).unwrap();
@@ -183,7 +198,7 @@ fn a_losing_discarded_racer_drops_its_bytes_outside_the_fetch_lock() {
 
         racer.passed(vec![Bytes::from_static(b"winner")]);
 
-        let dropped_unlocked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let dropped_unlocked = Arc::new(StdAtomicBool::new(false));
         let loser = Bytes::from_owner(LockCheckOwner {
             bytes: *b"losers",
             fetch: Arc::clone(&fetch),
@@ -192,40 +207,40 @@ fn a_losing_discarded_racer_drops_its_bytes_outside_the_fetch_lock() {
         claim.passed(vec![loser]);
 
         assert!(
-            dropped_unlocked.load(std::sync::atomic::Ordering::Acquire),
+            dropped_unlocked.load(StdOrdering::Acquire),
             "losing Bytes owner must drop after releasing the fetch mutex"
         );
         assert_eq!(fetch.requests(), 0);
     });
 }
 
-struct FlagWaker(std::sync::atomic::AtomicBool);
+struct FlagWaker(StdAtomicBool);
 
 impl FlagWaker {
-    fn new() -> (std::sync::Arc<Self>, Waker) {
-        let flag = std::sync::Arc::new(Self(std::sync::atomic::AtomicBool::new(false)));
-        let waker = Waker::from(std::sync::Arc::clone(&flag));
+    fn new() -> (Arc<Self>, Waker) {
+        let flag = Arc::new(Self(StdAtomicBool::new(false)));
+        let waker = Waker::from(Arc::clone(&flag));
         (flag, waker)
     }
 
     fn take(&self) -> bool {
-        self.0.swap(false, std::sync::atomic::Ordering::AcqRel)
+        self.0.swap(false, StdOrdering::AcqRel)
     }
 }
 
 impl std::task::Wake for FlagWaker {
-    fn wake(self: std::sync::Arc<Self>) {
+    fn wake(self: Arc<Self>) {
         self.wake_by_ref();
     }
 
-    fn wake_by_ref(self: &std::sync::Arc<Self>) {
-        self.0.store(true, std::sync::atomic::Ordering::Release);
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.0.store(true, StdOrdering::Release);
     }
 }
 
 #[test]
 fn waker_slots_replace_and_register_again_after_a_wake() {
-    crate::io::test_schedule::TestSchedule::once(|| {
+    TestSchedule::once(|| {
         let slots = Mutex::new(WakerSlots::default());
         let lock = || slots.lock().unwrap();
         let mut slot = None;
@@ -259,7 +274,7 @@ fn waker_slots_replace_and_register_again_after_a_wake() {
 
 #[test]
 fn timeout_detaches_the_fetch_but_siblings_still_receive_landed_bytes() {
-    crate::io::test_schedule::TestSchedule::once(|| {
+    TestSchedule::once(|| {
         let in_flight = Arc::new(InFlight::default());
         let mut claim = in_flight.claim(key(0), Admit::Memory).unwrap();
         claim.fetched_by(NonZeroU8::new(2).unwrap());
@@ -337,13 +352,13 @@ fn timeout_detaches_the_fetch_but_siblings_still_receive_landed_bytes() {
 #[cfg(feature = "shuttle")]
 #[test]
 fn timeout_sees_bytes_that_land_before_shard_removal() {
-    crate::io::test_schedule::TestSchedule::iterations(32, || {
+    TestSchedule::iterations(32, || {
         let in_flight = Arc::new(InFlight::default());
         let claim = in_flight.claim(key(0), Admit::Disk).unwrap();
         let fetch = in_flight.get(key(0)).unwrap();
         let shard = in_flight.shard(key(0)).lock();
         let registry = Arc::clone(&in_flight);
-        let timeout = crate::io::sync::thread::spawn(move || fetch.abandon_if_stalled(&registry));
+        let timeout = thread::spawn(move || fetch.abandon_if_stalled(&registry));
         // The timeout can start, but it cannot detach this fetch yet.
         let bytes = Bytes::from_static(b"landed");
         claim.landed(bytes.clone());
@@ -355,7 +370,7 @@ fn timeout_sees_bytes_that_land_before_shard_removal() {
 
 #[test]
 fn abandon_if_stalled_preserves_already_ended_or_landed_fetch() {
-    crate::io::test_schedule::TestSchedule::once(|| {
+    TestSchedule::once(|| {
         let in_flight = Arc::new(InFlight::default());
 
         let claim = in_flight.claim(key(0), Admit::Memory).unwrap();
@@ -385,7 +400,7 @@ fn abandon_if_stalled_preserves_already_ended_or_landed_fetch() {
 
 #[test]
 fn wait_all_fast_path_skips_sleep_and_single_timer_evicts_stalled_batch() {
-    crate::io::test_schedule::TestSchedule::once(|| {
+    TestSchedule::once(|| {
         let in_flight = Arc::new(InFlight::default());
         let clock = Clock::default();
         let timeout = Duration::from_millis(50);
@@ -468,18 +483,18 @@ fn wait_all_fast_path_skips_sleep_and_single_timer_evicts_stalled_batch() {
         let waits: Vec<_> = (0..36u32)
             .map(|index| (index, in_flight.get(key(index + 10)).unwrap()))
             .collect();
-        let fired = Arc::new(crate::io::sync::atomic::AtomicBool::new(false));
-        let sleep_calls = Arc::new(crate::io::sync::atomic::AtomicUsize::new(0));
+        let fired = Arc::new(AtomicBool::new(false));
+        let sleep_calls = Arc::new(AtomicUsize::new(0));
         let seen_duration = Arc::new(Mutex::new(None));
         let sleep_fired = Arc::clone(&fired);
         let sleep_counter = Arc::clone(&sleep_calls);
         let sleep_duration = Arc::clone(&seen_duration);
         let sleep: Sleep = Arc::new(move |duration| {
-            sleep_counter.fetch_add(1, crate::io::sync::atomic::Ordering::Relaxed);
+            sleep_counter.fetch_add(1, Ordering::Relaxed);
             *sleep_duration.lock().unwrap() = Some(duration);
             let fired = Arc::clone(&sleep_fired);
             Box::pin(poll_fn(move |_| {
-                if fired.load(crate::io::sync::atomic::Ordering::Acquire) {
+                if fired.load(Ordering::Acquire) {
                     Poll::Ready(())
                 } else {
                     Poll::Pending
@@ -490,7 +505,7 @@ fn wait_all_fast_path_skips_sleep_and_single_timer_evicts_stalled_batch() {
             in_flight.wait_batch(waits, Some(timeout), Some(WaitTimer::sleep(&sleep)), &clock);
         assert_eq!((&mut wait).now_or_never(), None);
         assert_eq!(
-            sleep_calls.load(crate::io::sync::atomic::Ordering::Relaxed),
+            sleep_calls.load(Ordering::Relaxed),
             1,
             "entire batch shares one sleep timer"
         );
@@ -501,12 +516,12 @@ fn wait_all_fast_path_skips_sleep_and_single_timer_evicts_stalled_batch() {
         claims.next().unwrap().ended(Some(memory(99)));
         assert_eq!((&mut wait).now_or_never(), None);
         assert_eq!(
-            sleep_calls.load(crate::io::sync::atomic::Ordering::Relaxed),
+            sleep_calls.load(Ordering::Relaxed),
             2,
             "completing a block resets the batch wait timer"
         );
 
-        fired.store(true, crate::io::sync::atomic::Ordering::Release);
+        fired.store(true, Ordering::Release);
         let ends = wait.now_or_never().expect("batch resolved on timeout");
         assert_eq!(ends.len(), 36);
         assert_eq!(ends[0], (0, FetchEnd::Cached(memory(99))));
@@ -527,7 +542,7 @@ fn wait_all_fast_path_skips_sleep_and_single_timer_evicts_stalled_batch() {
 #[cfg(all(unix, feature = "shuttle"))]
 #[test]
 fn wait_all_session_deadline_tracks_batch_and_clears_on_finish_or_drop() {
-    crate::io::test_schedule::TestSchedule::once(|| {
+    TestSchedule::once(|| {
         let in_flight = Arc::new(InFlight::default());
         let clock = Clock::default();
         let timeout = Duration::from_millis(50);
@@ -625,27 +640,25 @@ fn wait_all_session_deadline_tracks_batch_and_clears_on_finish_or_drop() {
 #[cfg(feature = "shuttle")]
 #[test]
 fn stalled_timeout_and_late_owner_completion_race_cleanly() {
-    crate::io::test_schedule::TestSchedule::iterations(32, || {
+    TestSchedule::iterations(32, || {
         let in_flight = Arc::new(InFlight::default());
         let claim = in_flight.claim(key(0), Admit::Memory).unwrap();
         let fetch = in_flight.get(key(0)).unwrap();
         let racer = fetch.join(&in_flight, 1);
 
-        let owner_handle = crate::io::sync::thread::spawn(move || {
+        let owner_handle = thread::spawn(move || {
             claim.ended(Some(memory(9)));
         });
-        let racer_handle = crate::io::sync::thread::spawn(move || {
+        let racer_handle = thread::spawn(move || {
             drop(racer);
         });
         let timeout_fetch = Arc::clone(&fetch);
         let timeout_in_flight = Arc::clone(&in_flight);
-        let timeout_handle = crate::io::sync::thread::spawn(move || {
-            timeout_fetch.abandon_if_stalled(&timeout_in_flight)
-        });
+        let timeout_handle =
+            thread::spawn(move || timeout_fetch.abandon_if_stalled(&timeout_in_flight));
         let sibling_fetch = Arc::clone(&fetch);
-        let sibling_handle = crate::io::sync::thread::spawn(move || {
-            shuttle::future::block_on(sibling_fetch.ended())
-        });
+        let sibling_handle =
+            thread::spawn(move || shuttle::future::block_on(sibling_fetch.ended()));
 
         owner_handle.join().unwrap();
         racer_handle.join().unwrap();
@@ -664,8 +677,15 @@ fn stalled_timeout_and_late_owner_completion_race_cleanly() {
 }
 
 #[test]
+#[cfg_attr(
+    all(unix, feature = "shuttle"),
+    expect(
+        clippy::cognitive_complexity,
+        reason = "The assertions follow one scenario in execution order."
+    )
+)]
 fn wait_all_resets_timer_on_streaming_progress_without_false_abandonment() {
-    crate::io::test_schedule::TestSchedule::once(|| {
+    TestSchedule::once(|| {
         let in_flight = Arc::new(InFlight::default());
         let clock = Clock::default();
         let timeout = Duration::from_millis(25);
@@ -678,15 +698,15 @@ fn wait_all_resets_timer_on_streaming_progress_without_false_abandonment() {
         let waits: Vec<_> = (0..64u32)
             .map(|i| (i, in_flight.get(key(i)).unwrap()))
             .collect();
-        let gates = Arc::new(Mutex::new(std::collections::VecDeque::<
-            Arc<crate::io::sync::atomic::AtomicBool>,
-        >::new()));
+        let gates = Arc::new(Mutex::new(
+            std::collections::VecDeque::<Arc<AtomicBool>>::new(),
+        ));
         let sleep_gates = Arc::clone(&gates);
         let sleep: Sleep = Arc::new(move |_| {
-            let fired = Arc::new(crate::io::sync::atomic::AtomicBool::new(false));
+            let fired = Arc::new(AtomicBool::new(false));
             sleep_gates.lock().unwrap().push_back(Arc::clone(&fired));
             Box::pin(poll_fn(move |_| {
-                if fired.load(crate::io::sync::atomic::Ordering::Acquire) {
+                if fired.load(Ordering::Acquire) {
                     Poll::Ready(())
                 } else {
                     Poll::Pending
@@ -707,7 +727,7 @@ fn wait_all_resets_timer_on_streaming_progress_without_false_abandonment() {
                 .unwrap()
                 .pop_front()
                 .unwrap()
-                .store(true, crate::io::sync::atomic::Ordering::Release);
+                .store(true, Ordering::Release);
             claims.next().unwrap().ended(Some(memory(i)));
             assert_eq!((&mut wait).now_or_never(), None);
             assert_eq!(gates.lock().unwrap().len(), 1);
@@ -826,14 +846,14 @@ fn wait_all_resets_timer_on_streaming_progress_without_false_abandonment() {
 fn panicking_waker_is_isolated_across_in_flight_wake_paths() {
     struct PanicWaker;
     impl std::task::Wake for PanicWaker {
-        fn wake(self: std::sync::Arc<Self>) {
+        fn wake(self: Arc<Self>) {
             panic!("injected in_flight waker panic");
         }
     }
 
-    crate::io::test_schedule::TestSchedule::once(|| {
+    TestSchedule::once(|| {
         let in_flight = Arc::new(InFlight::default());
-        let panic_waker = Waker::from(std::sync::Arc::new(PanicWaker));
+        let panic_waker = Waker::from(Arc::new(PanicWaker));
 
         // 1. `FetchClaim::landed` isolates panicking waker and still wakes sibling.
         {
@@ -925,7 +945,7 @@ fn panicking_waker_is_isolated_across_in_flight_wake_paths() {
 fn reentrant_waker_clone_dropping_last_claim_does_not_deadlock_poll_ended() {
     use crate::cache::test_waker::ReentrantWaker;
 
-    crate::io::test_schedule::TestSchedule::once(|| {
+    TestSchedule::once(|| {
         let in_flight = Arc::new(InFlight::default());
 
         // 1. Reentrant `RawWaker::clone` dropping the last `FetchClaim` completes immediately
@@ -960,7 +980,7 @@ fn reentrant_waker_clone_dropping_last_claim_does_not_deadlock_poll_ended() {
 
 #[test]
 fn dropped_fetch_wait_and_wait_batch_release_retained_wakers() {
-    crate::io::test_schedule::TestSchedule::once(|| {
+    TestSchedule::once(|| {
         let in_flight = Arc::new(InFlight::default());
         let claim = in_flight.claim(key(0), Admit::Memory).unwrap();
         let fetch = in_flight.get(key(0)).unwrap();
@@ -1004,7 +1024,7 @@ fn dropped_fetch_wait_and_wait_batch_release_retained_wakers() {
 #[cfg(all(unix, feature = "shuttle"))]
 #[test]
 fn arbtest_wait_batch_deadlines_and_streaming_rearm() {
-    if crate::io::test_schedule::TestSchedule::concurrent_only() {
+    if TestSchedule::concurrent_only() {
         return;
     }
     struct Batch<'a> {
@@ -1013,7 +1033,7 @@ fn arbtest_wait_batch_deadlines_and_streaming_rearm() {
         fetches: Vec<Arc<BlockFetch>>,
         expected: Vec<Option<FetchEnd>>,
         last_progress_at: Duration,
-        flag: std::sync::Arc<FlagWaker>,
+        flag: Arc<FlagWaker>,
         waker: Waker,
     }
 
@@ -1025,7 +1045,7 @@ fn arbtest_wait_batch_deadlines_and_streaming_rearm() {
             .collect::<Result<Vec<_>, _>>()?;
         let sessions = u.arbitrary::<u8>()?;
         let steps = u.bytes(u.len().min(96))?.to_vec();
-        crate::io::test_schedule::TestSchedule::once(move || {
+        TestSchedule::once(move || {
             let flights = Arc::new(InFlight::default());
             let clock = Clock::default();
             let ticks = clock.clone();
@@ -1047,8 +1067,8 @@ fn arbtest_wait_batch_deadlines_and_streaming_rearm() {
 
             let cache = {
                 let chunks = std::num::NonZeroU32::MIN;
-                let policy = crate::cache::policy::ClockPolicy::new(chunks, None);
-                crate::cache::storage::ObjectCache::open(
+                let policy = ClockPolicy::new(chunks, None);
+                ObjectCache::open(
                     chunks,
                     None,
                     Arc::new(policy),
@@ -1069,7 +1089,10 @@ fn arbtest_wait_batch_deadlines_and_streaming_rearm() {
                             .unwrap()
                     })
                     .collect();
-                let fetches: Vec<_> = claims.iter().map(|claim| claim.fetch.clone()).collect();
+                let fetches: Vec<_> = claims
+                    .iter()
+                    .map(|claim| Arc::clone(&claim.fetch))
+                    .collect();
 
                 let timer = if sessions & (1 << i) != 0 {
                     WaitTimer::session(&deadlines[i])

@@ -1,3 +1,8 @@
+#![expect(
+    clippy::cast_possible_truncation,
+    reason = "The test fixtures use bounded ranges and low bytes for data patterns."
+)]
+#![cfg(test)]
 //! While every write goes through the cache, `T4Caching` answers each `ObjectStore` read as the
 //! store under it does. Unix only, as the disk tier is.
 #![cfg(unix)]
@@ -349,7 +354,7 @@ struct CacheShape {
 impl CacheShape {
     fn staging_limit(&self) -> Option<u64> {
         self.write_through_limit
-            .or((self.disk_blocks.is_some() && self.disk_write_through).then_some(64 << 20))
+            .or_else(|| (self.disk_blocks.is_some() && self.disk_write_through).then_some(64 << 20))
     }
 
     fn build(&self, store: &Arc<RecordedStore>, dir: &std::path::Path) -> T4Caching {
@@ -1000,9 +1005,13 @@ impl CachedStore {
         }
     }
 
+    #[expect(
+        clippy::cognitive_complexity,
+        reason = "The assertions follow one scenario in execution order."
+    )]
     async fn compare(&mut self, read: &Read) {
-        match *read {
-            Read::Get {
+        match read {
+            &Read::Get {
                 name,
                 range,
                 head,
@@ -1010,12 +1019,12 @@ impl CachedStore {
             } => {
                 self.compare_get(name, range, head, condition, None).await;
             }
-            Read::GetRanges { name, ref spans } => self.compare_get_ranges(name, spans, None).await,
-            Read::List {
+            Read::GetRanges { name, spans } => self.compare_get_ranges(*name, spans, None).await,
+            &Read::List {
                 listing,
                 only_table,
             } => self.compare_listing(listing, only_table).await,
-            Read::OpenListed { name, hint } => {
+            &Read::OpenListed { name, hint } => {
                 let listed = if matches!(hint, OpenListedHint::Superseded) {
                     self.superseded.get(&name).cloned()
                 } else {
@@ -1086,7 +1095,7 @@ impl CachedStore {
                     handle,
                 });
             }
-            Read::ExerciseHandle { slot, span } => {
+            &Read::ExerciseHandle { slot, span } => {
                 if self.retained_handles.is_empty() {
                     return;
                 }
@@ -1098,13 +1107,17 @@ impl CachedStore {
 
     /// Executes every mutation identically against both `T4Caching` and the independent shadow
     /// `InMemory` store, verifying return outcomes, error kinds, ETags, and post-write state.
+    #[expect(
+        clippy::cognitive_complexity,
+        reason = "The assertions follow one scenario in execution order."
+    )]
     async fn write(&mut self, write: &Write) {
         let mut before = Vec::new();
         for name in ObjectName::ALL {
             before.push((name, self.stored(name).await));
         }
-        match *write {
-            Write::PutOverPieceLimit { name } => {
+        match write {
+            &Write::PutOverPieceLimit { name } => {
                 let payload =
                     PutPayload::from_iter(std::iter::repeat_n(Bytes::from_static(b"x"), 16_385));
                 let result = self
@@ -1118,13 +1131,13 @@ impl CachedStore {
                 self.assert_at_rest();
             }
             Write::DeleteStream {
-                ref names,
+                names,
                 inject_input_error,
                 drop_after,
             } => {
                 *self.store.deletes.lock().unwrap() = Deletes::default();
                 let mut paths: Vec<_> = names.iter().map(|name| Ok(name.path())).collect();
-                if inject_input_error {
+                if *inject_input_error {
                     paths.insert(
                         1,
                         Err(Error::Generic {
@@ -1142,12 +1155,12 @@ impl CachedStore {
                 let mut results = self.cache().delete_stream(stream::iter(paths).boxed());
                 for i in 0..count {
                     let result = results.next().await.expect("one result per input");
-                    if inject_input_error && i == 1 {
+                    if *inject_input_error && i == 1 {
                         assert!(matches!(result, Err(Error::Generic { store: "input", .. })));
                     } else {
                         assert_eq!(
                             result.unwrap(),
-                            names[i - usize::from(inject_input_error && i > 1)].path()
+                            names[i - usize::from(*inject_input_error && i > 1)].path()
                         );
                     }
                 }
@@ -1164,7 +1177,7 @@ impl CachedStore {
                     self.reference.delete(&path).await.unwrap();
                 }
             }
-            Write::Put { name, .. } | Write::PutMultipart { name, .. } => {
+            &Write::Put { name, .. } | &Write::PutMultipart { name, .. } => {
                 let path = name.path();
                 let attrs = Self::attributes(self.contents_written + 1);
                 let (mode, pieces) = match write {
@@ -1203,12 +1216,12 @@ impl CachedStore {
                     }
                 }
             }
-            Write::Copy {
+            &Write::Copy {
                 from,
                 to,
                 create_only,
             }
-            | Write::Rename {
+            | &Write::Rename {
                 from,
                 to,
                 create_only,
@@ -1229,7 +1242,7 @@ impl CachedStore {
                 self.provenance.invalidate(to);
                 Self::both_succeed(expected, actual);
             }
-            Write::Delete { name } => {
+            &Write::Delete { name } => {
                 let answered = self.cache().delete(&name.path()).await;
                 let expected = self.reference.delete(&name.path()).await;
                 self.provenance.invalidate(name);
@@ -1251,8 +1264,8 @@ impl CachedStore {
     }
 
     async fn cancel(&mut self, cancel: &CancelOp) {
-        match cancel.target {
-            CancelTarget::Get {
+        match &cancel.target {
+            &CancelTarget::Get {
                 name,
                 range,
                 head,
@@ -1261,11 +1274,11 @@ impl CachedStore {
                 self.compare_get(name, range, head, condition, Some(cancel.polls))
                     .await;
             }
-            CancelTarget::GetRanges { name, ref spans } => {
-                self.compare_get_ranges(name, spans, Some(cancel.polls))
+            CancelTarget::GetRanges { name, spans } => {
+                self.compare_get_ranges(*name, spans, Some(cancel.polls))
                     .await;
             }
-            CancelTarget::Put { name, .. } | CancelTarget::PutMultipart { name, .. } => {
+            &CancelTarget::Put { name, .. } | &CancelTarget::PutMultipart { name, .. } => {
                 let before = vec![(name, self.stored(name).await)];
                 let path = name.path();
                 let attributes = Self::attributes(self.contents_written + 1);

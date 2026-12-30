@@ -1,10 +1,12 @@
 use super::*;
+use crate::cache::cache_stores::TestTransport;
+use crate::io::test_schedule::TestSchedule;
 
 #[test]
 fn client_only_timeout_waits_under_unbounded_owner_then_governs_after_takeover() {
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         let dir = CacheDirectory::new();
-        let transport = crate::cache::cache_stores::TestTransport::default();
+        let transport = TestTransport::default();
         let path1 = Path::from("before_takeover");
         let data1 = file_bytes(MIB, 34);
         let path2 = Path::from("after_takeover");
@@ -38,19 +40,19 @@ fn client_only_timeout_waits_under_unbounded_owner_then_governs_after_takeover()
         let owner_file = owner.open_listed(owners_meta);
         let mut stalled1 = Box::pin(owner_file.read(0..MIB, None));
         let waker = CountingWaker::waker();
-        let mut cx = std::task::Context::from_waker(&waker);
+        let mut cx = Context::from_waker(&waker);
         assert!(stalled1.as_mut().poll(&mut cx).is_pending());
         assert_eq!(owners.gets_out_now(), 1);
 
         let (client_done, client_read) = mpsc::channel();
         let client_for_read = client.clone();
         let clients_meta_for_read = clients_meta.clone();
-        let client_handle = crate::io::sync::thread::spawn(move || {
-            let _ = client_done.send(read_listed(
+        let client_handle = thread::spawn(move || {
+            drop(client_done.send(read_listed(
                 &client_for_read,
                 &clients_meta_for_read,
                 0..MIB,
-            ));
+            )));
         });
 
         let owner_store = owner.cache_store();
@@ -122,8 +124,8 @@ fn client_only_timeout_waits_under_unbounded_owner_then_governs_after_takeover()
         assert_eq!(clients.gets_out_now(), 1);
 
         let (second_done, second_read) = mpsc::channel();
-        let second_handle = crate::io::sync::thread::spawn(move || {
-            let _ = second_done.send(read_listed(&second_client, &second_meta, 0..MIB));
+        let second_handle = thread::spawn(move || {
+            drop(second_done.send(read_listed(&second_client, &second_meta, 0..MIB)));
         });
 
         let new_owner_store = client.cache_store();

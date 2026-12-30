@@ -1,3 +1,10 @@
+#![cfg_attr(
+    not(t4_simulated),
+    expect(
+        clippy::panic,
+        reason = "This target requires the simulated transport."
+    )
+)]
 #![no_main]
 
 //! An owner and its clients run by a script, on shuttle: build it with

@@ -1,3 +1,7 @@
+#![expect(
+    clippy::cast_possible_truncation,
+    reason = "The test fixtures use bounded ranges and low bytes for data patterns."
+)]
 use std::cell::Cell;
 use std::io::Read;
 #[cfg(not(feature = "shuttle"))]
@@ -9,19 +13,23 @@ use std::panic::catch_unwind;
 use std::task::Waker;
 
 use super::*;
+use crate::cache::cache_stores::shared::protocol::NextStep;
 #[cfg(not(feature = "shuttle"))]
 use crate::cache::cache_stores::shared::protocol::OwnerRegion;
 use crate::cache::policy::FetchRuns;
 use crate::cache::policy::IoPhase;
 use crate::cache::policy::LocatedRead;
 use crate::cache::policy::ReadPlan;
+use crate::cache::storage::FileVersion;
+use crate::io::sync::mpsc;
+use crate::io::test_schedule::TestSchedule;
 
 impl Default for CallTable {
     fn default() -> Self {
         Self {
             #[cfg(feature = "object-store")]
             retirements: ClientRetirements::new(16),
-            relay: std::sync::Arc::new(WakerRelay::new("t4-ipc-waker")),
+            relay: Arc::new(WakerRelay::new("t4-ipc-waker")),
             #[cfg(not(feature = "shuttle"))]
             outgoing: Default::default(),
             owner_gone: AtomicBool::new(false),
@@ -36,12 +44,13 @@ fn the_reader_confirms_only_the_generation_before_the_answered_call() {
     use crate::cache::storage::PathRetirement;
     use crate::cache::storage::PathTable;
 
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         let (peer, socket) = FrameSocket::pair().unwrap();
         let frames = FrameReceiver::new(socket.try_clone().unwrap());
         let mut requests = FrameReceiver::new(peer.try_clone().unwrap());
         let outbox = ClientRetirements::new(16);
-        let connection = OwnerConnection::start(socket, frames, None, outbox.clone(), 1).unwrap();
+        let connection =
+            OwnerConnection::start(socket, frames, None, Arc::clone(&outbox), 1).unwrap();
         let record = |path: &[u8]| {
             outbox
                 .lock()
@@ -114,8 +123,8 @@ fn disk_events_are_bounded_per_read_and_delivered_in_order_before_a_ready_reply(
         }
     }
 
-    crate::io::test_schedule::TestSchedule::once(|| {
-        let table = std::sync::Arc::new(CallTable::default());
+    TestSchedule::once(|| {
+        let table = Arc::new(CallTable::default());
         let event = |bytes| IoEvent::new(Io::DiskRead { drive: 0, bytes }, IoPhase::Started);
         table.calls().reads.insert(10, ReadEvents::default());
         for bytes in 1..=CallTable::MAX_READ_EVENTS as u32 {
@@ -134,12 +143,8 @@ fn disk_events_are_bounded_per_read_and_delivered_in_order_before_a_ready_reply(
             table.disk_read(read, event(9)).unwrap();
             let frame = OwnerFrame::Started {
                 call,
-                version: crate::cache::storage::FileVersion::named(
-                    crate::cache::FileVersionId::new(1),
-                    4096,
-                )
-                .unwrap(),
-                next: crate::cache::cache_stores::shared::protocol::NextStep::Fetch(Vec::new()),
+                version: FileVersion::named(crate::cache::FileVersionId::new(1), 4096).unwrap(),
+                next: NextStep::Fetch(Vec::new()),
             };
             table.answer(frame.clone()).unwrap();
             table.disk_read(read, event(3)).unwrap();
@@ -167,8 +172,8 @@ fn disk_events_are_bounded_per_read_and_delivered_in_order_before_a_ready_reply(
 
 #[test]
 fn an_answer_to_a_call_given_up_is_dropped() {
-    crate::io::test_schedule::TestSchedule::once(|| {
-        let table = std::sync::Arc::new(CallTable::default());
+    TestSchedule::once(|| {
+        let table = Arc::new(CallTable::default());
         let given_up = table.wait().unwrap();
         let number = given_up.number;
         drop(given_up);
@@ -184,10 +189,10 @@ fn an_answer_to_a_call_given_up_is_dropped() {
 
 #[test]
 fn spans_lent_come_back_only_once_the_owner_ends_their_read() {
-    crate::io::test_schedule::TestSchedule::once(|| {
+    TestSchedule::once(|| {
         let region = ClientRegion::make().unwrap();
         let all = region.free_pages();
-        let span = || std::sync::Arc::new(region.span(1).unwrap());
+        let span = || Arc::new(region.span(1).unwrap());
         let lent = LentSpans::default();
         lent.keep_until_ended(1, vec![span()]);
         lent.keep_until_ended(2, vec![span(), span()]);
@@ -202,7 +207,7 @@ fn spans_lent_come_back_only_once_the_owner_ends_their_read() {
 
 #[test]
 fn owner_frames_shutdown_guard_fails_waiting_calls_keeps_live_lent_spans_and_shuts_socket() {
-    crate::io::test_schedule::TestSchedule::once(|| {
+    TestSchedule::once(|| {
         #[cfg(not(feature = "shuttle"))]
         let (mut owner_end, client_socket) = {
             let (owner_end, client_end) = UnixStream::pair().unwrap();
@@ -213,20 +218,20 @@ fn owner_frames_shutdown_guard_fails_waiting_calls_keeps_live_lent_spans_and_shu
 
         let region = ClientRegion::make().unwrap();
         let all = region.free_pages();
-        let calls = std::sync::Arc::new(CallTable::default());
-        let lent = std::sync::Arc::new(LentSpans::default());
-        lent.keep_until_ended(1, vec![std::sync::Arc::new(region.span(1).unwrap())]);
+        let calls = Arc::new(CallTable::default());
+        let lent = Arc::new(LentSpans::default());
+        lent.keep_until_ended(1, vec![Arc::new(region.span(1).unwrap())]);
         assert_eq!(region.free_pages(), all - 1);
 
         let mut waiting = calls.wait().unwrap();
         let reader = OwnerFrames {
             frames: FrameReceiver::new(client_socket),
-            calls: std::sync::Arc::clone(&calls),
-            lent: std::sync::Arc::clone(&lent),
+            calls: Arc::clone(&calls),
+            lent: Arc::clone(&lent),
             #[cfg(not(feature = "shuttle"))]
             call_timeout: OwnerConnection::CALL_TIMEOUT,
             #[cfg(test)]
-            traffic: std::sync::Arc::new(Traffic::default()),
+            traffic: Arc::new(Traffic::default()),
         };
 
         let unwound = catch_unwind(AssertUnwindSafe(move || {
@@ -269,8 +274,8 @@ fn owner_frames_shutdown_guard_fails_waiting_calls_keeps_live_lent_spans_and_shu
 
 #[test]
 fn waiting_call_spins_only_on_first_pending_poll() {
-    crate::io::test_schedule::TestSchedule::once(|| {
-        let table = std::sync::Arc::new(CallTable::default());
+    TestSchedule::once(|| {
+        let table = Arc::new(CallTable::default());
         let waker = Waker::noop();
         let mut cx = Context::from_waker(waker);
 
@@ -325,20 +330,20 @@ fn owner_frames_keeps_unanswered_calls_alive_past_io_timeout() {
         .set_read_timeout(Some(Duration::from_millis(15)))
         .unwrap();
 
-    let calls = std::sync::Arc::new(CallTable::default());
-    let lent = std::sync::Arc::new(LentSpans::default());
+    let calls = Arc::new(CallTable::default());
+    let lent = Arc::new(LentSpans::default());
     let mut waiting = calls.wait().unwrap();
     let call_number = waiting.number;
     let reader = OwnerFrames {
         frames: FrameReceiver::new(client_socket),
-        calls: std::sync::Arc::clone(&calls),
+        calls: Arc::clone(&calls),
         lent,
         call_timeout: OwnerConnection::CALL_TIMEOUT,
-        traffic: std::sync::Arc::new(Traffic::default()),
+        traffic: Arc::new(Traffic::default()),
     };
     let reader_thread = thread::spawn(move || reader.run());
 
-    std::thread::sleep(Duration::from_millis(120));
+    thread::sleep(Duration::from_millis(120));
     assert!(
         !calls.owner_gone(),
         "slow unanswered owner calls must not be killed by an inactivity deadline"
@@ -373,9 +378,9 @@ fn owner_frames_times_out_incomplete_frame_and_preserves_lent_spans() {
 
     let region = ClientRegion::make().unwrap();
     let all = region.free_pages();
-    let calls = std::sync::Arc::new(CallTable::default());
-    let lent = std::sync::Arc::new(LentSpans::default());
-    lent.keep_until_ended(1, vec![std::sync::Arc::new(region.span(1).unwrap())]);
+    let calls = Arc::new(CallTable::default());
+    let lent = Arc::new(LentSpans::default());
+    lent.keep_until_ended(1, vec![Arc::new(region.span(1).unwrap())]);
     assert_eq!(region.free_pages(), all - 1);
 
     let mut waiting = calls.wait().unwrap();
@@ -383,10 +388,10 @@ fn owner_frames_times_out_incomplete_frame_and_preserves_lent_spans() {
     owner_end.write_all(&100u64.to_le_bytes()[..4]).unwrap();
     let reader = OwnerFrames {
         frames: FrameReceiver::new(client_socket),
-        calls: std::sync::Arc::clone(&calls),
-        lent: std::sync::Arc::clone(&lent),
+        calls: Arc::clone(&calls),
+        lent: Arc::clone(&lent),
         call_timeout: OwnerConnection::CALL_TIMEOUT,
-        traffic: std::sync::Arc::new(Traffic::default()),
+        traffic: Arc::new(Traffic::default()),
     };
     let reader_thread = thread::spawn(move || reader.run());
     reader_thread.join().unwrap();
@@ -445,7 +450,7 @@ fn a_lent_span_keeps_its_bytes_for_the_owner_past_the_connection() {
         let mut staged = connection.span(staged_bytes.len() as u64).unwrap();
         staged.copy_in(0, &staged_bytes);
         let staged_name = staged.name();
-        connection.keep_until_ended(1, vec![std::sync::Arc::new(staged)]);
+        connection.keep_until_ended(1, vec![Arc::new(staged)]);
         if owner_closes_first {
             owner_end.shutdown(std::net::Shutdown::Both).unwrap();
             while !connection.owner_gone() {
@@ -468,12 +473,12 @@ fn relay_can_drop_the_last_owner_connection() {
     use std::task::Wake;
 
     struct DropConnectionOnWake {
-        connection: Mutex<Option<std::sync::Arc<OwnerConnection>>>,
-        done: crate::io::sync::mpsc::Sender<(thread::ThreadId, bool)>,
+        connection: Mutex<Option<Arc<OwnerConnection>>>,
+        done: mpsc::Sender<(thread::ThreadId, bool)>,
     }
 
     impl Wake for DropConnectionOnWake {
-        fn wake(self: std::sync::Arc<Self>) {
+        fn wake(self: Arc<Self>) {
             let connection = self
                 .connection
                 .lock()
@@ -482,11 +487,11 @@ fn relay_can_drop_the_last_owner_connection() {
             drop(connection);
             let _ = self
                 .done
-                .send((thread::current().id(), std::thread::panicking()));
+                .send((thread::current().id(), thread::panicking()));
         }
     }
 
-    crate::io::test_schedule::TestSchedule::once(|| {
+    TestSchedule::once(|| {
         #[cfg(not(feature = "shuttle"))]
         let (owner_end, client_socket) = {
             let (owner_end, client_end) = UnixStream::pair().unwrap();
@@ -499,7 +504,7 @@ fn relay_can_drop_the_last_owner_connection() {
             .set_read_timeout(Some(FrameSocket::RECHECK))
             .unwrap();
         let frames = FrameReceiver::new(client_socket.try_clone().unwrap());
-        let connection = std::sync::Arc::new(
+        let connection = Arc::new(
             OwnerConnection::start(
                 client_socket,
                 frames,
@@ -516,11 +521,11 @@ fn relay_can_drop_the_last_owner_connection() {
             .expect("reader thread spawned")
             .thread()
             .id();
-        let weak_connection = std::sync::Arc::downgrade(&connection);
+        let weak_connection = Arc::downgrade(&connection);
 
-        let (done_tx, done_rx) = crate::io::sync::mpsc::channel();
-        let waker = Waker::from(std::sync::Arc::new(DropConnectionOnWake {
-            connection: Mutex::new(Some(std::sync::Arc::clone(&connection))),
+        let (done_tx, done_rx) = mpsc::channel();
+        let waker = Waker::from(Arc::new(DropConnectionOnWake {
+            connection: Mutex::new(Some(Arc::clone(&connection))),
             done: done_tx,
         }));
         let mut waiting = connection.calls.wait().unwrap();
@@ -546,7 +551,7 @@ fn relay_can_drop_the_last_owner_connection() {
 
         #[cfg(not(feature = "shuttle"))]
         let (woke_on, panicking) = done_rx
-            .recv_timeout(std::time::Duration::from_secs(5))
+            .recv_timeout(Duration::from_secs(5))
             .expect("OwnerConnection::drop on the relay must not self-join or panic");
         #[cfg(feature = "shuttle")]
         let (woke_on, panicking) = done_rx
@@ -588,8 +593,8 @@ fn dropping_waiting_call_after_table_pop_cancels_waker_before_complete() {
         }
     }
 
-    crate::io::test_schedule::TestSchedule::once(|| {
-        let table = std::sync::Arc::new(CallTable::default());
+    TestSchedule::once(|| {
+        let table = Arc::new(CallTable::default());
         let mut waiting = table.wait().unwrap();
         waiting.disable_spin();
         let number = waiting.number;
@@ -643,12 +648,12 @@ fn dropping_final_owner_connection_under_waker_lock_does_not_deadlock() {
     use std::time::Duration;
 
     struct LockingWake {
-        lock: std::sync::Arc<std::sync::Mutex<()>>,
+        lock: Arc<Mutex<()>>,
         entered: std_mpsc::Sender<()>,
     }
 
     impl Wake for LockingWake {
-        fn wake(self: std::sync::Arc<Self>) {
+        fn wake(self: Arc<Self>) {
             let _ = self.entered.send(());
             let _guard = self.lock.lock().unwrap();
         }
@@ -658,7 +663,7 @@ fn dropping_final_owner_connection_under_waker_lock_does_not_deadlock() {
     let socket = FrameSocket::new(client_end).unwrap();
     socket.set_read_timeout(Some(FrameSocket::RECHECK)).unwrap();
     let frames = FrameReceiver::new(socket.try_clone().unwrap());
-    let connection = std::sync::Arc::new(
+    let connection = Arc::new(
         OwnerConnection::start(
             socket,
             frames,
@@ -675,10 +680,10 @@ fn dropping_final_owner_connection_under_waker_lock_does_not_deadlock() {
     waiting.disable_spin();
     let call_number = waiting.number;
 
-    let lock = std::sync::Arc::new(std::sync::Mutex::new(()));
+    let lock = Arc::new(Mutex::new(()));
     let (entered_tx, entered_rx) = std_mpsc::channel();
-    let waker = Waker::from(std::sync::Arc::new(LockingWake {
-        lock: std::sync::Arc::clone(&lock),
+    let waker = Waker::from(Arc::new(LockingWake {
+        lock: Arc::clone(&lock),
         entered: entered_tx,
     }));
     assert!(
@@ -690,8 +695,8 @@ fn dropping_final_owner_connection_under_waker_lock_does_not_deadlock() {
 
     let (drop_now_tx, drop_now_rx) = std_mpsc::channel();
     let (drop_done_tx, drop_done_rx) = std_mpsc::channel();
-    let dropper_lock = std::sync::Arc::clone(&lock);
-    let dropper = std::thread::spawn(move || {
+    let dropper_lock = Arc::clone(&lock);
+    let dropper = thread::spawn(move || {
         let _guard = dropper_lock.lock().unwrap();
         drop_now_rx.recv().unwrap();
         drop(connection);
@@ -725,21 +730,21 @@ fn owner_frames_fails_unanswered_calls_after_call_timeout_unless_socket_makes_pr
     client_socket
         .set_read_timeout(Some(Duration::from_millis(15)))
         .unwrap();
-    let calls = std::sync::Arc::new(CallTable::default());
+    let calls = Arc::new(CallTable::default());
     let mut waiting = calls.wait().unwrap();
     let call_num = waiting.number;
     let call_timeout = Duration::from_millis(350);
     let reader = OwnerFrames {
         frames: FrameReceiver::new(client_socket),
-        calls: std::sync::Arc::clone(&calls),
-        lent: std::sync::Arc::new(LentSpans::default()),
+        calls: Arc::clone(&calls),
+        lent: Arc::new(LentSpans::default()),
         call_timeout,
-        traffic: std::sync::Arc::new(Traffic::default()),
+        traffic: Arc::new(Traffic::default()),
     };
     let reader_thread = thread::spawn(move || reader.run());
     let started = Instant::now();
     while started.elapsed() < call_timeout + Duration::from_millis(100) {
-        std::thread::sleep(Duration::from_millis(20));
+        thread::sleep(Duration::from_millis(20));
         active_owner
             .write_all(
                 &OwnerFrame::DiskRead {
@@ -774,14 +779,14 @@ fn owner_frames_fails_unanswered_calls_after_call_timeout_unless_socket_makes_pr
     stalled_socket
         .set_read_timeout(Some(Duration::from_millis(15)))
         .unwrap();
-    let stalled_calls = std::sync::Arc::new(CallTable::default());
+    let stalled_calls = Arc::new(CallTable::default());
     let mut stalled_waiting = stalled_calls.wait().unwrap();
     let stalled_reader = OwnerFrames {
         frames: FrameReceiver::new(stalled_socket),
-        calls: std::sync::Arc::clone(&stalled_calls),
-        lent: std::sync::Arc::new(LentSpans::default()),
+        calls: Arc::clone(&stalled_calls),
+        lent: Arc::new(LentSpans::default()),
         call_timeout: Duration::from_millis(60),
-        traffic: std::sync::Arc::new(Traffic::default()),
+        traffic: Arc::new(Traffic::default()),
     };
     let stalled_thread = thread::spawn(move || stalled_reader.run());
     stalled_thread.join().unwrap();
@@ -837,7 +842,7 @@ fn an_unanswered_finish_probe_closes_a_silent_connection() {
 fn dropping_connection_inside_poll_allows_reader_to_wake_failed_call() {
     use crate::cache::test_waker::HostileExecutor;
 
-    crate::io::test_schedule::TestSchedule::once(|| {
+    TestSchedule::once(|| {
         #[cfg(feature = "shuttle")]
         let (owner, socket) = FrameSocket::pair().unwrap();
         #[cfg(not(feature = "shuttle"))]
@@ -870,7 +875,7 @@ fn dropping_connection_inside_poll_allows_reader_to_wake_failed_call() {
             // The relay needs this task lock to wake `waiting` in `fail_all`.
             owner.shut_down();
             drop(connection);
-            assert_eq!(std::sync::Arc::strong_count(&waiting.table), 1);
+            assert_eq!(Arc::strong_count(&waiting.table), 1);
             assert!(waiting.answer.is_ready());
             assert!(waiting.await.is_err());
         });
@@ -924,11 +929,7 @@ fn check_socket_descriptors(test: impl FnOnce()) {
     const CHILD: &str = "T4_SOCKET_DESCRIPTOR_TEST";
     if std::env::var_os(CHILD).is_none() {
         let status = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                std::thread::current().name().unwrap(),
-                "--nocapture",
-            ])
+            .args(["--exact", thread::current().name().unwrap(), "--nocapture"])
             .env(CHILD, "1")
             .status()
             .unwrap();
@@ -954,8 +955,8 @@ fn check_socket_descriptors(test: impl FnOnce()) {
 fn blocked_policy_allows_sibling_replies_span_release_and_teardown() {
     use std::sync::mpsc;
     struct BlockedPolicy {
-        entered: mpsc::Sender<std::thread::ThreadId>,
-        lock: std::sync::Arc<std::sync::Mutex<()>>,
+        entered: mpsc::Sender<thread::ThreadId>,
+        lock: Arc<Mutex<()>>,
     }
 
     impl ReadPolicy for BlockedPolicy {
@@ -978,7 +979,7 @@ fn blocked_policy_allows_sibling_replies_span_release_and_teardown() {
     let connection = OwnerConnection::start(
         socket,
         frames,
-        Some(region.clone()),
+        Some(Arc::clone(&region)),
         #[cfg(feature = "object-store")]
         ClientRetirements::new(16),
         1,
@@ -990,10 +991,10 @@ fn blocked_policy_allows_sibling_replies_span_release_and_teardown() {
         .unwrap();
     first.disable_spin();
     let (entered, callback) = mpsc::channel();
-    let lock = std::sync::Arc::new(std::sync::Mutex::new(()));
+    let lock = Arc::new(Mutex::new(()));
     let policy = BlockedPolicy {
         entered,
-        lock: lock.clone(),
+        lock: Arc::clone(&lock),
     };
     let (locked, ready) = mpsc::channel();
     let (close, closing) = mpsc::channel::<OwnerConnection>();
@@ -1059,10 +1060,7 @@ fn blocked_policy_allows_sibling_replies_span_release_and_teardown() {
         thread::yield_now();
     }
     pollster::block_on(reply.for_read(sibling, &FetchRuns::default())).unwrap();
-    connection.keep_until_ended(
-        sibling,
-        vec![std::sync::Arc::new(connection.span(1).unwrap())],
-    );
+    connection.keep_until_ended(sibling, vec![Arc::new(connection.span(1).unwrap())]);
     connection.tell(ClientFrame::EndRead { read: sibling });
     connection.release_read(sibling);
     owner
@@ -1084,7 +1082,7 @@ fn blocked_policy_allows_sibling_replies_span_release_and_teardown() {
 #[test]
 fn event_between_first_drain_and_reply_is_delivered_before_ready() {
     struct Inject {
-        table: std::sync::Arc<CallTable>,
+        table: Arc<CallTable>,
         call: u64,
         seen: Mutex<Vec<u64>>,
     }
@@ -1112,15 +1110,15 @@ fn event_between_first_drain_and_reply_is_delivered_before_ready() {
         }
     }
 
-    crate::io::test_schedule::TestSchedule::once(|| {
-        let table = std::sync::Arc::new(CallTable::default());
+    TestSchedule::once(|| {
+        let table = Arc::new(CallTable::default());
         let mut waiting = table.wait_for_read(2, true).unwrap();
         waiting.disable_spin();
         table.calls().reads.insert(2, ReadEvents::default());
         let early = IoEvent::new(Io::DiskRead { drive: 0, bytes: 1 }, IoPhase::Started);
         table.disk_read(2, early).unwrap();
         let policy = Inject {
-            table: std::sync::Arc::clone(&table),
+            table: Arc::clone(&table),
             call: waiting.number,
             seen: Mutex::default(),
         };
@@ -1153,7 +1151,7 @@ fn concurrent_disk_events_and_reply_deliver_every_event_before_ready() {
         }
     }
 
-    crate::io::test_schedule::TestSchedule::iterations(256, || {
+    TestSchedule::iterations(256, || {
         let (peer, socket) = FrameSocket::pair().unwrap();
         let frames = FrameReceiver::new(socket.try_clone().unwrap());
         let connection =
@@ -1193,7 +1191,7 @@ fn receipt_binding_rejects_stale_connections_disconnects_and_confirms_every_star
     use super::super::read_number::ReadNumber;
     use crate::cache::storage::PathRetirement;
 
-    crate::io::test_schedule::TestSchedule::once(|| {
+    TestSchedule::once(|| {
         let make_conn = |outbox: Arc<Mutex<ClientRetirements>>, number: u64| {
             let (peer, socket) = FrameSocket::pair().unwrap();
             let frames = FrameReceiver::new(socket.try_clone().unwrap());
@@ -1208,8 +1206,8 @@ fn receipt_binding_rejects_stale_connections_disconnects_and_confirms_every_star
 
         // 1. Stale connection guard (M04, M23) and disconnect non-confirmation (M06).
         let outbox = ClientRetirements::new(16);
-        let (peer1, req1, conn1) = make_conn(outbox.clone(), 1);
-        let (peer2, mut req2, conn2) = make_conn(outbox.clone(), 2);
+        let (peer1, req1, conn1) = make_conn(Arc::clone(&outbox), 1);
+        let (peer2, mut req2, conn2) = make_conn(Arc::clone(&outbox), 2);
         outbox
             .lock()
             .unwrap()
@@ -1263,17 +1261,15 @@ fn receipt_binding_rejects_stale_connections_disconnects_and_confirms_every_star
         // 2. Wire order (`ForgetPath` before `StartRead`, M22) and `Started` / `Failed` replies (M26, M27).
         for kind in [0u8, 1] {
             let outbox = ClientRetirements::new(16);
-            let (peer, mut requests, conn) = make_conn(outbox.clone(), 1);
+            let (peer, mut requests, conn) = make_conn(Arc::clone(&outbox), 1);
             outbox
                 .lock()
                 .unwrap()
                 .record_path(b"before-start", PathRetirement::All)
                 .unwrap();
-            let conn = std::sync::Arc::new(conn);
-            let (number, [started, _finish]) = ReadNumber::send_start_read(
-                std::sync::Arc::clone(&conn),
-                None,
-                |call, read, output| {
+            let conn = Arc::new(conn);
+            let (number, [started, _finish]) =
+                ReadNumber::send_start_read(Arc::clone(&conn), None, |call, read, output| {
                     ClientFrame::encode_start(
                         call,
                         read,
@@ -1283,10 +1279,9 @@ fn receipt_binding_rejects_stale_connections_disconnects_and_confirms_every_star
                         None,
                         output,
                     )
-                },
-            )
-            .unwrap()
-            .unwrap();
+                })
+                .unwrap()
+                .unwrap();
             assert!(
                 matches!(next_frame(&mut requests), ClientFrame::ForgetPath { .. }),
                 "retirement frame must precede StartRead on the wire"
@@ -1311,7 +1306,7 @@ fn receipt_binding_rejects_stale_connections_disconnects_and_confirms_every_star
                 OwnerFrame::Failed { call }
             };
             peer.send(&reply.encode()).unwrap();
-            let _ = shuttle::future::block_on(started).unwrap();
+            drop(shuttle::future::block_on(started).unwrap());
             assert!(
                 outbox.lock().unwrap().is_empty(),
                 "StartRead reply variant {kind} must confirm attached retirement receipt"
@@ -1328,8 +1323,8 @@ fn receipt_binding_rejects_stale_connections_disconnects_and_confirms_every_star
 
 #[test]
 fn call_slots_distinguish_live_and_canceled_generations() {
-    crate::io::test_schedule::TestSchedule::once(|| {
-        let table = std::sync::Arc::new(CallTable::default());
+    TestSchedule::once(|| {
+        let table = Arc::new(CallTable::default());
         let first = table.wait_for_read(1, false).unwrap();
         for _ in 1..256 {
             drop(table.wait().unwrap());

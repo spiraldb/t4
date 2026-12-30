@@ -3,8 +3,10 @@
 use std::time::Duration;
 
 use super::*;
+use crate::cache::cache_stores::TestTransport;
 use crate::cache::policy::FixedPlacementPolicy;
 use crate::io::sync::mpsc;
+use crate::io::test_schedule::TestSchedule;
 
 mod timeouts;
 
@@ -36,9 +38,9 @@ fn read_listed(cache: &T4Caching, meta: &ObjectMeta, range: Range<u64>) -> Bytes
 
 #[test]
 fn a_clients_cold_read_is_cached_for_its_owner() {
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         let dir = CacheDirectory::new();
-        let transport = crate::cache::cache_stores::TestTransport::default();
+        let transport = TestTransport::default();
         let path = Path::from("a");
         let data = file_bytes(2 * MIB, 1);
         let shared = |inner: &Arc<CountingStore>| sharing_builder(inner, &dir, &transport);
@@ -64,9 +66,9 @@ fn a_clients_cold_read_is_cached_for_its_owner() {
 
 #[test]
 fn a_block_the_owner_holds_is_served_to_its_client() {
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         let dir = CacheDirectory::new();
-        let transport = crate::cache::cache_stores::TestTransport::default();
+        let transport = TestTransport::default();
         let path = Path::from("a");
         let data = file_bytes(2 * MIB, 2);
         let shared = |inner: &Arc<CountingStore>| sharing_builder(inner, &dir, &transport);
@@ -84,9 +86,9 @@ fn a_block_the_owner_holds_is_served_to_its_client() {
 
 #[test]
 fn reads_of_one_block_across_owner_and_client_fetch_it_once() {
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         let dir = CacheDirectory::new();
-        let transport = crate::cache::cache_stores::TestTransport::default();
+        let transport = TestTransport::default();
         let path = Path::from("a");
         let data = file_bytes(MIB, 3);
         let shared = |inner: &Arc<CountingStore>| sharing_builder(inner, &dir, &transport);
@@ -94,15 +96,15 @@ fn reads_of_one_block_across_owner_and_client_fetch_it_once() {
         let (client, clients, clients_meta) = process(&path, &data, shared);
         let open = clients.gate_next_get();
         let (client_done, client_read) = mpsc::channel();
-        crate::io::sync::thread::spawn(move || {
-            let _ = client_done.send(read_listed(&client, &clients_meta, 0..MIB));
+        thread::spawn(move || {
+            drop(client_done.send(read_listed(&client, &clients_meta, 0..MIB)));
         });
         wait_until(|| clients.gets_out_now() == 1, "the client's GET goes out");
 
         let observed_owner = owner.clone();
         let (owner_done, owner_read) = mpsc::channel();
-        crate::io::sync::thread::spawn(move || {
-            let _ = owner_done.send(read_listed(&owner, &owners_meta, 0..MIB));
+        thread::spawn(move || {
+            drop(owner_done.send(read_listed(&owner, &owners_meta, 0..MIB)));
         });
         wait_until(
             || {
@@ -125,9 +127,9 @@ fn reads_of_one_block_across_owner_and_client_fetch_it_once() {
 
 #[test]
 fn a_clients_read_policy_hears_its_gets_and_its_owners_disk_reads() {
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         let dir = CacheDirectory::new();
-        let transport = crate::cache::cache_stores::TestTransport::default();
+        let transport = TestTransport::default();
         let path = Path::from("on_disk");
         let data = file_bytes(MIB, 4);
         let on_disk = |inner: &Arc<CountingStore>| {
@@ -167,9 +169,9 @@ fn a_clients_read_policy_hears_its_gets_and_its_owners_disk_reads() {
 
 #[test]
 fn a_client_whose_owner_went_reads_from_its_store() {
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         let dir = CacheDirectory::new();
-        let transport = crate::cache::cache_stores::TestTransport::default();
+        let transport = TestTransport::default();
         let path = Path::from("a");
         let data = file_bytes(MIB, 6);
         let shared = |inner: &Arc<CountingStore>| sharing_builder(inner, &dir, &transport);
@@ -185,10 +187,11 @@ fn a_client_whose_owner_went_reads_from_its_store() {
     });
 }
 
-fn read_on_thread(cache: T4Caching, meta: ObjectMeta, range: Range<u64>) -> mpsc::Receiver<Bytes> {
+fn read_on_thread(cache: &T4Caching, meta: ObjectMeta, range: Range<u64>) -> mpsc::Receiver<Bytes> {
+    let cache = cache.clone();
     let (done, read) = mpsc::channel();
-    crate::io::sync::thread::spawn(move || {
-        let _ = done.send(read_listed(&cache, &meta, range));
+    thread::spawn(move || {
+        drop(done.send(read_listed(&cache, &meta, range)));
     });
     read
 }
@@ -196,16 +199,16 @@ fn read_on_thread(cache: T4Caching, meta: ObjectMeta, range: Range<u64>) -> mpsc
 /// Its GET's bytes had nowhere to go but the owner, so it reads again from its store.
 #[test]
 fn a_clients_read_whose_owner_goes_mid_get_reads_from_its_store() {
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         let dir = CacheDirectory::new();
-        let transport = crate::cache::cache_stores::TestTransport::default();
+        let transport = TestTransport::default();
         let path = Path::from("a");
         let data = file_bytes(MIB, 7);
         let shared = |inner: &Arc<CountingStore>| sharing_builder(inner, &dir, &transport);
         let (owner, ..) = process(&path, &data, shared);
         let (client, clients, clients_meta) = process(&path, &data, shared);
         let open = clients.gate_next_get();
-        let read = read_on_thread(client, clients_meta, 0..MIB);
+        let read = read_on_thread(&client, clients_meta, 0..MIB);
         wait_until(|| clients.gets_out_now() == 1, "the client's GET goes out");
 
         drop(owner);
@@ -221,10 +224,10 @@ fn a_clients_read_whose_owner_goes_mid_get_reads_from_its_store() {
 
 #[test]
 fn a_clients_stalled_round_get_aborts_immediately_when_owner_disconnects() {
-    crate::io::test_schedule::TestSchedule::iterations(16, || {
+    TestSchedule::iterations(16, || {
         for multi_fetch in [false, true] {
             let dir = CacheDirectory::new();
-            let transport = crate::cache::cache_stores::TestTransport::default();
+            let transport = TestTransport::default();
             let path = Path::from("stalled_disconnect");
             let len = if multi_fetch { 3 * MIB } else { MIB };
             let data = file_bytes(len, 29);
@@ -244,7 +247,7 @@ fn a_clients_stalled_round_get_aborts_immediately_when_owner_disconnects() {
             clients.stall_next_body(MIB as usize / 2);
 
             let expected_stalled = if multi_fetch { 2 } else { 1 };
-            let read = read_on_thread(client.clone(), clients_meta, 0..len);
+            let read = read_on_thread(&client, clients_meta, 0..len);
             wait_until(
                 || {
                     clients.stalled.load(Ordering::Relaxed)
@@ -281,9 +284,9 @@ fn a_clients_stalled_round_get_aborts_immediately_when_owner_disconnects() {
 
 #[test]
 fn a_clients_read_waiting_on_another_when_the_owner_goes_reads_from_its_store() {
-    crate::io::test_schedule::TestSchedule::iterations(16, || {
+    TestSchedule::iterations(16, || {
         let dir = CacheDirectory::new();
-        let transport = crate::cache::cache_stores::TestTransport::default();
+        let transport = TestTransport::default();
         let path = Path::from("a");
         let data = file_bytes(MIB, 8);
         let shared = |inner: &Arc<CountingStore>| sharing_builder(inner, &dir, &transport);
@@ -291,12 +294,12 @@ fn a_clients_read_waiting_on_another_when_the_owner_goes_reads_from_its_store() 
         let (fetching, fetchings, fetchings_meta) = process(&path, &data, shared);
         let (waiting, waitings, waitings_meta) = process(&path, &data, shared);
         let open = fetchings.gate_next_get();
-        let fetched = read_on_thread(fetching, fetchings_meta, 0..MIB);
+        let fetched = read_on_thread(&fetching, fetchings_meta, 0..MIB);
         wait_until(
             || fetchings.gets_out_now() == 1,
             "the fetching GET goes out",
         );
-        let waited = read_on_thread(waiting, waitings_meta, 0..MIB);
+        let waited = read_on_thread(&waiting, waitings_meta, 0..MIB);
         wait_until(
             || owner.cache_store().local_cache().unwrap().waiting_reads() == 1,
             "the other session registered its wait",
@@ -314,9 +317,9 @@ fn a_clients_read_waiting_on_another_when_the_owner_goes_reads_from_its_store() 
 
 #[test]
 fn direct_reads_share_the_client_budget_after_owner_disconnect() {
-    crate::io::test_schedule::TestSchedule::iterations(16, || {
+    TestSchedule::iterations(16, || {
         let dir = CacheDirectory::new();
-        let transport = crate::cache::cache_stores::TestTransport::default();
+        let transport = TestTransport::default();
         let path = Path::from("disconnect");
         let data = file_bytes(128, 8);
         let shared = |inner: &Arc<CountingStore>| {
@@ -373,9 +376,9 @@ fn reads_through_an_owner(cache: &T4Caching) -> bool {
 
 #[test]
 fn a_client_whose_owner_went_comes_to_own_the_cache() {
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         let dir = CacheDirectory::new();
-        let transport = crate::cache::cache_stores::TestTransport::default();
+        let transport = TestTransport::default();
         let path = Path::from("a");
         let data = file_bytes(MIB, 9);
         let shared = |inner: &Arc<CountingStore>| sharing_builder(inner, &dir, &transport);
@@ -407,9 +410,9 @@ fn a_client_whose_owner_went_comes_to_own_the_cache() {
 
 #[test]
 fn two_clients_whose_owner_went_one_owns_and_the_other_reads_through_it() {
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         let dir = CacheDirectory::new();
-        let transport = crate::cache::cache_stores::TestTransport::default();
+        let transport = TestTransport::default();
         let path = Path::from("a");
         let data = file_bytes(MIB, 10);
         let shared = |inner: &Arc<CountingStore>| sharing_builder(inner, &dir, &transport);
@@ -453,9 +456,9 @@ fn two_clients_whose_owner_went_one_owns_and_the_other_reads_through_it() {
 /// owner gave `b`, so a merge would mix files.
 #[test]
 fn a_get_waiting_as_its_owner_goes_merges_with_none_of_the_next_cache() {
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         let dir = CacheDirectory::new();
-        let transport = crate::cache::cache_stores::TestTransport::default();
+        let transport = TestTransport::default();
         let (b, c) = (Path::from("b"), Path::from("c"));
         let (b_data, c_data) = (file_bytes(3 * MIB, 13), file_bytes(3 * MIB, 14));
         // Two blocks' GETs out at a time: room for two waiting to go as one.
@@ -469,13 +472,13 @@ fn a_get_waiting_as_its_owner_goes_merges_with_none_of_the_next_cache() {
         let c_meta = listed(&clients, &c);
 
         let open = clients.gate_next_get();
-        let first = read_on_thread(client.clone(), b_meta.clone(), 0..2 * MIB);
+        let first = read_on_thread(&client, b_meta.clone(), 0..2 * MIB);
         wait_until(|| clients.gets_out_now() == 1, "b's first blocks go out");
         // Park `third` in `GetQueue` without re-polling across `drop(owner)` so its old-owner
         // `WaitingGet` is still queued when `second` queues under the new local cache.
         let third_file = client.open_listed(b_meta);
         let mut third = Box::pin(third_file.read(2 * MIB..3 * MIB, None));
-        let mut noop_cx = std::task::Context::from_waker(std::task::Waker::noop());
+        let mut noop_cx = Context::from_waker(std::task::Waker::noop());
         wait_until(
             || {
                 assert!(third.as_mut().poll(&mut noop_cx).is_pending());
@@ -495,7 +498,7 @@ fn a_get_waiting_as_its_owner_goes_merges_with_none_of_the_next_cache() {
             "the size probe makes the client the owner",
         );
         // `c`'s second block, just before `b`'s third.
-        let second = read_on_thread(client.clone(), c_meta, MIB..2 * MIB);
+        let second = read_on_thread(&client, c_meta, MIB..2 * MIB);
         wait_until(|| client.gets_waiting() == 2, "c's second block waits");
 
         drop(open);
@@ -512,9 +515,9 @@ fn a_get_waiting_as_its_owner_goes_merges_with_none_of_the_next_cache() {
 
 #[test]
 fn a_client_that_comes_to_own_the_cache_takes_its_owners_disk_tier() {
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         let dir = CacheDirectory::new();
-        let transport = crate::cache::cache_stores::TestTransport::default();
+        let transport = TestTransport::default();
         let path = Path::from("a");
         let data = file_bytes(2 * MIB, 16);
         let on_disk = |inner: &Arc<CountingStore>| {
@@ -551,9 +554,9 @@ fn a_client_that_comes_to_own_the_cache_takes_its_owners_disk_tier() {
 
 #[test]
 fn a_client_asks_its_owner_the_size_it_knows() {
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         let dir = CacheDirectory::new();
-        let transport = crate::cache::cache_stores::TestTransport::default();
+        let transport = TestTransport::default();
         let path = Path::from("a");
         let data = file_bytes(MIB + 3, 18);
         let shared = |inner: &Arc<CountingStore>| sharing_builder(inner, &dir, &transport);
@@ -574,9 +577,9 @@ fn a_client_asks_its_owner_the_size_it_knows() {
 /// A cache not built for sharing takes the files once the owner goes.
 #[test]
 fn a_client_that_finds_no_owner_reads_from_its_store_without_waiting() {
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         let dir = CacheDirectory::new();
-        let transport = crate::cache::cache_stores::TestTransport::default();
+        let transport = TestTransport::default();
         let path = Path::from("a");
         let data = file_bytes(MIB, 12);
         let shared = |inner: &Arc<CountingStore>| sharing_builder(inner, &dir, &transport);
@@ -621,9 +624,9 @@ fn in_region(cache: &T4Caching, bytes: &Bytes) -> bool {
 
 #[test]
 fn a_clients_reads_are_served_in_its_region() {
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         let dir = CacheDirectory::new();
-        let transport = crate::cache::cache_stores::TestTransport::default();
+        let transport = TestTransport::default();
         let path = Path::from("a");
         let data = file_bytes(3 * MIB, 21);
         let shared = |inner: &Arc<CountingStore>| sharing_builder(inner, &dir, &transport);
@@ -654,9 +657,9 @@ fn a_clients_reads_are_served_in_its_region() {
 
 #[test]
 fn a_clients_lent_spans_stay_taken_once_its_owner_goes() {
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         let dir = CacheDirectory::new();
-        let transport = crate::cache::cache_stores::TestTransport::default();
+        let transport = TestTransport::default();
         let path = Path::from("a");
         let data = file_bytes(MIB, 22);
         let shared = |inner: &Arc<CountingStore>| sharing_builder(inner, &dir, &transport);
@@ -666,7 +669,7 @@ fn a_clients_lent_spans_stay_taken_once_its_owner_goes() {
         let connection = client.cache_store().owner_connection().unwrap();
         let all = connection.region_free_pages().unwrap();
         let open = clients.gate_next_get();
-        let read = read_on_thread(client.clone(), clients_meta, 0..MIB);
+        let read = read_on_thread(&client, clients_meta, 0..MIB);
         wait_until(|| clients.gets_out_now() == 1, "the client's GET goes out");
         let free_while_lent = connection.region_free_pages().unwrap();
         assert!(free_while_lent < all, "the read's span is lent");
@@ -683,9 +686,9 @@ fn a_clients_lent_spans_stay_taken_once_its_owner_goes() {
 /// breaks the protocol.
 #[test]
 fn a_fetch_dropped_after_its_read_gives_its_span_back() {
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         let dir = CacheDirectory::new();
-        let transport = crate::cache::cache_stores::TestTransport::default();
+        let transport = TestTransport::default();
         let path = Path::from("a");
         let data = file_bytes(MIB, 23);
         let shared = |inner: &Arc<CountingStore>| sharing_builder(inner, &dir, &transport);
@@ -720,9 +723,9 @@ fn calls_waiting(cache: &T4Caching) -> Vec<u64> {
 
 #[test]
 fn a_clients_read_whose_wait_ends_uncached_fetches_in_a_second_round() {
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         let dir = CacheDirectory::new();
-        let transport = crate::cache::cache_stores::TestTransport::default();
+        let transport = TestTransport::default();
         let path = Path::from("a");
         let data = file_bytes(MIB, 17);
         let shared = |inner: &Arc<CountingStore>| sharing_builder(inner, &dir, &transport);
@@ -731,12 +734,12 @@ fn a_clients_read_whose_wait_ends_uncached_fetches_in_a_second_round() {
         let open = owners.gate_next_get();
         let (owned, owners_read) = mpsc::channel();
         let file = owner.open_listed(owners_meta.clone());
-        crate::io::sync::thread::spawn(move || {
+        thread::spawn(move || {
             let _ = owned.send(block_on(file.read(0..MIB, None)).is_err());
         });
         wait_until(|| owners.gets_out_now() == 1, "the owner's GET goes out");
 
-        let clients_read = read_on_thread(client.clone(), clients_meta, 0..MIB);
+        let clients_read = read_on_thread(&client, clients_meta, 0..MIB);
         wait_until(
             || calls_waiting(&client) == [1],
             "the client's finish waits",
@@ -765,21 +768,21 @@ fn a_clients_read_whose_wait_ends_uncached_fetches_in_a_second_round() {
 
 #[test]
 fn a_clients_read_given_up_leaves_no_call_waiting() {
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         let dir = CacheDirectory::new();
-        let transport = crate::cache::cache_stores::TestTransport::default();
+        let transport = TestTransport::default();
         let path = Path::from("a");
         let data = file_bytes(MIB, 13);
         let shared = |inner: &Arc<CountingStore>| sharing_builder(inner, &dir, &transport);
         let (owner, owners, owners_meta) = process(&path, &data, shared);
         let (client, clients, clients_meta) = process(&path, &data, shared);
         let open = owners.gate_next_get();
-        let owned = read_on_thread(owner.clone(), owners_meta, 0..MIB);
+        let owned = read_on_thread(&owner, owners_meta, 0..MIB);
         wait_until(|| owners.gets_out_now() == 1, "the owner's GET goes out");
 
         let file = client.open_listed(clients_meta.clone());
         let mut read = Box::pin(file.read(0..MIB, None));
-        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        let mut context = Context::from_waker(std::task::Waker::noop());
         // Its `Finish` is call 1, sent with its start; it waits on the owner's GET.
         wait_until(
             || {
@@ -805,9 +808,9 @@ fn a_clients_read_given_up_leaves_no_call_waiting() {
 
 #[test]
 fn a_clients_read_given_up_mid_get_abandons_its_claim() {
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         let dir = CacheDirectory::new();
-        let transport = crate::cache::cache_stores::TestTransport::default();
+        let transport = TestTransport::default();
         let path = Path::from("a");
         let data = file_bytes(MIB, 14);
         let shared = |inner: &Arc<CountingStore>| sharing_builder(inner, &dir, &transport);
@@ -817,7 +820,7 @@ fn a_clients_read_given_up_mid_get_abandons_its_claim() {
 
         let file = client.open_listed(clients_meta.clone());
         let mut read = Box::pin(file.read(0..MIB, None));
-        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        let mut context = Context::from_waker(std::task::Waker::noop());
         wait_until(
             || {
                 assert!(read.as_mut().poll(&mut context).is_pending());
@@ -828,7 +831,7 @@ fn a_clients_read_given_up_mid_get_abandons_its_claim() {
         drop(read);
         assert_eq!(calls_waiting(&client), Vec::<u64>::new());
 
-        let owned = read_on_thread(owner.clone(), owners_meta, 0..MIB);
+        let owned = read_on_thread(&owner, owners_meta, 0..MIB);
         assert_eq!(owned.recv().unwrap(), data);
         assert_eq!(
             owners.take_asked(),
@@ -844,9 +847,9 @@ fn a_clients_read_given_up_mid_get_abandons_its_claim() {
 
 #[test]
 fn a_clients_failed_get_abandons_its_fetch() {
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         let dir = CacheDirectory::new();
-        let transport = crate::cache::cache_stores::TestTransport::default();
+        let transport = TestTransport::default();
         let path = Path::from("a");
         let data = file_bytes(MIB, 15);
         let shared = |inner: &Arc<CountingStore>| sharing_builder(inner, &dir, &transport);
@@ -855,9 +858,9 @@ fn a_clients_failed_get_abandons_its_fetch() {
         put(clients.as_ref(), &path, &file_bytes(MIB, 16));
 
         let (done, read) = mpsc::channel();
-        crate::io::sync::thread::spawn(move || {
+        thread::spawn(move || {
             let file = client.open_listed(clients_meta);
-            let _ = done.send(block_on(file.read(0..MIB, None)));
+            drop(done.send(block_on(file.read(0..MIB, None))));
         });
         let read = read.recv().unwrap();
         assert!(
@@ -869,9 +872,9 @@ fn a_clients_failed_get_abandons_its_fetch() {
 
 #[test]
 fn try_read_memory_hits_on_owner_and_returns_none_on_client() {
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         let dir = CacheDirectory::new();
-        let transport = crate::cache::cache_stores::TestTransport::default();
+        let transport = TestTransport::default();
         let path = Path::from("a");
         let data = file_bytes(2 * MIB, 17);
         let shared = |inner: &Arc<CountingStore>| sharing_builder(inner, &dir, &transport);
@@ -894,9 +897,9 @@ fn try_read_memory_hits_on_owner_and_returns_none_on_client() {
 
 #[test]
 fn a_clients_bypass_read_fetches_exact_range_and_uses_owner_hits() {
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         let dir = CacheDirectory::new();
-        let transport = crate::cache::cache_stores::TestTransport::default();
+        let transport = TestTransport::default();
         let path = Path::from("mixed");
         let data = file_bytes(4 * MIB, 18);
         let shared = |inner: &Arc<CountingStore>| {
@@ -940,9 +943,9 @@ fn a_clients_bypass_read_fetches_exact_range_and_uses_owner_hits() {
 
 #[test]
 fn late_client_provisional_commit_does_not_regress_newer_published_version() {
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         let dir = CacheDirectory::new();
-        let transport = crate::cache::cache_stores::TestTransport::default();
+        let transport = TestTransport::default();
         let inner = Arc::new(CountingStore::default());
         let path = Path::from("provisional_fence");
         let (v1, v2) = (file_bytes(4096, 0x11), file_bytes(8192, 0x22));
@@ -971,8 +974,7 @@ fn late_client_provisional_commit_does_not_regress_newer_published_version() {
         });
 
         let meta_v1_for_a = meta_v1.clone();
-        let handle_a =
-            crate::io::sync::thread::spawn(move || read_listed(&client_a, &meta_v1_for_a, 0..4096));
+        let handle_a = thread::spawn(move || read_listed(&client_a, &meta_v1_for_a, 0..4096));
         v1_entered_rx.recv().unwrap();
 
         put(inner.as_ref(), &path, &v2);
@@ -1007,7 +1009,7 @@ fn late_client_provisional_commit_does_not_regress_newer_published_version() {
 fn sharing_builder(
     inner: &Arc<CountingStore>,
     dir: &CacheDirectory,
-    transport: &crate::cache::cache_stores::TestTransport,
+    transport: &TestTransport,
 ) -> T4CachingBuilder {
     dir.builder(inner)
         .with_multiprocess_sharing()
@@ -1015,12 +1017,16 @@ fn sharing_builder(
 }
 
 #[test]
+#[expect(
+    clippy::cognitive_complexity,
+    reason = "The assertions follow one scenario in execution order."
+)]
 fn a_clients_forget_path_delete_and_put_retire_its_owners_path_table() {
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         use crate::cache::storage::PathRetirement;
 
         let dir = CacheDirectory::new();
-        let transport = crate::cache::cache_stores::TestTransport::default();
+        let transport = TestTransport::default();
         let inner = Arc::new(CountingStore::default());
         let (a, b) = (Path::from("retire-a"), Path::from("retire-b"));
         let (a_v1, a_v2, b_v1) = (
@@ -1134,18 +1140,15 @@ fn a_ready_delete_batch_confirms_retirements_once_before_the_first_result() {
     use super::super::known_files::KnownFiles;
     use crate::cache::storage::PathRetirement;
 
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         let dir = CacheDirectory::new();
-        let transport = crate::cache::cache_stores::TestTransport::default();
+        let transport = TestTransport::default();
         let inner = Arc::new(CountingStore::default());
         let build = || sharing_builder(&inner, &dir, &transport).build().unwrap();
         let _owner = build();
         let client = build();
         let store = client.cache_store();
-        let known = Arc::new(KnownFiles::new(
-            std::num::NonZeroUsize::MIN,
-            Arc::downgrade(&store),
-        ));
+        let known = Arc::new(KnownFiles::new(NonZeroUsize::MIN, Arc::downgrade(&store)));
         let input = stream::iter((0..64).map(|i| Ok(Path::from(format!("delete/{i}")))));
         let mut results = InFlightDeletes::wrap_stream(&known, input.boxed(), |paths| {
             paths
@@ -1172,9 +1175,9 @@ fn a_ready_delete_batch_confirms_retirements_once_before_the_first_result() {
 
 #[test]
 fn standalone_heads_and_forwarded_reads_confirm_only_superseded_versions() {
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         let dir = CacheDirectory::new();
-        let transport = crate::cache::cache_stores::TestTransport::default();
+        let transport = TestTransport::default();
         let inner = Arc::new(CountingStore::default());
         let build = || {
             sharing_builder(&inner, &dir, &transport)
@@ -1227,7 +1230,7 @@ fn interrupt_head(client: &T4Caching, inner: &CountingStore, path: &Path) {
     use super::super::known_files::KnownFiles;
 
     let store = client.cache_store();
-    let known = KnownFiles::new(std::num::NonZeroUsize::MIN, Arc::downgrade(&store));
+    let known = KnownFiles::new(NonZeroUsize::MIN, Arc::downgrade(&store));
     let before = known.before(path);
     let head = block_on(inner.get_opts(path, GetOptions::new().with_head(true))).unwrap();
     known.remember_answer(path, &head, &before);
@@ -1235,9 +1238,9 @@ fn interrupt_head(client: &T4Caching, inner: &CountingStore, path: &Path) {
 
 #[test]
 fn interrupted_reads_replay_overflow_once_after_reconnect() {
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         let dir = CacheDirectory::new();
-        let transport = crate::cache::cache_stores::TestTransport::default();
+        let transport = TestTransport::default();
         let inner = Arc::new(CountingStore::default());
         let build = || sharing_builder(&inner, &dir, &transport);
         let first = build().build().unwrap();
@@ -1264,9 +1267,9 @@ fn interrupted_reads_replay_overflow_once_after_reconnect() {
 
 #[test]
 fn a_size_probe_replays_other_paths_after_reconnect() {
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         let dir = CacheDirectory::new();
-        let transport = crate::cache::cache_stores::TestTransport::default();
+        let transport = TestTransport::default();
         let inner = Arc::new(CountingStore::default());
         let build = || sharing_builder(&inner, &dir, &transport).build().unwrap();
         let first = build();
@@ -1294,9 +1297,9 @@ fn a_size_probe_replays_other_paths_after_reconnect() {
 
 #[test]
 fn first_size_probe_after_takeover_waits_for_local_retirement() {
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         let dir = CacheDirectory::new();
-        let transport = crate::cache::cache_stores::TestTransport::default();
+        let transport = TestTransport::default();
         let inner = Arc::new(CountingStore::default());
         let build = || {
             sharing_builder(&inner, &dir, &transport)
@@ -1327,9 +1330,9 @@ fn first_size_probe_after_takeover_waits_for_local_retirement() {
 fn a_list_retires_the_old_version_before_it_returns_the_new_metadata() {
     use futures_util::TryStreamExt;
 
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         let dir = CacheDirectory::new();
-        let transport = crate::cache::cache_stores::TestTransport::default();
+        let transport = TestTransport::default();
         let inner = Arc::new(CountingStore::default());
         let build = || sharing_builder(&inner, &dir, &transport).build().unwrap();
         let owner = build();
@@ -1378,9 +1381,9 @@ fn a_list_retires_the_old_version_before_it_returns_the_new_metadata() {
 fn large_list_drains_confirmed_retirements_and_preserves_warm_cache_across_reconnect() {
     use futures_util::TryStreamExt;
 
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         let dir = CacheDirectory::new();
-        let transport = crate::cache::cache_stores::TestTransport::default();
+        let transport = TestTransport::default();
         let inner = Arc::new(CountingStore::default());
         let build = || sharing_builder(&inner, &dir, &transport).build().unwrap();
         let first = build();
@@ -1459,9 +1462,9 @@ fn client_invalidation_revokes_owners_delayed_write_through_admission() {
     use std::task::Context;
     use std::task::Waker;
 
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         let dir = CacheDirectory::new();
-        let transport = crate::cache::cache_stores::TestTransport::default();
+        let transport = TestTransport::default();
         let inner = Arc::new(CountingStore::default());
         let build = || {
             sharing_builder(&inner, &dir, &transport)
@@ -1511,16 +1514,17 @@ fn panicking_policy_releases_read_queue_and_keeps_connection_healthy() {
         }
 
         fn on_io(&self, event: &IoEvent<'_>) {
-            if !self.0.swap(true, Ordering::SeqCst) {
-                panic!("the policy panics on its first disk event");
-            }
+            assert!(
+                self.0.swap(true, Ordering::SeqCst),
+                "the policy panics on its first disk event"
+            );
             self.1.lock().unwrap().push(Heard::of(event));
         }
     }
 
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         let dir = CacheDirectory::new();
-        let transport = crate::cache::cache_stores::TestTransport::default();
+        let transport = TestTransport::default();
         let path = Path::from("on_disk");
         let data = file_bytes(MIB, 4);
         let on_disk = |inner: &Arc<CountingStore>| {
@@ -1531,7 +1535,7 @@ fn panicking_policy_releases_read_queue_and_keeps_connection_healthy() {
         let panicked = Arc::new(AtomicBool::new(false));
         let heard: Arc<Mutex<Vec<Heard>>> = Arc::default();
         let (client, _clients, clients_meta) = process(&path, &data, |inner| {
-            on_disk(inner).with_read_policy(PanicOnce(panicked.clone(), heard.clone()))
+            on_disk(inner).with_read_policy(PanicOnce(Arc::clone(&panicked), Arc::clone(&heard)))
         });
         assert_eq!(read_listed(&owner, &owners_meta, 0..MIB), data);
 

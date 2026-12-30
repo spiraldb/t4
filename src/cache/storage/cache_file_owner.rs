@@ -32,6 +32,10 @@ impl CacheFileOwner {
     }
 
     /// `None` for a file no build has claimed: a new one reads zeros.
+    #[expect(
+        clippy::unwrap_used,
+        reason = "The identifier occupies a fixed-size field."
+    )]
     pub(super) fn of(file: &OpenFile) -> io::Result<Option<Self>> {
         let mut page = Box::new(OwnerPage([0; PAGE_SIZE]));
         let read = file.read_at(&mut page.0, 0)?;
@@ -58,7 +62,7 @@ impl CacheFileOwner {
     pub(in crate::cache::storage) fn clear_leading_owners(files: &[OpenFile]) {
         let page = Box::new(OwnerPage([0; PAGE_SIZE]));
         for file in files {
-            let _ = file.write_at(&page.0, 0);
+            drop(file.write_at(&page.0, 0));
         }
     }
 

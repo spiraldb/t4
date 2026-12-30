@@ -3,7 +3,11 @@ name = "t4-bench"
 version = "0.0.0"
 publish = false
 edition = "2024"
+license = "Apache-2.0"
 description = "t4's benchmark harness: DataFusion queries over Parquet or Vortex, on a local drive, in GCS or in S3, read directly or through t4."
+
+[lints]
+workspace = true
 
 [dependencies]
 async-trait = "0.1"

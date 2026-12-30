@@ -12,6 +12,7 @@ use crate::io::file_system::OpenFile;
 #[cfg(all(unix, test))]
 use crate::io::sync::Arc;
 use crate::io::sync::Mutex;
+use crate::io::sync::MutexGuard;
 use crate::io::sync::atomic::AtomicU32;
 use crate::io::sync::atomic::AtomicU64;
 use crate::io::sync::atomic::AtomicUsize;
@@ -70,7 +71,7 @@ impl MonitoredDrive {
         }
     }
 
-    fn lock_state(&self) -> crate::io::sync::MutexGuard<'_, SampleState> {
+    fn lock_state(&self) -> MutexGuard<'_, SampleState> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -150,6 +151,10 @@ impl MonitoredDrive {
         probed.map(|free| free.saturating_sub(state.reserved_bytes))
     }
 
+    #[expect(
+        clippy::expect_used,
+        reason = "An overflow violates the batch reservation limit."
+    )]
     fn record_reserve(&self, bytes: u64) {
         let mut state = self.lock_state();
         state.reserved_bytes = state
@@ -267,6 +272,10 @@ impl DriveHeadroom {
         extent.is_some_and(|bytes| bytes.load(Ordering::Relaxed) >= len)
     }
 
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "The fixed page and block sizes fit the destination type."
+    )]
     pub(super) fn record_write(&self, chunk: ChunkId, len: u32) {
         let (drive, Some(extent)) = self.extent(chunk) else {
             return;
@@ -386,6 +395,10 @@ impl<'a> HeadroomBatch<'a> {
         self.eligible(self.headroom.extent(chunk).0) || self.headroom.has_extent(chunk, len)
     }
 
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "The fixed page and block sizes fit the destination type."
+    )]
     pub(super) fn allocate_free(
         &mut self,
         chunks: &'a DiskChunks,
@@ -477,7 +490,12 @@ impl Drop for HeadroomBatch<'_> {
     }
 }
 
-#[cfg(all(unix, test))]
+#[cfg(test)]
+#[cfg(unix)]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "The test fixtures use bounded ranges and low bytes for data patterns."
+)]
 mod tests {
     use std::path::Path;
 
@@ -485,6 +503,7 @@ mod tests {
     use crate::io::file_system::FileSystem;
     use crate::io::sync::mpsc;
     use crate::io::sync::thread;
+    use crate::io::test_schedule::TestSchedule;
 
     #[cfg(not(feature = "shuttle"))]
     #[test]
@@ -658,7 +677,7 @@ mod tests {
 
     #[test]
     fn stale_reader_probe_never_clobbers_writer_batch_or_spikes_advisory_headroom() {
-        crate::io::test_schedule::TestSchedule::check(|| {
+        TestSchedule::check(|| {
             let fs = FileSystem::default();
             #[cfg(not(feature = "shuttle"))]
             let dir = tempfile::tempdir().unwrap();
@@ -891,7 +910,7 @@ mod tests {
         assert!(batch.allocate_free(&chunks, full).is_none());
 
         // A full-block miss must still allow a short write to the same extent.
-        let _ = leases[2].take();
+        drop(leases[2].take());
         assert!(batch.allocate_free(&chunks, full).is_none());
         assert_eq!(batch.miss_state, Some((1, full)));
         let short_writer = batch
@@ -901,8 +920,8 @@ mod tests {
         assert_eq!(batch.miss_state, Some((0, full)));
 
         // Only chunk 4 fits a full write. The CoW file needs new space for chunk 5.
-        let _ = leases[5].take();
-        let _ = leases[4].take();
+        drop(leases[5].take());
+        drop(leases[4].take());
         let full_writer = batch
             .allocate_free(&chunks, full)
             .expect("must find free full extent");

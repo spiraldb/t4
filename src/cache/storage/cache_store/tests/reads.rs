@@ -1,18 +1,20 @@
 use super::*;
+use crate::io::sync::thread;
+use crate::io::test_schedule::TestSchedule;
 
 #[test]
 fn the_default_policy_streams_blocks_through_both_tiers() {
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         let files: Vec<_> = ["a", "b", "c"]
             .iter()
             .map(|name| DiskFile::new(name.into(), MIB))
             .collect();
         let queue_depth = NonZeroU32::new(8).unwrap();
-        let log = Some(std::path::Path::new("a.log"));
+        let log = Some(Path::new("a.log"));
         let disk =
             CacheFiles::open(&FileSystem::default(), &files, log, queue_depth, true).unwrap();
         let (memory, disk_chunks) = (NonZeroU32::new(2).unwrap(), NonZeroU32::new(3).unwrap());
-        let policy = Arc::new(crate::cache::policy::ClockPolicy::new(memory, disk_chunks));
+        let policy = Arc::new(ClockPolicy::new(memory, disk_chunks));
         let cache = ObjectCache::new(memory, disk, policy).unwrap();
         let size = 10 * MIB;
         let data = file_bytes(size);
@@ -40,7 +42,7 @@ fn the_default_policy_streams_blocks_through_both_tiers() {
 
 #[test]
 fn a_remote_read_fetches_whole_blocks_and_then_hits() {
-    crate::io::test_schedule::TestSchedule::once(|| {
+    TestSchedule::once(|| {
         let (cache, policy) = cache(4, 1);
         let size = 2 * MIB + MIB / 2;
         let data = file_bytes(size);
@@ -72,7 +74,7 @@ fn a_remote_read_fetches_whole_blocks_and_then_hits() {
 
 #[test]
 fn a_read_fetches_only_the_blocks_memory_lacks() {
-    crate::io::test_schedule::TestSchedule::once(|| {
+    TestSchedule::once(|| {
         let (cache, _policy) = cache(4, 1);
         let data = file_bytes(4 * MIB);
         let file = cache.resolve(b"a", Some("v1"), 4 * MIB).unwrap();
@@ -93,7 +95,7 @@ fn a_read_fetches_only_the_blocks_memory_lacks() {
 
 #[test]
 fn the_policy_hears_each_block_where_it_is() {
-    crate::io::test_schedule::TestSchedule::once(|| {
+    TestSchedule::once(|| {
         let (cache, policy) = cache(4, 4);
         let data = file_bytes(3 * MIB);
         let file = cache.resolve(b"a", Some("v1"), 3 * MIB).unwrap();
@@ -120,12 +122,12 @@ fn the_policy_hears_each_block_where_it_is() {
 
 #[test]
 fn concurrent_reads_of_one_block_fetch_it_once() {
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         const THREADS: usize = 8;
         let (cache, _policy) = cache(THREADS as u32, 1);
         let data = file_bytes(MIB);
         let file = cache.resolve(b"a", Some("v1"), MIB).unwrap();
-        let fetched: Vec<_> = crate::io::sync::thread::scope(|scope| {
+        let fetched: Vec<_> = thread::scope(|scope| {
             let readers: Vec<_> = (0..THREADS)
                 .map(|_| scope.spawn(|| read_through(&cache, &file, &data, 0..MIB)))
                 .collect();
@@ -146,7 +148,7 @@ fn concurrent_reads_of_one_block_fetch_it_once() {
 
 #[test]
 fn a_stale_entry_reads_as_remote() {
-    crate::io::test_schedule::TestSchedule::once(|| {
+    TestSchedule::once(|| {
         let (cache, _policy) = cache(1, 1);
         let data = file_bytes(MIB);
         let old = cache.resolve(b"old", Some("v1"), MIB).unwrap();
@@ -186,7 +188,7 @@ fn a_stale_entry_reads_as_remote() {
 
 #[test]
 fn blocks_moved_to_disk_read_back_from_disk() {
-    crate::io::test_schedule::TestSchedule::once(|| {
+    TestSchedule::once(|| {
         let (cache, _policy) = cache(4, 4);
         let size = 2 * MIB + 5000;
         let data = file_bytes(size);
@@ -212,7 +214,7 @@ fn blocks_moved_to_disk_read_back_from_disk() {
 
 #[test]
 fn a_new_version_reads_none_of_the_old_ones_blocks() {
-    crate::io::test_schedule::TestSchedule::once(|| {
+    TestSchedule::once(|| {
         let (cache, _policy) = cache(4, 1);
         let data = file_bytes(MIB);
         let v1 = cache.resolve(b"a", Some("v1"), MIB).unwrap();
@@ -225,7 +227,7 @@ fn a_new_version_reads_none_of_the_old_ones_blocks() {
 
 #[test]
 fn wait_until_at_rest_allows_a_fetch_to_finish() {
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         let cache = ObjectCache::new(NonZeroU32::MIN, None, Arc::new(TestPolicy::new())).unwrap();
         let file = cache.resolve(b"a", Some("v1"), MIB).unwrap();
         let claim = cache.in_flight.claim(key(&file, 0), Admit::Memory).unwrap();
@@ -233,7 +235,7 @@ fn wait_until_at_rest_allows_a_fetch_to_finish() {
         assert_eq!(error, AtRestError::BlockInFlight);
         assert!(error.is_transient());
 
-        let worker = crate::io::sync::thread::spawn(move || drop(claim));
+        let worker = thread::spawn(move || drop(claim));
         assert_eq!(cache.wait_until_at_rest(Duration::from_secs(5)), Ok(vec![]));
         worker.join().unwrap();
     });
@@ -241,7 +243,7 @@ fn wait_until_at_rest_allows_a_fetch_to_finish() {
 
 #[test]
 fn the_check_at_rest_finds_held_free_and_unnamed_chunks() {
-    crate::io::test_schedule::TestSchedule::once(|| {
+    TestSchedule::once(|| {
         let (cache, _policy) = cache(2, 1);
         let data = file_bytes(MIB);
         let file = cache.resolve(b"a", Some("v1"), MIB).unwrap();
@@ -296,7 +298,7 @@ fn chunk_invariant_mapping_is_non_transient_and_cancelled_read_buffer_release_qu
 
     use crate::cache::storage::chunks::ChunkAtRestError;
 
-    crate::io::test_schedule::TestSchedule::once(|| {
+    TestSchedule::once(|| {
         let held = AtRestError::from_chunk(Tier::Memory, ChunkAtRestError::Held(ChunkId::new(0)));
         assert!(held.is_transient());
         let releasing =
@@ -314,7 +316,7 @@ fn chunk_invariant_mapping_is_non_transient_and_cancelled_read_buffer_release_qu
 
     // Cancelled promotion's lent `AlignedBuf` dropping on a background worker thread concurrently
     // with `yield_until_at_rest` must never trigger a false `AtRestError::Invariant`.
-    crate::io::test_schedule::TestSchedule::iterations(256, || {
+    TestSchedule::iterations(256, || {
         let (cache, _policy) = cache(1, 1);
         let writer = cache.tiers.memory.allocate().unwrap();
         let (buf, lent) = writer.lend_for_read(
@@ -322,7 +324,7 @@ fn chunk_invariant_mapping_is_non_transient_and_cancelled_read_buffer_release_qu
             NonZeroU32::new(crate::PAGE_SIZE as u32).unwrap(),
         );
         drop(lent);
-        let releaser = crate::io::sync::thread::spawn(move || drop(buf));
+        let releaser = thread::spawn(move || drop(buf));
         assert_eq!(cache.yield_until_at_rest(1_000), Ok(vec![]));
         releaser.join().unwrap();
     });
@@ -330,7 +332,7 @@ fn chunk_invariant_mapping_is_non_transient_and_cancelled_read_buffer_release_qu
 
 #[test]
 fn warm_single_chunk_ram_hit_is_zero_copy_aligned_and_releases_pin_on_drop() {
-    crate::io::test_schedule::TestSchedule::once(|| {
+    TestSchedule::once(|| {
         let (cache, _policy) = cache(2, 2);
         let data = file_bytes(2 * MIB);
         let file = cache.resolve(b"hot", Some("v1"), 2 * MIB).unwrap();
@@ -395,7 +397,7 @@ fn warm_single_chunk_ram_hit_is_zero_copy_aligned_and_releases_pin_on_drop() {
 
 #[test]
 fn warm_multi_chunk_and_mixed_tier_reads_preserve_alignment() {
-    crate::io::test_schedule::TestSchedule::once(|| {
+    TestSchedule::once(|| {
         let (cache, _policy) = cache(4, 4);
         let size = 3 * MIB + 500;
         let data = file_bytes(size);
@@ -459,12 +461,12 @@ fn warm_multi_chunk_and_mixed_tier_reads_preserve_alignment() {
 
 #[test]
 fn small_landed_slices_release_the_block_and_warm_hits_share_the_pool() {
-    crate::io::test_schedule::TestSchedule::once(|| {
+    TestSchedule::once(|| {
         let (cache, _) = cache(2, 1);
         let data = file_bytes(MIB);
         let file = cache.resolve(b"slice", Some("v1"), MIB).unwrap();
         let claim = cache.in_flight.claim(key(&file, 0), Admit::Disk).unwrap();
-        let landed = crate::cache::read_output::ReadOutput::copy_slice(0..MIB, &data).unwrap();
+        let landed = ReadOutput::copy_slice(0..MIB, &data).unwrap();
         claim.landed(landed.clone());
 
         let offset = 4095;

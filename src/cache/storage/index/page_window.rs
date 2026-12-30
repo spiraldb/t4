@@ -55,6 +55,10 @@ impl PageWindow {
                 &&& 0 <= pages.first_byte() + pages.buffer_len() - bytes.end < PAGE_SIZE_U32
             },
     ))]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "The offset within one page fits u32."
+    )]
     pub(super) fn of(bytes: Range<u32>) -> Option<Self> {
         if bytes.start >= bytes.end {
             return Some(Self {

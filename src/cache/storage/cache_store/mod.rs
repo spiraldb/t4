@@ -36,11 +36,18 @@ use crate::cache::policy::ReadPolicy;
 use crate::cache::policy::Tier;
 #[cfg(unix)]
 use crate::cache::read_output::ReadOutput;
+#[cfg(all(unix, test, feature = "object-store"))]
+use crate::io::backend_loop::ReadPause;
 use crate::io::error::Result;
+#[cfg(all(unix, test, feature = "object-store", not(feature = "shuttle")))]
+use crate::io::file_system::FileSystem;
 use crate::io::sync::Arc;
 use crate::io::sync::Mutex;
 use crate::io::sync::atomic::AtomicBool;
 use crate::io::sync::atomic::Ordering;
+#[cfg(all(test, feature = "shuttle"))]
+use crate::io::sync::cooperative_yield;
+use crate::io::time::Clock;
 
 #[cfg(any(
     all(test, feature = "shuttle"),
@@ -78,7 +85,7 @@ pub(in crate::cache) use tier_work::HeldRun;
 pub(in crate::cache) use tier_work::TierWork;
 
 pub(in crate::cache) struct ObjectCache {
-    clock: crate::io::time::Clock,
+    clock: Clock,
     in_flight_wait_timeout: Option<Duration>,
     tiers: Arc<Tiers>,
     in_flight: Arc<InFlight>,
@@ -112,7 +119,7 @@ impl ObjectCache {
     }
 
     #[cfg(all(unix, test, feature = "object-store"))]
-    pub(in crate::cache) fn pausing_next_read(&self) -> crate::io::backend_loop::ReadPause {
+    pub(in crate::cache) fn pausing_next_read(&self) -> ReadPause {
         self.tiers.disk().files.pausing_next_read()
     }
 
@@ -198,7 +205,7 @@ impl ObjectCache {
             disk.into(),
             placement,
             None,
-            crate::io::time::Clock::default(),
+            Clock::default(),
             #[cfg(feature = "simulation")]
             None,
         )
@@ -209,7 +216,7 @@ impl ObjectCache {
         mut disk: Option<CacheFiles>,
         placement: Arc<dyn PlacementPolicy>,
         max_tracked_paths: Option<NonZeroUsize>,
-        clock: crate::io::time::Clock,
+        clock: Clock,
         #[cfg(feature = "simulation")] sim: Option<(crate::sim::Simulation, u64)>,
     ) -> Result<Self> {
         #[cfg(feature = "simulation")]
@@ -273,12 +280,16 @@ impl ObjectCache {
     }
 
     #[cfg(all(unix, test, feature = "object-store", not(feature = "shuttle")))]
+    #[expect(
+        clippy::unwrap_used,
+        reason = "The test fixture requires a live persistence log."
+    )]
     pub(in crate::cache) fn replay_log(
         log: &std::path::Path,
         first: &std::path::Path,
         chunks: u32,
     ) -> Option<LogBase> {
-        let file_system = crate::io::file_system::FileSystem::default();
+        let file_system = FileSystem::default();
         let file = file_system.open_existing(first, false).unwrap();
         super::persistence::PersistenceLog::at(&file_system, log, &[file], chunks)
             .unwrap()?
@@ -306,7 +317,7 @@ impl ObjectCache {
 
     /// Cleanly drains pending disk writes, closes the disk tier for new writes, and flushes
     /// remaining persistence log records. Idempotent with [`Drop`].
-    pub(in crate::cache) async fn shutdown(&self) -> crate::Result<()> {
+    pub(in crate::cache) async fn shutdown(&self) -> Result<()> {
         let Some(writer) = &self.writer else {
             return Ok(());
         };
@@ -318,6 +329,7 @@ impl ObjectCache {
             .inspect_err(|_| self.tiers.retire_unreachable())
     }
 
+    #[expect(clippy::expect_used, reason = "The default path limit is positive.")]
     pub(in crate::cache) fn default_tracked_paths(
         memory_chunks: NonZeroU32,
         disk_chunks: usize,
@@ -609,6 +621,10 @@ impl Tiers {
     }
 
     /// Only disk locations, restored entries, and the disk writer can take this path.
+    #[expect(
+        clippy::expect_used,
+        reason = "Only a cache with a disk tier issues disk operations."
+    )]
     fn disk(&self) -> &DiskTier {
         self.disk
             .as_ref()
@@ -777,7 +793,7 @@ impl Tiers {
             // the chunk before we pin it. RAM needs three demotions and disk needs six.
             #[cfg(all(test, feature = "shuttle"))]
             for _ in 0..8 {
-                crate::io::sync::cooperative_yield();
+                cooperative_yield();
             }
             // Route through reader eviction so closing a refilled chunk removes its
             // re-inserted `BlockTable` entry while the pin still prevents reuse.
@@ -884,13 +900,16 @@ impl BlocksToFetch {
     }
 }
 
-#[cfg(all(test, feature = "shuttle"))]
+#[cfg(test)]
+#[cfg(feature = "shuttle")]
 mod test_policy;
 
-#[cfg(all(test, feature = "shuttle"))]
+#[cfg(test)]
+#[cfg(feature = "shuttle")]
 mod shuttle_tests;
 
 // `[0..MIB]` is a list of one fetch, not the range's offsets.
 #[allow(clippy::single_range_in_vec_init)]
-#[cfg(all(test, feature = "shuttle"))]
+#[cfg(test)]
+#[cfg(feature = "shuttle")]
 mod tests;

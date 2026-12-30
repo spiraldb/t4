@@ -31,6 +31,8 @@ cfg_if::cfg_if! {
         pub(crate) use simulated::WritePause;
     } else if #[cfg(feature = "simulation")] {
         mod dispatch {
+            #[cfg(unix)]
+            use std::os::fd::{AsFd, BorrowedFd};
             use std::fmt;
             use std::io;
             use std::path::{Path, PathBuf};
@@ -167,8 +169,9 @@ cfg_if::cfg_if! {
             }
 
             #[cfg(unix)]
-            impl std::os::fd::AsFd for OpenFile {
-                fn as_fd(&self) -> std::os::fd::BorrowedFd<'_> {
+            #[expect(clippy::panic, reason = "A simulated file has no OS descriptor.")]
+            impl AsFd for OpenFile {
+                fn as_fd(&self) -> BorrowedFd<'_> {
                     match &self.0 {
                         OpenFileInner::Os(file) => file.as_fd(),
                         OpenFileInner::Sim(_) => {
@@ -239,7 +242,7 @@ impl Drop for UnlockOnDrop {
     fn drop(&mut self) {
         #[cfg(all(unix, not(all(feature = "shuttle", any(test, t4_simulated)))))]
         for file in &self.files {
-            let _ = file.unlock();
+            drop(file.unlock());
         }
     }
 }

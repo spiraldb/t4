@@ -58,10 +58,7 @@ struct GatedSleeps(Arc<Mutex<Vec<Arc<ManualGate>>>>);
 impl GatedSleeps {
     fn make_sleep(
         &self,
-    ) -> impl Fn(std::time::Duration) -> futures_util::future::BoxFuture<'static, ()>
-    + Send
-    + Sync
-    + 'static {
+    ) -> impl Fn(std::time::Duration) -> BoxFuture<'static, ()> + Send + Sync + 'static {
         let gates = Arc::clone(&self.0);
         move |_| {
             let gate = Arc::new(ManualGate::default());
@@ -148,7 +145,7 @@ fn stalled_owner_reader_evicts_and_recovers_when_resumed_or_dropped() {
         let first_gate = Arc::new(ManualGate::default());
         let sleeps = GatedSleeps::default();
         let source = TestStorage::stall_first(data.clone(), Arc::clone(&first_gate));
-        let cache = RemoteCache::builder(source.clone())
+        let cache = RemoteCache::builder(Arc::<TestStorage>::clone(&source))
             .with_memory_capacity(4 << 20)
             .with_read_policy(FetchRuns::default())
             .with_sleep(sleeps.make_sleep())
@@ -224,7 +221,7 @@ fn shared_mode_remote_client_recovers_from_stalled_blocks_without_session_sleep(
         let source = TestStorage::stall_first(data.clone(), Arc::clone(&first_gate));
 
         let build = |with_timeout: bool| {
-            let mut builder = RemoteCache::builder(source.clone())
+            let mut builder = RemoteCache::builder(Arc::<TestStorage>::clone(&source))
                 .with_memory_capacity(mem)
                 .with_disk_file(dir.path().join("cache"), 8 << 20)
                 .with_multiprocess_sharing()
@@ -265,7 +262,7 @@ fn stalled_owner_exhausting_network_cap_allows_peer_timeout_bypass() {
         let first_gate = Arc::new(ManualGate::default());
         let sleeps = GatedSleeps::default();
         let source = TestStorage::stall_first(data.clone(), Arc::clone(&first_gate));
-        let cache = RemoteCache::builder(source.clone())
+        let cache = RemoteCache::builder(Arc::<TestStorage>::clone(&source))
             .with_memory_capacity(4 << 20)
             .with_read_policy(FetchRuns::default())
             .with_network_rate(mib, std::time::Duration::from_secs(1))
@@ -337,7 +334,7 @@ fn stalled_merged_get_sender_allows_joined_peer_timeout_bypass() {
                 None,
             ],
         );
-        let cache = RemoteCache::builder(source.clone())
+        let cache = RemoteCache::builder(Arc::<TestStorage>::clone(&source))
             .with_memory_capacity(6 << 20)
             .with_read_policy(FetchRuns::default())
             .with_network_rate(2 * mib, std::time::Duration::from_secs(1))
@@ -429,7 +426,7 @@ struct VirtualSleep {
     armed: bool,
 }
 
-impl std::future::Future for VirtualSleep {
+impl Future for VirtualSleep {
     type Output = ();
 
     fn poll(
@@ -465,10 +462,7 @@ impl Drop for VirtualSleep {
 }
 
 impl VirtualClock {
-    fn sleep(
-        self: &Arc<Self>,
-        duration: std::time::Duration,
-    ) -> futures_util::future::BoxFuture<'static, ()> {
+    fn sleep(self: &Arc<Self>, duration: std::time::Duration) -> BoxFuture<'static, ()> {
         let clock = Arc::clone(self);
         let (deadline, id) = {
             let mut state = clock.state.lock().unwrap();
@@ -486,7 +480,7 @@ impl VirtualClock {
         })
     }
 
-    fn drive<F: std::future::Future>(&self, future: F) -> F::Output {
+    fn drive<F: Future>(&self, future: F) -> F::Output {
         let (woken, waker) = CountingWaker::new();
         let mut cx = std::task::Context::from_waker(&waker);
         let mut future = std::pin::pin!(future);
@@ -650,7 +644,7 @@ fn sustained_network_congestion_never_exceeds_bytes_in_flight_cap() {
         None,
         Arc::new(ManualGate::default()),
     ));
-    let cache = RemoteCache::builder(source.clone())
+    let cache = RemoteCache::builder(Arc::<PacedSource>::clone(&source))
         .with_memory_capacity(10 << 20)
         .with_read_policy(FetchRuns::default())
         .with_network_rate(mib, std::time::Duration::from_secs(1))
@@ -695,7 +689,7 @@ fn stalled_owner_and_four_queued_peers_cap_concurrent_recovery_gets_at_one() {
             Some("stalled-owner".to_owned()),
             Arc::clone(&stalled_gate),
         ));
-        let cache = RemoteCache::builder(source.clone())
+        let cache = RemoteCache::builder(Arc::<PacedSource>::clone(&source))
             .with_memory_capacity(8 << 20)
             .with_read_policy(FetchRuns::default())
             .with_network_rate(mib, std::time::Duration::from_secs(1))
@@ -762,7 +756,7 @@ fn stalled_recovery_get_after_original_owner_departs_still_recovers_next_reader(
     let gate_b = Arc::new(ManualGate::default());
     let sleeps = GatedSleeps::default();
     let source = TestStorage::gated_sequence(data.clone(), [Some(gate_a), Some(gate_b), None]);
-    let cache = RemoteCache::builder(source.clone())
+    let cache = RemoteCache::builder(Arc::<TestStorage>::clone(&source))
         .with_memory_capacity(4 << 20)
         .with_read_policy(FetchRuns::default())
         .with_network_rate(mib, std::time::Duration::from_secs(1))
@@ -828,7 +822,7 @@ fn resumed_owner_progress_prevents_recovery_admission_on_waiter_cancellation() {
         Arc::clone(&gate_a2),
         Arc::clone(&gate_b),
     );
-    let cache = RemoteCache::builder(source.clone())
+    let cache = RemoteCache::builder(Arc::<TestStorage>::clone(&source))
         .with_memory_capacity(10 << 20)
         .with_read_policy(FetchRuns::default())
         .with_network_rate(2 * mib, std::time::Duration::from_secs(1))
@@ -991,7 +985,7 @@ fn resumed_owner_that_stalls_again_recovers_after_one_timeout() {
     let gate_b = Arc::new(ManualGate::default());
     let sleeps = GatedSleeps::default();
     let source = TestStorage::two_stage(Arc::clone(&gate_a1), gate_a2, gate_b);
-    let cache = RemoteCache::builder(source.clone())
+    let cache = RemoteCache::builder(Arc::<TestStorage>::clone(&source))
         .with_memory_capacity(6 << 20)
         .with_read_policy(FetchRuns::default())
         .with_network_rate(mib, std::time::Duration::from_secs(1))

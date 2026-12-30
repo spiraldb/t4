@@ -1,3 +1,7 @@
+#![expect(
+    clippy::cast_possible_truncation,
+    reason = "The test fixtures use bounded ranges and low bytes for data patterns."
+)]
 use super::*;
 use crate::cache::storage::cache_file_owner::CacheFileOwner;
 use crate::cache::storage::persistence::PersistenceLog;

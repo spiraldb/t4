@@ -37,7 +37,7 @@ impl OwnerAddress {
         Ok(stream)
     }
     pub(in crate::cache::cache_stores::shared) fn wake(&self) {
-        let _ = self.transport.connect(self.file);
+        drop(self.transport.connect(self.file));
     }
     pub(in crate::cache::cache_stores::shared) fn remove(&self) {
         self.transport.remove(self.file);

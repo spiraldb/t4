@@ -3,7 +3,10 @@ use std::sync::PoisonError;
 
 use crate::io::sync::Mutex;
 use crate::io::sync::MutexGuard;
+use crate::io::sync::atomic::AtomicUsize;
 use crate::io::sync::atomic::Ordering;
+#[cfg(all(test, any(loom, feature = "shuttle")))]
+use crate::io::time::Clock;
 
 #[derive(Default)]
 struct AdmissionTrack {
@@ -137,7 +140,7 @@ impl AdmissionTickets {
 #[derive(Default)]
 pub(in crate::cache) struct AdmissionGate {
     tickets: Mutex<AdmissionTickets>,
-    active_admissions: crate::io::sync::atomic::AtomicUsize,
+    active_admissions: AtomicUsize,
 }
 
 impl AdmissionGate {
@@ -158,9 +161,11 @@ impl AdmissionGate {
     }
 }
 
-#[cfg(all(test, feature = "object-store"))]
+#[cfg(test)]
+#[cfg(feature = "object-store")]
 mod tests {
     use super::*;
+    use crate::io::test_schedule::TestSchedule;
 
     #[test]
     fn inline_tickets_reuse_short_paths_and_release_long_buffers() {
@@ -218,7 +223,7 @@ mod tests {
 
     #[test]
     fn admission_tickets_fence_overlapping_writes_mutations_and_clear_all() {
-        crate::io::test_schedule::TestSchedule::once(|| {
+        TestSchedule::once(|| {
             let mut tickets = AdmissionTickets::default();
 
             // Overlapping writes on one path: older ticket completion first fails and fences any
@@ -257,6 +262,10 @@ mod tests {
 }
 
 #[cfg(all(test, any(loom, feature = "shuttle")))]
+#[expect(
+    clippy::unwrap_used,
+    reason = "A failed claim or thread join fails the schedule."
+)]
 fn last_waiter_drops_during_write_admission() {
     use futures_util::FutureExt;
     #[cfg(all(loom, not(feature = "shuttle")))]
@@ -277,7 +286,7 @@ fn last_waiter_drops_during_write_admission() {
     assert!(!claim.finish_if_unshared());
     let other = Arc::clone(&in_flight);
     let cancel = thread::spawn(move || {
-        let clock = crate::io::time::Clock::default();
+        let clock = Clock::default();
         let mut wait = other.wait_batch(vec![((), waiter)], None, None, &clock);
         if let Some(result) = (&mut wait).now_or_never() {
             let passed = super::in_flight::FetchEnd::Passed(bytes::Bytes::from_static(b"data"));
@@ -295,13 +304,20 @@ fn last_waiter_drops_during_write_admission() {
     assert!(in_flight.is_empty());
 }
 
-#[cfg(all(test, feature = "shuttle"))]
-#[test]
-fn write_admission_races_with_waiter_drop() {
-    crate::io::test_schedule::TestSchedule::check(last_waiter_drops_during_write_admission);
+#[cfg(feature = "shuttle")]
+#[cfg(test)]
+mod shuttle_tests {
+    use super::*;
+    use crate::io::test_schedule::TestSchedule;
+
+    #[test]
+    fn write_admission_races_with_waiter_drop() {
+        TestSchedule::check(last_waiter_drops_during_write_admission);
+    }
 }
 
-#[cfg(all(loom, test, not(feature = "shuttle")))]
+#[cfg(test)]
+#[cfg(all(loom, not(feature = "shuttle")))]
 mod loom_tests {
     use super::*;
     use crate::io::sync::Arc;

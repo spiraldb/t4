@@ -1,6 +1,8 @@
 use std::collections::VecDeque;
 use std::num::NonZeroUsize;
 use std::sync::PoisonError;
+#[cfg(any(test, feature = "object-store"))]
+use std::sync::atomic::AtomicU64 as StdAtomicU64;
 
 use bbtree::BBTreeMap;
 
@@ -11,6 +13,7 @@ use crate::io::sync::MutexGuard;
 use crate::io::sync::atomic::AtomicU64;
 #[cfg(any(test, feature = "object-store"))]
 use crate::io::sync::atomic::Ordering;
+use crate::io::sync::cooperative_yield;
 
 /// The eviction mutex serializes index updates. Callbacks under a leaf latch
 /// must never yield or call back into the path map.
@@ -33,15 +36,15 @@ pub(in crate::cache) trait SlotIndex<V> {
 pub(in crate::cache) struct ObservationCounters {
     current: AtomicU64,
     // Shuttle atomics can yield under the uninstrumented BBTreeMap leaf latch.
-    max_evicted: std::sync::atomic::AtomicU64,
+    max_evicted: StdAtomicU64,
 }
 
 #[cfg(any(test, feature = "object-store"))]
 #[derive(Debug, Default)]
 pub(in crate::cache) struct Observations {
     // The leaf latch orders access. Shared snapshots rule out plain mutable fields.
-    fifo_gen: std::sync::atomic::AtomicU64,
-    observed_gen: std::sync::atomic::AtomicU64,
+    fifo_gen: StdAtomicU64,
+    observed_gen: StdAtomicU64,
 }
 
 #[cfg(any(test, feature = "object-store"))]
@@ -130,11 +133,13 @@ impl EvictionQueue {
         self.entries.push_back((fifo_gen, start, key.len()));
     }
 
+    #[expect(clippy::expect_used, reason = "A full map always has a FIFO entry.")]
     fn front(&self) -> (u64, &[u8]) {
         let &(generation, start, len) = self.entries.front().expect("full map");
         (generation, &self.bytes[start..start + len])
     }
 
+    #[expect(clippy::expect_used, reason = "A full map always has a FIFO entry.")]
     fn rotate_front(&mut self) {
         let (generation, start, len) = self.entries.pop_front().expect("queue front");
         let next = self.bytes.len();
@@ -330,6 +335,10 @@ impl<V, I: SlotIndex<V>> BoundedPathMap<V, I> {
     /// entries, including any skipped leading overflow prefix. If `entries` exceeds capacity,
     /// older leading entries are skipped and dropped outside locks so only the final `capacity`
     /// entries are inserted in FIFO order.
+    #[expect(
+        clippy::panic,
+        reason = "A duplicate path violates the base snapshot invariant."
+    )]
     pub(in crate::cache) fn restore_unique<'a>(
         &self,
         mut entries: impl ExactSizeIterator<Item = (&'a [u8], V)>,
@@ -345,7 +354,7 @@ impl<V, I: SlotIndex<V>> BoundedPathMap<V, I> {
             }
             #[cfg(not(debug_assertions))]
             {
-                let _ = entries.nth(overflow - 1);
+                drop(entries.nth(overflow - 1));
             }
         }
         let kept_count = entries.len();
@@ -382,6 +391,10 @@ impl<V, I: SlotIndex<V>> BoundedPathMap<V, I> {
 
     /// Inspect the old slot under its shared latch. Construct the new value
     /// outside the latch. A replacement keeps the key and its FIFO position.
+    #[expect(
+        clippy::expect_used,
+        reason = "The eviction mutex protects the existing key."
+    )]
     pub(in crate::cache) fn mutate<R>(
         &self,
         key: &[u8],
@@ -401,7 +414,7 @@ impl<V, I: SlotIndex<V>> BoundedPathMap<V, I> {
             return Mutation::Reused(result);
         }
         if fifo.is_some() {
-            crate::io::sync::cooperative_yield();
+            cooperative_yield();
         }
         let victim = (fifo.is_none() && state.live == self.capacity.get())
             .then(|| self.evict_one_locked(&mut state));
@@ -411,7 +424,7 @@ impl<V, I: SlotIndex<V>> BoundedPathMap<V, I> {
         let header = self
             .index
             .on_insert(&mut value, fifo.unwrap_or(observed_gen), observed_gen);
-        crate::io::sync::cooperative_yield();
+        cooperative_yield();
         let slot = Slot { header, value };
         let outcome = if fifo.is_some() {
             let old = self
@@ -520,6 +533,7 @@ impl<V, I: SlotIndex<V>> BoundedPathMap<V, I> {
         self.lock_state().queue.bytes_len()
     }
 
+    #[expect(clippy::expect_used, reason = "A full map always has a FIFO entry.")]
     fn evict_one_locked(&self, state: &mut EvictionState) -> V {
         // Each live entry gets at most one chance, even if readers touch it again.
         let mut chances = state.live;
@@ -552,7 +566,7 @@ impl<V, I: SlotIndex<V>> BoundedPathMap<V, I> {
                 })
                 .expect("a full map has a FIFO entry");
             if let Some((_, slot)) = removed {
-                crate::io::sync::cooperative_yield();
+                cooperative_yield();
                 state.live -= 1;
                 return slot.value;
             }
@@ -577,6 +591,7 @@ impl<V, I: SlotIndex<V>> BoundedPathMap<V, I> {
 mod tests {
     use super::*;
     use crate::io::sync::Arc;
+    use crate::io::test_schedule::TestSchedule;
 
     type TestMap<V> = ObservedPathMap<TestEntry<V>>;
 
@@ -608,8 +623,12 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::cognitive_complexity,
+        reason = "The assertions follow one scenario in execution order."
+    )]
     fn fifo_eviction_and_in_place_updates_bound_entries_and_queue() {
-        crate::io::test_schedule::TestSchedule::once(|| {
+        TestSchedule::once(|| {
             let map = ObservedPathMap::new_observed(NonZeroUsize::new(3).unwrap());
             assert_eq!(map.insert(b"a", 1), None);
             assert_eq!(map.insert(b"b", 2), None);
@@ -683,7 +702,7 @@ mod tests {
 
     #[test]
     fn forget_churn_compacts_stale_queue_entries_and_preserves_reinserted_key() {
-        crate::io::test_schedule::TestSchedule::once(|| {
+        TestSchedule::once(|| {
             let map = ObservedPathMap::new_observed(NonZeroUsize::new(4).unwrap());
 
             // Repeatedly insert and remove the same key: queue stays <= max(16, 2 * cap).
@@ -727,7 +746,7 @@ mod tests {
             }
         }
 
-        crate::io::test_schedule::TestSchedule::once(|| {
+        TestSchedule::once(|| {
             let map: Arc<TestMap<Option<ReentrantOnDrop>>> =
                 Arc::new(ObservedPathMap::new_observed(NonZeroUsize::new(1).unwrap()));
             let val = || {
@@ -737,7 +756,7 @@ mod tests {
             };
             map.insert(b"a", val());
             map.insert(b"a", val()); // replaced value drop (insert)
-            let _ = map.mutate(b"a", |_, _| None::<()>, |_| TestEntry::new(val())); // replaced value drop
+            drop(map.mutate(b"a", |_, _| None::<()>, |_| TestEntry::new(val()))); // replaced value drop
             map.insert(b"b", val()); // evicted value drop
             map.remove(b"b"); // removed value drop
             map.insert(b"c", val());
@@ -760,7 +779,7 @@ mod tests {
             }
         }
 
-        crate::io::test_schedule::TestSchedule::once(|| {
+        TestSchedule::once(|| {
             let map: Arc<TestMap<ReentrantOnDrop>> =
                 Arc::new(ObservedPathMap::new_observed(NonZeroUsize::new(2).unwrap()));
             let keys: Vec<Vec<u8>> = (0..5).map(|i| format!("k{i}").into_bytes()).collect();
@@ -808,7 +827,7 @@ mod tests {
 
     #[test]
     fn eviction_queue_compacts_dead_key_bytes_under_churn() {
-        crate::io::test_schedule::TestSchedule::once(|| {
+        TestSchedule::once(|| {
             let map = ObservedPathMap::new_observed(NonZeroUsize::new(2).unwrap());
             for i in 0..200usize {
                 let key = format!("path/{i:060}");
@@ -899,7 +918,7 @@ mod tests {
     #[cfg(debug_assertions)]
     #[test]
     fn restore_unique_panics_on_duplicate_key_in_overflow() {
-        crate::io::test_schedule::TestSchedule::once_panics("a base names a path once", || {
+        TestSchedule::once_panics("a base names a path once", || {
             let map = ObservedPathMap::new_observed(NonZeroUsize::new(2).unwrap());
             let items: Vec<(&[u8], usize)> = vec![(b"dup", 1), (b"k1", 2), (b"dup", 3), (b"k2", 4)];
             map.restore_unique(
@@ -913,7 +932,7 @@ mod tests {
     #[cfg(debug_assertions)]
     #[test]
     fn restore_unique_panics_on_duplicate_keys_within_overflow() {
-        crate::io::test_schedule::TestSchedule::once_panics("a base names a path once", || {
+        TestSchedule::once_panics("a base names a path once", || {
             let map = ObservedPathMap::new_observed(NonZeroUsize::new(2).unwrap());
             let items: Vec<(&[u8], usize)> = vec![(b"dup", 1), (b"dup", 2), (b"k1", 3), (b"k2", 4)];
             map.restore_unique(

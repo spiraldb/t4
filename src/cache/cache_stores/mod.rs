@@ -11,7 +11,10 @@ use super::policy::ReadPolicy;
 use super::storage::FetchedBlocks;
 use super::storage::ObjectCache;
 use super::storage::PartialRead;
+#[cfg(feature = "object-store")]
+use crate::cache::storage::PathRetirement;
 use crate::io::error::Result;
+use crate::io::sync::Arc;
 
 mod in_process;
 #[cfg(unix)]
@@ -55,7 +58,7 @@ impl CacheStore {
     /// in-process; `None` in shared mode where ownership can hand off and listener drop order
     /// precedes the store).
     #[inline]
-    pub(super) fn direct_local_cache(&self) -> Option<crate::io::sync::Arc<ObjectCache>> {
+    pub(super) fn direct_local_cache(&self) -> Option<Arc<ObjectCache>> {
         match self {
             Self::InProcess(store) => Some(store.cache_arc()),
             #[cfg(unix)]
@@ -106,11 +109,7 @@ impl CacheStore {
     }
 
     #[cfg(feature = "object-store")]
-    pub(super) fn forget_path(
-        &self,
-        path: &[u8],
-        scope: crate::cache::storage::PathRetirement<'_>,
-    ) -> u64 {
+    pub(super) fn forget_path(&self, path: &[u8], scope: PathRetirement<'_>) -> u64 {
         match self {
             Self::InProcess(store) => {
                 store.local_cache().forget_path(path, scope);
@@ -195,7 +194,7 @@ impl CacheStore {
         any(test, all(feature = "shuttle", t4_simulated)),
         any(feature = "object-store", not(feature = "shuttle"))
     ))]
-    pub(super) fn owner_connection(&self) -> Option<std::sync::Arc<OwnerConnection>> {
+    pub(super) fn owner_connection(&self) -> Option<Arc<OwnerConnection>> {
         self.shared_role()?.owner_connection()
     }
 }

@@ -73,7 +73,7 @@ impl FileSystem {
         path: &Path,
         bytes: &[u8],
     ) -> io::Result<OpenFile> {
-        let _ = std::fs::remove_file(path);
+        drop(std::fs::remove_file(path));
         let mut file = OpenOptions::new()
             .read(true)
             .append(true)
@@ -177,7 +177,7 @@ impl FileSystem {
             libc::sysctlbyname(
                 c"kern.bootsessionuuid".as_ptr(),
                 bytes.as_mut_ptr().cast(),
-                &mut len,
+                &raw mut len,
                 std::ptr::null_mut(),
                 0,
             )
@@ -380,7 +380,8 @@ impl AsFd for OpenFile {
     }
 }
 
-#[cfg(all(unix, test))]
+#[cfg(test)]
+#[cfg(unix)]
 mod tests {
     use std::os::unix::fs::symlink;
 

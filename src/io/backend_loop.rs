@@ -13,8 +13,15 @@ use super::io_task::WorkerRequest;
 use crate::io::aligned_buf::AlignedBuf;
 use crate::io::error::Error;
 use crate::io::error::Result;
+#[cfg(any(
+    feature = "simulation",
+    all(feature = "shuttle", any(test, t4_simulated))
+))]
+use crate::io::file_system::SimOpenFile;
 use crate::io::file_system::UnlockOnDrop;
 use crate::io::sync::Arc;
+#[cfg(all(unix, test, feature = "shuttle"))]
+use crate::io::sync::Mutex;
 use crate::io::sync::mpsc;
 use crate::io::waker_relay::WakerRelay;
 
@@ -44,6 +51,10 @@ impl CompletionEvent {
     all(feature = "shuttle", any(test, t4_simulated))
 ))]
 impl CompletionEvent {
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "The I/O completion ABI uses a signed 32-bit byte count."
+    )]
     pub(crate) fn encode_io_result(result: std::io::Result<usize>) -> i32 {
         match result {
             Ok(len) => len as i32,
@@ -115,6 +126,10 @@ enum InflightRequestKind {
 }
 
 impl InflightRequest {
+    #[expect(
+        clippy::mem_forget,
+        reason = "The kernel can still access these buffers after a failed drain."
+    )]
     fn fail_unreaped(self, err: Error) {
         match self.kind {
             InflightRequestKind::Read {
@@ -139,6 +154,10 @@ impl InflightRequest {
         (request.remaining == 0).then(|| slot.remove())
     }
 
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "Progress cannot exceed the u32 request length."
+    )]
     fn submission_entry(&mut self, op_index: usize, user_data: u64) -> Option<SubmissionEntry> {
         match &mut self.kind {
             InflightRequestKind::Read { buf, at, done, .. } => {
@@ -228,7 +247,7 @@ impl SubmissionEntry {
     /// completion is reaped.
     pub(crate) unsafe fn execute_in_memory(
         &self,
-        file: &crate::io::file_system::SimOpenFile,
+        file: &SimOpenFile,
         max_read_bytes: Option<usize>,
     ) -> std::io::Result<usize> {
         match *self {
@@ -306,6 +325,10 @@ pub(crate) struct ReadPause {
 
 #[cfg(all(unix, test))]
 impl ReadPause {
+    #[expect(
+        clippy::unwrap_used,
+        reason = "The test requires both ends of the pause channel."
+    )]
     pub(crate) fn wait_until_started(&self) {
         self.started.recv().unwrap();
     }
@@ -325,7 +348,7 @@ struct PausedRead {
 #[derive(Default)]
 pub(crate) struct ReadGate {
     #[cfg(feature = "shuttle")]
-    paused: crate::io::sync::Mutex<Option<PausedRead>>,
+    paused: Mutex<Option<PausedRead>>,
     #[cfg(not(feature = "shuttle"))]
     paused: std::sync::Mutex<Option<PausedRead>>,
 }
@@ -424,10 +447,18 @@ impl<D: IoDriver> BackendLoop<D> {
         self.unlock = Some(unlock);
     }
 
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "The operation index fits the low half of the completion token."
+    )]
     const fn encode_user_data(request_id: RequestId, op_index: usize) -> u64 {
         ((request_id as u64) << 32) | (op_index as u32 as u64)
     }
 
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "The low 32 bits encode the operation index."
+    )]
     const fn decode_user_data(user_data: u64) -> (RequestId, usize) {
         ((user_data >> 32) as RequestId, user_data as u32 as usize)
     }
@@ -570,6 +601,10 @@ impl<D: IoDriver> BackendLoop<D> {
     }
 
     /// Each batch starts with partial transfers that await resubmission.
+    #[expect(
+        clippy::expect_used,
+        reason = "The queue only resubmits live operations."
+    )]
     fn start_batch(&mut self) {
         self.batch_requests.clear();
         while let Some(&(request_id, op_index)) = self.pending_resubmits.front() {
@@ -661,6 +696,10 @@ impl<D: IoDriver> BackendLoop<D> {
         Ok(popped_ops)
     }
 
+    #[expect(
+        clippy::expect_used,
+        reason = "The operation index comes from this request."
+    )]
     fn submit_request(&mut self, request: WorkerRequest) {
         let slot = loop {
             self.next_request_id = self.next_request_id.wrapping_add(1);
@@ -776,14 +815,12 @@ impl<D: IoDriver> BackendLoop<D> {
                                 && (at.offset() + *done_ref as u64)
                                     .is_multiple_of(crate::PAGE_SIZE_U64));
                         if !aligned_for_direct_resume {
-                            if is_write {
-                                Some(Error::Io(std::io::Error::new(
+                            is_write.then(|| {
+                                Error::Io(std::io::Error::new(
                                     std::io::ErrorKind::WriteZero,
                                     format!("short write: expected {expected}, got {}", *done_ref),
-                                )))
-                            } else {
-                                None
-                            }
+                                ))
+                            })
                         } else if allow_resubmit && request.error.is_none() {
                             self.pending_resubmits.push_back((request_id, op_index));
                             continue;
@@ -832,6 +869,10 @@ impl<D: IoDriver> BackendLoop<D> {
         self.fail_remaining_with(drain_error, || Error::worker_failed(&msg));
     }
 
+    #[expect(
+        clippy::mem_forget,
+        reason = "An unreaped write needs the file lock until process exit."
+    )]
     fn fail_remaining_with(&mut self, drain_error: Option<Error>, make_err: impl Fn() -> Error) {
         self.failed = true;
         // Snapshot the channel before flush_completions can invoke a caller that retries.
@@ -948,71 +989,82 @@ impl<D: IoDriver> Drop for BackendLoop<D> {
     }
 }
 
-#[cfg(all(unix, test))]
-#[test]
-fn successive_single_reads_wake_only_marked_tasks_on_the_worker() {
-    use std::future::Future;
-    use std::pin::Pin;
-    use std::sync::Arc as StdArc;
-    use std::task::Context;
-    use std::task::Wake;
+#[cfg(test)]
+#[cfg(unix)]
+mod worker_tests {
+    use super::*;
+    use crate::io::test_schedule::TestSchedule;
 
-    use crate::io::io_worker::IoWorker;
-    use crate::io::sync::thread;
+    #[test]
+    fn successive_single_reads_wake_only_marked_tasks_on_the_worker() {
+        use std::future::Future;
+        use std::pin::Pin;
+        use std::sync::Arc as StdArc;
+        use std::task::Context;
+        use std::task::Wake;
 
-    struct RecordThread(mpsc::Sender<String>);
-
-    impl Wake for RecordThread {
-        fn wake(self: StdArc<Self>) {
-            self.0
-                .send(thread::current().name().unwrap().to_owned())
-                .unwrap();
-        }
-    }
-
-    crate::io::test_schedule::TestSchedule::check(|| {
         #[cfg(feature = "shuttle")]
-        let file = crate::io::file_system::FileSystem::default()
-            .open_cache_file(std::path::Path::new("qd1"), false)
-            .unwrap();
+        use crate::io::file_system::FileSystem;
         #[cfg(not(feature = "shuttle"))]
-        let file = crate::io::file_system::OpenFile::from(tempfile::tempfile().unwrap());
-        file.set_size(crate::PAGE_SIZE_U64).unwrap();
-        let worker = IoWorker::new(std::num::NonZeroU32::MIN, vec![file]).unwrap();
-        let mut relayed = 0;
-        for inline in [false, true, false, true] {
-            let pause = worker.pausing_next_read();
-            let page = AlignedBuf::new_zeroed(crate::PAGE_SIZE_NZ_U32).unwrap();
-            let mut read = worker.read_at(page, FilePosition::new(0, 0)).unwrap();
-            pause.wait_until_started();
-            let (tx, rx) = mpsc::channel();
-            let mut waker = Waker::from(StdArc::new(RecordThread(tx)));
-            let expected = if inline {
-                waker = WakerRelay::inline_safe_waker(waker);
-                "t4-io-worker"
-            } else {
-                relayed += 1;
-                "t4-io-waker"
-            };
-            assert!(
-                Pin::new(&mut read)
-                    .poll(&mut Context::from_waker(&waker))
-                    .is_pending()
-            );
-            drop(waker);
-            pause.resume();
-            assert_eq!(rx.recv().unwrap(), expected);
-            assert_eq!(worker.relayed_read_wakes(), relayed);
-            let result = Pin::new(&mut read).poll(&mut Context::from_waker(Waker::noop()));
-            assert!(matches!(
-                result,
-                std::task::Poll::Ready(Ok((_, crate::PAGE_SIZE)))
-            ));
+        use crate::io::file_system::OpenFile;
+        use crate::io::io_worker::IoWorker;
+        use crate::io::sync::thread;
+
+        struct RecordThread(mpsc::Sender<String>);
+
+        impl Wake for RecordThread {
+            fn wake(self: StdArc<Self>) {
+                self.0
+                    .send(thread::current().name().unwrap().to_owned())
+                    .unwrap();
+            }
         }
-    });
+
+        TestSchedule::check(|| {
+            #[cfg(feature = "shuttle")]
+            let file = FileSystem::default()
+                .open_cache_file(std::path::Path::new("qd1"), false)
+                .unwrap();
+            #[cfg(not(feature = "shuttle"))]
+            let file = OpenFile::from(tempfile::tempfile().unwrap());
+            file.set_size(crate::PAGE_SIZE_U64).unwrap();
+            let worker = IoWorker::new(std::num::NonZeroU32::MIN, vec![file]).unwrap();
+            let mut relayed = 0;
+            for inline in [false, true, false, true] {
+                let pause = worker.pausing_next_read();
+                let page = AlignedBuf::new_zeroed(crate::PAGE_SIZE_NZ_U32).unwrap();
+                let mut read = worker.read_at(page, FilePosition::new(0, 0)).unwrap();
+                pause.wait_until_started();
+                let (tx, rx) = mpsc::channel();
+                let mut waker = Waker::from(StdArc::new(RecordThread(tx)));
+                let expected = if inline {
+                    waker = WakerRelay::inline_safe_waker(waker);
+                    "t4-io-worker"
+                } else {
+                    relayed += 1;
+                    "t4-io-waker"
+                };
+                assert!(
+                    Pin::new(&mut read)
+                        .poll(&mut Context::from_waker(&waker))
+                        .is_pending()
+                );
+                drop(waker);
+                pause.resume();
+                assert_eq!(rx.recv().unwrap(), expected);
+                assert_eq!(worker.relayed_read_wakes(), relayed);
+                let result = Pin::new(&mut read).poll(&mut Context::from_waker(Waker::noop()));
+                assert!(matches!(
+                    result,
+                    std::task::Poll::Ready(Ok((_, crate::PAGE_SIZE)))
+                ));
+            }
+        });
+    }
 }
 
-#[cfg(all(test, any(feature = "shuttle", feature = "simulation")))]
+#[cfg(test)]
+#[cfg(any(feature = "shuttle", feature = "simulation"))]
 mod scripted_tests {
     use std::future::Future;
     use std::pin::Pin;
@@ -1027,6 +1079,7 @@ mod scripted_tests {
     use crate::PAGE_SIZE_NZ_U32;
     use crate::io::io_task::FileReadTask;
     use crate::io::sync::Mutex;
+    use crate::io::sync::thread;
     use crate::io::test_schedule::TestSchedule;
 
     #[derive(Default)]
@@ -1066,7 +1119,7 @@ mod scripted_tests {
         #[cfg(feature = "shuttle")]
         fn wait_until(&self, done: impl Fn(&ScriptedKernel) -> bool) {
             while !self.with(|kernel| done(kernel)) {
-                crate::io::sync::thread::yield_now();
+                thread::yield_now();
             }
         }
     }
@@ -1128,7 +1181,7 @@ mod scripted_tests {
             }) {
                 return Err(Error::worker_failed("fatal completion wait"));
             }
-            crate::io::sync::thread::yield_now();
+            thread::yield_now();
             Ok(())
         }
     }
@@ -1258,8 +1311,7 @@ mod scripted_tests {
             let script = Script::default();
             let (tx, rx) = mpsc::channel();
             let driver = ScriptedDriver(script.clone());
-            let backend =
-                crate::io::sync::thread::spawn(move || BackendLoop::new(8, rx, driver).run());
+            let backend = thread::spawn(move || BackendLoop::new(8, rx, driver).run());
             let page = || AlignedBuf::new_zeroed(PAGE_SIZE_NZ_U32).unwrap();
 
             let mut taken = FileReadTask::new(tx.clone(), page(), FilePosition::new(0, 0)).unwrap();
@@ -1280,9 +1332,7 @@ mod scripted_tests {
             assert_eq!(read_len, buf.len());
             // Shuttle detects a deadlock if the loop waits for the untaken read.
             let (failed_tx, failed_rx) = mpsc::channel();
-            crate::io::sync::thread::spawn(move || {
-                failed_tx.send(block_on(untaken).is_err()).unwrap()
-            });
+            thread::spawn(move || failed_tx.send(block_on(untaken).is_err()).unwrap());
             let failed = failed_rx.recv().expect("the read never taken is answered");
             assert!(failed, "a read never taken fails");
             drop(tx);
@@ -1291,7 +1341,8 @@ mod scripted_tests {
     }
 }
 
-#[cfg(all(test, feature = "shuttle"))]
+#[cfg(test)]
+#[cfg(feature = "shuttle")]
 mod tests {
     use std::collections::VecDeque;
     use std::future::Future;
@@ -1306,14 +1357,18 @@ mod tests {
     use crate::io::io_task::FileReadTask;
     use crate::io::sync::Arc;
     use crate::io::sync::Mutex;
+    use crate::io::sync::atomic::AtomicUsize;
+    use crate::io::sync::atomic::Ordering;
+    use crate::io::sync::thread;
+    use crate::io::test_schedule::TestSchedule;
 
     struct BufferCountedLease {
         _buf: std::sync::Mutex<AlignedBuf>,
-        live: Arc<crate::io::sync::atomic::AtomicUsize>,
+        live: Arc<AtomicUsize>,
     }
 
     impl BufferCountedLease {
-        fn page(live: &Arc<crate::io::sync::atomic::AtomicUsize>) -> AlignedBuf {
+        fn page(live: &Arc<AtomicUsize>) -> AlignedBuf {
             use crate::io::sync::atomic::Ordering;
             let mut backing = AlignedBuf::new_zeroed(PAGE_SIZE_NZ_U32).unwrap();
             let ptr = std::ptr::NonNull::new(backing.as_mut_ptr()).unwrap();
@@ -1329,18 +1384,17 @@ mod tests {
 
     impl Drop for BufferCountedLease {
         fn drop(&mut self) {
-            self.live
-                .fetch_sub(1, crate::io::sync::atomic::Ordering::AcqRel);
+            self.live.fetch_sub(1, Ordering::AcqRel);
         }
     }
 
     struct WakeSnapshot {
-        live: Arc<crate::io::sync::atomic::AtomicUsize>,
+        live: Arc<AtomicUsize>,
         recorded: Mutex<Option<(Option<String>, usize)>>,
     }
 
     impl WakeSnapshot {
-        fn new(live: &Arc<crate::io::sync::atomic::AtomicUsize>) -> std::sync::Arc<Self> {
+        fn new(live: &Arc<AtomicUsize>) -> std::sync::Arc<Self> {
             std::sync::Arc::new(Self {
                 live: Arc::clone(live),
                 recorded: Mutex::new(None),
@@ -1361,15 +1415,15 @@ mod tests {
                 if let Some(entry) = self.recorded.lock().unwrap().clone() {
                     return entry;
                 }
-                crate::io::sync::thread::yield_now();
+                thread::yield_now();
             }
         }
     }
 
     impl std::task::Wake for WakeSnapshot {
         fn wake(self: std::sync::Arc<Self>) {
-            let live_now = self.live.load(crate::io::sync::atomic::Ordering::Acquire);
-            let name = crate::io::sync::thread::current().name().map(str::to_owned);
+            let live_now = self.live.load(Ordering::Acquire);
+            let name = thread::current().name().map(str::to_owned);
             *self.recorded.lock().unwrap() = Some((name, live_now));
         }
     }
@@ -1420,7 +1474,7 @@ mod tests {
 
         fn wait_until(&self, pred: impl Fn(&ContendedSlotState) -> bool) {
             while !self.with(|s| pred(s)) {
-                crate::io::sync::thread::yield_now();
+                thread::yield_now();
             }
         }
     }
@@ -1509,7 +1563,7 @@ mod tests {
                 // Keep the second tail pending until the test queues a fresh read.
                 self.wait_until(|s| s.fresh_request_queued);
             }
-            crate::io::sync::thread::yield_now();
+            thread::yield_now();
             Ok(())
         }
     }
@@ -1517,7 +1571,7 @@ mod tests {
     #[test]
     fn partial_resubmits_prioritize_tails_batch_relay_wakes_and_drain_on_disconnect() {
         use crate::io::sync::atomic::Ordering;
-        crate::io::test_schedule::TestSchedule::iterations(64, || {
+        TestSchedule::iterations(64, || {
             let driver = ContendedDriver(Arc::new(Mutex::new(ContendedSlotState::new(2, 1))));
             let (tx, rx) = mpsc::channel();
             let relay = Arc::new(WakerRelay::new("t4-test-relay"));
@@ -1525,12 +1579,12 @@ mod tests {
             let exited = relay.exited_flag();
             let mut loop_state = BackendLoop::new(2, rx, driver.clone());
             loop_state.set_read_waker(Arc::clone(&relay));
-            let worker = crate::io::sync::thread::Builder::new()
+            let worker = thread::Builder::new()
                 .name("t4-io-worker".into())
                 .spawn(move || loop_state.run())
                 .unwrap();
 
-            let live = Arc::new(crate::io::sync::atomic::AtomicUsize::new(0));
+            let live = Arc::new(AtomicUsize::new(0));
             let mut r0 = FileReadTask::submit(
                 &tx,
                 Some(Arc::clone(&relay)),
@@ -1625,7 +1679,7 @@ mod tests {
             worker.join().unwrap();
             drop(relay);
             while !exited.load(Ordering::Acquire) {
-                crate::io::sync::thread::yield_now();
+                thread::yield_now();
             }
             assert_eq!(live.load(Ordering::Acquire), 0);
         });
@@ -1635,7 +1689,7 @@ mod tests {
     fn direct_and_relayed_failures_release_buffers_before_waking() {
         use crate::io::io_task::FileWriteTask;
         use crate::io::sync::atomic::Ordering;
-        crate::io::test_schedule::TestSchedule::iterations(64, || {
+        TestSchedule::iterations(64, || {
             let driver = ContendedDriver(Arc::new(Mutex::new(ContendedSlotState::new(2, 1))));
             let (tx, rx) = mpsc::channel();
             let relay = Arc::new(WakerRelay::new("t4-test-fail-relay"));
@@ -1643,9 +1697,9 @@ mod tests {
             let exited = relay.exited_flag();
             let mut backend = BackendLoop::new(2, rx, driver.clone());
             backend.set_read_waker(Arc::clone(&relay));
-            let worker = crate::io::sync::thread::spawn(move || backend.run());
+            let worker = thread::spawn(move || backend.run());
 
-            let read_live = Arc::new(crate::io::sync::atomic::AtomicUsize::new(0));
+            let read_live = Arc::new(AtomicUsize::new(0));
             let mut bad_read = FileReadTask::submit(
                 &tx,
                 Some(Arc::clone(&relay)),
@@ -1673,7 +1727,7 @@ mod tests {
             assert!(block_on(bad_read).is_err());
 
             let submit_write = |offset| {
-                let live = Arc::new(crate::io::sync::atomic::AtomicUsize::new(0));
+                let live = Arc::new(AtomicUsize::new(0));
                 let mut task = FileWriteTask::submit(
                     &tx,
                     #[cfg(feature = "simulation")]
@@ -1719,7 +1773,7 @@ mod tests {
             worker.join().unwrap();
             drop(relay);
             while !exited.load(Ordering::Acquire) {
-                crate::io::sync::thread::yield_now();
+                thread::yield_now();
             }
         });
     }

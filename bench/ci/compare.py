@@ -93,7 +93,7 @@ def incompatible_workload_geometry(rec_id: str, base_rec: dict[str, Any], head_r
     return f"rescaled ({', '.join(diffs)})" if diffs else None
 
 
-def _validate_results_payload(payload: Any, label: str) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+def _validate_results_payload(payload: object, label: str) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     if not isinstance(payload, dict):
         raise ValueError(f"{label} payload must be a JSON object")
     system, results = payload.get("system"), payload.get("results")
@@ -409,15 +409,19 @@ def compare_payloads(
     lines = [
         f"## t4 Benchmark Comparison: `{resolved_base_sha}` → `{resolved_head_sha}`",
         "",
-        f"**{status_badge}** · {policy} · {improvements} improvement(s) · {new_benches} new · {missing_benches} missing{retired_note}{rescaled_note}{drift_note}",
+        f"**{status_badge}** · {policy} · {improvements} improvement(s) · {new_benches} new"
+        f" · {missing_benches} missing{retired_note}{rescaled_note}{drift_note}",
         "",
-        f"- **Host:** `{head_system.get('arch', 'unknown')}` · `{head_system.get('cpu_count', 'unknown')}` CPUs (`{head_system.get('cpu_model', 'unknown')}`) · `nvme_backed={head_system['nvme_backed']}`",
+        f"- **Host:** `{head_system.get('arch', 'unknown')}` · `{head_system.get('cpu_count', 'unknown')}`"
+        f" CPUs (`{head_system.get('cpu_model', 'unknown')}`) · `nvme_backed={head_system['nvme_backed']}`",
     ]
     if resolved_paired_base_sha is not None:
         lines.append(
             "- **Monotonic release-anchor gate:** An anchor regression blocks Merge Queue if the slowdown "
-            f"versus paired base `{resolved_paired_base_sha}` reaches both the absolute floor and half the percentage gate. "
-            "A missing or incompatible paired metric also blocks the merge. Otherwise, the report marks the drift as ⚠️ `preexisting_drift`."
+            f"versus paired base `{resolved_paired_base_sha}` reaches both the absolute floor"
+            f" and half the percentage gate. "
+            "A missing or incompatible paired metric also blocks the merge."
+            " Otherwise, the report marks the drift as ⚠️ `preexisting_drift`."
         )
     for target, flag in sorted(skipped_flags.items()):
         lines.append(f"- Skipped `{target}` because the baseline CLI lacks `{flag}`.")
@@ -473,7 +477,8 @@ def compare_payloads(
                     p_sign = "+" if p_pct >= 0 else ""
                     status_cell = f"⚠️ pre-existing (base {paired_str}, {p_sign}{p_pct:.1f}%)"
                 lines.append(
-                    f"| `{c['name']}` | {base_str} | **{head_str}** | {sign}{c['delta_pct']:.1f}% | {gate_str} | {status_cell} |"
+                    f"| `{c['name']}` | {base_str} | **{head_str}**"
+                    f" | {sign}{c['delta_pct']:.1f}% | {gate_str} | {status_cell} |"
                 )
         lines.append("")
 

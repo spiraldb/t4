@@ -1,3 +1,7 @@
+#![expect(
+    clippy::cast_possible_truncation,
+    reason = "The test fixtures use bounded ranges and low bytes for data patterns."
+)]
 use std::sync::atomic::AtomicBool;
 
 use t4::policy::BlockKey;
@@ -29,9 +33,7 @@ fn manual_simulation_writer_panic_recovers_slot_wakes_waiters_and_fails_shutdown
         .with_placement_policy(|sizes| OnAdmitHookPolicy {
             inner: FixedPlacementPolicy::new(sizes, Admit::Disk),
             on_admit_hook: |tier, _, _| {
-                if tier == t4::policy::Tier::Disk {
-                    panic!("simulated disk writer on_admit panic");
-                }
+                assert!(tier != Tier::Disk, "simulated disk writer on_admit panic");
             },
         })
         .with_simulation(&sim)
@@ -125,7 +127,7 @@ fn simulated_replay_panic_releases_locks_and_panicking_timer_wakes_siblings() {
     let store = ReferenceStore::new([("persisted".into(), Some("v1".into()), data.clone())]);
 
     {
-        let first = RemoteCache::builder(store.clone())
+        let first = RemoteCache::builder(Arc::<ReferenceStore>::clone(&store))
             .with_memory_capacity(BLOCK)
             .with_disk_file("replay_panic.cache", 2 * BLOCK)
             .with_log_file("replay_panic.log")
@@ -141,18 +143,20 @@ fn simulated_replay_panic_releases_locks_and_panicking_timer_wakes_siblings() {
     }
 
     let panic_open = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let _ = RemoteCache::builder(store.clone())
-            .with_memory_capacity(BLOCK)
-            .with_disk_file("replay_panic.cache", 2 * BLOCK)
-            .with_log_file("replay_panic.log")
-            .with_placement_policy(|sizes| OnAdmitHookPolicy {
-                inner: FixedPlacementPolicy::new(sizes, Admit::Disk),
-                on_admit_hook: |_, _, _| {
-                    panic!("injected policy panic during startup persistence replay")
-                },
-            })
-            .with_simulation(&sim)
-            .build();
+        drop(
+            RemoteCache::builder(Arc::<ReferenceStore>::clone(&store))
+                .with_memory_capacity(BLOCK)
+                .with_disk_file("replay_panic.cache", 2 * BLOCK)
+                .with_log_file("replay_panic.log")
+                .with_placement_policy(|sizes| OnAdmitHookPolicy {
+                    inner: FixedPlacementPolicy::new(sizes, Admit::Disk),
+                    on_admit_hook: |_, _, _| {
+                        panic!("injected policy panic during startup persistence replay")
+                    },
+                })
+                .with_simulation(&sim)
+                .build(),
+        );
     }));
     assert!(panic_open.is_err(), "expected replay panic");
 
@@ -332,15 +336,15 @@ impl PanicDstWorkload {
             calls: AtomicUsize::new(0),
             spill: AtomicBool::new(false),
         });
-        let policy_plan = plan.clone();
-        let cache = RemoteCache::builder(self.store.clone())
+        let policy_plan = Arc::clone(&plan);
+        let cache = RemoteCache::builder(Arc::<ReferenceStore>::clone(&self.store))
             .with_memory_capacity(32 * BLOCK)
             .with_disk_file("batch.cache", 4 * BLOCK)
             .with_log_file("batch.log")
             .with_queue_depth(4)
             .with_placement_policy(move |sizes| PanickingClockPolicy {
                 clock: ClockPolicy::new(sizes.memory_chunks(), sizes.disk_chunks()),
-                plan: policy_plan.clone(),
+                plan: policy_plan,
             })
             .with_simulation(&self.sim)
             .build()
@@ -391,11 +395,11 @@ impl PanicDstWorkload {
 
         let (cache, _) = workload.open(Hook::Write, 0, 1);
         Self::expect_panic(Hook::Write, || {
-            let _ = workload.exec.drive(cache.admit_committed(
+            drop(workload.exec.drive(cache.admit_committed(
                 "wt",
                 Some("v".into()),
                 [Bytes::from_static(b"abc")],
-            ));
+            )));
         });
         let file = workload.exec.drive(cache.admit_committed(
             "wt",
@@ -407,6 +411,10 @@ impl PanicDstWorkload {
         workload.exec.drive(cache.shutdown()).unwrap();
     }
 
+    #[expect(
+        clippy::cognitive_complexity,
+        reason = "The assertions follow one scenario in execution order."
+    )]
     fn run(seed: u64) -> Option<usize> {
         let mut rng = SimRng::new(seed);
         let scenario = rng.next_usize(3);

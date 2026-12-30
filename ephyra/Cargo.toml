@@ -3,7 +3,11 @@ name = "t4-ephyra"
 version = "0.0.0"
 publish = false
 edition = "2024"
+license = "Apache-2.0"
 description = "Generated tests of t4 on ephyra, a property-testing library."
+
+[lints]
+workspace = true
 
 # Named for crane, which stubs only the tests a manifest names: with none the crate has no target.
 [[test]]

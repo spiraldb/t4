@@ -74,6 +74,10 @@ pub mod __fuzz {
 pub const PAGE_SIZE: usize = 4096;
 
 #[cfg_attr(verus_only, verus_verify)]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "The fixed page and block sizes fit the destination type."
+)]
 pub const PAGE_SIZE_U32: u32 = PAGE_SIZE as u32;
 
 #[cfg_attr(verus_only, verus_verify)]

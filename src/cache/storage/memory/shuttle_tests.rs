@@ -1,3 +1,7 @@
+#![expect(
+    clippy::cast_possible_truncation,
+    reason = "The test fixtures use bounded ranges and low bytes for data patterns."
+)]
 use std::num::NonZeroU32;
 
 use super::MemoryPool;
@@ -7,6 +11,7 @@ use crate::cache::FileVersionId;
 use crate::io::sync::Arc;
 use crate::io::sync::Barrier;
 use crate::io::sync::thread;
+use crate::io::test_schedule::TestSchedule;
 
 fn block(file: u64) -> BlockKey {
     BlockKey::new(FileVersionId::new(file), 0)
@@ -34,7 +39,7 @@ fn read(pool: &MemoryPool, chunk: ChunkId, block: BlockKey) {
 
 #[test]
 fn a_reader_racing_reuse_reads_its_block_or_nothing() {
-    crate::io::test_schedule::TestSchedule::iterations(500, || {
+    TestSchedule::iterations(500, || {
         let (pool, chunk) = pool_holding(block(1));
         let reader = {
             let pool = Arc::clone(&pool);
@@ -59,7 +64,7 @@ fn a_reader_racing_reuse_reads_its_block_or_nothing() {
 
 #[test]
 fn the_last_to_leave_frees_the_chunk_once() {
-    crate::io::test_schedule::TestSchedule::iterations(500, || {
+    TestSchedule::iterations(500, || {
         let (pool, chunk) = pool_holding(block(1));
         let handles: Vec<_> = (0..3)
             .map(|role| {
@@ -82,7 +87,7 @@ fn the_last_to_leave_frees_the_chunk_once() {
 
 #[test]
 fn slices_outlive_eviction_chunk_reuse_and_the_pool() {
-    crate::io::test_schedule::TestSchedule::iterations(200, || {
+    TestSchedule::iterations(200, || {
         let pool = Arc::new(MemoryPool::new(NonZeroU32::new(3).unwrap()).unwrap());
         let chunks = [1, 2, 3].map(|file| (publish(&pool, block(file)).unwrap(), block(file)));
         let slice = |pool: &MemoryPool, (chunk, block): (ChunkId, BlockKey), from_table: bool| {

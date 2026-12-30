@@ -1,3 +1,7 @@
+#![cfg_attr(
+    all(test, feature = "shuttle"),
+    expect(clippy::panic, reason = "An unexpected result fails the scenario.")
+)]
 //! The checked-in schedule corpus. Never draw scheduler seeds from entropy here: a seed comes
 //! from this file or from the caller, who prints it, so every failure replays.
 #[cfg(all(test, feature = "shuttle"))]

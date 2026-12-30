@@ -26,6 +26,7 @@ pub(super) struct FetchedOutput {
 }
 
 impl FetchedOutput {
+    #[expect(clippy::expect_used, reason = "The read fits in memory.")]
     fn offset(within_read: u64) -> usize {
         usize::try_from(within_read).expect("a read's bytes fit in memory")
     }
@@ -197,6 +198,10 @@ impl PartialRead {
     }
 
     #[cfg(all(test, any(unix, feature = "shuttle")))]
+    #[expect(
+        clippy::expect_used,
+        reason = "The read plan supplies each fetch exactly once."
+    )]
     pub(super) fn prepare_fetch(&mut self, bytes: Range<u64>) -> Result<PreparedFetch> {
         let at = self
             .fetches

@@ -6,6 +6,7 @@ use std::num::NonZeroUsize;
 use std::pin::Pin;
 use std::sync::PoisonError;
 use std::sync::Weak;
+use std::sync::atomic::AtomicUsize as StdAtomicUsize;
 use std::task::Context;
 use std::task::Poll;
 
@@ -44,6 +45,7 @@ use crate::io::sync::MutexGuard;
 use crate::io::sync::atomic::AtomicBool;
 use crate::io::sync::atomic::AtomicU64;
 use crate::io::sync::atomic::Ordering;
+use crate::io::waker_relay::WakerRelay;
 
 /// Keep the hit flags near the Arc count. Only a store answer can satisfy HEAD.
 #[derive(Debug)]
@@ -187,7 +189,7 @@ impl KnownFile {
 struct SlotLease {
     observation: AtomicU64,
     // A writer can clone an entry under the leaf latch. This counter must never yield.
-    owners: std::sync::atomic::AtomicUsize,
+    owners: StdAtomicUsize,
 }
 
 struct KnownEntry {
@@ -587,6 +589,10 @@ impl KnownFiles {
         before.capture_before_probe(kept_observation)
     }
 
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "Only the low hash bits select a stripe."
+    )]
     fn stripe(key: &[u8]) -> usize {
         let mut hash = DefaultHasher::new();
         hash.write(key);
@@ -1160,6 +1166,7 @@ struct WriteFill {
 }
 
 impl WriteReservation<'_> {
+    #[expect(clippy::expect_used, reason = "Only a local owner reserves a write.")]
     pub(super) async fn complete(
         mut self,
         result: object_store::Result<PutResult>,
@@ -1193,6 +1200,11 @@ impl WriteReservation<'_> {
     }
 
     /// Close both tickets and retire the old metadata before any block I/O.
+    #[expect(
+        clippy::expect_used,
+        clippy::unwrap_in_result,
+        reason = "Only a local owner reserves a write."
+    )]
     fn resolve(
         &mut self,
         tag: Option<&str>,
@@ -1374,7 +1386,7 @@ impl InFlightDeletes {
             state.batch_started = false;
             state.paused_input.take()
         };
-        crate::io::waker_relay::WakerRelay::wake_inline(paused);
+        WakerRelay::wake_inline(paused);
     }
 
     fn started(&self, path: &Path) {
@@ -1472,7 +1484,8 @@ impl Drop for DeleteOutputGuard {
     }
 }
 
-#[cfg(all(test, feature = "shuttle"))]
+#[cfg(test)]
+#[cfg(feature = "shuttle")]
 mod shuttle_unit_tests;
 #[cfg(test)]
 mod unit_tests;

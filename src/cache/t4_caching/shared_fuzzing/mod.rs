@@ -1,3 +1,8 @@
+#![expect(
+    clippy::expect_used,
+    clippy::panic,
+    reason = "An unexpected result fails the scenario."
+)]
 //! An owner served one client whose frames the fuzzer picks, while a well-behaved client reads
 //! beside it (`fuzz/README.md`, `shared_owner`).
 use std::ops::Range;

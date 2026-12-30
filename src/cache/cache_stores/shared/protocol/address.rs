@@ -1,10 +1,14 @@
 use std::io;
+#[cfg(target_os = "linux")]
+use std::os::unix::net::SocketAddr;
 use std::os::unix::net::UnixListener;
 use std::os::unix::net::UnixStream;
 #[cfg(not(target_os = "linux"))]
 use std::path::PathBuf;
 
 use rustix::fs::Uid;
+#[cfg(target_os = "linux")]
+use rustix::net::sockopt::socket_peercred;
 
 use crate::io::error::Error;
 use crate::io::error::Result;
@@ -117,12 +121,12 @@ impl OwnerAddress {
     /// Called while the owner still holds the lock; an abstract name went with its socket.
     pub(in crate::cache::cache_stores::shared) fn remove(&self) {
         #[cfg(not(target_os = "linux"))]
-        let _ = std::fs::remove_file(&self.path);
+        drop(std::fs::remove_file(&self.path));
     }
 
     #[cfg(target_os = "linux")]
     fn peer_user(stream: &UnixStream) -> io::Result<Uid> {
-        Ok(rustix::net::sockopt::socket_peercred(stream)?.uid)
+        Ok(socket_peercred(stream)?.uid)
     }
 
     #[cfg(not(target_os = "linux"))]
@@ -130,15 +134,15 @@ impl OwnerAddress {
         use std::os::fd::AsRawFd;
         let (mut user, mut group) = (0, 0);
         // SAFETY: `stream`'s descriptor is open; the call writes only `user` and `group`.
-        if unsafe { libc::getpeereid(stream.as_raw_fd(), &mut user, &mut group) } == -1 {
+        if unsafe { libc::getpeereid(stream.as_raw_fd(), &raw mut user, &raw mut group) } == -1 {
             return Err(io::Error::last_os_error());
         }
         Ok(Uid::from_raw(user))
     }
 
     #[cfg(target_os = "linux")]
-    fn socket_address(&self) -> io::Result<std::os::unix::net::SocketAddr> {
+    fn socket_address(&self) -> io::Result<SocketAddr> {
         use std::os::linux::net::SocketAddrExt;
-        std::os::unix::net::SocketAddr::from_abstract_name(self.name.as_bytes())
+        SocketAddr::from_abstract_name(self.name.as_bytes())
     }
 }

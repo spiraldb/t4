@@ -1,8 +1,10 @@
 use super::*;
+use crate::io::error as io_error;
+use crate::io::test_schedule::TestSchedule;
 
 #[test]
 fn fetched_bytes_land_in_pieces_of_any_size() {
-    crate::io::test_schedule::TestSchedule::once(|| {
+    TestSchedule::once(|| {
         let (cache, _policy) = cache(4, 1);
         let size = 2 * MIB + MIB / 2;
         let data = file_bytes(size);
@@ -27,7 +29,7 @@ fn fetched_bytes_land_in_pieces_of_any_size() {
 
 #[test]
 fn a_fetch_bringing_more_than_it_holds_is_refused() {
-    crate::io::test_schedule::TestSchedule::once(|| {
+    TestSchedule::once(|| {
         let (cache, _policy) = cache(1, 1);
         let file = cache.resolve(b"a", Some("v1"), MIB).unwrap();
         let mut read = block_on(cache.read(&file, 0..MIB, None, &FetchRuns::default())).unwrap();
@@ -38,7 +40,7 @@ fn a_fetch_bringing_more_than_it_holds_is_refused() {
 
 #[test]
 fn a_fetch_cut_short_caches_nothing() {
-    crate::io::test_schedule::TestSchedule::once(|| {
+    TestSchedule::once(|| {
         let (cache, _policy) = cache(1, 1);
         let data = file_bytes(MIB);
         let file = cache.resolve(b"a", Some("v1"), MIB).unwrap();
@@ -61,7 +63,7 @@ fn a_fetch_cut_short_caches_nothing() {
 
 #[test]
 fn a_read_waits_for_a_block_another_is_fetching() {
-    crate::io::test_schedule::TestSchedule::once(|| {
+    TestSchedule::once(|| {
         let (cache, _policy) = cache(2, 1);
         let reads = FetchRuns::default();
         let data = file_bytes(MIB);
@@ -84,7 +86,7 @@ fn a_read_waits_for_a_block_another_is_fetching() {
 
 #[test]
 fn a_closed_entry_cannot_redirect_waiters_before_or_during_a_fill() {
-    crate::io::test_schedule::TestSchedule::once(|| {
+    TestSchedule::once(|| {
         for (admit, split, stop_writer) in [
             (Admit::Memory, 0, false),
             (Admit::Memory, 4, false),
@@ -142,7 +144,7 @@ fn a_closed_entry_cannot_redirect_waiters_before_or_during_a_fill() {
 
 #[test]
 fn a_read_waiting_for_a_fetch_given_up_on_fetches_the_block_itself() {
-    crate::io::test_schedule::TestSchedule::once(|| {
+    TestSchedule::once(|| {
         let (cache, _policy) = cache(2, 1);
         let reads = FetchRuns::default();
         let data = file_bytes(MIB);
@@ -185,7 +187,7 @@ impl ReadPolicy for HeardPlans {
 
 #[test]
 fn a_retry_of_blocks_apart_is_planned_once() {
-    crate::io::test_schedule::TestSchedule::once(|| {
+    TestSchedule::once(|| {
         let (cache, _policy) = cache(4, 1);
         let reads = FetchRuns::default();
         let data = file_bytes(3 * MIB);
@@ -222,7 +224,7 @@ fn a_retry_of_blocks_apart_is_planned_once() {
 
 #[test]
 fn a_racing_read_joins_a_fetch_in_flight() {
-    crate::io::test_schedule::TestSchedule::once(|| {
+    TestSchedule::once(|| {
         let (cache, _policy) = cache(2, 1);
         let data = file_bytes(MIB);
         let file = cache.resolve(b"a", Some("v1"), MIB).unwrap();
@@ -248,7 +250,7 @@ fn a_racing_read_joins_a_fetch_in_flight() {
 
 #[test]
 fn a_plan_taken_that_the_cache_cant_carry_out_fetches_as_the_default() {
-    crate::io::test_schedule::TestSchedule::once(|| {
+    TestSchedule::once(|| {
         let (cache, _policy) = cache(4, 1);
         let reads = FetchRuns::default();
         let data = file_bytes(2 * MIB);
@@ -270,7 +272,7 @@ fn a_plan_taken_that_the_cache_cant_carry_out_fetches_as_the_default() {
 
 #[test]
 fn bypass_fetches_exact_range_and_leaves_cache_empty() {
-    crate::io::test_schedule::TestSchedule::once(|| {
+    TestSchedule::once(|| {
         let (cache, policy) = cache(2, 2);
         policy.set_admit(Admit::Bypass);
         let size = 2 * MIB + 400;
@@ -290,7 +292,7 @@ fn bypass_fetches_exact_range_and_leaves_cache_empty() {
 
 #[test]
 fn bypass_widened_blocks_are_dropped_without_claiming_in_flight() {
-    crate::io::test_schedule::TestSchedule::once(|| {
+    TestSchedule::once(|| {
         let (cache, policy) = cache(2, 2);
         let data = file_bytes(2 * MIB);
         let file = cache.resolve(b"a", Some("v1"), 2 * MIB).unwrap();
@@ -330,7 +332,7 @@ fn bypass_widened_blocks_are_dropped_without_claiming_in_flight() {
 
 #[test]
 fn bypass_hits_block_cached_between_plan_and_locate() {
-    crate::io::test_schedule::TestSchedule::once(|| {
+    TestSchedule::once(|| {
         let (cache, policy) = cache(2, 2);
         let data = file_bytes(MIB);
         let file = cache.resolve(b"a", Some("v1"), MIB).unwrap();
@@ -356,7 +358,7 @@ fn bypass_hits_block_cached_between_plan_and_locate() {
 
 #[test]
 fn bypass_survives_retry_and_carves_widening_around_previously_bypassed_block() {
-    crate::io::test_schedule::TestSchedule::once(|| {
+    TestSchedule::once(|| {
         let (cache, policy) = cache(2, 2);
         let data = file_bytes(2 * MIB);
         let file = cache.resolve(b"a", Some("v1"), 2 * MIB).unwrap();
@@ -409,7 +411,7 @@ fn bypass_survives_retry_and_carves_widening_around_previously_bypassed_block() 
 
 #[test]
 fn discarded_block_coalesces_highly_fragmented_pieces_for_waiter() {
-    crate::io::test_schedule::TestSchedule::once(|| {
+    TestSchedule::once(|| {
         let (cache, policy) = cache(2, 1);
         policy.set_admit(Admit::Discard);
         let reads = FetchRuns::default();
@@ -447,7 +449,7 @@ fn discarded_block_coalesces_highly_fragmented_pieces_for_waiter() {
 
 #[test]
 fn disk_error_returns_while_a_remote_fetch_stalls() {
-    crate::io::test_schedule::TestSchedule::once(|| {
+    TestSchedule::once(|| {
         let fixture = TruncationFixture::new(2);
         let (cache, policy) = fixture.seed_blocks(b"a", &file_bytes(2 * MIB), 1);
         policy.set_disk_hit(DiskHit::Stay);
@@ -471,7 +473,7 @@ fn disk_error_returns_while_a_remote_fetch_stalls() {
             result
         }));
         assert!(
-            matches!(result, Err(crate::io::error::Error::Io(err)) if err.kind() == std::io::ErrorKind::UnexpectedEof)
+            matches!(result, Err(io_error::Error::Io(err)) if err.kind() == std::io::ErrorKind::UnexpectedEof)
         );
         assert_eq!(location(&cache, &file, 0), None);
         #[cfg(unix)]
@@ -487,7 +489,7 @@ fn timeout_allows_retry_while_a_younger_waiter_gets_the_original_result() {
 
     use crate::cache::storage::in_flight::WaitTimer;
 
-    crate::io::test_schedule::TestSchedule::once(|| {
+    TestSchedule::once(|| {
         let (cache, policy) = cache(2, 1);
         let cache = cache.with_in_flight_wait_timeout(Some(Duration::from_secs(1)));
         policy.set_admit(Admit::Discard);

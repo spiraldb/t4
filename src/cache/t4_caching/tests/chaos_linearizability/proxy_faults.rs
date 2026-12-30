@@ -1,6 +1,10 @@
 use super::*;
 
 #[test]
+#[expect(
+    clippy::cognitive_complexity,
+    reason = "The assertions follow one scenario in execution order."
+)]
 fn chaos_proxy_contract_violations_and_mid_stream_errors_never_poison_cache() {
     TestSchedule::once(|| {
         let catalog = VersionCatalog::build();
@@ -152,7 +156,7 @@ fn chaos_proxy_contract_violations_and_mid_stream_errors_never_poison_cache() {
             AtRestCheck::verify(&store);
 
             // A shifted response can have the right length even without a strong validator.
-            let mut untagged = meta_v1.clone();
+            let mut untagged = meta_v1;
             untagged.e_tag = None;
             chaos.push_fault(ProxyFault::WrongRange(50..100));
             assert!(
@@ -185,17 +189,13 @@ fn chaos_proxy_contract_violations_and_mid_stream_errors_never_poison_cache() {
             //        attempts fails cleanly with `Precondition` and never mixes bytes or poisons
             //        already-warm block 0 / uncached block 2.
             let path_ranges = Path::from("proxy/ranges-etag.bin");
-            chaos.write_behind(&path_ranges, v1.clone());
+            chaos.write_behind(&path_ranges, v1);
             chaos.set_sticky_fault(|loc, opts| {
-                if loc.as_ref() == "proxy/ranges-etag.bin"
-                    && opts.range == Some(GetRange::Bounded((2 * MIB)..(3 * MIB)))
-                {
-                    Some(ProxyFault::MismatchedEtagResponse {
-                        bogus_etag: "proxy-wrong-etag".to_owned(),
-                    })
-                } else {
-                    None
-                }
+                (loc.as_ref() == "proxy/ranges-etag.bin"
+                    && opts.range == Some(GetRange::Bounded((2 * MIB)..(3 * MIB))))
+                .then(|| ProxyFault::MismatchedEtagResponse {
+                    bogus_etag: "proxy-wrong-etag".to_owned(),
+                })
             });
             assert!(
                 matches!(
@@ -235,6 +235,10 @@ fn chaos_proxy_contract_violations_and_mid_stream_errors_never_poison_cache() {
 }
 
 #[test]
+#[expect(
+    clippy::cognitive_complexity,
+    reason = "The assertions follow one scenario in execution order."
+)]
 fn list_updates_stale_verified_entry_after_external_overwrite_and_preserves_unchanged_attributes() {
     TestSchedule::check(|| {
         let dir = CacheDirectory::new();

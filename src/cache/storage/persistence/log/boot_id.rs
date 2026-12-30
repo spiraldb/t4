@@ -17,6 +17,10 @@ impl BootId {
         &self.0
     }
 
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "A hexadecimal digit fits four bits."
+    )]
     fn parse(text: &str) -> Option<Self> {
         if text.len() != 36 {
             return None;

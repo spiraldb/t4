@@ -1,3 +1,7 @@
+#![expect(
+    clippy::expect_used,
+    reason = "The benchmark must stop if a fixture or measurement fails."
+)]
 use std::ops::Range;
 use std::path::Path as FsPath;
 use std::path::PathBuf;
@@ -102,7 +106,7 @@ impl CompactionChurnFixture {
             ScopedCacheFiles::prepare(config, Self::cleanup_paths(&cache_files, &log_file))?;
         let (cache, counter) =
             Self::build_cache(config, objects, &cache_files, &log_file, Admit::Disk)?;
-        let _ = scoped.take_files();
+        drop(scoped.take_files());
         Ok(Self {
             cache_files,
             log_file,

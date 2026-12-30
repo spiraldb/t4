@@ -203,6 +203,10 @@ impl<'c> TierWork<'c> {
     }
 
     /// Falls back to the default's GETs: a policy's mistake, wherever it ran, costs a read nothing.
+    #[expect(
+        clippy::expect_used,
+        reason = "The plan assigns each block to at most one GET."
+    )]
     pub(in crate::cache) fn take_gets(
         &mut self,
         read: &mut PartialRead,
@@ -316,6 +320,7 @@ impl<'c> TierWork<'c> {
         bytes.start.max(start)..bytes.end.min(end)
     }
 
+    #[expect(clippy::expect_used, reason = "A waiter requested this block.")]
     pub(in crate::cache) async fn finish(
         mut self,
         read: &mut PartialRead,
@@ -365,11 +370,13 @@ impl<'c> TierWork<'c> {
         let page_reads = Self::page_reads_done(self.tiers, std::mem::take(&mut self.page_reads));
         // Page reads already started. A placement error can still skip promotions.
         if placement.is_err() || self.promotions.is_empty() {
-            return page_reads.await.and(placement);
+            page_reads.await?;
+            return placement;
         }
         // Box the promotion future so other rounds do not reserve its full size.
         let (pages, promotions) = join(page_reads, self.finish_promotions(read).boxed()).await;
-        pages.and(promotions)
+        pages?;
+        promotions
     }
 
     async fn finish_promotions(&mut self, read: &mut PartialRead) -> Result<()> {
@@ -460,7 +467,12 @@ impl RemoteBlock {
     }
 }
 
-#[cfg(all(test, feature = "shuttle"))]
+#[cfg(test)]
+#[cfg(feature = "shuttle")]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "The test fixtures use bounded ranges and low bytes for data patterns."
+)]
 mod tests {
     use std::num::NonZeroU32;
     use std::time::Duration;
@@ -608,8 +620,12 @@ mod tests {
         TestSchedule::once(|| {
             for retry in [false, true] {
                 let policy = Arc::new(TestPolicy::new());
-                let cache =
-                    ObjectCache::new(NonZeroU32::new(4).unwrap(), None, policy.clone()).unwrap();
+                let cache = ObjectCache::new(
+                    NonZeroU32::new(4).unwrap(),
+                    None,
+                    Arc::<TestPolicy>::clone(&policy),
+                )
+                .unwrap();
                 let file = cache.resolve(b"bridge", Some("v1"), 6 * MIB).unwrap();
                 let key = |i| BlockKey::new(file.version.id(), i);
                 let claims =
@@ -757,8 +773,12 @@ mod tests {
 
         TestSchedule::once(|| {
             let policy = Arc::new(TestPolicy::new());
-            let cache =
-                ObjectCache::new(NonZeroU32::new(4).unwrap(), None, policy.clone()).unwrap();
+            let cache = ObjectCache::new(
+                NonZeroU32::new(4).unwrap(),
+                None,
+                Arc::<TestPolicy>::clone(&policy),
+            )
+            .unwrap();
             let file = cache
                 .resolve(b"warm_fragment", Some("v1"), 4 * MIB)
                 .unwrap();
@@ -862,7 +882,7 @@ mod tests {
 
     #[test]
     fn arbtest_sparse_located_runs_clamp_widening_and_preserve_order() {
-        if crate::io::test_schedule::TestSchedule::concurrent_only() {
+        if TestSchedule::concurrent_only() {
             return;
         }
         struct Widen {
@@ -925,7 +945,9 @@ mod tests {
             };
             TestSchedule::once(move || {
                 let policy = Arc::new(TestPolicy::new());
-                let cache = ObjectCache::new(NonZeroU32::MIN, None, policy.clone()).unwrap();
+                let cache =
+                    ObjectCache::new(NonZeroU32::MIN, None, Arc::<TestPolicy>::clone(&policy))
+                        .unwrap();
                 let size = (u64::from(*indices.last().unwrap()) + 10) * MIB;
                 let file = cache.resolve(b"sparse", Some("v1"), size).unwrap();
                 let blocks = indices
@@ -986,7 +1008,7 @@ mod tests {
                     assert_eq!(held.run().sources.len(), (last - first + 1) as usize);
                     assert!(held.run().sources.len() <= TierWork::MAX_LOCATED_SPAN as usize);
                     if wait & bit != 0 {
-                        retry.extend(run.clone().filter(|&n| is_claimed(n)).map(|n| indices[n]));
+                        retry.extend(run.filter(|&n| is_claimed(n)).map(|n| indices[n]));
                         let plan = held.run().planned_by(&FetchRuns::default(), &file, None);
                         work.take_gets(&mut read, held, &plan);
                         if !retry.is_empty() {
@@ -1029,11 +1051,8 @@ mod tests {
                             .filter(|&n| !is_claimed(n))
                             .map(|n| indices[n])
                             .collect();
-                        let claimed_blocks: std::collections::BTreeSet<u32> = run
-                            .clone()
-                            .filter(|&n| is_claimed(n))
-                            .map(|n| indices[n])
-                            .collect();
+                        let claimed_blocks: std::collections::BTreeSet<u32> =
+                            run.filter(|&n| is_claimed(n)).map(|n| indices[n]).collect();
                         let wide: Vec<u32> = (left..right).collect();
                         let expected: Vec<_> = wide
                             .split(|b| bypassed_blocks.contains(b))

@@ -1,3 +1,7 @@
+#![expect(
+    clippy::expect_used,
+    reason = "The benchmark must stop if a fixture or measurement fails."
+)]
 //! One partition per file keeps the rows' order, so the Vortex file prunes as the Parquet one.
 //!
 //! ```text

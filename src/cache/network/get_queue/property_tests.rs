@@ -1,3 +1,7 @@
+#![expect(
+    clippy::cast_possible_truncation,
+    reason = "The test fixtures use bounded ranges and low bytes for data patterns."
+)]
 #![cfg(not(loom))]
 
 use futures_util::FutureExt;
@@ -5,6 +9,7 @@ use futures_util::FutureExt;
 use super::tests::*;
 use super::*;
 use crate::io::sync::mpsc;
+use crate::io::test_schedule::TestSchedule;
 
 struct Tracked<'a, T> {
     future: BoxFuture<'a, T>,
@@ -41,6 +46,10 @@ impl<'a, T> Tracked<'a, T> {
 
 #[cfg(not(feature = "shuttle"))]
 #[test]
+#[expect(
+    clippy::cognitive_complexity,
+    reason = "The assertions follow one scenario in execution order."
+)]
 fn arbtest_queue_admission_and_delivery() {
     struct Request<'a> {
         bytes: Range<u64>,
@@ -238,6 +247,10 @@ fn arbtest_queue_admission_and_delivery() {
 }
 
 #[test]
+#[expect(
+    clippy::cognitive_complexity,
+    reason = "The assertions follow one scenario in execution order."
+)]
 fn arbtest_queue_bidirectional_merge_coalesce_and_stalls() {
     const CAP: u64 = 384;
     const LIMIT: u64 = 352;
@@ -288,7 +301,7 @@ fn arbtest_queue_bidirectional_merge_coalesce_and_stalls() {
         }
         let cancel = u.int_in_range(4..=requests.len() - 1)?;
         let cancel_admitted = u.arbitrary::<bool>()?;
-        crate::io::test_schedule::TestSchedule::once(move || {
+        TestSchedule::once(move || {
             let queue = Arc::new(GetQueue::new(
                 NonZeroU64::new(CAP).unwrap(),
                 LIMIT,
@@ -297,10 +310,10 @@ fn arbtest_queue_bidirectional_merge_coalesce_and_stalls() {
             ));
             let blocker = at_once(&queue, file(1), 0..CAP);
             let timers = Arc::new(Mutex::new(Vec::new()));
-            let alarms = timers.clone();
+            let alarms = Arc::clone(&timers);
             let sleep: Sleep = Arc::new(move |_| {
                 let timer = Arc::new(TaskCompletion::new());
-                alarms.lock().unwrap().push(timer.clone());
+                alarms.lock().unwrap().push(Arc::clone(&timer));
                 Box::pin(poll_fn(move |cx| timer.poll_result(cx).map(Result::unwrap)))
             });
             let wait = timed.then_some((Duration::from_millis(5), &sleep));
@@ -360,7 +373,7 @@ fn arbtest_queue_bidirectional_merge_coalesce_and_stalls() {
                         assert_eq!((start, len), (base, 325));
                         // A ready sleep must yield after a single recovery attempt.
                         let calls = Arc::new(Mutex::new(0));
-                        let arms = calls.clone();
+                        let arms = Arc::clone(&calls);
                         let immediate: Sleep = Arc::new(move |_| {
                             let mut count = arms.lock().unwrap();
                             *count += 1;

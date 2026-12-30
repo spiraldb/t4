@@ -1,3 +1,11 @@
+#![expect(
+    clippy::cast_possible_truncation,
+    reason = "The test fixtures use bounded ranges and low bytes for data patterns."
+)]
+#![expect(
+    clippy::unwrap_in_result,
+    reason = "An unexpected result fails the scenario."
+)]
 use std::collections::VecDeque;
 use std::future::Future;
 use std::pin::Pin;
@@ -11,6 +19,8 @@ use std::task::Waker;
 use super::*;
 use crate::PAGE_SIZE_NZ_U32;
 use crate::io::io_task::FileReadTask;
+use crate::io::sync::thread;
+use crate::io::test_schedule::TestSchedule;
 
 struct DropTracker {
     _buf: std::sync::Mutex<AlignedBuf>,
@@ -123,7 +133,7 @@ impl<F: FnOnce()> IoDriver for PanicOnSecondSubmitDriver<F> {
 
 #[test]
 fn drop_drains_kernel_taken_operations_before_dropping_buffers() {
-    crate::io::test_schedule::TestSchedule::once(|| {
+    TestSchedule::once(|| {
         let (tx, rx) = mpsc::channel();
         let taken_dropped = StdArc::new(AtomicBool::new(false));
         let untaken_dropped = StdArc::new(AtomicBool::new(false));
@@ -215,7 +225,7 @@ fn drop_drains_kernel_taken_operations_before_dropping_buffers() {
 
 #[test]
 fn concurrent_send_during_backend_drop_never_leaves_pending_future() {
-    crate::io::test_schedule::TestSchedule::once(|| {
+    TestSchedule::once(|| {
         let (tx, rx) = mpsc::channel();
         let mut first = FileReadTask::zeroed_page(&tx, 0);
         let mut second = FileReadTask::zeroed_page(&tx, 4096);
@@ -358,9 +368,7 @@ fn panicking_waker_preserves_tracked_buffer_lifetimes_until_caller_drops() {
     impl Wake for TestWaker {
         fn wake(self: StdArc<Self>) {
             self.woke.store(true, Ordering::Release);
-            if self.panic_on_wake {
-                panic!("foreign waker panicked");
-            }
+            assert!(!self.panic_on_wake, "foreign waker panicked")
         }
     }
 
@@ -411,7 +419,7 @@ fn panicking_waker_preserves_tracked_buffer_lifetimes_until_caller_drops() {
         }
     }
 
-    crate::io::test_schedule::TestSchedule::once(|| {
+    TestSchedule::once(|| {
         let (tx, rx) = mpsc::channel();
         let first_dropped = StdArc::new(AtomicBool::new(false));
         let second_dropped = StdArc::new(AtomicBool::new(false));
@@ -591,7 +599,7 @@ impl IoDriver for GatedProgressDriver {
 fn submission_pressure_retries_only_after_the_deferred_error() {
     use crate::io::io_task::FileWriteTask;
 
-    crate::io::test_schedule::TestSchedule::once(|| {
+    TestSchedule::once(|| {
         let (tx, rx) = mpsc::channel();
         let dropped = StdArc::new(AtomicBool::new(false));
         let writes = [0, 4096].map(|offset| PageWrite {
@@ -627,14 +635,14 @@ fn submission_pressure_retries_only_after_the_deferred_error() {
 
 #[test]
 fn backpressure_wait_for_progress_omits_request_rx() {
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         let (tx, rx) = mpsc::channel();
         let mut first = FileReadTask::zeroed_page(&tx, 0);
         let mut second = FileReadTask::zeroed_page(&tx, 4096);
         let mut third = FileReadTask::zeroed_page(&tx, 8192);
 
         let (driver, wait_rx, release_tx) = GatedProgressDriver::new(1);
-        let backend = crate::io::sync::thread::spawn(move || BackendLoop::new(1, rx, driver).run());
+        let backend = thread::spawn(move || BackendLoop::new(1, rx, driver).run());
 
         // `first` is in flight, `second` is buffered in `pending_request`, `third` sits unread in
         // `rx` while `tx` stays alive. Waiting must omit `request_rx` and park instead of spinning.
@@ -677,7 +685,7 @@ fn backpressure_wait_for_progress_omits_request_rx() {
 
 #[test]
 fn disconnected_sender_omits_request_rx_with_a_free_slot() {
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         let (tx, rx) = mpsc::channel();
         let mut inflight = FileReadTask::zeroed_page(&tx, 0);
         drop(tx);
@@ -685,7 +693,7 @@ fn disconnected_sender_omits_request_rx_with_a_free_slot() {
         // `queue_depth = 2` leaves a free submission slot so only channel disconnect suppresses
         // `request_rx`.
         let (driver, wait_rx, release_tx) = GatedProgressDriver::new(2);
-        let backend = crate::io::sync::thread::spawn(move || BackendLoop::new(2, rx, driver).run());
+        let backend = thread::spawn(move || BackendLoop::new(2, rx, driver).run());
 
         assert!(
             !wait_rx.recv().unwrap(),
@@ -714,7 +722,7 @@ fn live_sender_drop_transitions_wait_for_progress_to_none() {
     let mut inflight = FileReadTask::zeroed_page(&tx, 0);
 
     let (driver, wait_rx, release_tx) = GatedProgressDriver::new(2);
-    let backend = crate::io::sync::thread::spawn(move || BackendLoop::new(2, rx, driver).run());
+    let backend = thread::spawn(move || BackendLoop::new(2, rx, driver).run());
 
     // With a free slot and connected sender, wait_for_progress selects on request_rx too.
     assert!(
@@ -842,7 +850,7 @@ fn backend_loop_resumes_partial_reads_and_writes_and_handles_eof_and_write_zero(
         }
     }
 
-    crate::io::test_schedule::TestSchedule::once(|| {
+    TestSchedule::once(|| {
         let two_pages = std::num::NonZeroU32::new(2 * crate::PAGE_SIZE_U32).unwrap();
         let payload: Vec<u8> = (0..(2 * crate::PAGE_SIZE))
             .map(|i| ((i * 13 + 7) % 251) as u8)
@@ -999,7 +1007,7 @@ fn write_and_failed_read_buffers_drop_before_waker_runs_on_both_wake_paths() {
         }
     }
 
-    crate::io::test_schedule::TestSchedule::once(|| {
+    TestSchedule::once(|| {
         for relayed in [false, true] {
             let (tx, rx) = mpsc::channel();
             let read_dropped = StdArc::new(AtomicBool::new(false));

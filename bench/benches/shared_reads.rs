@@ -1,3 +1,12 @@
+#![expect(
+    clippy::panic,
+    clippy::unwrap_used,
+    reason = "The benchmark must stop if a fixture or measurement fails."
+)]
+#![expect(
+    clippy::cast_possible_truncation,
+    reason = "The workload uses bounded sizes and low bits for sample data."
+)]
 //! One file, hot in three caches in this process: an unshared one, and a shared one's owner and
 //! its client, built on the owner's file (plus a disk-resident shared owner served to its client).
 //! Warm fixtures remove the source file. The cold client reads each source block once.
@@ -332,7 +341,7 @@ fn client_reads_cold_staged(bencher: Bencher) {
         )
     };
     let owner = shared(Arc::new(InMemory::new()));
-    let client = shared(store.clone());
+    let client = shared(Arc::<SyntheticObjects>::clone(&store));
 
     // The scratch reads touch every chunk of the owner pool. Two live outputs
     // force distinct spans for output and staging. Linux retains each 1 MiB span.

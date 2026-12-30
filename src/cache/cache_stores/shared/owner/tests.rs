@@ -1,6 +1,12 @@
+#![expect(
+    clippy::cast_possible_truncation,
+    reason = "The test fixtures use bounded ranges and low bytes for data patterns."
+)]
 use std::io::Write;
 #[cfg(not(feature = "shuttle"))]
 use std::os::unix::net::UnixStream;
+#[cfg(not(feature = "shuttle"))]
+use std::sync::mpsc as std_mpsc;
 use std::task::Wake;
 
 #[cfg(feature = "shuttle")]
@@ -9,10 +15,22 @@ use super::SessionWaker;
 use crate::cache::cache_stores::shared::protocol::ClientFrame;
 use crate::cache::cache_stores::shared::protocol::FrameSocket;
 use crate::cache::cache_stores::shared::protocol::OwnerRegion;
+use crate::cache::storage::ObjectCache;
+use crate::io::error as io_error;
+use crate::io::file_system::FileIdentity;
+#[cfg(feature = "shuttle")]
+use crate::io::file_system::FileSystem;
+#[cfg(not(feature = "shuttle"))]
+use crate::io::file_system::OpenFile;
+use crate::io::sync::Arc;
+use crate::io::sync::atomic::AtomicBool;
+use crate::io::sync::thread;
+use crate::io::test_schedule::TestSchedule;
+use crate::io::time::Clock;
 
 #[test]
 fn backpressured_session_detects_peer_close_but_ignores_data() {
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         let (mut client, socket) = UnixStream::pair().unwrap();
         let socket = FrameSocket::new(socket).unwrap();
         let waker = SessionWaker::new().unwrap();
@@ -31,7 +49,7 @@ fn backpressured_session_detects_peer_close_but_ignores_data() {
             assert!(waker.wait_for(&socket, false, None).unwrap());
         }
         #[cfg(feature = "shuttle")]
-        let peer = crate::io::sync::thread::spawn(move || drop(client));
+        let peer = thread::spawn(move || drop(client));
         #[cfg(not(feature = "shuttle"))]
         drop(client);
         assert!(waker.wait_for(&socket, false, None).unwrap());
@@ -43,18 +61,18 @@ fn backpressured_session_detects_peer_close_but_ignores_data() {
 /// Many wakes before a wait end that wait, not the next.
 #[test]
 fn a_session_waits_for_its_socket_or_a_wake() {
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         let (mut client, socket) = UnixStream::pair().unwrap();
         let socket = FrameSocket::new(socket).unwrap();
-        let waker = std::sync::Arc::new(SessionWaker::new().unwrap());
+        let waker = Arc::new(SessionWaker::new().unwrap());
 
         waker.wake_by_ref();
         assert!(
             !waker.wait_for(&socket, true, None).unwrap(),
             "woken, the socket not ready"
         );
-        let waking = std::sync::Arc::clone(&waker);
-        let woken = crate::io::sync::thread::spawn(move || {
+        let waking = Arc::clone(&waker);
+        let woken = thread::spawn(move || {
             waking.wake_by_ref();
         });
         assert!(!waker.wait_for(&socket, true, None).unwrap());
@@ -64,7 +82,7 @@ fn a_session_waits_for_its_socket_or_a_wake() {
             waker.wake_by_ref();
         }
         assert!(!waker.wait_for(&socket, true, None).unwrap());
-        let sending = crate::io::sync::thread::spawn(move || {
+        let sending = thread::spawn(move || {
             client
                 .write_all(&ClientFrame::EndRead { read: 1 }.encode())
                 .unwrap();
@@ -84,21 +102,19 @@ fn a_session_waits_for_its_socket_or_a_wake() {
 
 #[test]
 fn a_frame_queued_wakes_the_session_from_another_thread_only() {
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         let (mut client, socket) = UnixStream::pair().unwrap();
         let socket = FrameSocket::new(socket).unwrap();
-        let waker = std::sync::Arc::new(SessionWaker::new().unwrap());
+        let waker = Arc::new(SessionWaker::new().unwrap());
 
-        let waking = std::sync::Arc::clone(&waker);
-        crate::io::sync::thread::spawn(move || waking.wake_to_send())
-            .join()
-            .unwrap();
+        let waking = Arc::clone(&waker);
+        thread::spawn(move || waking.wake_to_send()).join().unwrap();
         assert!(
             !waker.wait_for(&socket, true, None).unwrap(),
             "woken from another thread"
         );
         waker.wake_to_send();
-        let sending = crate::io::sync::thread::spawn(move || {
+        let sending = thread::spawn(move || {
             client
                 .write_all(&ClientFrame::EndRead { read: 1 }.encode())
                 .unwrap();
@@ -113,6 +129,10 @@ fn a_frame_queued_wakes_the_session_from_another_thread_only() {
 }
 
 #[cfg(not(feature = "shuttle"))]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "The test fixtures use bounded ranges and low bytes for data patterns."
+)]
 mod acceptor_and_session_tests {
     use std::io::Read;
     use std::io::Write;
@@ -120,6 +140,7 @@ mod acceptor_and_session_tests {
     use std::os::unix::net::UnixListener;
     use std::os::unix::net::UnixStream;
     use std::sync::PoisonError;
+    use std::sync::mpsc as std_mpsc;
     use std::time::Duration;
 
     use rustix::fs::Uid;
@@ -140,6 +161,7 @@ mod acceptor_and_session_tests {
     use crate::cache::policy::PlannedGet;
     use crate::cache::policy::ReadPlan;
     use crate::cache::storage::ObjectCache;
+    use crate::io::error as io_error;
     use crate::io::file_system::FileIdentity;
     use crate::io::sync::Arc;
     use crate::io::sync::Mutex;
@@ -147,6 +169,7 @@ mod acceptor_and_session_tests {
     use crate::io::sync::atomic::AtomicBool;
     use crate::io::sync::atomic::Ordering;
     use crate::io::sync::thread;
+    use crate::io::time::Clock;
 
     fn test_cache() -> Arc<ObjectCache> {
         let policy: Arc<dyn PlacementPolicy> =
@@ -157,7 +180,7 @@ mod acceptor_and_session_tests {
                 None,
                 policy,
                 None,
-                crate::io::time::Clock::default(),
+                Clock::default(),
                 #[cfg(feature = "simulation")]
                 None,
             )
@@ -167,7 +190,7 @@ mod acceptor_and_session_tests {
 
     fn wait_until(mut ready: impl FnMut() -> bool) {
         while !ready() {
-            std::thread::sleep(Duration::from_millis(1));
+            thread::sleep(Duration::from_millis(1));
         }
     }
 
@@ -177,9 +200,9 @@ mod acceptor_and_session_tests {
 
     struct AcceptorFixture {
         sock: std::path::PathBuf,
-        stopping: std::sync::Arc<AtomicBool>,
+        stopping: Arc<AtomicBool>,
         wake: ShutdownWake,
-        sessions: std::sync::Arc<Mutex<Vec<Session>>>,
+        sessions: Arc<Mutex<Vec<Session>>>,
         acceptor: Acceptor,
     }
 
@@ -195,15 +218,15 @@ mod acceptor_and_session_tests {
             let listener = UnixListener::bind(&sock).unwrap();
             listener.set_nonblocking(true).unwrap();
             let (wake, bell) = ShutdownWake::pair().unwrap();
-            let stopping = std::sync::Arc::new(AtomicBool::new(false));
-            let sessions: std::sync::Arc<Mutex<Vec<Session>>> = std::sync::Arc::default();
+            let stopping = Arc::new(AtomicBool::new(false));
+            let sessions: Arc<Mutex<Vec<Session>>> = Arc::default();
             let acceptor = Acceptor {
                 listener,
-                bell: std::sync::Arc::new(bell),
+                bell: Arc::new(bell),
                 user,
                 max_live_sessions,
-                stopping: std::sync::Arc::clone(&stopping),
-                sessions: std::sync::Arc::clone(&sessions),
+                stopping: Arc::clone(&stopping),
+                sessions: Arc::clone(&sessions),
                 cache: Arc::clone(cache),
                 first_file: FileIdentity::new(1, 1),
             };
@@ -221,14 +244,14 @@ mod acceptor_and_session_tests {
         cache: &Arc<ObjectCache>,
         owner_end: UnixStream,
         io_timeout: Duration,
-    ) -> thread::JoinHandle<crate::io::error::Result<()>> {
+    ) -> thread::JoinHandle<io_error::Result<()>> {
         let socket = FrameSocket::new(owner_end)
             .unwrap()
             .with_io_timeout(io_timeout)
             .unwrap();
         let session = ClientSession {
-            socket: std::sync::Arc::new(socket),
-            stopping: std::sync::Arc::default(),
+            socket: Arc::new(socket),
+            stopping: Arc::default(),
             cache: Arc::clone(cache),
             first_file: FileIdentity::new(1, 1),
         };
@@ -292,7 +315,7 @@ mod acceptor_and_session_tests {
         bound_eof_wait(&client);
         wait_until(|| !lock_sessions(&sessions).is_empty());
         let socket = lock_sessions(&sessions)[0].socket.upgrade().unwrap();
-        let (sent, result) = std::sync::mpsc::channel();
+        let (sent, result) = std_mpsc::channel();
         let writer = thread::spawn(move || {
             sent.send(socket.send_all(&[vec![0; 8 << 20]])).unwrap();
         });
@@ -405,10 +428,10 @@ mod acceptor_and_session_tests {
         std::fs::remove_file(&unlinked_sock).unwrap();
         assert!(UnixStream::connect(&unlinked_sock).is_err());
         let accept_thread = thread::spawn(move || acceptor.run());
-        std::thread::sleep(Duration::from_millis(20));
+        thread::sleep(Duration::from_millis(20));
         stopping.store(true, Ordering::Release);
         wake.wake();
-        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std_mpsc::channel();
         thread::spawn(move || {
             accept_thread.join().unwrap();
             let _ = done_tx.send(());
@@ -422,7 +445,7 @@ mod acceptor_and_session_tests {
             .unwrap()
             .unwrap();
         owner_listener.address.remove();
-        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std_mpsc::channel();
         thread::spawn(move || {
             drop(owner_listener);
             let _ = done_tx.send(());
@@ -487,7 +510,7 @@ mod acceptor_and_session_tests {
             // Sleep well past `io_timeout` (50 ms) with either complete silence or one-way
             // streaming `Land` frames that produce no owner reply until `Commit`.
             for chunk in 0..4 {
-                std::thread::sleep(Duration::from_millis(35));
+                thread::sleep(Duration::from_millis(35));
                 if streaming {
                     client_end
                         .write_all(
@@ -567,7 +590,7 @@ mod acceptor_and_session_tests {
             );
 
             // Idle session past `io_timeout` stays alive too.
-            std::thread::sleep(Duration::from_millis(120));
+            thread::sleep(Duration::from_millis(120));
             client_end
                 .write_all(
                     &ClientFrame::KnownSize {
@@ -603,8 +626,8 @@ mod acceptor_and_session_tests {
         client_end.write_all(&100u64.to_le_bytes()[..4]).unwrap();
         let err = session.join().unwrap().unwrap_err();
         assert!(matches!(
-            err,
-            crate::io::error::Error::Io(ref io_err) if io_err.kind() == std::io::ErrorKind::TimedOut
+            &err,
+            io_error::Error::Io(io_err) if io_err.kind() == std::io::ErrorKind::TimedOut
         ));
         drop(client_end);
     }
@@ -613,7 +636,7 @@ mod acceptor_and_session_tests {
     fn session_waker_marks_idle_after_timeout_and_clears_on_wakeup() {
         let (mut client, socket) = UnixStream::pair().unwrap();
         let socket = FrameSocket::new(socket).unwrap();
-        let waker = std::sync::Arc::new(SessionWaker::new().unwrap());
+        let waker = Arc::new(SessionWaker::new().unwrap());
         assert!(!waker.is_idle());
 
         assert!(
@@ -758,8 +781,8 @@ mod acceptor_and_session_tests {
         client_end.write_all(&oversized_len.to_le_bytes()).unwrap();
         let err = session.join().unwrap().unwrap_err();
         assert!(matches!(
-            err,
-            crate::io::error::Error::Io(ref io_err)
+            &err,
+            io_error::Error::Io(io_err)
                 if io_err.kind() == std::io::ErrorKind::InvalidData
         ));
         drop(client_end);
@@ -827,7 +850,7 @@ fn a_session_can_drop_the_owner_while_a_sibling_needs_its_policy_lock() {
         }
     }
 
-    crate::io::test_schedule::TestSchedule::once(|| {
+    TestSchedule::once(|| {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("cache");
         let fs = FileSystem::default();
@@ -845,7 +868,7 @@ fn a_session_can_drop_the_owner_while_a_sibling_needs_its_policy_lock() {
                 None,
                 Arc::clone(&policy) as Arc<dyn PlacementPolicy>,
                 None,
-                crate::io::time::Clock::default(),
+                Clock::default(),
                 #[cfg(feature = "simulation")]
                 None,
             )
@@ -918,13 +941,13 @@ fn batched_starts_resolve_after_retirement_without_republishing_the_old_version(
     use crate::cache::storage::ObjectCache;
     use crate::io::sync::Arc;
 
-    crate::io::test_schedule::TestSchedule::once(|| {
+    TestSchedule::once(|| {
         let cache = ObjectCache::open(
             NonZeroU32::MIN,
             None,
             Arc::new(ClockPolicy::new(NonZeroU32::MIN, NonZeroU32::MIN)),
             None,
-            crate::io::time::Clock::default(),
+            Clock::default(),
             #[cfg(feature = "simulation")]
             None,
         )
@@ -932,7 +955,7 @@ fn batched_starts_resolve_after_retirement_without_republishing_the_old_version(
         let mut reads = ClientReads::new(
             &cache,
             Some(OwnerRegion::test_page()),
-            std::sync::Arc::new(SessionWaker::new().unwrap()),
+            Arc::new(SessionWaker::new().unwrap()),
         );
         let start = |read, path| ClientFrame::StartRead {
             call: read,
@@ -982,7 +1005,7 @@ fn batched_starts_resolve_after_retirement_without_republishing_the_old_version(
 
 #[test]
 fn client_reads_caps_open_reads_and_heap_output_bytes() {
-    crate::io::test_schedule::TestSchedule::once(|| {
+    TestSchedule::once(|| {
         use std::num::NonZeroU32;
         use std::task::Context;
         use std::task::Waker;
@@ -1002,20 +1025,17 @@ fn client_reads_caps_open_reads_and_heap_output_bytes() {
                 None,
                 policy,
                 None,
-                crate::io::time::Clock::default(),
+                Clock::default(),
                 #[cfg(feature = "simulation")]
                 None,
             )
             .unwrap(),
         );
-        let waker = std::sync::Arc::new(SessionWaker::new().unwrap());
-        let task_waker = Waker::from(std::sync::Arc::clone(&waker));
+        let waker = Arc::new(SessionWaker::new().unwrap());
+        let task_waker = Waker::from(Arc::clone(&waker));
         let mut cx = Context::from_waker(&task_waker);
-        let mut reads = ClientReads::new(
-            &cache,
-            Some(OwnerRegion::test_page()),
-            std::sync::Arc::clone(&waker),
-        );
+        let mut reads =
+            ClientReads::new(&cache, Some(OwnerRegion::test_page()), Arc::clone(&waker));
 
         let start = |call, read, bytes| ClientFrame::StartRead {
             call,
@@ -1074,7 +1094,7 @@ fn client_reads_caps_open_reads_and_heap_output_bytes() {
         reads.take(ClientFrame::EndRead { read: 4 }).unwrap();
         reads.take(ClientFrame::EndRead { read: 2 }).unwrap();
         reads.run(&mut cx);
-        let _ = reads.take_outgoing().unwrap();
+        drop(reads.take_outgoing().unwrap());
 
         // Now 16 MiB is free again, so a 4 KiB read is accepted (no immediate Failed frame).
         reads.take(start(5, 5, 4096)).unwrap();
@@ -1100,7 +1120,7 @@ fn client_reads_caps_open_reads_and_heap_output_bytes() {
 
 #[test]
 fn cancelled_heap_read_keeps_budget_reserved_until_in_flight_disk_read_drops_memory() {
-    crate::io::test_schedule::TestSchedule::once(|| {
+    TestSchedule::once(|| {
         use std::num::NonZeroU32;
         use std::task::Context;
         use std::task::Waker;
@@ -1118,11 +1138,11 @@ fn cancelled_heap_read_keeps_budget_reserved_until_in_flight_disk_read_drops_mem
         use crate::io::sync::Arc;
 
         #[cfg(feature = "shuttle")]
-        let file = crate::io::file_system::FileSystem::default()
+        let file = FileSystem::default()
             .open_cache_file(std::path::Path::new("heap-cap-cancel.cache"), false)
             .unwrap();
         #[cfg(not(feature = "shuttle"))]
-        let file = crate::io::file_system::OpenFile::from(tempfile::tempfile().unwrap());
+        let file = OpenFile::from(tempfile::tempfile().unwrap());
 
         let io = IoWorker::new(NonZeroU32::new(4).unwrap(), vec![file]).unwrap();
         let worker = io.clone();
@@ -1137,7 +1157,7 @@ fn cancelled_heap_read_keeps_budget_reserved_until_in_flight_disk_read_drops_mem
                 Some(disk),
                 policy,
                 None,
-                crate::io::time::Clock::default(),
+                Clock::default(),
                 #[cfg(feature = "simulation")]
                 None,
             )
@@ -1156,14 +1176,11 @@ fn cancelled_heap_read_keeps_budget_reserved_until_in_flight_disk_read_drops_mem
         pollster::block_on(cache.admit_written(b"disk-file", "v1", BLOCK_SIZE_U64, &[payload]));
         cache.wait_for_disk_writes();
 
-        let waker = std::sync::Arc::new(SessionWaker::new().unwrap());
-        let task_waker = Waker::from(std::sync::Arc::clone(&waker));
+        let waker = Arc::new(SessionWaker::new().unwrap());
+        let task_waker = Waker::from(Arc::clone(&waker));
         let mut cx = Context::from_waker(&task_waker);
-        let mut reads = ClientReads::new(
-            &cache,
-            Some(OwnerRegion::test_page()),
-            std::sync::Arc::clone(&waker),
-        );
+        let mut reads =
+            ClientReads::new(&cache, Some(OwnerRegion::test_page()), Arc::clone(&waker));
 
         let pause = worker.pausing_next_read();
 
@@ -1183,7 +1200,7 @@ fn cancelled_heap_read_keeps_budget_reserved_until_in_flight_disk_read_drops_mem
             .take(ClientFrame::Finish { call: 2, read: 1 })
             .unwrap();
         reads.run(&mut cx);
-        let _ = reads.take_outgoing().unwrap();
+        drop(reads.take_outgoing().unwrap());
         assert_eq!(reads.heap_output_bytes(), BLOCK_SIZE_U64);
 
         // Wait until `t4-io-worker` holds the lent `AlignedBuf` (`Arc<OutputMemory>`).
@@ -1218,7 +1235,7 @@ fn cancelled_heap_read_keeps_budget_reserved_until_in_flight_disk_read_drops_mem
             vec![OwnerFrame::Failed { call: 3 }]
         );
         reads.take(ClientFrame::EndRead { read: 2 }).unwrap();
-        let _ = reads.take_outgoing().unwrap();
+        drop(reads.take_outgoing().unwrap());
 
         // Resume the paused disk read; once `t4-io-worker` drops the final `Arc<OutputMemory>`,
         // the 1 MiB reservation is released and a full 32 MiB read is accepted.
@@ -1227,12 +1244,12 @@ fn cancelled_heap_read_keeps_budget_reserved_until_in_flight_disk_read_drops_mem
         {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
             while reads.heap_output_bytes() != 0 && std::time::Instant::now() < deadline {
-                std::thread::sleep(std::time::Duration::from_millis(1));
+                thread::sleep(std::time::Duration::from_millis(1));
             }
         }
         #[cfg(feature = "shuttle")]
         while reads.heap_output_bytes() != 0 {
-            crate::io::sync::thread::yield_now();
+            thread::yield_now();
         }
         assert_eq!(reads.heap_output_bytes(), 0);
 
@@ -1256,7 +1273,7 @@ fn cancelled_heap_read_keeps_budget_reserved_until_in_flight_disk_read_drops_mem
 
         reads.take(ClientFrame::EndRead { read: 3 }).unwrap();
         reads.run(&mut cx);
-        let _ = reads.take_outgoing().unwrap();
+        drop(reads.take_outgoing().unwrap());
         assert_eq!(reads.heap_output_bytes(), 0);
 
         // Verify that a warm disk hit served through `ClientReads` (`FuturesUnordered`) wakes the
@@ -1291,7 +1308,7 @@ fn cancelled_heap_read_keeps_budget_reserved_until_in_flight_disk_read_drops_mem
                 }
             }
             if !served_4k {
-                crate::io::sync::thread::yield_now();
+                thread::yield_now();
             }
         }
         assert_eq!(
@@ -1301,13 +1318,13 @@ fn cancelled_heap_read_keeps_budget_reserved_until_in_flight_disk_read_drops_mem
         );
         reads.take(ClientFrame::EndRead { read: 4 }).unwrap();
         reads.run(&mut cx);
-        let _ = reads.take_outgoing().unwrap();
+        drop(reads.take_outgoing().unwrap());
     });
 }
 
 #[test]
 fn client_reads_caps_queued_inbox_bytes_and_frames_and_releases_on_drain_or_end() {
-    crate::io::test_schedule::TestSchedule::once(|| {
+    TestSchedule::once(|| {
         use std::num::NonZeroU32;
         use std::task::Context;
         use std::task::Waker;
@@ -1329,14 +1346,14 @@ fn client_reads_caps_queued_inbox_bytes_and_frames_and_releases_on_drain_or_end(
                 None,
                 policy,
                 None,
-                crate::io::time::Clock::default(),
+                Clock::default(),
                 #[cfg(feature = "simulation")]
                 None,
             )
             .unwrap(),
         );
-        let waker = std::sync::Arc::new(SessionWaker::new().unwrap());
-        let task_waker = Waker::from(std::sync::Arc::clone(&waker));
+        let waker = Arc::new(SessionWaker::new().unwrap());
+        let task_waker = Waker::from(Arc::clone(&waker));
         let mut cx = Context::from_waker(&task_waker);
 
         let start = |read| ClientFrame::StartRead {
@@ -1351,11 +1368,8 @@ fn client_reads_caps_queued_inbox_bytes_and_frames_and_releases_on_drain_or_end(
         };
 
         // 1. Byte cap: 32 x 1 MiB queued `Land` frames reach 32 MiB; the next byte disconnects.
-        let mut reads = ClientReads::new(
-            &cache,
-            Some(OwnerRegion::test_page()),
-            std::sync::Arc::clone(&waker),
-        );
+        let mut reads =
+            ClientReads::new(&cache, Some(OwnerRegion::test_page()), Arc::clone(&waker));
         reads.take(start(1)).unwrap();
         let one_mib = bytes::Bytes::from(vec![0x33; BLOCK_SIZE]);
         for _ in 0..32 {
@@ -1405,11 +1419,8 @@ fn client_reads_caps_queued_inbox_bytes_and_frames_and_releases_on_drain_or_end(
         assert_eq!(reads.queued_inbox_bytes(), 0);
 
         // 2. Popping queued frames during `run()` releases inbox budget for subsequent frames.
-        let mut active = ClientReads::new(
-            &cache,
-            Some(OwnerRegion::test_page()),
-            std::sync::Arc::clone(&waker),
-        );
+        let mut active =
+            ClientReads::new(&cache, Some(OwnerRegion::test_page()), Arc::clone(&waker));
         active.take(start(2)).unwrap();
         active.run(&mut cx);
         active
@@ -1460,21 +1471,21 @@ fn client_reads_caps_queued_inbox_bytes_and_frames_and_releases_on_drain_or_end(
     });
 }
 
-fn cache_with_two_paths() -> crate::cache::storage::ObjectCache {
+fn cache_with_two_paths() -> ObjectCache {
     use std::num::NonZeroU32;
 
     use crate::cache::policy::ClockPolicy;
     use crate::cache::policy::PlacementPolicy;
     use crate::cache::storage::ObjectCache;
 
-    let policy: crate::io::sync::Arc<dyn PlacementPolicy> =
-        crate::io::sync::Arc::new(ClockPolicy::new(NonZeroU32::new(2).unwrap(), None));
+    let policy: Arc<dyn PlacementPolicy> =
+        Arc::new(ClockPolicy::new(NonZeroU32::new(2).unwrap(), None));
     let cache = ObjectCache::open(
         NonZeroU32::new(2).unwrap(),
         None,
         policy,
         None,
-        crate::io::time::Clock::default(),
+        Clock::default(),
         #[cfg(feature = "simulation")]
         None,
     )
@@ -1488,10 +1499,10 @@ fn cache_with_two_paths() -> crate::cache::storage::ObjectCache {
 fn pending_reply() -> (UnixStream, super::ClientSession, super::FrameReceiver) {
     let (mut client, socket) = UnixStream::pair().unwrap();
     let session = super::ClientSession {
-        socket: std::sync::Arc::new(FrameSocket::new(socket).unwrap()),
-        stopping: std::sync::Arc::new(crate::io::sync::atomic::AtomicBool::new(false)),
-        cache: crate::io::sync::Arc::new(cache_with_two_paths()),
-        first_file: crate::io::file_system::FileIdentity::new(1, 1),
+        socket: Arc::new(FrameSocket::new(socket).unwrap()),
+        stopping: Arc::new(AtomicBool::new(false)),
+        cache: Arc::new(cache_with_two_paths()),
+        first_file: FileIdentity::new(1, 1),
     };
     let mut frames = super::FrameReceiver::new(session.socket.try_clone().unwrap());
     client
@@ -1514,12 +1525,12 @@ fn pending_reply() -> (UnixStream, super::ClientSession, super::FrameReceiver) {
 fn close_skips_read_work_between_retirements() {
     use crate::cache::cache_stores::shared::protocol::OwnedPathRetirement;
 
-    crate::io::test_schedule::TestSchedule::once(|| {
+    TestSchedule::once(|| {
         let (mut client, session, mut frames) = pending_reply();
         let mut reads = super::ClientReads::new(
             &session.cache,
             Some(OwnerRegion::test_page()),
-            std::sync::Arc::new(SessionWaker::new().unwrap()),
+            Arc::new(SessionWaker::new().unwrap()),
         );
         let forget = |path: &'static [u8]| ClientFrame::ForgetPath {
             path: path.into(),
@@ -1556,7 +1567,7 @@ fn close_skips_read_work_between_retirements() {
 
 #[test]
 fn failed_reply_drains_retirements_after_close() {
-    crate::io::test_schedule::TestSchedule::once(|| {
+    TestSchedule::once(|| {
         use crate::cache::cache_stores::shared::protocol::OwnedPathRetirement;
         for retirement in [
             ClientFrame::ForgetPath {
@@ -1572,7 +1583,7 @@ fn failed_reply_drains_retirements_after_close() {
             drop(client);
             let error = session.serve_reads(&mut frames, None).unwrap_err();
             assert!(
-                matches!(error, crate::io::error::Error::Io(ref e) if matches!(e.kind(), std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset)),
+                matches!(&error, io_error::Error::Io(e) if matches!(e.kind(), std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset)),
                 "{error}"
             );
             assert_eq!(session.cache.known_size(b"p1"), None);
@@ -1605,8 +1616,8 @@ fn failed_reply_does_not_wait_for_a_partial_tail_or_eof() {
     // Darwin discards writes after peer SHUT_RD. Force EPIPE with the receive half still open.
     #[cfg(target_vendor = "apple")]
     rustix::net::shutdown(&*session.socket, rustix::net::Shutdown::Write).unwrap();
-    let (done, result) = std::sync::mpsc::channel();
-    let owner = std::thread::spawn(move || {
+    let (done, result) = std_mpsc::channel();
+    let owner = thread::spawn(move || {
         let error = session.serve_reads(&mut frames, None).unwrap_err();
         done.send((error, session.cache.known_size(b"p1"))).unwrap();
     });
@@ -1616,7 +1627,7 @@ fn failed_reply_does_not_wait_for_a_partial_tail_or_eof() {
     drop(client);
     owner.join().unwrap();
     assert!(
-        matches!(error, crate::io::error::Error::Io(ref e) if e.kind() == std::io::ErrorKind::BrokenPipe),
+        matches!(&error, io_error::Error::Io(e) if e.kind() == std::io::ErrorKind::BrokenPipe),
         "{error}"
     );
     assert_eq!(size, None);
@@ -1624,7 +1635,7 @@ fn failed_reply_does_not_wait_for_a_partial_tail_or_eof() {
 
 #[test]
 fn client_reads_executes_protocol_v7_forgets_without_object_store_feature() {
-    crate::io::test_schedule::TestSchedule::once(|| {
+    TestSchedule::once(|| {
         use std::task::Context;
         use std::task::Waker;
 
@@ -1632,8 +1643,8 @@ fn client_reads_executes_protocol_v7_forgets_without_object_store_feature() {
         use crate::cache::cache_stores::shared::protocol::OwnedPathRetirement;
         use crate::cache::cache_stores::shared::protocol::OwnerFrame;
         let cache = cache_with_two_paths();
-        let waker = std::sync::Arc::new(SessionWaker::new().unwrap());
-        let task_waker = Waker::from(std::sync::Arc::clone(&waker));
+        let waker = Arc::new(SessionWaker::new().unwrap());
+        let task_waker = Waker::from(Arc::clone(&waker));
         let mut cx = Context::from_waker(&task_waker);
         let mut reads = ClientReads::new(&cache, None, waker);
 

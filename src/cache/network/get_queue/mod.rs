@@ -275,6 +275,10 @@ impl GetQueue {
         self.hand_all(turns);
     }
 
+    #[expect(
+        clippy::expect_used,
+        reason = "The merge group contains at least one indexed GET."
+    )]
     fn group(&self, state: &QueueState, number: u64, first: &WaitingGet) -> Vec<u64> {
         let Some((key, bytes)) = &first.merges else {
             return vec![number];
@@ -311,6 +315,10 @@ impl GetQueue {
         group.into()
     }
 
+    #[expect(
+        clippy::expect_used,
+        reason = "The merge group contains at least one indexed GET."
+    )]
     fn sent(
         &self,
         state: &mut QueueState,
@@ -800,6 +808,10 @@ impl JoinedParts {
         self.parts.front().map(|part| part.bytes.start)
     }
 
+    #[expect(
+        clippy::expect_used,
+        reason = "The previous check found a part at the front."
+    )]
     pub(super) fn take_front(&mut self, piece: &mut Bytes) {
         while let Some(part) = self.parts.front_mut() {
             if !part.take_front(piece) {
@@ -994,76 +1006,87 @@ mod property_tests;
 #[cfg(test)]
 mod tests;
 
-#[cfg(all(test, feature = "shuttle"))]
+#[cfg(test)]
+#[cfg(feature = "shuttle")]
 mod shuttle_tests;
 
-#[cfg(all(test, not(any(feature = "shuttle", loom))))]
-#[test]
-fn arbtest_stall_charges_match_active_permits() {
-    arbtest::arbtest(|u| {
-        let queue = Arc::new(GetQueue::new(NonZeroU64::MAX, 0, true, true));
-        let mut places = Vec::<GetPlace>::new();
-        for &op in u.bytes(u.len().min(128))? {
-            let index = usize::from(op / 5) % places.len().max(1);
-            match op % 5 {
-                0 => queue.state().start_stall_window(),
-                1 => {
-                    queue.state().freeze_stalled();
-                }
-                2 if !places.is_empty() => drop(places.swap_remove(index)),
-                3 if !places.is_empty() => places[index].note_progress(),
-                _ => {
-                    let cost = if op & 128 == 0 {
-                        u64::from(op)
-                    } else {
-                        u64::MAX
-                    };
-                    let mut state = queue.state();
-                    if state.has_room(cost, queue.most) {
-                        places.push(queue.start_place(&mut state, cost));
+#[cfg(test)]
+#[cfg(not(loom))]
+mod charge_tests {
+    use super::*;
+    #[cfg(feature = "shuttle")]
+    use crate::io::sync::thread;
+    #[cfg(feature = "shuttle")]
+    use crate::io::test_schedule::TestSchedule;
+
+    #[cfg(not(any(feature = "shuttle", loom)))]
+    #[test]
+    fn arbtest_stall_charges_match_active_permits() {
+        arbtest::arbtest(|u| {
+            let queue = Arc::new(GetQueue::new(NonZeroU64::MAX, 0, true, true));
+            let mut places = Vec::<GetPlace>::new();
+            for &op in u.bytes(u.len().min(128))? {
+                let index = usize::from(op / 5) % places.len().max(1);
+                match op % 5 {
+                    0 => queue.state().start_stall_window(),
+                    1 => {
+                        queue.state().freeze_stalled();
+                    }
+                    2 if !places.is_empty() => drop(places.swap_remove(index)),
+                    3 if !places.is_empty() => places[index].note_progress(),
+                    _ => {
+                        let cost = if op & 128 == 0 {
+                            u64::from(op)
+                        } else {
+                            u64::MAX
+                        };
+                        let mut state = queue.state();
+                        if state.has_room(cost, queue.most) {
+                            places.push(queue.start_place(&mut state, cost));
+                        }
                     }
                 }
+                let state = queue.state();
+                let expected: u128 = places
+                    .iter()
+                    .filter_map(|place| place.active.tracked())
+                    .filter(|get| !get.is_stalled())
+                    .map(|get| u128::from(get.cost))
+                    .sum();
+                assert_eq!(state.unfrozen, expected);
+                assert_eq!(state.active.len(), places.len());
             }
-            let state = queue.state();
-            let expected: u128 = places
-                .iter()
-                .filter_map(|place| place.active.tracked())
-                .filter(|get| !get.is_stalled())
-                .map(|get| u128::from(get.cost))
-                .sum();
-            assert_eq!(state.unfrozen, expected);
-            assert_eq!(state.active.len(), places.len());
-        }
-        drop(places);
-        assert_eq!(queue.in_flight(), 0);
-        Ok(())
-    });
-}
-
-#[cfg(all(test, feature = "shuttle"))]
-#[test]
-fn progress_races_freeze_and_restores_oversized_charges_once() {
-    crate::io::test_schedule::TestSchedule::check(|| {
-        let queue = Arc::new(GetQueue::new(NonZeroU64::MIN, 0, true, true));
-        let first = Arc::new(queue.start_place(&mut queue.state(), u64::MAX));
-        queue.state().start_stall_window();
-        assert!(queue.state().freeze_stalled());
-        let second = queue.start_place(&mut queue.state(), u64::MAX);
-        queue.state().start_stall_window();
-        let resumed = Arc::clone(&first);
-        let worker = crate::io::sync::thread::spawn(move || {
-            resumed.note_progress();
-            second.note_progress();
-            second
+            drop(places);
+            assert_eq!(queue.in_flight(), 0);
+            Ok(())
         });
-        first.note_progress();
-        queue.state().freeze_stalled();
-        let second = worker.join().unwrap();
-        assert_eq!(queue.state().unfrozen, 2 * u128::from(u64::MAX));
-        drop(first);
-        assert_eq!(queue.in_flight(), u64::MAX);
-        assert!(!queue.state().has_room(1, queue.most));
-        drop(second);
-        assert_eq!(queue.in_flight(), 0);
-    });
+    }
+
+    #[cfg(feature = "shuttle")]
+    #[test]
+    fn progress_races_freeze_and_restores_oversized_charges_once() {
+        TestSchedule::check(|| {
+            let queue = Arc::new(GetQueue::new(NonZeroU64::MIN, 0, true, true));
+            let first = Arc::new(queue.start_place(&mut queue.state(), u64::MAX));
+            queue.state().start_stall_window();
+            assert!(queue.state().freeze_stalled());
+            let second = queue.start_place(&mut queue.state(), u64::MAX);
+            queue.state().start_stall_window();
+            let resumed = Arc::clone(&first);
+            let worker = thread::spawn(move || {
+                resumed.note_progress();
+                second.note_progress();
+                second
+            });
+            first.note_progress();
+            queue.state().freeze_stalled();
+            let second = worker.join().unwrap();
+            assert_eq!(queue.state().unfrozen, 2 * u128::from(u64::MAX));
+            drop(first);
+            assert_eq!(queue.in_flight(), u64::MAX);
+            assert!(!queue.state().has_room(1, queue.most));
+            drop(second);
+            assert_eq!(queue.in_flight(), 0);
+        });
+    }
 }

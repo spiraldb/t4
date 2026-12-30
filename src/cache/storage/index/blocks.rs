@@ -178,6 +178,7 @@ impl BlockTable {
 mod tests {
     use super::*;
     use crate::cache::FileVersionId;
+    use crate::io::test_schedule::TestSchedule;
 
     fn key(file: u64, index: u32) -> BlockKey {
         BlockKey::new(FileVersionId::new(file), index)
@@ -193,7 +194,7 @@ mod tests {
 
     #[test]
     fn insert_replaces_and_returns_the_old_location() {
-        crate::io::test_schedule::TestSchedule::once(|| {
+        TestSchedule::once(|| {
             let table = BlockTable::new();
             assert_eq!(table.get(key(1, 0)), None);
             assert_eq!(table.insert(key(1, 0), disk(5)), None);
@@ -206,7 +207,7 @@ mod tests {
 
     #[test]
     fn install_without_expected_location_keeps_the_first() {
-        crate::io::test_schedule::TestSchedule::once(|| {
+        TestSchedule::once(|| {
             let table = BlockTable::new();
             assert!(table.install(key(1, 0), None, memory(3)));
             assert!(!table.install(key(1, 0), None, memory(4)));
@@ -217,7 +218,7 @@ mod tests {
 
     #[test]
     fn install_with_expected_location_moves_a_block_only_from_there() {
-        crate::io::test_schedule::TestSchedule::once(|| {
+        TestSchedule::once(|| {
             let table = BlockTable::new();
             assert!(!table.install(key(1, 0), Some(memory(3)), disk(4)));
             assert_eq!(table.get(key(1, 0)), None);
@@ -233,7 +234,7 @@ mod tests {
 
     #[test]
     fn remove_if_forgets_a_block_only_where_it_is_expected() {
-        crate::io::test_schedule::TestSchedule::once(|| {
+        TestSchedule::once(|| {
             let table = BlockTable::new();
             assert!(!table.remove_if(key(1, 0), disk(4)));
 
@@ -248,7 +249,7 @@ mod tests {
 
     #[test]
     fn remove_version_stays_within_version_range() {
-        crate::io::test_schedule::TestSchedule::once(|| {
+        TestSchedule::once(|| {
             let table = BlockTable::new();
             let v2 = FileVersionId::new(2);
             table.insert(key(1, BlockKey::INDEX_LIMIT - 1), memory(1));

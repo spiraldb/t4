@@ -1,3 +1,7 @@
+#![expect(
+    clippy::cast_possible_truncation,
+    reason = "The test fixtures use bounded ranges and low bytes for data patterns."
+)]
 use super::*;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -21,6 +25,10 @@ struct ReplayTranscript {
 impl ReplayTranscript {
     const OPS_PER_SEED: usize = 48;
 
+    #[expect(
+        clippy::cognitive_complexity,
+        reason = "The assertions follow one scenario in execution order."
+    )]
     fn run(
         seed: u64,
         observe_sim: bool,
@@ -49,7 +57,7 @@ impl ReplayTranscript {
                 .collect::<Vec<_>>()
         };
         let build = || {
-            let builder = RemoteCache::builder(store.clone())
+            let builder = RemoteCache::builder(Arc::<ReferenceStore>::clone(&store))
                 .with_memory_capacity(memory_blocks * BLOCK)
                 .with_disk_file("nvme0.cache", 2 * BLOCK)
                 .with_disk_file("nvme1.cache", 2 * BLOCK)
@@ -62,7 +70,7 @@ impl ReplayTranscript {
             };
             let cache = builder.build().unwrap();
             assert!(matches!(
-                RemoteCache::builder(store.clone())
+                RemoteCache::builder(Arc::<ReferenceStore>::clone(&store))
                     .with_memory_capacity(BLOCK)
                     .with_disk_file("nvme1.cache", 2 * BLOCK)
                     .with_simulation(&sim)
@@ -261,11 +269,11 @@ impl ReplayTranscript {
         for (step, &op) in ops.iter().enumerate() {
             dead_caches.retain(|(until, _)| *until > step);
             if observe_sim {
-                let _ = (
+                drop((
                     sim.pending_io_count(),
                     sim.has_pending_work(),
                     format!("{sim:?}"),
-                );
+                ));
             }
             match op % 14 {
                 0..=3 => {
@@ -315,7 +323,7 @@ impl ReplayTranscript {
                     // retirement and compaction/replay interactions.
                     let path_idx = (op as usize / 14) % PATH_COUNT;
                     let old = &handles[path_idx][active_version[path_idx]];
-                    let _ = old.try_read_memory(0..512);
+                    drop(old.try_read_memory(0..512));
                     let clone = old.clone();
                     active_version[path_idx] ^= 1;
                     let block_idx = u64::from((op >> 3) % BLOCKS_PER_FILE as u8);
@@ -526,6 +534,10 @@ fn nightly_seeds_select_distinct_operation_schedules() {
 }
 
 #[test]
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "Older Clippy versions count the assertions in this scenario."
+)]
 fn seeded_replay_compaction_and_headroom_faults_preserve_exact_bytes_and_reserve() {
     const LOG: &str = "churn.log";
     const LOG_DEVICE: u64 = 1;
@@ -556,7 +568,7 @@ fn seeded_replay_compaction_and_headroom_faults_preserve_exact_bytes_and_reserve
             sim.set_path_device(LOG, LOG_DEVICE);
             let exec = LocalExecutor::new(sim.clone());
             let build = || {
-                RemoteCache::builder(store.clone())
+                RemoteCache::builder(Arc::<ReferenceStore>::clone(&store))
                     .with_memory_capacity(BLOCK)
                     .with_disk_file("churn.cache", 2 * BLOCK)
                     .with_log_file(LOG)
@@ -713,7 +725,7 @@ fn clock_rotates_two_warm_chunks_beside_sparse_slots_below_reserve() {
     let sim = Simulation::new(91);
     let data = PatternBuilder::bytes(17, (11 * BLOCK) as usize);
     let store = ReferenceStore::new([("stream".into(), Some("v1".into()), data.clone())]);
-    let cache = RemoteCache::builder(store.clone())
+    let cache = RemoteCache::builder(Arc::<ReferenceStore>::clone(&store))
         .with_memory_capacity(BLOCK)
         .with_disk_file("partial.cache", 4 * BLOCK)
         .with_simulation(&sim)
@@ -751,7 +763,7 @@ fn clock_replaces_ram_blocks_when_only_a_disk_tail_fits_below_reserve() {
     let sim = Simulation::new(92);
     let data = PatternBuilder::bytes(23, (9 * BLOCK) as usize + PAGE_SIZE);
     let store = ReferenceStore::new([("tails".into(), Some("v1".into()), data.clone())]);
-    let cache = RemoteCache::builder(store.clone())
+    let cache = RemoteCache::builder(Arc::<ReferenceStore>::clone(&store))
         .with_memory_capacity(BLOCK)
         .with_disk_file("tail.cache", 4 * BLOCK)
         .with_simulation(&sim)

@@ -1,3 +1,7 @@
+#![expect(
+    clippy::cast_possible_truncation,
+    reason = "The test fixtures use bounded ranges and low bytes for data patterns."
+)]
 use std::num::NonZeroU8;
 use std::num::NonZeroU64;
 use std::time::Duration;

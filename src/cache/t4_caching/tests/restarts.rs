@@ -1,5 +1,6 @@
 use super::*;
 use crate::cache::policy::FixedPlacementPolicy;
+use crate::io::test_schedule::TestSchedule;
 
 fn on_disk(inner: &Arc<CountingStore>, dir: &CacheDirectory) -> T4CachingBuilder {
     dir.builder(inner)
@@ -18,7 +19,7 @@ fn read_whole(cache: &T4Caching, meta: &ObjectMeta) -> Bytes {
 
 #[test]
 fn a_cache_built_again_serves_the_disk_tier_its_files_held() {
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         let dir = CacheDirectory::new();
         let inner = Arc::new(CountingStore::default());
         let path = Path::from("a");
@@ -53,7 +54,7 @@ fn a_cache_built_again_serves_the_disk_tier_its_files_held() {
 /// Dropped as its read returns, with the writer yet to take the blocks.
 #[test]
 fn a_drop_writes_the_blocks_waiting_for_disk() {
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         let dir = CacheDirectory::new();
         let inner = Arc::new(CountingStore::default());
         let path = Path::from("a");
@@ -74,7 +75,7 @@ fn a_drop_writes_the_blocks_waiting_for_disk() {
 
 #[test]
 fn a_cache_keeps_its_disk_tier_only_through_a_log_it_names() {
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         let dir = CacheDirectory::new();
         let inner = Arc::new(CountingStore::default());
         let path = Path::from("a");
@@ -116,8 +117,8 @@ fn a_cache_keeps_its_disk_tier_only_through_a_log_it_names() {
 }
 
 #[test]
-fn memorys_blocks_go_with_the_cache() {
-    crate::io::test_schedule::TestSchedule::check(|| {
+fn memory_tier_blocks_go_with_the_cache() {
+    TestSchedule::check(|| {
         let dir = CacheDirectory::new();
         let inner = Arc::new(CountingStore::default());
         let path = Path::from("a");
@@ -139,7 +140,7 @@ fn memorys_blocks_go_with_the_cache() {
 /// Its chunks are other chunks, so the log can't be replayed.
 #[test]
 fn a_cache_of_another_capacity_starts_cold() {
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         let dir = CacheDirectory::new();
         let inner = Arc::new(CountingStore::default());
         let path = Path::from("a");
@@ -171,7 +172,7 @@ fn a_cache_of_another_capacity_starts_cold() {
 /// Until a read names the new version, the size the cache knows is the old one's.
 #[test]
 fn a_file_written_over_between_caches_is_fetched_again() {
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         let dir = CacheDirectory::new();
         let inner = Arc::new(CountingStore::default());
         let path = Path::from("a");
@@ -196,7 +197,7 @@ fn a_file_written_over_between_caches_is_fetched_again() {
 /// so that log no longer matches its files.
 #[test]
 fn a_log_whose_files_another_cache_wrote_keeps_nothing() {
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         let dir = CacheDirectory::new();
         let inner = Arc::new(CountingStore::default());
         let (x, y) = (Path::from("x"), Path::from("y"));

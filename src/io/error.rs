@@ -73,7 +73,8 @@ impl Error {
     }
 }
 
-#[cfg(all(test, any(feature = "simulation", feature = "shuttle")))]
+#[cfg(test)]
+#[cfg(any(feature = "simulation", feature = "shuttle"))]
 mod tests {
     use std::io::ErrorKind;
 

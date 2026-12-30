@@ -246,6 +246,10 @@ impl SimulatedStore {
 }
 
 impl fmt::Display for SimulatedStore {
+    #[expect(
+        clippy::use_debug,
+        reason = "The benchmark reports the selected configuration."
+    )]
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "SimulatedStore({:?} over {})", self.network, self.inner)
     }
@@ -364,6 +368,10 @@ impl ObjectStore for SimulatedStore {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "The test fixtures use bounded ranges and low bytes for data patterns."
+)]
 mod tests {
     use object_store::ObjectStoreExt;
     use object_store::memory::InMemory;

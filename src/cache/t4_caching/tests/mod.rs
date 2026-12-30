@@ -1,3 +1,7 @@
+#![expect(
+    clippy::cast_possible_truncation,
+    reason = "The test fixtures use bounded ranges and low bytes for data patterns."
+)]
 use std::collections::VecDeque;
 use std::future::poll_fn;
 use std::sync::PoisonError;
@@ -55,6 +59,7 @@ use crate::cache::policy::MemoryVictim;
 use crate::cache::policy::PlannedGet;
 use crate::cache::policy::ReadPlan;
 use crate::cache::policy::Tier;
+use crate::io::file_system::OpenFile;
 use crate::io::sync::Mutex;
 use crate::io::sync::atomic::AtomicBool;
 use crate::io::sync::atomic::AtomicUsize;
@@ -108,7 +113,7 @@ impl fmt::Debug for GetHooks {
 type BodyHook = Box<dyn FnOnce(Bytes) -> BoxStream<'static, object_store::Result<Bytes>> + Send>;
 
 #[derive(Default)]
-struct BodyHooks(Mutex<std::collections::VecDeque<BodyHook>>);
+struct BodyHooks(Mutex<VecDeque<BodyHook>>);
 
 impl fmt::Debug for BodyHooks {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -444,7 +449,7 @@ struct CacheDirectory {
     #[cfg(not(feature = "shuttle"))]
     directory: tempfile::TempDir,
     #[cfg(feature = "shuttle")]
-    file_system: crate::io::file_system::FileSystem,
+    file_system: FileSystem,
 }
 
 impl CacheDirectory {
@@ -477,14 +482,10 @@ impl CacheDirectory {
         builder
     }
 
-    fn open_existing(
-        &self,
-        path: &std::path::Path,
-        writable: bool,
-    ) -> std::io::Result<crate::io::file_system::OpenFile> {
+    fn open_existing(&self, path: &std::path::Path, writable: bool) -> std::io::Result<OpenFile> {
         #[cfg(not(feature = "shuttle"))]
         {
-            crate::io::file_system::FileSystem::default().open_existing(path, writable)
+            FileSystem::default().open_existing(path, writable)
         }
         #[cfg(feature = "shuttle")]
         {
@@ -502,7 +503,7 @@ impl CacheDirectory {
         self.file_system.read(path).is_ok()
     }
 
-    fn log(&self) -> std::path::PathBuf {
+    fn log(&self) -> PathBuf {
         self.path().join("cache.log")
     }
 
@@ -733,7 +734,7 @@ impl<F: Fn(&BlockRead<'_>) -> Admit + Send + Sync, P: PlacementPolicy> ScriptedP
 }
 
 impl<F, P, W, A> ScriptedPlacement<F, P, W, A> {
-    fn on_write<W2: Fn(&BlockWrite<'_>) -> Admit + Send + Sync>(
+    fn with_write_policy<W2: Fn(&BlockWrite<'_>) -> Admit + Send + Sync>(
         self,
         write: W2,
     ) -> ScriptedPlacement<F, P, W2, A> {

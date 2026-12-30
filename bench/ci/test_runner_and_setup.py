@@ -35,7 +35,6 @@ from test_support import (
     write_executable,
 )
 
-
 SETUP_METAL_PATH = CI_DIR / "setup-metal.sh"
 
 
@@ -161,8 +160,10 @@ if os.environ.get("RECORD_COLD_DIRS"):
     rec_path.write_text(json.dumps(hist), encoding="utf-8")
 gb_s = 12.6 if len(dirs) > 1 else 4.2
 out.write_text(
-    "cache,label,pass,blocks,in_flight,seconds,gb_per_s,p50_us,p99_us,max_us,misses,wrong,source_gets,read_bytes,p50_ns,mean_ns,cpu_seconds\\n"
-    + "".join(f"T4,{{label}},{{index}},{{blocks}},{{in_flight}},0.500,{{gb_s:.3f}},65.0,250.0,400.0,0,0,0,{{read_bytes}},65000,68000,0.050\\n"
+    "cache,label,pass,blocks,in_flight,seconds,gb_per_s,p50_us,p99_us,max_us,"
+    "misses,wrong,source_gets,read_bytes,p50_ns,mean_ns,cpu_seconds\\n"
+    + "".join(f"T4,{{label}},{{index}},{{blocks}},{{in_flight}},0.500,{{gb_s:.3f}},65.0,250.0,"
+              f"400.0,0,0,0,{{read_bytes}},65000,68000,0.050\\n"
               for index in range(int(args[args.index("--passes") + 1]))),
     encoding="utf-8",
 )
@@ -659,8 +660,7 @@ class TestSetupMetalAndWorkflows(unittest.TestCase):
             env.update(extra_env)
         return subprocess.run(
             ["bash", "-euo", "pipefail", "-c", f'source "{SETUP_METAL_PATH}"\n{bash_snippet}'],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
+            capture_output=True,
             text=True,
             env=env,
             check=False,
@@ -747,7 +747,8 @@ exec(compile(code, "<irq>", "exec"), {{"__name__": "__main__"}})
             ok_irq = self._run_setup_helper(
                 sysfs,
                 procfs,
-                'partition_cpus && assign_and_verify_dedicated_irqs && printf "%s:%s" "$T4_BENCH_VERIFIED_IRQS" "$T4_BENCH_MANAGED_IRQS"',
+                "partition_cpus && assign_and_verify_dedicated_irqs && "
+                'printf "%s:%s" "$T4_BENCH_VERIFIED_IRQS" "$T4_BENCH_MANAGED_IRQS"',
                 extra_env={
                     "PATH": shim_path,
                     "TEST_EPERM_PATH": str(procfs / "irq/41/smp_affinity_list"),

@@ -693,7 +693,7 @@ mod tests {
             .await
             .unwrap();
         store.get_range(&odd, 2..4).await.unwrap();
-        let _: Vec<_> = store.list(None).collect().await;
+        drop(store.list(None).collect::<Vec<_>>().await);
 
         let mut csv = Vec::new();
         trace.write_csv(&mut csv).unwrap();

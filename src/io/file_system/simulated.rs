@@ -24,7 +24,7 @@ use crate::io::error::Result;
 use crate::io::io_task::SimTaskHandle;
 #[cfg(feature = "simulation")]
 use crate::io::io_task::WorkerRequest;
-#[cfg(feature = "simulation")]
+#[cfg(any(feature = "simulation", all(test, feature = "shuttle")))]
 use crate::io::sync::mpsc;
 
 #[cfg(feature = "simulation")]
@@ -182,6 +182,10 @@ impl FileSystem {
     }
 
     #[cfg(all(test, feature = "shuttle"))]
+    #[expect(
+        clippy::expect_used,
+        reason = "The test must create the file before it injects faults."
+    )]
     pub(crate) fn fail_data_writes_to(&self, path: &Path) {
         let mut disk = self.disk();
         let inode = disk.named(path).expect("target file exists");
@@ -426,20 +430,18 @@ impl InMemoryDisk {
             if inode.device == resolved {
                 continue;
             }
-            if inode.opens > 0 {
-                panic!(
-                    "cannot reassign simulated device of open file '{}' ({} -> {resolved}); configure device mappings before opening files",
-                    path.display(),
-                    inode.device
-                );
-            }
-            if inode.data.allocated() > 0 {
-                panic!(
-                    "cannot reassign simulated device of non-empty file '{}' ({} -> {resolved}); configure device mappings before writing files",
-                    path.display(),
-                    inode.device
-                );
-            }
+            assert!(
+                inode.opens == 0,
+                "cannot reassign simulated device of open file '{}' ({} -> {resolved}); configure device mappings before opening files",
+                path.display(),
+                inode.device
+            );
+            assert!(
+                inode.data.allocated() == 0,
+                "cannot reassign simulated device of non-empty file '{}' ({} -> {resolved}); configure device mappings before writing files",
+                path.display(),
+                inode.device
+            );
             updates.push((inode_id, resolved));
         }
 
@@ -630,6 +632,10 @@ impl InMemoryDisk {
         &self.inodes[&inode]
     }
 
+    #[expect(
+        clippy::expect_used,
+        reason = "The disk retains each named or open inode."
+    )]
     fn inode_mut(&mut self, inode: u64) -> &mut Inode {
         self.inodes.get_mut(&inode).expect("a named or open inode")
     }
@@ -768,6 +774,7 @@ impl OpenFile {
     }
 
     #[cfg(feature = "simulation")]
+    #[expect(clippy::expect_used, reason = "Each simulated worker requires a host.")]
     pub(crate) fn host(&self) -> &Arc<dyn SimHost> {
         self.0
             .file_system
@@ -1081,6 +1088,10 @@ impl SparsePages {
         self.size
     }
 
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "The simulation materializes the entire file in memory."
+    )]
     fn read_all(&self) -> Vec<u8> {
         let size = self.size as usize;
         let mut bytes = Vec::with_capacity(size);
@@ -1096,6 +1107,10 @@ impl SparsePages {
     /// # Safety
     ///
     /// `dst` must be valid for `max_len` writable bytes and must not overlap `self.pages`.
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "The destination length bounds the copy."
+    )]
     unsafe fn read_at_ptr(&self, dst: *mut u8, max_len: usize, offset: u64) -> usize {
         let len = self.size.saturating_sub(offset).min(max_len as u64) as usize;
         let mut done = 0;
@@ -1181,15 +1196,15 @@ impl SparsePages {
 
 #[cfg(all(test, feature = "shuttle"))]
 struct PausedWrite {
-    started: crate::io::sync::mpsc::Sender<()>,
-    release: crate::io::sync::mpsc::Receiver<()>,
+    started: mpsc::Sender<()>,
+    release: mpsc::Receiver<()>,
 }
 
 #[cfg(all(test, feature = "shuttle"))]
 impl PausedWrite {
     fn pair() -> (Self, WritePause) {
-        let (announce, started) = crate::io::sync::mpsc::channel();
-        let (release, resume) = crate::io::sync::mpsc::channel();
+        let (announce, started) = mpsc::channel();
+        let (release, resume) = mpsc::channel();
         let paused = PausedWrite {
             started: announce,
             release: resume,
@@ -1197,6 +1212,10 @@ impl PausedWrite {
         (paused, WritePause { started, release })
     }
 
+    #[expect(
+        clippy::unwrap_used,
+        reason = "The test requires both ends of the pause channel."
+    )]
     fn wait(self) {
         self.started.send(()).unwrap();
         self.release.recv().unwrap();
@@ -1205,22 +1224,35 @@ impl PausedWrite {
 
 #[cfg(all(test, feature = "shuttle"))]
 pub(crate) struct WritePause {
-    started: crate::io::sync::mpsc::Receiver<()>,
-    release: crate::io::sync::mpsc::Sender<()>,
+    started: mpsc::Receiver<()>,
+    release: mpsc::Sender<()>,
 }
 
 #[cfg(all(test, feature = "shuttle"))]
 impl WritePause {
+    #[expect(
+        clippy::unwrap_used,
+        reason = "The test requires both ends of the pause channel."
+    )]
     pub(crate) fn wait_until_started(&self) {
         self.started.recv().unwrap();
     }
 
+    #[expect(
+        clippy::unwrap_used,
+        reason = "The test requires both ends of the pause channel."
+    )]
     pub(crate) fn resume(self) {
         self.release.send(()).unwrap();
     }
 }
 
-#[cfg(all(test, feature = "simulation"))]
+#[cfg(test)]
+#[cfg(feature = "simulation")]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "The test fixtures use bounded ranges and low bytes for data patterns."
+)]
 mod tests {
     use std::path::Path;
 

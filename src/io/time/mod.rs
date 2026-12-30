@@ -1,6 +1,11 @@
 //! An owned clock: clones share an epoch, and tests explicitly advance time.
 use std::time::Duration;
 
+#[cfg(all(feature = "shuttle", any(test, t4_simulated)))]
+use crate::io::sync::Mutex;
+#[cfg(all(unix, feature = "shuttle", any(test, t4_simulated)))]
+use crate::io::sync::thread;
+
 #[cfg(feature = "simulation")]
 mod virtual_clock;
 #[cfg(feature = "simulation")]
@@ -11,7 +16,7 @@ pub(crate) use virtual_clock::SimClock;
 struct ManualTime {
     now: Duration,
     #[cfg(unix)]
-    timers: Vec<crate::io::sync::thread::Thread>,
+    timers: Vec<thread::Thread>,
 }
 
 #[derive(Clone)]
@@ -22,7 +27,7 @@ enum ClockInner {
     #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
     System(std::time::Instant),
     #[cfg(all(feature = "shuttle", any(test, t4_simulated)))]
-    Manual(std::sync::Arc<crate::io::sync::Mutex<ManualTime>>),
+    Manual(std::sync::Arc<Mutex<ManualTime>>),
     #[cfg(feature = "simulation")]
     Sim(SimClock),
 }
@@ -57,6 +62,13 @@ impl Clock {
         }
     }
 
+    #[cfg_attr(
+        all(feature = "shuttle", any(test, t4_simulated)),
+        expect(
+            clippy::unwrap_used,
+            reason = "A poisoned manual clock invalidates the schedule."
+        )
+    )]
     pub(crate) fn now(&self) -> Duration {
         match &self.0 {
             #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
@@ -76,7 +88,7 @@ impl Clock {
             #[cfg(all(feature = "shuttle", any(test, t4_simulated)))]
             ClockInner::Manual(_) => {
                 self.advance(duration);
-                crate::io::sync::thread::yield_now();
+                thread::yield_now();
             }
             #[cfg(feature = "simulation")]
             ClockInner::Sim(sim) => {
@@ -86,6 +98,10 @@ impl Clock {
     }
 
     #[cfg(all(unix, feature = "shuttle", any(test, t4_simulated)))]
+    #[expect(
+        clippy::unwrap_used,
+        reason = "A poisoned manual clock invalidates the schedule."
+    )]
     pub(crate) fn advance(&self, duration: Duration) {
         match &self.0 {
             ClockInner::Manual(manual) => {
@@ -111,6 +127,10 @@ impl Clock {
         feature = "object-store",
         any(test, t4_simulated)
     ))]
+    #[expect(
+        clippy::unwrap_used,
+        reason = "A poisoned manual clock invalidates the schedule."
+    )]
     pub(crate) fn timers_waiting(&self) -> usize {
         match &self.0 {
             ClockInner::Manual(manual) => manual.lock().unwrap().timers.len(),
@@ -120,10 +140,14 @@ impl Clock {
     }
 
     #[cfg(all(unix, feature = "shuttle", any(test, t4_simulated)))]
+    #[expect(
+        clippy::unwrap_used,
+        reason = "A poisoned manual clock invalidates the schedule."
+    )]
     pub(crate) fn register_timer(&self) {
         match &self.0 {
             ClockInner::Manual(manual) => {
-                let thread = crate::io::sync::thread::current();
+                let thread = thread::current();
                 let mut time = manual.lock().unwrap();
                 if !time.timers.iter().any(|timer| timer.id() == thread.id()) {
                     time.timers.push(thread);

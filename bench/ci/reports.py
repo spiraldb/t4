@@ -52,8 +52,10 @@ def render_summary_markdown(system: dict[str, Any], records: list[dict[str, Any]
     lines = [
         f"## t4 Benchmarks (`{system['commit'][:10]}`)",
         "",
-        f"- **Host:** `{system['arch']}` · `{system['cpu_count']}` CPUs (`{system['cpu_model']}`) · `{system['mem_gib']}` GiB RAM · kernel `{system['kernel']}`",
-        f"- **Storage:** `nvme_backed={system['nvme_backed']}` · dirs `{', '.join(system['nvme_dirs'])}` · total runtime `{total_seconds:.1f}s`",
+        f"- **Host:** `{system['arch']}` · `{system['cpu_count']}` CPUs (`{system['cpu_model']}`)"
+        f" · `{system['mem_gib']}` GiB RAM · kernel `{system['kernel']}`",
+        f"- **Storage:** `nvme_backed={system['nvme_backed']}` · dirs `{', '.join(system['nvme_dirs'])}`"
+        f" · total runtime `{total_seconds:.1f}s`",
         "",
     ]
     for suite_key, title in SUITE_TITLES:
@@ -81,7 +83,8 @@ def render_summary_markdown(system: dict[str, Any], records: list[dict[str, Any]
             if details.get("resident_paths") is not None:
                 notes.append(f"resident {details['resident_paths']}")
             lines.append(
-                f"| `{rec['name']}` | **{format_value(rec['value'], rec['unit'])}** | `{rec['metric']}` | {', '.join(notes)} |"
+                f"| `{rec['name']}` | **{format_value(rec['value'], rec['unit'])}**"
+                f" | `{rec['metric']}` | {', '.join(notes)} |"
             )
         lines.append("")
     return "\n".join(lines)

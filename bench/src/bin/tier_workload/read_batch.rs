@@ -38,7 +38,7 @@ impl ReadBatch {
     ) -> Result<Vec<u64>, Error>
     where
         F: Fn(usize) -> Fut + Send + Sync + 'static,
-        Fut: std::future::Future<Output = Result<u64, Error>> + Send + 'static,
+        Fut: Future<Output = Result<u64, Error>> + Send + 'static,
     {
         let next = Arc::new(AtomicUsize::new(range.start));
         let end = range.end;
@@ -73,7 +73,7 @@ impl ReadBatch {
         read_fut: Fut,
     ) -> Result<u64, Error>
     where
-        Fut: std::future::Future<Output = Result<Bytes, E>>,
+        Fut: Future<Output = Result<Bytes, E>>,
         E: Into<Error>,
     {
         let op_start = Instant::now();

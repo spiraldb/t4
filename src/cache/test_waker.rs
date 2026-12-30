@@ -1,3 +1,16 @@
+#![expect(
+    clippy::expect_used,
+    clippy::panic,
+    clippy::unwrap_in_result,
+    reason = "An unexpected result fails the scenario."
+)]
+#![cfg_attr(
+    feature = "shuttle",
+    expect(
+        clippy::unwrap_used,
+        reason = "A poisoned callback lock fails the test."
+    )
+)]
 use std::future::Future;
 use std::sync::PoisonError;
 #[cfg(feature = "shuttle")]
@@ -40,17 +53,14 @@ impl ReentrantWaker {
     pub(in crate::cache) fn new(
         on_clone: Option<Box<dyn FnOnce() + Send>>,
         on_drop: Option<Box<dyn FnOnce() + Send>>,
-    ) -> (std::sync::Arc<Self>, Waker) {
-        let state = std::sync::Arc::new(Self {
+    ) -> (Arc<Self>, Waker) {
+        let state = Arc::new(Self {
             on_clone: std::sync::Mutex::new(on_clone),
             on_drop: std::sync::Mutex::new(on_drop),
             cloned: AtomicBool::new(false),
             dropped: AtomicBool::new(false),
         });
-        let raw = RawWaker::new(
-            std::sync::Arc::into_raw(std::sync::Arc::clone(&state)).cast(),
-            &Self::VTABLE,
-        );
+        let raw = RawWaker::new(Arc::into_raw(Arc::clone(&state)).cast(), &Self::VTABLE);
         // SAFETY: `raw` owns one `Arc<Self>` refcount balanced by `wake_raw`/`drop_raw`.
         let waker = unsafe { Waker::from_raw(raw) };
         (state, waker)
@@ -71,25 +81,25 @@ impl ReentrantWaker {
     unsafe fn clone_raw(data: *const ()) -> RawWaker {
         let ptr = data.cast::<Self>();
         // SAFETY: `data` came from `Arc::into_raw` with a live refcount.
-        unsafe { std::sync::Arc::increment_strong_count(ptr) };
-        let state = unsafe { std::sync::Arc::from_raw(ptr) };
+        unsafe { Arc::increment_strong_count(ptr) };
+        let state = unsafe { Arc::from_raw(ptr) };
         state.cloned.store(true, Ordering::Release);
         if let Some(callback) = state.on_clone.lock().unwrap().take() {
             callback();
         }
-        RawWaker::new(std::sync::Arc::into_raw(state).cast(), &Self::VTABLE)
+        RawWaker::new(Arc::into_raw(state).cast(), &Self::VTABLE)
     }
 
     unsafe fn wake_raw(data: *const ()) {
         // SAFETY: `wake` consumes one owned `Arc<Self>` refcount.
-        drop(unsafe { std::sync::Arc::from_raw(data.cast::<Self>()) });
+        drop(unsafe { Arc::from_raw(data.cast::<Self>()) });
     }
 
     unsafe fn wake_by_ref_raw(_data: *const ()) {}
 
     unsafe fn drop_raw(data: *const ()) {
         // SAFETY: `drop` consumes one owned `Arc<Self>` refcount.
-        let state = unsafe { std::sync::Arc::from_raw(data.cast::<Self>()) };
+        let state = unsafe { Arc::from_raw(data.cast::<Self>()) };
         state.dropped.store(true, Ordering::Release);
         if let Some(callback) = state.on_drop.lock().unwrap().take() {
             callback();
@@ -320,7 +330,7 @@ impl HostileCore {
     }
 
     fn assert_no_timeout(&self) {
-        if !std::thread::panicking()
+        if !thread::panicking()
             && let Some(op) = self.lock_state().timed_out_in
         {
             panic!("HostileExecutor detected task-lock deadlock timeout during {op}");
@@ -512,13 +522,14 @@ mod tests {
     use std::sync::atomic::Ordering;
 
     use super::*;
+    use crate::io::test_schedule::TestSchedule;
 
     #[test]
     fn hostile_executor_drives_wakes_and_cancels_under_task_lock() {
-        crate::io::test_schedule::TestSchedule::once(|| {
+        TestSchedule::once(|| {
             let exec = HostileExecutor::default();
-            let hook_fired = std::sync::Arc::new(AtomicBool::new(false));
-            let hook_flag = std::sync::Arc::clone(&hook_fired);
+            let hook_fired = Arc::new(AtomicBool::new(false));
+            let hook_flag = Arc::clone(&hook_fired);
             exec.arm_on_wake(move || {
                 hook_flag.store(true, Ordering::Release);
             });

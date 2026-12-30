@@ -34,12 +34,15 @@ use crate::cache::cache_stores::shared::spin_wait::SpinWait;
 use crate::cache::policy::Io;
 use crate::cache::policy::IoEvent;
 use crate::cache::policy::ReadPolicy;
+#[cfg(feature = "object-store")]
+use crate::cache::storage::PathTable;
 use crate::io::error::Error;
 use crate::io::error::Result;
 use crate::io::file_system::FileSystem;
 use crate::io::io_task::TaskCompletion;
 use crate::io::sync::Arc;
 use crate::io::sync::Mutex;
+use crate::io::sync::MutexGuard;
 use crate::io::sync::atomic::AtomicBool;
 #[cfg(test)]
 use crate::io::sync::atomic::AtomicU64;
@@ -49,13 +52,13 @@ use crate::io::sync::thread::{self};
 use crate::io::waker_relay::WakerRelay;
 
 pub(in crate::cache) struct OwnerConnection {
-    region: Option<std::sync::Arc<ClientRegion>>,
-    lent: std::sync::Arc<LentSpans>,
+    region: Option<Arc<ClientRegion>>,
+    lent: Arc<LentSpans>,
     #[cfg(test)]
-    traffic: std::sync::Arc<Traffic>,
-    calls: std::sync::Arc<CallTable>,
+    traffic: Arc<Traffic>,
+    calls: Arc<CallTable>,
     number: u64,
-    outgoing: std::sync::Arc<FrameSender>,
+    outgoing: Arc<FrameSender>,
     reader: Option<JoinHandle<()>>,
 }
 
@@ -107,11 +110,7 @@ impl OwnerConnection {
         include_region: bool,
         #[cfg(all(feature = "shuttle", any(test, t4_simulated)))]
         transport: &super::super::protocol::Transport,
-    ) -> Result<(
-        FrameSocket,
-        FrameReceiver,
-        Option<std::sync::Arc<ClientRegion>>,
-    )> {
+    ) -> Result<(FrameSocket, FrameReceiver, Option<Arc<ClientRegion>>)> {
         let cache_file = file_system.open_existing(first_file, true)?;
         let address = OwnerAddress::of(
             cache_file.identity()?,
@@ -138,7 +137,7 @@ impl OwnerConnection {
         let mut frames = FrameReceiver::new(socket.try_clone()?);
         let welcome = frames
             .receive(Self::WELCOME_BYTES)?
-            .ok_or(io::Error::from(io::ErrorKind::UnexpectedEof))?;
+            .ok_or_else(|| io::Error::from(io::ErrorKind::UnexpectedEof))?;
         let OwnerFrame::Welcome {
             version,
             region: mapped,
@@ -178,7 +177,7 @@ impl OwnerConnection {
     fn start(
         socket: FrameSocket,
         frames: FrameReceiver,
-        region: Option<std::sync::Arc<ClientRegion>>,
+        region: Option<Arc<ClientRegion>>,
         #[cfg(feature = "object-store")] retirements: Arc<Mutex<ClientRetirements>>,
         number: u64,
     ) -> Result<Self> {
@@ -196,35 +195,35 @@ impl OwnerConnection {
     pub(in crate::cache::cache_stores::shared) fn start_with_call_timeout(
         socket: FrameSocket,
         frames: FrameReceiver,
-        region: Option<std::sync::Arc<ClientRegion>>,
+        region: Option<Arc<ClientRegion>>,
         #[cfg(feature = "object-store")] retirements: Arc<Mutex<ClientRetirements>>,
         number: u64,
         call_timeout: Duration,
     ) -> Result<Self> {
         #[cfg(all(feature = "shuttle", any(test, t4_simulated)))]
         let _ = call_timeout;
-        let outgoing = std::sync::Arc::new(FrameSender::start(socket)?);
+        let outgoing = Arc::new(FrameSender::start(socket)?);
         let mut frames = frames;
-        let calls = std::sync::Arc::new(CallTable {
+        let calls = Arc::new(CallTable {
             #[cfg(feature = "object-store")]
             retirements,
             relay: outgoing.share_shutdown_and_relay(&mut frames),
             #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
-            outgoing: std::sync::Arc::downgrade(&outgoing),
+            outgoing: Arc::downgrade(&outgoing),
             owner_gone: AtomicBool::new(false),
             calls: Mutex::default(),
         });
-        let lent = std::sync::Arc::new(LentSpans::default());
+        let lent = Arc::new(LentSpans::default());
         #[cfg(test)]
-        let traffic = std::sync::Arc::new(Traffic::default());
+        let traffic = Arc::new(Traffic::default());
         let reader = OwnerFrames {
             frames,
-            calls: std::sync::Arc::clone(&calls),
-            lent: std::sync::Arc::clone(&lent),
+            calls: Arc::clone(&calls),
+            lent: Arc::clone(&lent),
             #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
             call_timeout,
             #[cfg(test)]
-            traffic: std::sync::Arc::clone(&traffic),
+            traffic: Arc::clone(&traffic),
         };
         let reader = thread::Builder::new()
             .name("t4-client-reader".into())
@@ -369,7 +368,7 @@ impl OwnerConnection {
         &self,
         path: &[u8],
     ) -> Result<Option<u64>> {
-        if path.len() > crate::cache::storage::PathTable::MAX_PATH_LEN {
+        if path.len() > PathTable::MAX_PATH_LEN {
             return Ok(None);
         }
         self.size_request(|call| ClientFrame::KnownSize {
@@ -409,7 +408,7 @@ impl OwnerConnection {
         region.span(len)
     }
 
-    pub(super) fn keep_until_ended(&self, read: u64, spans: Vec<std::sync::Arc<RegionSpan>>) {
+    pub(super) fn keep_until_ended(&self, read: u64, spans: Vec<Arc<RegionSpan>>) {
         self.lent.keep_until_ended(read, spans);
     }
 
@@ -436,9 +435,7 @@ impl OwnerConnection {
     }
 
     #[cfg(all(test, feature = "object-store"))]
-    pub(in crate::cache::cache_stores::shared) fn region(
-        &self,
-    ) -> Option<&std::sync::Arc<ClientRegion>> {
+    pub(in crate::cache::cache_stores::shared) fn region(&self) -> Option<&Arc<ClientRegion>> {
         self.region.as_ref()
     }
 
@@ -491,7 +488,7 @@ impl Drop for OwnerConnection {
     fn drop(&mut self) {
         self.outgoing.close();
         if let Some(reader) = self.reader.take() {
-            let _ = reader.join();
+            drop(reader.join());
         }
     }
 }
@@ -500,7 +497,7 @@ struct CallTable {
     #[cfg(feature = "object-store")]
     retirements: Arc<Mutex<ClientRetirements>>,
     // Socket threads must never wait for an executor lock across a join.
-    relay: std::sync::Arc<WakerRelay>,
+    relay: Arc<WakerRelay>,
     #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
     outgoing: std::sync::Weak<FrameSender>,
     owner_gone: AtomicBool,
@@ -560,6 +557,7 @@ struct CallState {
 }
 
 impl CallState {
+    #[expect(clippy::expect_used, reason = "The active call owns this read number.")]
     fn events(&mut self, read: u64) -> &mut ReadEvents {
         self.reads.get_mut(&read).expect("live read number")
     }
@@ -617,18 +615,18 @@ impl CallSlots {
 }
 
 impl CallTable {
-    fn wait(self: &std::sync::Arc<Self>) -> Result<WaitingCall> {
+    fn wait(self: &Arc<Self>) -> Result<WaitingCall> {
         let [call] = self.register(&mut self.calls(), None, [true])?;
         Ok(call)
     }
 
-    fn wait_for_read(self: &std::sync::Arc<Self>, read: u64, armed: bool) -> Result<WaitingCall> {
+    fn wait_for_read(self: &Arc<Self>, read: u64, armed: bool) -> Result<WaitingCall> {
         let [call] = self.register(&mut self.calls(), Some(read), [armed])?;
         Ok(call)
     }
 
     /// Admit the read and both calls together. Excess reads bypass the shared owner.
-    fn start_read(self: &std::sync::Arc<Self>) -> Result<Option<(u64, [WaitingCall; 2])>> {
+    fn start_read(self: &Arc<Self>) -> Result<Option<(u64, [WaitingCall; 2])>> {
         let mut calls = self.calls();
         if calls.reads.len() >= MAX_OPEN_READS {
             return Ok(None);
@@ -641,7 +639,7 @@ impl CallTable {
     }
 
     fn register<const N: usize>(
-        self: &std::sync::Arc<Self>,
+        self: &Arc<Self>,
         calls: &mut CallState,
         collect_for: Option<u64>,
         armed: [bool; N],
@@ -668,7 +666,7 @@ impl CallTable {
                 armed_at: if armed[idx] { now } else { None },
             });
             WaitingCall {
-                table: std::sync::Arc::clone(self),
+                table: Arc::clone(self),
                 number,
                 answer,
                 allow_spin: true,
@@ -681,7 +679,7 @@ impl CallTable {
     // independent of the claim can distinguish that wait from a silent owner.
     #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
     fn check_progress(
-        self: &std::sync::Arc<Self>,
+        self: &Arc<Self>,
         last_read: Option<std::time::Instant>,
         timeout: Duration,
         probe: &mut Option<WaitingCall>,
@@ -814,14 +812,14 @@ impl CallTable {
         ))
     }
 
-    fn calls(&self) -> crate::io::sync::MutexGuard<'_, CallState> {
+    fn calls(&self) -> MutexGuard<'_, CallState> {
         self.calls.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
 /// Dropped unanswered, the call is given up: the owner never answers a read's calls once it ends.
 pub(super) struct WaitingCall {
-    table: std::sync::Arc<CallTable>,
+    table: Arc<CallTable>,
     number: u64,
     answer: Arc<TaskCompletion<Reply>>,
     allow_spin: bool,
@@ -922,11 +920,11 @@ impl Drop for WaitingCall {
 /// A closed connection ends none: the owner may still be landing bytes staged in them.
 #[derive(Default)]
 struct LentSpans {
-    reads: Mutex<BTreeMap<u64, Vec<std::sync::Arc<RegionSpan>>>>,
+    reads: Mutex<BTreeMap<u64, Vec<Arc<RegionSpan>>>>,
 }
 
 impl LentSpans {
-    fn keep_until_ended(&self, read: u64, spans: Vec<std::sync::Arc<RegionSpan>>) {
+    fn keep_until_ended(&self, read: u64, spans: Vec<Arc<RegionSpan>>) {
         if spans.is_empty() {
             return;
         }
@@ -938,9 +936,7 @@ impl LentSpans {
         drop(spans);
     }
 
-    fn reads(
-        &self,
-    ) -> crate::io::sync::MutexGuard<'_, BTreeMap<u64, Vec<std::sync::Arc<RegionSpan>>>> {
+    fn reads(&self) -> MutexGuard<'_, BTreeMap<u64, Vec<Arc<RegionSpan>>>> {
         self.reads.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
@@ -956,12 +952,12 @@ impl Drop for LentSpans {
 
 struct OwnerFrames {
     frames: FrameReceiver,
-    calls: std::sync::Arc<CallTable>,
-    lent: std::sync::Arc<LentSpans>,
+    calls: Arc<CallTable>,
+    lent: Arc<LentSpans>,
     #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
     call_timeout: Duration,
     #[cfg(test)]
-    traffic: std::sync::Arc<Traffic>,
+    traffic: Arc<Traffic>,
 }
 
 #[cfg(test)]
@@ -983,7 +979,7 @@ impl Drop for OwnerFramesShutdown<'_> {
 impl OwnerFrames {
     fn run(mut self) {
         let shutdown = OwnerFramesShutdown(&mut self);
-        let _ = shutdown.0.take_frames();
+        drop(shutdown.0.take_frames());
     }
 
     fn take_frames(&mut self) -> Result<()> {

@@ -230,7 +230,10 @@ fn regression_caller_pins_exhaustion_and_interleaved_reads() {
     let source = SingleObjectSource::new(content);
 
     for memory_blocks in [1u64, 2] {
-        for (_dir, cache) in RegressionRunner::build_remote_caches(source.clone(), memory_blocks) {
+        for (_dir, cache) in RegressionRunner::build_remote_caches(
+            Arc::<SingleObjectSource>::clone(&source),
+            memory_blocks,
+        ) {
             let file = cache.open("pins", Some("v1".into()), size);
             block_on(async {
                 let r0 = 137..(PAGE_SIZE + 513);
@@ -246,7 +249,7 @@ fn regression_caller_pins_exhaustion_and_interleaved_reads() {
                 assert_eq!(pin_b.as_ref(), &content.bytes(r0.clone())[..]);
                 PageAlignment::assert_offset(&pin_a, r0.start, "pin_a");
                 PageAlignment::assert_offset(&pin_b, r0.start, "pin_b");
-                if let Some(ref hit) = pin_c {
+                if let Some(hit) = &pin_c {
                     assert_eq!(hit.as_ref(), &content.bytes(r0.clone())[..]);
                     PageAlignment::assert_offset(hit, r0.start, "pin_c");
                 }

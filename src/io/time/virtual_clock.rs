@@ -14,6 +14,8 @@ use std::time::Duration;
 
 use futures_util::future::BoxFuture;
 
+use crate::io::sync::catch_foreign_unwind;
+
 #[derive(Clone, Debug, Default)]
 pub(crate) struct SimClock {
     state: Arc<Mutex<SimClockState>>,
@@ -51,7 +53,7 @@ impl SimClock {
             count
         };
         for waker in expired {
-            crate::io::sync::catch_foreign_unwind(|| waker.wake());
+            catch_foreign_unwind(|| waker.wake());
         }
         woken_count
     }

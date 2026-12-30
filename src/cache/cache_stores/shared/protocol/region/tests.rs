@@ -1,3 +1,7 @@
+#![expect(
+    clippy::cast_possible_truncation,
+    reason = "The test fixtures use bounded ranges and low bytes for data patterns."
+)]
 use std::io::Write;
 use std::os::fd::AsFd;
 
@@ -147,9 +151,7 @@ fn copy_staged_volatile_handles_unaligned_spans() {
         for len in [0, 1, 2, 5, 7, 8, 9, 15, 16, 24, 29, 31, 32, 57] {
             let mut copied = vec![0; len];
             // SAFETY: The source fits in backing. The destination holds len bytes.
-            unsafe {
-                super::SharedMapping::copy_volatile(base.add(offset), copied.as_mut_ptr(), len)
-            };
+            unsafe { SharedMapping::copy_volatile(base.add(offset), copied.as_mut_ptr(), len) };
             assert_eq!(
                 &copied[..],
                 &backing[offset..offset + len],

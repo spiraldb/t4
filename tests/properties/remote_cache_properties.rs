@@ -1,8 +1,14 @@
+#![expect(
+    clippy::cast_possible_truncation,
+    reason = "The test fixtures use bounded ranges and low bytes for data patterns."
+)]
 use std::collections::BTreeMap;
 use std::ops::Range;
 use std::pin::pin;
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
 use std::task::Context;
 use std::task::Poll;
 use std::task::Waker;
@@ -433,7 +439,7 @@ struct RemoteVersion {
 struct VersionedRemoteSource {
     entries: Mutex<BTreeMap<(String, Option<String>), RemoteVersion>>,
     chunk_script: ByteScript,
-    get_count: std::sync::atomic::AtomicUsize,
+    get_count: AtomicUsize,
 }
 
 impl VersionedRemoteSource {
@@ -492,7 +498,7 @@ impl VersionedRemoteSource {
 
     #[cfg(unix)]
     fn open_logged_cache(self: &Arc<Self>, dir: &tempfile::TempDir) -> RemoteCache {
-        RemoteCache::builder(self.clone())
+        RemoteCache::builder(Arc::<VersionedRemoteSource>::clone(self))
             .with_memory_capacity(2 * BLOCK_SIZE)
             .with_disk_file(dir.path().join("cache"), 4 * BLOCK_SIZE)
             .with_log_file(dir.path().join("log"))
@@ -505,7 +511,7 @@ impl VersionedRemoteSource {
 
     #[cfg(unix)]
     fn get_count(&self) -> usize {
-        self.get_count.load(std::sync::atomic::Ordering::Relaxed)
+        self.get_count.load(Ordering::Relaxed)
     }
 
     #[cfg(unix)]
@@ -546,8 +552,7 @@ impl RemoteStorage for VersionedRemoteSource {
         version: Option<&str>,
         range: Range<u64>,
     ) -> RemoteResult<RemoteByteStream> {
-        self.get_count
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.get_count.fetch_add(1, Ordering::Relaxed);
         let content = self
             .entries
             .lock()
@@ -729,7 +734,7 @@ impl RemoteHarness {
             RemotePolicyMode::SpilloverScripted { script, .. } => script.clone(),
         };
         let source = VersionedRemoteSource::new(&scenario.handles, chunk_script);
-        let source_dyn: Arc<dyn RemoteStorage> = source.clone();
+        let source_dyn: Arc<dyn RemoteStorage> = Arc::<VersionedRemoteSource>::clone(&source);
         #[cfg(unix)]
         let (dir, mut cache) = Self::build_cache(scenario, Arc::clone(&source_dyn));
         #[cfg(not(unix))]
@@ -816,13 +821,13 @@ impl RemoteHarness {
                             let (_, content) = &files[*handle];
                             let expected =
                                 ByteRange::Bounded(range.clone()).resolve(content.size());
-                            let _ = Self::verify_read_outcome(
+                            drop(Self::verify_read_outcome(
                                 actual,
                                 expected,
                                 content,
                                 range,
                                 "RemoteFile concurrent read",
-                            );
+                            ));
                         }
                     }
                     RemoteOp::AdmitCommitted {
@@ -917,13 +922,13 @@ impl RemoteHarness {
                             ready
                         };
                         if let Some(actual) = completed {
-                            let _ = Self::verify_read_outcome(
+                            drop(Self::verify_read_outcome(
                                 actual,
                                 expected,
                                 content,
                                 range,
                                 "RemoteFile::read (completed before cancel)",
-                            );
+                            ));
                         }
                     }
                     #[cfg(unix)]
@@ -984,7 +989,7 @@ impl RemoteHarness {
             #[cfg(feature = "__fuzz")]
             Self::assert_at_rest(&cache);
         });
-        let _ = dir;
+        drop(dir);
     }
 }
 
@@ -1226,7 +1231,7 @@ impl PeerWakeSignal {
 #[derive(Default)]
 struct VirtualClock {
     now: Duration,
-    alarms: std::collections::BTreeMap<Duration, Vec<std::sync::Weak<TestGate>>>,
+    alarms: BTreeMap<Duration, Vec<std::sync::Weak<TestGate>>>,
 }
 
 impl VirtualClock {
@@ -1370,7 +1375,7 @@ impl RemoteStorage for StalledSource {
         };
         let mut bytes = Bytes::from(self.content.bytes(range.clone()));
         if index == 0 {
-            let gate = self.first_gate.clone();
+            let gate = Arc::clone(&self.first_gate);
             let n = if self.partial {
                 bytes.len().min(PAGE_SIZE as usize) / 2
             } else {
@@ -1391,8 +1396,8 @@ impl RemoteStorage for StalledSource {
                 assert_eq!(range, 2 * BLOCK_SIZE..self.content.size());
                 let head = bytes.split_to(PAGE_SIZE as usize);
                 let next = bytes.split_to(17);
-                let extra = self.extra.clone();
-                let finish = self.finish.clone();
+                let extra = Arc::clone(&self.extra);
+                let finish = Arc::clone(&self.finish);
                 return Ok(Box::pin(
                     stream::iter([Ok(head)])
                         .chain(stream::once(async move {
@@ -1547,6 +1552,13 @@ impl<'a> Arbitrary<'a> for StalledPeerScenario {
 struct StalledPeerHarness;
 
 impl StalledPeerHarness {
+    #[cfg_attr(
+        feature = "simulation",
+        expect(
+            clippy::cognitive_complexity,
+            reason = "The assertions follow one scenario in execution order."
+        )
+    )]
     fn run(scenario: &StalledPeerScenario) {
         let content = ObjectContent::new(77, scenario.file_size);
         let first_gate = Arc::new(TestGate::default());
@@ -1558,9 +1570,9 @@ impl StalledPeerHarness {
             sim: t4::sim::Simulation::new(17),
             content,
             target: scenario.stall_target,
-            first_gate: first_gate.clone(),
+            first_gate: Arc::clone(&first_gate),
             partial: scenario.stall_after_partial,
-            clock: clock.clone(),
+            clock: Arc::clone(&clock),
             calls: Mutex::new(Vec::new()),
             extra: Arc::new(TestGate::default()),
             finish: Arc::new(TestGate::default()),
@@ -1571,14 +1583,14 @@ impl StalledPeerHarness {
             if merged {
                 builder = builder.with_simulation(&source.sim);
             }
-            let timers = clock.clone();
+            let timers = Arc::clone(&clock);
             builder = builder
                 .with_memory_capacity(scenario.memory_blocks * BLOCK_SIZE)
                 .with_direct_io(false)
                 .with_read_policy(PeerReads {
                     mode: scenario.read_policy,
                     stragglers: RaceStragglers::default(),
-                    delays: delays.clone(),
+                    delays: Arc::clone(&delays),
                 })
                 .with_sleep(move |delay| timers.lock().unwrap().sleep(delay))
                 .with_waiting_gets_merged(scenario.merged_up_to_blocks * BLOCK_SIZE)
@@ -1609,7 +1621,7 @@ impl StalledPeerHarness {
             let built_disk = scenario.disk_blocks.map(|disk_blocks| {
                 let dir = tempfile::tempdir().expect("tempdir");
                 let builder = configure(RemoteCache::builder(
-                    source.clone() as Arc<dyn RemoteStorage>
+                    Arc::clone(&source) as Arc<dyn RemoteStorage>
                 ))
                 .with_disk_file(dir.path().join("stall.cache"), disk_blocks * BLOCK_SIZE);
                 (Some(dir), builder.build().unwrap())
@@ -1617,7 +1629,7 @@ impl StalledPeerHarness {
             #[cfg(unix)]
             let pair = built_disk.unwrap_or_else(|| {
                 let cache = configure(RemoteCache::builder(
-                    source.clone() as Arc<dyn RemoteStorage>
+                    Arc::clone(&source) as Arc<dyn RemoteStorage>
                 ))
                 .build()
                 .expect("memory-only stalled-peer RemoteCache builds");
@@ -1627,7 +1639,7 @@ impl StalledPeerHarness {
             let pair = (
                 None::<tempfile::TempDir>,
                 configure(RemoteCache::builder(
-                    source.clone() as Arc<dyn RemoteStorage>
+                    Arc::clone(&source) as Arc<dyn RemoteStorage>
                 ))
                 .build()
                 .expect("memory-only stalled-peer RemoteCache builds"),
@@ -1745,7 +1757,7 @@ impl StalledPeerHarness {
         // Follow-up read verifies the late or dropped stalled reader left cached blocks coherent.
         let verify_range = 0..scenario.file_size.min(BLOCK_SIZE + 513);
         let after = block_on(file.read(verify_range.clone(), None)).unwrap();
-        assert_eq!(after.as_ref(), &content.bytes(verify_range.clone())[..]);
+        assert_eq!(after.as_ref(), &content.bytes(verify_range)[..]);
         PageAlignment::assert_offset(&after, 0, "post-stall coherence read");
         drop(after);
 
@@ -1794,7 +1806,7 @@ fn remote_cache_stalled_peer_deterministic_seeds() {
             saw_tight_cap |= scenario.network_cap_blocks == Some(1);
             StalledPeerHarness::run(&scenario);
             if completed == 0 {
-                let mut merged = scenario.clone();
+                let mut merged = scenario;
                 merged.placement = StallPlacementMode::Discard;
                 #[cfg(unix)]
                 {

@@ -1,8 +1,9 @@
 use super::*;
+use crate::io::test_schedule::TestSchedule;
 
 #[test]
 fn a_read_policy_splits_a_run_into_gets() {
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         let reads = ScriptedReads::one_per_block();
         let (_dir, store, inner, _, data) = planned_by(&reads, Admit::Memory);
         let path = Path::from("a");
@@ -23,7 +24,7 @@ fn a_read_policy_splits_a_run_into_gets() {
 
 #[test]
 fn a_get_merged_over_a_hit_drops_its_bytes() {
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         let reads = ScriptedReads::new(|read| ReadPlan::new(vec![PlannedGet::once(read.blocks())]));
         let (_dir, store, inner, remote_reads, data) = planned_by(&reads, Admit::Memory);
         let path = Path::from("a");
@@ -54,7 +55,7 @@ fn a_get_merged_over_a_hit_drops_its_bytes() {
 
 #[test]
 fn a_widened_get_caches_past_the_read() {
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         let reads = ScriptedReads::new(|read| {
             ReadPlan::new(vec![PlannedGet::once(
                 read.blocks().start..read.file_blocks(),
@@ -81,7 +82,7 @@ fn a_widened_get_caches_past_the_read() {
 
 #[test]
 fn racing_gets_take_the_first_answer() {
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         let three = std::num::NonZeroU8::new(3).unwrap();
         let reads = ScriptedReads::new(move |read| {
             ReadPlan::new(
@@ -166,7 +167,7 @@ fn late_racing() -> ScriptedReads {
 
 #[test]
 fn a_straggling_get_is_raced_for_the_rest_of_its_body() {
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         let reads = late_racing();
         let inner = Arc::new(CountingStore::default());
         // The timer is done once the store's stalled body is waited on.
@@ -208,7 +209,7 @@ fn a_straggling_get_is_raced_for_the_rest_of_its_body() {
 
 #[test]
 fn a_late_race_waits_for_its_timer() {
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         let never = |_| pending().boxed();
         let timers: [Option<TestSleep>; 2] = [None, Some(Box::new(never))];
         for sleep in timers {
@@ -234,7 +235,7 @@ fn a_late_race_waits_for_its_timer() {
 /// The late request may answer while the first waits for memory to land a piece.
 #[test]
 fn a_late_race_won_mid_landing_loses_no_bytes() {
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         let reads = late_racing();
         let inner = Arc::new(CountingStore::default());
         let at_once = |_| std::future::ready(()).boxed();
@@ -273,7 +274,7 @@ impl Stage {
 
 #[test]
 fn a_mismatched_late_race_body_fails_without_breaking_the_first() {
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         for late_len in [(MIB / 8) as usize, MIB as usize] {
             let reads = late_racing();
             let inner = Arc::new(CountingStore::default());
@@ -311,7 +312,7 @@ fn a_mismatched_late_race_body_fails_without_breaking_the_first() {
                     self.0.set(4);
                 }
             }
-            let late_stage = stage.clone();
+            let late_stage = stage;
             inner.next_body(move |body| {
                 late_stage.set(2);
                 let mut piece = body.to_vec();
@@ -357,7 +358,7 @@ fn a_mismatched_late_race_body_fails_without_breaking_the_first() {
 
 #[test]
 fn a_get_is_heard_landed_after_it_finished() {
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         let reads = ScriptedReads::new(|read| FetchRuns::default().plan(read));
         let (_dir, store, _inner, _, data) = planned_by(&reads, Admit::Disk);
         assert_eq!(
@@ -378,7 +379,7 @@ fn a_get_is_heard_landed_after_it_finished() {
 
 #[test]
 fn a_plan_the_cache_cant_carry_out_fetches_the_runs() {
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         let reads = ScriptedReads::new(|_| ReadPlan::default());
         let (_dir, store, inner, _, data) = planned_by(&reads, Admit::Memory);
         assert_eq!(
@@ -391,7 +392,7 @@ fn a_plan_the_cache_cant_carry_out_fetches_the_runs() {
 
 #[test]
 fn the_callers_intent_reaches_both_policies() {
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         let reads = ScriptedReads::new(|read| FetchRuns::default().plan(read));
         let (_dir, store, _inner, remote_reads, data) = planned_by(&reads, Admit::Memory);
         let mut options = GetOptions {
@@ -417,7 +418,7 @@ fn the_callers_intent_reaches_both_policies() {
 
 #[test]
 fn the_read_policy_hears_reads_from_disk() {
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         let reads = ScriptedReads::new(|read| FetchRuns::default().plan(read));
         let (_dir, store, _inner, _, data) = planned_by(&reads, Admit::Disk);
         let path = Path::from("a");
@@ -439,7 +440,7 @@ fn the_read_policy_hears_reads_from_disk() {
 
 #[test]
 fn a_reads_gets_go_out_before_its_disk_reads_are_waited_on() {
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         let reads = ScriptedReads::new(|read| FetchRuns::default().plan(read));
         let (_dir, store, _inner, _, data) = planned_by(&reads, Admit::Disk);
         let path = Path::from("a");
@@ -509,7 +510,7 @@ fn block_start(block: u64) -> Range<u64> {
 
 #[test]
 fn gets_past_the_cap_wait_for_a_place() {
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         for (most, out) in [(MIB, 1), (8 * MIB, 3)] {
             let inner = Arc::new(CountingStore::default());
             let (_dir, store, data) = capped(&inner, most, 0);
@@ -534,7 +535,7 @@ fn gets_past_the_cap_wait_for_a_place() {
 
 #[test]
 fn waiting_gets_of_adjacent_blocks_go_as_one() {
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         let inner = Arc::new(CountingStore::default());
         let (_dir, store, data) = capped(&inner, 3 * MIB, 4 * MIB);
         inner.answer_gets_late(true);
@@ -561,7 +562,7 @@ fn waiting_gets_of_adjacent_blocks_go_as_one() {
 /// A straggler's race mustn't wait behind the straggler.
 #[test]
 fn a_late_race_goes_beside_the_cap() {
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         let reads = late_racing();
         let inner = Arc::new(CountingStore::default());
         let stalled = Arc::clone(&inner.stalled);

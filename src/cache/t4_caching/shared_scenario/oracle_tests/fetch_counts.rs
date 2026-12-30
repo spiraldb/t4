@@ -1,4 +1,5 @@
 use super::*;
+use crate::io::sync::mpsc;
 
 #[test]
 fn a_read_can_lose_the_rest_of_its_disk_hits_during_retirement() {
@@ -445,7 +446,7 @@ fn check_held_region(initial: Option<u64>) {
         run.apply(6, &reader);
     } else {
         // The first StartRead sees the new size even if the file was absent at spawn.
-        let (release, wait) = crate::io::sync::mpsc::channel();
+        let (release, wait) = mpsc::channel();
         run.before_next_spawn(move |_| wait.recv().unwrap());
         run.apply(6, &reader);
         run.apply(
@@ -781,7 +782,7 @@ fn dropped_client_list_can_overflow_after_spawn() {
             .with_max_tracked_paths(1);
         let mut run = ScenarioRun::start(&settings);
         run.apply(1, &Shutdown { process: 1 });
-        let (release, wait) = crate::io::sync::mpsc::channel();
+        let (release, wait) = mpsc::channel();
         run.before_next_spawn(move |_| wait.recv().unwrap());
         run.apply(
             2,

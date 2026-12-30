@@ -1,3 +1,11 @@
+#![expect(
+    clippy::expect_used,
+    reason = "An unexpected result fails the scenario."
+)]
+#![expect(
+    clippy::cast_possible_truncation,
+    reason = "The workload uses bounded sizes and low bits for sample data."
+)]
 use std::num::NonZeroU8;
 use std::ops::Range;
 use std::time::Duration;

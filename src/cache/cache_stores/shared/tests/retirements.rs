@@ -1,9 +1,16 @@
+use std::sync::atomic::Ordering as StdOrdering;
+
 use super::*;
+#[cfg(feature = "shuttle")]
+use crate::io::sync::cooperative_yield;
+#[cfg(feature = "shuttle")]
+use crate::io::sync::thread;
+use crate::io::test_schedule::TestSchedule;
 
 #[cfg(feature = "shuttle")]
 #[test]
 fn only_a_wire_reply_confirms_retirements_even_if_the_owner_refuses_the_read() {
-    crate::io::test_schedule::TestSchedule::once(|| {
+    TestSchedule::once(|| {
         let dir = TestDirectory::new();
         let inner = Arc::new(InMemory::new());
         let owner = shared(&inner, &dir).build().unwrap();
@@ -49,7 +56,7 @@ fn only_a_wire_reply_confirms_retirements_even_if_the_owner_refuses_the_read() {
 
 #[test]
 fn forget_path_and_forget_all_paths_retire_owner_paths_in_wire_order_and_validate_bounds() {
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         use super::protocol::OwnedPathRetirement;
 
         let dir = TestDirectory::new();
@@ -61,7 +68,7 @@ fn forget_path_and_forget_all_paths_retire_owner_paths_in_wire_order_and_validat
         assert_eq!(read_listed(&owner, &b_meta, 0..64).unwrap().len(), 64);
 
         let mut client = RawClient::admitted(&dir);
-        let a_tag = a_meta.e_tag.clone().unwrap();
+        let a_tag = a_meta.e_tag.unwrap();
 
         // Non-matching scopes preserve `"a"`.
         for non_matching in [
@@ -179,14 +186,14 @@ fn forget_path_and_forget_all_paths_retire_owner_paths_in_wire_order_and_validat
 #[cfg(feature = "shuttle")]
 #[test]
 fn sync_forgets_probes_a_live_successor_during_read_backoff() {
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         let dir = TestDirectory::new();
         let inner = Arc::new(InMemory::new());
         let first = shared(&inner, &dir).build().unwrap();
         let client = shared(&inner, &dir).build().unwrap();
         drop(first);
         wait_until(|| owner_gone(&client));
-        let holder = T4Caching::builder(inner.clone())
+        let holder = T4Caching::builder(Arc::<InMemory>::clone(&inner))
             .with_memory_capacity(MIB)
             .with_disk_file(dir.path().join("cache"), 8 * MIB)
             .with_test_file_system(dir.file_system.clone())
@@ -217,7 +224,7 @@ fn sync_forgets_probes_a_live_successor_during_read_backoff() {
 
 #[test]
 fn client_shutdown_replays_retirements_and_disconnects_from_the_successor() {
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         let dir = TestDirectory::new();
         let inner = Arc::new(InMemory::new());
         let first = shared(&inner, &dir).build().unwrap();
@@ -250,7 +257,7 @@ fn client_shutdown_replays_retirements_and_disconnects_from_the_successor() {
 #[cfg(feature = "shuttle")]
 #[test]
 fn concurrent_forget_during_takeover_applies_to_local_owner() {
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         let dir = TestDirectory::new();
         let inner = Arc::new(InMemory::new());
         let first = shared(&inner, &dir).build().unwrap();
@@ -260,10 +267,10 @@ fn concurrent_forget_during_takeover_applies_to_local_owner() {
         let store = client.cache_store();
         store.forget_path(b"seed", crate::cache::storage::PathRetirement::All);
         let forgetting = Arc::clone(&store);
-        let forgetter = crate::io::sync::thread::spawn(move || {
+        let forgetter = thread::spawn(move || {
             for _ in 0..8 {
                 forgetting.forget_all_paths();
-                crate::io::sync::cooperative_yield();
+                cooperative_yield();
             }
         });
         block_on(store.sync_forgets());
@@ -276,7 +283,7 @@ fn concurrent_forget_during_takeover_applies_to_local_owner() {
 
 #[test]
 fn canceled_handoff_waits_reuse_their_slots() {
-    crate::io::test_schedule::TestSchedule::once(|| {
+    TestSchedule::once(|| {
         let (signal, wait) = super::super::HandoffSignal::pair();
         let mut live = std::pin::pin!(wait.wait());
         let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
@@ -296,7 +303,7 @@ fn canceled_handoff_waits_reuse_their_slots() {
 
 #[test]
 fn a_superseded_barrier_reply_requires_confirmation_on_the_new_connection() {
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         let dir = TestDirectory::new();
         let inner = Arc::new(InMemory::new());
         let owner = shared(&inner, &dir).build().unwrap();
@@ -321,11 +328,7 @@ fn a_superseded_barrier_reply_requires_confirmation_on_the_new_connection() {
             OwnerConnection::CALL_TIMEOUT,
         )
         .unwrap();
-        let previous = role
-            .client
-            .write()
-            .unwrap()
-            .replace(std::sync::Arc::new(first));
+        let previous = role.client.write().unwrap().replace(Arc::new(first));
         drop(previous);
         let target = store.forget_all_paths();
         let mut barrier = std::pin::pin!(store.sync_forgets());
@@ -349,7 +352,7 @@ fn a_superseded_barrier_reply_requires_confirmation_on_the_new_connection() {
 
 #[test]
 fn failed_handoff_spawn_does_not_consume_a_barrier_attempt() {
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         let dir = TestDirectory::new();
         let inner = Arc::new(InMemory::new());
         let owner = shared(&inner, &dir).build().unwrap();
@@ -358,8 +361,7 @@ fn failed_handoff_spawn_does_not_consume_a_barrier_attempt() {
         let store = client.cache_store();
         let role = store.shared_role().unwrap();
         let target = store.forget_all_paths();
-        role.fail_next_spawn
-            .store(true, std::sync::atomic::Ordering::Relaxed);
+        role.fail_next_spawn.store(true, StdOrdering::Relaxed);
         block_on(store.sync_forgets());
         assert!(store.confirmed_generation() < target);
         {
@@ -377,7 +379,7 @@ fn failed_handoff_spawn_does_not_consume_a_barrier_attempt() {
 
 #[test]
 fn closed_client_retries_after_welcome_without_a_region_or_a_clock_tick() {
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         let dir = TestDirectory::new();
         let inner = Arc::new(InMemory::new());
         let owner = shared(&inner, &dir).build().unwrap();
@@ -438,7 +440,7 @@ fn closed_client_retries_after_welcome_without_a_region_or_a_clock_tick() {
 
 #[test]
 fn a_session_without_a_region_accepts_retirements_and_refuses_reads() {
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         let dir = TestDirectory::new();
         let inner = Arc::new(InMemory::new());
         let owner = shared(&inner, &dir).build().unwrap();

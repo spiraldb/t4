@@ -16,6 +16,7 @@ use crate::cache::BlockKey;
 use crate::cache::ChunkId;
 use crate::cache::FileVersionId;
 use crate::cache::storage::FileVersion;
+use crate::cache::storage::PathRetirement;
 use crate::cache::storage::cache_file_owner::CacheFileOwner;
 use crate::cache::storage::index::PathTable;
 use crate::io::file_system::FileIdentity;
@@ -92,6 +93,7 @@ impl PersistenceLog {
 
     /// With no boot id, nothing could tell a log of another boot, and without a file's creation
     /// time or owner nothing could tell it from another: no log, and none left behind.
+    #[expect(clippy::expect_used, reason = "The default log limit is positive.")]
     fn open(
         file_system: &FileSystem,
         path: &Path,
@@ -177,6 +179,11 @@ impl PersistenceLog {
         io::Error::new(io::ErrorKind::InvalidData, message)
     }
 
+    #[expect(
+        clippy::unwrap_in_result,
+        clippy::unwrap_used,
+        reason = "The log requires an intact append state."
+    )]
     fn replace_base(&self, base: &LogBase) -> io::Result<()> {
         let temporary = self.temporary_path();
         let result = self.prepare_base(base, &temporary).and_then(|append| {
@@ -184,12 +191,16 @@ impl PersistenceLog {
             Ok(append)
         });
         if result.is_err() {
-            let _ = self.file_system.remove(&temporary);
+            drop(self.file_system.remove(&temporary));
         }
         *self.append.lock().unwrap() = Some(result?);
         Ok(())
     }
 
+    #[expect(
+        clippy::unwrap_used,
+        reason = "The log requires an intact append state."
+    )]
     pub(in crate::cache::storage) fn changes(&self) -> LogChanges<'_> {
         LogChanges {
             log: self,
@@ -198,6 +209,10 @@ impl PersistenceLog {
     }
 
     #[cfg(all(unix, test, any(not(feature = "shuttle"), feature = "object-store")))]
+    #[expect(
+        clippy::unwrap_used,
+        reason = "The test fixture requires a live persistence log."
+    )]
     pub(in crate::cache::storage) fn pending_metadata_counts(&self) -> (usize, usize) {
         self.append
             .lock()
@@ -233,6 +248,11 @@ impl PersistenceLog {
         self.compact_if_needed_inner(paths, after_replay, after_rename)
     }
 
+    #[expect(
+        clippy::unwrap_in_result,
+        clippy::unwrap_used,
+        reason = "The log requires an intact append state."
+    )]
     fn compact_if_needed_inner(
         &self,
         paths: &PathTable,
@@ -263,11 +283,15 @@ impl PersistenceLog {
             return Ok(true);
         }
         drop(guard);
-        let _ = self.file_system.remove(&attempt.temporary);
+        drop(self.file_system.remove(&attempt.temporary));
         result.map(|_| false)
     }
 
     /// Return the old log so that the caller can drop it outside the append lock.
+    #[expect(
+        clippy::unwrap_used,
+        reason = "The log requires an intact append state."
+    )]
     fn publish_compaction(
         &self,
         append: &mut LogAppend,
@@ -325,6 +349,11 @@ impl PersistenceLog {
         None
     }
 
+    #[expect(
+        clippy::unwrap_in_result,
+        clippy::unwrap_used,
+        reason = "The log requires an intact append state."
+    )]
     fn begin_compaction(&self, paths: &PathTable) -> io::Result<Option<Compaction<'_>>> {
         let mut guard = self.append.lock().unwrap();
         let Some(append) = guard.as_mut() else {
@@ -376,6 +405,11 @@ impl PersistenceLog {
         }))
     }
 
+    #[expect(
+        clippy::unwrap_in_result,
+        clippy::unwrap_used,
+        reason = "The log requires an intact append state."
+    )]
     fn replay_prefix(&self, attempt: &mut Compaction<'_>) -> io::Result<LogBase> {
         // Foreground retirement can append beyond the immutable prefix.
         let replay = Self::read_exact_len(&attempt.reader, attempt.expected).map(|bytes| {
@@ -391,7 +425,7 @@ impl PersistenceLog {
                 if let Err(error) = result {
                     append.mark_failed(&self.cache_files);
                     drop(guard);
-                    let _ = self.file_system.remove(&attempt.temporary);
+                    drop(self.file_system.remove(&attempt.temporary));
                     return Err(error);
                 }
                 let err = self.fail_damaged_log(
@@ -399,7 +433,7 @@ impl PersistenceLog {
                     "the persistence log could not be replayed completely for compaction",
                 );
                 drop(guard);
-                let _ = self.file_system.remove(&attempt.temporary);
+                drop(self.file_system.remove(&attempt.temporary));
                 Err(err)
             }
         }
@@ -425,6 +459,11 @@ impl PersistenceLog {
 
     /// Appends the last batch and rejects later entries. The caller closes the chunk table
     /// first so the writer cannot reuse a chunk after the log seals.
+    #[expect(
+        clippy::unwrap_in_result,
+        clippy::unwrap_used,
+        reason = "The log requires an intact append state."
+    )]
     pub(in crate::cache::storage) fn finish_and_seal(&self) -> io::Result<()> {
         let mut guard = self.append.lock().unwrap();
         let Some(append) = guard.as_mut() else {
@@ -440,6 +479,10 @@ impl PersistenceLog {
 
     /// Latches the log into `AppendState::Failed` and drops in-memory metadata without writing
     /// pending entries to `<log>` when the disk writer fails or stops uncleanly.
+    #[expect(
+        clippy::unwrap_used,
+        reason = "The log requires an intact append state."
+    )]
     pub(in crate::cache::storage) fn mark_failed(&self) {
         if let Some(append) = self.append.lock().unwrap().as_mut()
             && !matches!(append.state, AppendState::Sealed | AppendState::Failed)
@@ -452,6 +495,10 @@ impl PersistenceLog {
     /// (used when dropping a simulated cache without `shutdown().await`, modeling abrupt process
     /// exit per `doc/13-persistence.md` decision 6).
     #[cfg(feature = "simulation")]
+    #[expect(
+        clippy::unwrap_used,
+        reason = "The log requires an intact append state."
+    )]
     pub(in crate::cache::storage) fn abandon_unflushed(&self) {
         if let Some(append) = self.append.lock().unwrap().as_mut()
             && !matches!(append.state, AppendState::Sealed | AppendState::Failed)
@@ -461,6 +508,10 @@ impl PersistenceLog {
     }
 
     #[cfg(all(feature = "object-store", any(all(unix, test), feature = "__fuzz")))]
+    #[expect(
+        clippy::unwrap_used,
+        reason = "The log requires an intact append state."
+    )]
     pub(in crate::cache::storage) fn abandon(&self) {
         if let Some(append) = self.append.lock().unwrap().as_mut()
             && append.state == AppendState::Active
@@ -526,7 +577,7 @@ impl Drop for Compaction<'_> {
         if self.settled {
             return;
         }
-        let _ = self.log.file_system.remove(&self.temporary);
+        drop(self.log.file_system.remove(&self.temporary));
         let mut guard = self
             .log
             .append
@@ -540,6 +591,10 @@ impl Drop for Compaction<'_> {
 
 impl LogChanges<'_> {
     /// Before any chunk the pending frees name is written again.
+    #[expect(
+        clippy::expect_used,
+        reason = "The log requires a base before the first write."
+    )]
     pub(in crate::cache::storage) fn flush(&mut self) -> io::Result<()> {
         let cache_files = &self.log.cache_files;
         let append = self
@@ -582,6 +637,10 @@ impl LogChanges<'_> {
     }
 
     #[cfg(all(test, feature = "shuttle"))]
+    #[expect(
+        clippy::unwrap_used,
+        reason = "The test fixture requires a live persistence log."
+    )]
     pub(in crate::cache::storage) fn registration_counts(&self) -> (usize, usize) {
         let append = self.append.as_ref().unwrap();
         (append.logged_paths.len(), append.known_versions.len())
@@ -693,7 +752,7 @@ impl LogChanges<'_> {
     pub(in crate::cache::storage) fn collect_path_with(
         &self,
         path: &[u8],
-        scope: crate::cache::storage::PathRetirement<'_>,
+        scope: PathRetirement<'_>,
         mut on_match: impl FnMut(FileVersionId),
     ) {
         if let Some((version, tag)) = self.persisted(path)
@@ -822,6 +881,10 @@ impl BasePaths {
         self.entries.len()
     }
 
+    #[expect(
+        clippy::expect_used,
+        reason = "The base stores the bytes of a UTF-8 ETag."
+    )]
     fn get(&self, path: &[u8]) -> Option<(FileVersion, &str)> {
         let index = self
             .entries
@@ -1046,17 +1109,17 @@ impl LogAppend {
     }
 
     fn clear_metadata(&mut self) {
-        let _ = std::mem::take(&mut self.pending);
+        drop(std::mem::take(&mut self.pending));
         self.has_pending_frees = false;
         self.registered_versions = 0;
-        let _ = std::mem::take(&mut self.known_versions);
+        drop(std::mem::take(&mut self.known_versions));
         self.base_paths = BasePaths::default();
-        let _ = std::mem::take(&mut self.logged_paths);
+        drop(std::mem::take(&mut self.logged_paths));
     }
 
     fn seal(&mut self) {
         self.state = AppendState::Sealed;
-        let _ = std::mem::take(&mut self.pending);
+        drop(std::mem::take(&mut self.pending));
         self.has_pending_frees = false;
     }
 
@@ -1129,7 +1192,8 @@ impl LogAppend {
     }
 }
 
-#[cfg(all(unix, test, not(feature = "shuttle")))]
+#[cfg(test)]
+#[cfg(all(unix, not(feature = "shuttle")))]
 mod tests {
     use super::*;
 
@@ -1269,6 +1333,10 @@ mod tests {
     }
 
     #[test]
+    #[allow(
+        clippy::cognitive_complexity,
+        reason = "Older Clippy versions count the assertions in this scenario."
+    )]
     fn base_paths_binary_search_in_place_without_draining_into_logged_paths() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("log");

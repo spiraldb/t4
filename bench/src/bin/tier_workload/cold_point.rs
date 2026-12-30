@@ -113,14 +113,14 @@ impl SingleFileFixture {
     ) -> Result<Vec<Self>, Error>
     where
         F: FnMut(usize) -> Fut,
-        Fut: std::future::Future<Output = Result<Self, Error>>,
+        Fut: Future<Output = Result<Self, Error>>,
     {
         let mut fixtures = Vec::with_capacity(count);
         for i in 0..count {
             match open_one(i).await {
                 Ok(f) => fixtures.push(f),
                 Err(e) => {
-                    let _ = Self::close_all(fixtures, config);
+                    drop(Self::close_all(fixtures, config));
                     return Err(e);
                 }
             }

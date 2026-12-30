@@ -166,6 +166,10 @@ fn get_ranges_is_single_version_coherent_across_tagged_and_untagged_overwrites()
 }
 
 #[test]
+#[expect(
+    clippy::cognitive_complexity,
+    reason = "The assertions follow one scenario in execution order."
+)]
 fn range_reads_refresh_on_growth_and_crossing_eof_while_pinned_clamps() {
     #[derive(Clone, Copy)]
     enum Api {

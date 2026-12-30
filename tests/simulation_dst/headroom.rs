@@ -1,3 +1,7 @@
+#![expect(
+    clippy::cast_possible_truncation,
+    reason = "The test fixtures use bounded ranges and low bytes for data patterns."
+)]
 use super::*;
 
 #[test]
@@ -20,11 +24,12 @@ fn sparse_batch_reservations_preserve_drive_headroom_reserve() {
 
         sim.set_free_space(Some(66 * BLOCK));
         exec.drive(async {
-            let [a, b, c] = ["a", "b", "c"].map(|k| cache.open(k, Some("v1".into()), BLOCK));
+            let [file_a, file_b, file_c] =
+                ["a", "b", "c"].map(|k| cache.open(k, Some("v1".into()), BLOCK));
             let (ra, rb, rc) = futures_util::future::join3(
-                a.read(0..BLOCK, None),
-                b.read(0..BLOCK, None),
-                c.read(0..BLOCK, None),
+                file_a.read(0..BLOCK, None),
+                file_b.read(0..BLOCK, None),
+                file_c.read(0..BLOCK, None),
             )
             .await;
             assert_eq!(
@@ -48,7 +53,7 @@ fn simulated_free_space_recovers_on_file_truncation_and_log_removal() {
         ("b1".into(), Some("v1".into()), data1.clone()),
     ]);
 
-    let cache = RemoteCache::builder(store.clone())
+    let cache = RemoteCache::builder(Arc::<ReferenceStore>::clone(&store))
         .with_memory_capacity(BLOCK)
         .with_disk_file("space.cache", 4 * BLOCK)
         .with_placement_policy(|sizes| FixedPlacementPolicy::new(sizes, Admit::Disk))
@@ -75,7 +80,7 @@ fn simulated_free_space_recovers_on_file_truncation_and_log_removal() {
 
     // Verify ENOSPC when free space is smaller than 1 MiB, then recovery after truncating `b0`.
     let sim_enospc = Simulation::manual(606);
-    let cache_enospc = RemoteCache::builder(store.clone())
+    let cache_enospc = RemoteCache::builder(Arc::<ReferenceStore>::clone(&store))
         .with_memory_capacity(BLOCK)
         .with_disk_file("enospc_recover.cache", 4 * BLOCK)
         .with_placement_policy(|sizes| FixedPlacementPolicy::new(sizes, Admit::Disk))
@@ -113,7 +118,7 @@ fn simulated_free_space_recovers_on_file_truncation_and_log_removal() {
     // Also verify log removal on reboot recovers the log's allocated pages.
     let sim_log = Simulation::new(605);
     sim_log.set_free_space(Some(budget));
-    let cache_with_log = RemoteCache::builder(store.clone())
+    let cache_with_log = RemoteCache::builder(Arc::<ReferenceStore>::clone(&store))
         .with_memory_capacity(BLOCK)
         .with_disk_file("space_log.cache", 4 * BLOCK)
         .with_log_file("space_log.log")
@@ -160,7 +165,7 @@ fn reboot_retires_dead_open_handles_immediately_without_double_credit_on_drop() 
     let store = ReferenceStore::new([("obj".into(), Some("v1".into()), data.clone())]);
 
     let build = || {
-        RemoteCache::builder(store.clone())
+        RemoteCache::builder(Arc::<ReferenceStore>::clone(&store))
             .with_memory_capacity(BLOCK)
             .with_disk_file("reboot_open.cache", 4 * BLOCK)
             .with_log_file("reboot_open.log")
@@ -230,7 +235,7 @@ fn multi_device_asymmetric_headroom_isolates_drives_and_recovers_when_freed() {
         .collect();
     let store = ReferenceStore::new(entries.clone());
 
-    let cache = RemoteCache::builder(store.clone())
+    let cache = RemoteCache::builder(store)
         .with_memory_capacity(2 * BLOCK)
         .with_disk_file("drive0/cache.dat", 4 * BLOCK)
         .with_disk_file("drive1/cache.dat", 4 * BLOCK)

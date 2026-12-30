@@ -100,6 +100,7 @@ impl BlockWindow {
             window.start == bytes.start,
             window.pages.len() == bytes.end - bytes.start,
     ))]
+    #[expect(clippy::expect_used, reason = "The last page of a block fits u32.")]
     fn new(bytes: Range<u32>, block_len: u32) -> Self {
         assert!(
             bytes.start < bytes.end
@@ -257,6 +258,7 @@ impl ReadBlocks {
         ensures
             narrowed == value,
     ))]
+    #[expect(clippy::expect_used, reason = "Block numbers and offsets fit u32.")]
     fn narrow(value: u64) -> u32 {
         u32::try_from(value).expect("block numbers and offsets in a block fit in u32")
     }
@@ -326,7 +328,12 @@ impl ReadPlanner {
 // Outside shuttle, whose atomics `PathTable` uses.
 // `[MIB..2 * MIB]` is a list of one block's bytes, not the range's offsets.
 #[allow(clippy::single_range_in_vec_init)]
-#[cfg(all(test, not(feature = "shuttle")))]
+#[cfg(test)]
+#[cfg(not(feature = "shuttle"))]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "The test fixtures use bounded ranges and low bytes for data patterns."
+)]
 mod tests {
     use super::*;
     use crate::cache::ChunkId;

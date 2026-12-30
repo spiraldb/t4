@@ -1,3 +1,8 @@
+#![expect(
+    clippy::cast_possible_truncation,
+    reason = "The test fixtures use bounded ranges and low bytes for data patterns."
+)]
+#![cfg(test)]
 use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
@@ -56,7 +61,7 @@ fn remote_cache_memory_only_reuses_its_single_block() {
         data.extend_from_slice(b"tail");
         let source = MemorySource::new(Bytes::from(data));
 
-        let cache = RemoteCache::builder(source.clone())
+        let cache = RemoteCache::builder(Arc::<MemorySource>::clone(&source))
             .with_memory_capacity(BLOCK)
             .build()
             .unwrap();
@@ -100,7 +105,7 @@ fn memory_only_multi_block_uses_zero_copy_aligned_slices() {
         let data: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
         let source = MemorySource::new(Bytes::from(data.clone()));
 
-        let cache = RemoteCache::builder(source.clone())
+        let cache = RemoteCache::builder(Arc::<MemorySource>::clone(&source))
             .with_memory_capacity(2 * BLOCK)
             .build()
             .unwrap();
@@ -160,7 +165,7 @@ fn memory_only_multi_block_uses_zero_copy_aligned_slices() {
 #[test]
 fn diskless_builder_rejects_log_and_multiprocess_sharing() {
     let source = MemorySource::new(Bytes::new());
-    let log_err = RemoteCache::builder(source.clone())
+    let log_err = RemoteCache::builder(Arc::<MemorySource>::clone(&source))
         .with_memory_capacity(BLOCK)
         .with_log_file("t4.log")
         .build()
@@ -182,7 +187,7 @@ fn diskless_builder_rejects_log_and_multiprocess_sharing() {
 #[test]
 fn non_unix_builder_rejects_disk_and_log_files() {
     let source = MemorySource::new(Bytes::new());
-    let disk_err = RemoteCache::builder(source.clone())
+    let disk_err = RemoteCache::builder(Arc::<MemorySource>::clone(&source))
         .with_memory_capacity(BLOCK)
         .with_disk_file("t4.cache", BLOCK)
         .build()

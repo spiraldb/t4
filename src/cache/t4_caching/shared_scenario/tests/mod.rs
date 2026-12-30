@@ -1,5 +1,6 @@
 //! Fixed scripts for the PR suite, each a shape a past bug took; the fuzz target writes others.
 
+use crate::io::test_schedule::TestSchedule;
 mod coherence;
 mod lifecycle;
 
@@ -13,7 +14,7 @@ fn whole(file: usize) -> ScenarioRead {
     ScenarioRead::new(file, None)
 }
 
-fn bounded(file: usize, range: std::ops::Range<u64>) -> ScenarioRead {
+fn bounded(file: usize, range: Range<u64>) -> ScenarioRead {
     ScenarioRead::new(file, Some(GetRange::Bounded(range)))
 }
 
@@ -229,11 +230,9 @@ fn tiny_path_tables_survive_pipelined_reads_and_takeover() {
                 .coalescing_frames(),
             operations,
         );
-        crate::io::test_schedule::TestSchedule::check_with_default_seeds(
-            &[0x0404_0000 + limit as u64],
-            1,
-            move || scenario.play(),
-        );
+        TestSchedule::check_with_default_seeds(&[0x0404_0000 + limit as u64], 1, move || {
+            scenario.play()
+        });
     }
 }
 
@@ -243,11 +242,7 @@ fn arbtest_shared_schedules() {
         arbtest::arbtest(|u| {
             let schedule = u.arbitrary()?;
             let scenario = SharedScenario::compact(u)?;
-            crate::io::test_schedule::TestSchedule::check_with_default_seeds(
-                &[schedule],
-                1,
-                move || scenario.play(),
-            );
+            TestSchedule::check_with_default_seeds(&[schedule], 1, move || scenario.play());
             Ok(())
         })
         .seed(seed)
@@ -276,11 +271,7 @@ fn arbtest_pinned_shared_scenarios() {
         arbtest::arbtest(|u| {
             let schedule = u.arbitrary()?;
             let scenario = SharedScenario::decode(u, 42)?;
-            crate::io::test_schedule::TestSchedule::check_with_default_seeds(
-                &[schedule],
-                1,
-                move || scenario.play(),
-            );
+            TestSchedule::check_with_default_seeds(&[schedule], 1, move || scenario.play());
             Ok(())
         })
         .seed(seed)
@@ -295,13 +286,9 @@ fn arbtest_general_shared_scenarios() {
             let schedule = u.arbitrary()?;
             let scenario: SharedScenario = u.arbitrary()?;
             if pct {
-                crate::io::test_schedule::TestSchedule::iterations(1, move || scenario.play());
+                TestSchedule::iterations(1, move || scenario.play());
             } else {
-                crate::io::test_schedule::TestSchedule::check_with_default_seeds(
-                    &[schedule],
-                    1,
-                    move || scenario.play(),
-                );
+                TestSchedule::check_with_default_seeds(&[schedule], 1, move || scenario.play());
             }
             Ok(())
         })
@@ -344,7 +331,7 @@ fn three_processes_start_before_the_virtual_deadline() {
                 },
             ],
         );
-        crate::io::test_schedule::TestSchedule::fuzzed(seed, move || scenario.play());
+        TestSchedule::fuzzed(seed, move || scenario.play());
     }
 }
 
@@ -400,5 +387,5 @@ fn handoff_retries_listener_and_cancels_shutdown_during_handshake() {
             Join,
         ],
     );
-    crate::io::test_schedule::TestSchedule::once(move || scenario.play());
+    TestSchedule::once(move || scenario.play());
 }

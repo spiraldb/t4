@@ -1,3 +1,12 @@
+#![expect(
+    clippy::expect_used,
+    clippy::unwrap_used,
+    reason = "The benchmark must stop if a fixture or measurement fails."
+)]
+#![expect(
+    clippy::cast_possible_truncation,
+    reason = "The workload uses bounded sizes and low bits for sample data."
+)]
 //! Hot RAM paths (`FileHandle::read`, `FileHandle::try_read_memory`, `RemoteFile`,
 //! `T4Caching` `ObjectStore::get_range`, `CallerPins` copy fallback, and multi-thread hot-block
 //! contention) and cold point-read bypass (`Admit::Bypass` vs `Admit::Discard`) measured with

@@ -1,12 +1,19 @@
 use super::*;
 use crate::cache::cache_stores::CacheStoreFetch;
+use crate::cache::cache_stores::RoundEnd;
+#[cfg(feature = "shuttle")]
+use crate::cache::cache_stores::StoreRound;
+#[cfg(feature = "shuttle")]
+use crate::io::sync::Mutex;
+use crate::io::sync::thread;
+use crate::io::test_schedule::TestSchedule;
 
 /// A client may name a version of any size: planned, a read of all of it would take the owner's
 /// memory, for bytes that come back in no frame.
 #[cfg(feature = "shuttle")]
 #[test]
 fn a_read_longer_than_a_client_asks_fails_at_once() {
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         let dir = TestDirectory::new();
         let inner = Arc::new(InMemory::new());
         let (_data, meta) = put_file(&inner, &Path::from("a"), MIB);
@@ -41,7 +48,7 @@ fn a_read_longer_than_a_client_asks_fails_at_once() {
 
 #[test]
 fn an_oversized_e_tag_bypasses_client_ipc_and_is_refused_by_owner() {
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         let dir = TestDirectory::new();
         let inner = Arc::new(InMemory::new());
         let _owner = shared(&inner, &dir).build().unwrap();
@@ -77,7 +84,7 @@ fn an_oversized_e_tag_bypasses_client_ipc_and_is_refused_by_owner() {
 #[cfg(feature = "shuttle")]
 #[test]
 fn the_owner_serves_and_caches_a_clients_cold_read() {
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         let dir = TestDirectory::new();
         let inner = Arc::new(InMemory::new());
         let path = Path::from("a");
@@ -137,7 +144,7 @@ fn the_owner_serves_and_caches_a_clients_cold_read() {
 #[cfg(feature = "shuttle")]
 #[test]
 fn a_clients_cold_read_moves_only_control_over_its_socket() {
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         let dir = TestDirectory::new();
         let inner = Arc::new(InMemory::new());
         let (data, meta) = put_file(&inner, &Path::from("a"), 2 * MIB);
@@ -172,7 +179,7 @@ fn a_clients_cold_read_moves_only_control_over_its_socket() {
 #[cfg(feature = "shuttle")]
 #[test]
 fn the_owner_serves_a_clients_hits_and_tells_it_of_its_disk_reads() {
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         let dir = TestDirectory::new();
         let inner = Arc::new(InMemory::new());
         let path = Path::from("a");
@@ -221,7 +228,7 @@ fn the_owner_serves_a_clients_hits_and_tells_it_of_its_disk_reads() {
 #[cfg(feature = "shuttle")]
 #[test]
 fn the_owner_answers_a_hot_read_started_and_finished_at_once() {
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         let dir = TestDirectory::new();
         let inner = Arc::new(InMemory::new());
         let (data, meta) = put_file(&inner, &Path::from("a"), 2 * MIB);
@@ -260,7 +267,7 @@ fn the_owner_answers_a_hot_read_started_and_finished_at_once() {
 #[cfg(feature = "shuttle")]
 #[test]
 fn the_owner_holds_a_finish_sent_while_it_plans() {
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         let dir = TestDirectory::new();
         let inner = Arc::new(InMemory::new());
         let (data, meta) = put_file(&inner, &Path::from("a"), 2 * MIB);
@@ -310,7 +317,7 @@ fn the_owner_holds_a_finish_sent_while_it_plans() {
 #[cfg(feature = "shuttle")]
 #[test]
 fn a_second_finish_in_a_round_closes_the_connection() {
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         let dir = TestDirectory::new();
         let inner = Arc::new(InMemory::new());
         let (_data, meta) = put_file(&inner, &Path::from("a"), 2 * MIB);
@@ -326,7 +333,7 @@ fn a_second_finish_in_a_round_closes_the_connection() {
 
 #[test]
 fn a_failed_or_abandoned_fetch_fails_the_read() {
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         let dir = TestDirectory::new();
         let inner = Arc::new(InMemory::new());
         let (data, meta) = put_file(&inner, &Path::from("a"), MIB);
@@ -369,7 +376,7 @@ fn a_failed_or_abandoned_fetch_fails_the_read() {
 #[cfg(feature = "shuttle")]
 #[test]
 fn a_clients_read_sends_its_finish_with_its_start() {
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         let dir = TestDirectory::new();
         let inner = Arc::new(InMemory::new());
         let (data, meta) = put_file(&inner, &Path::from("a"), MIB);
@@ -391,7 +398,7 @@ fn a_clients_read_sends_its_finish_with_its_start() {
         .unwrap();
         let listener = address.listen().unwrap();
         let served = data.clone();
-        let stand_in = crate::io::sync::thread::spawn(move || {
+        let stand_in = thread::spawn(move || {
             let socket = FrameSocket::new(listener.accept().unwrap().0).unwrap();
             Hello::receive(&socket).unwrap().admit(first_file).unwrap();
             let welcome = OwnerFrame::Welcome {
@@ -451,7 +458,7 @@ fn a_clients_read_sends_its_finish_with_its_start() {
 #[cfg(feature = "shuttle")]
 #[test]
 fn a_client_gone_mid_read_hands_its_claims_to_their_waiters() {
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         let dir = TestDirectory::new();
         let inner = Arc::new(InMemory::new());
         let path = Path::from("a");
@@ -470,8 +477,8 @@ fn a_client_gone_mid_read_hands_its_claims_to_their_waiters() {
 
         let (done, finished) = mpsc::channel();
         let waiting = Arc::clone(&owner);
-        crate::io::sync::thread::spawn(move || {
-            let _ = done.send(read_listed(&waiting, &meta, 0..MIB));
+        thread::spawn(move || {
+            drop(done.send(read_listed(&waiting, &meta, 0..MIB)));
         });
         wait_until(|| owner.cache_store().local_cache().unwrap().waiting_reads() == 1);
         assert!(finished.try_recv().is_err());
@@ -485,7 +492,7 @@ fn a_client_gone_mid_read_hands_its_claims_to_their_waiters() {
 #[cfg(feature = "shuttle")]
 #[test]
 fn a_clients_misuse_closes_its_connection() {
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         let dir = TestDirectory::new();
         let inner = Arc::new(InMemory::new());
         let path = Path::from("a");
@@ -583,7 +590,7 @@ fn a_clients_misuse_closes_its_connection() {
 #[test]
 fn a_sparse_retry_plans_both_distant_gets_in_one_shared_round() {
     use crate::cache::cache_stores::RoundEnd;
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         let dir = TestDirectory::new();
         let inner = Arc::new(InMemory::new());
         let owner = shared(&inner, &dir).build().unwrap();
@@ -740,7 +747,7 @@ fn disk_failure_cancels_a_stalled_client_get_and_keeps_the_session_usable() {
         }
     }
 
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         let dir = TestDirectory::new();
         let (owner, meta, data) = dir.truncated_disk_hit();
         let remote = Arc::new(StalledGet {
@@ -748,12 +755,12 @@ fn disk_failure_cancels_a_stalled_client_get_and_keeps_the_session_usable() {
             requests: Mutex::default(),
         });
         let client = dir
-            .configure(RemoteCache::builder(remote.clone()))
+            .configure(RemoteCache::builder(Arc::<StalledGet>::clone(&remote)))
             .build()
             .unwrap();
         let file = client.open("mixed", meta.e_tag.clone(), meta.size);
         let (done, result) = mpsc::channel();
-        let reader = crate::io::sync::thread::spawn(move || {
+        let reader = thread::spawn(move || {
             done.send(block_on(file.read(0..2 * MIB, None))).unwrap();
             file
         });
@@ -790,7 +797,7 @@ fn oversized_and_invalid_client_plans_use_default_gets_on_the_same_connection() 
         fn on_io(&self, _: &IoEvent<'_>) {}
     }
 
-    crate::io::test_schedule::TestSchedule::once(|| {
+    TestSchedule::once(|| {
         let dir = TestDirectory::new();
         let inner = Arc::new(InMemory::new());
         let _owner = shared(&inner, &dir).build().unwrap();
@@ -812,9 +819,7 @@ fn oversized_and_invalid_client_plans_use_default_gets_on_the_same_connection() 
             let data = Bytes::from(vec![5; 2 * MIB as usize]);
             block_on(fetch.land(data.clone())).unwrap();
             block_on(fetch.finish()).unwrap();
-            let crate::cache::cache_stores::RoundEnd::Served(output) =
-                block_on(work.ended).unwrap()
-            else {
+            let RoundEnd::Served(output) = block_on(work.ended).unwrap() else {
                 panic!("the default plan covers both blocks");
             };
             assert_eq!(output.into_bytes().unwrap(), data);
@@ -911,7 +916,7 @@ fn arbtest_arbitrary_client_plans_preserve_connection_and_serve_exact_bytes() {
         }
     }
 
-    crate::io::test_schedule::TestSchedule::once(|| {
+    TestSchedule::once(|| {
         let dir = TestDirectory::new();
         let inner = Arc::new(InMemory::new());
         let policy = ScriptedPolicy::default();
@@ -942,7 +947,7 @@ fn arbtest_arbitrary_client_plans_preserve_connection_and_serve_exact_bytes() {
 
         // Deterministic prefix scenarios guarantee 100% mutation kills independent of CPU load:
         // 1. Wire preservation of reversed ranges, `race = 2`, and `late_race` on a cold 3-block read.
-        let (ref three_bytes, ref three_meta) = files[1];
+        let (three_bytes, three_meta) = &files[1];
         let race_two = NonZeroU8::new(2).unwrap();
         let delay = Some(Duration::from_millis(37));
         arm(Choice::ValidSplit {
@@ -979,8 +984,7 @@ fn arbtest_arbitrary_client_plans_preserve_connection_and_serve_exact_bytes() {
             block_on(fetch.land(three_bytes.slice(r.start as usize..r.end as usize))).unwrap();
             block_on(fetch.finish()).unwrap();
         }
-        let crate::cache::cache_stores::RoundEnd::Served(out) = block_on(work.ended).unwrap()
-        else {
+        let RoundEnd::Served(out) = block_on(work.ended).unwrap() else {
             panic!("split plan covers all three blocks");
         };
         assert_eq!(out.into_bytes().unwrap(), *three_bytes);
@@ -1019,7 +1023,7 @@ fn arbtest_arbitrary_client_plans_preserve_connection_and_serve_exact_bytes() {
         arbtest::arbtest(|u| {
             let idx = u.int_in_range(0usize..=1)?;
             let blocks = (idx + 2) as u32;
-            let (ref file_bytes, ref meta) = files[idx];
+            let (file_bytes, meta) = &files[idx];
             let size = meta.size;
             let force_cold = u.arbitrary::<bool>()?;
             if force_cold {
@@ -1082,16 +1086,16 @@ fn arbtest_arbitrary_client_plans_preserve_connection_and_serve_exact_bytes() {
 #[cfg(feature = "shuttle")]
 #[test]
 fn arbtest_sparse_plans_collect_every_run_before_fetch() {
-    if crate::io::test_schedule::TestSchedule::concurrent_only() {
+    if TestSchedule::concurrent_only() {
         return;
     }
     arbtest::arbtest(|u| {
         let count = u.int_in_range(2..=4u32)?;
         let stride = u.int_in_range(258..=320u32)?;
-        crate::io::test_schedule::TestSchedule::once(move || {
+        TestSchedule::once(move || {
             let (socket, peer) = FrameSocket::pair().unwrap();
             let frames = FrameReceiver::new(socket.try_clone().unwrap());
-            let connection = std::sync::Arc::new(
+            let connection = Arc::new(
                 OwnerConnection::start_with_call_timeout(
                     socket,
                     frames,
@@ -1104,7 +1108,7 @@ fn arbtest_sparse_plans_collect_every_run_before_fetch() {
             );
             let size = u64::from((count - 1) * stride + 1) * MIB;
             // The stand-in owner sends only the sparse retry's control frames.
-            let owner = crate::io::sync::thread::spawn(move || {
+            let owner = thread::spawn(move || {
                 let mut frames = FrameReceiver::new(peer.try_clone().unwrap());
                 let mut receive = || {
                     ClientFrame::decode(frames.receive(FrameSocket::MOST_BYTES).unwrap().unwrap())
@@ -1163,7 +1167,7 @@ fn arbtest_sparse_plans_collect_every_run_before_fetch() {
             });
             let policy = FetchRuns::default();
             let round = block_on(ClientRead::start(
-                connection.clone(),
+                Arc::clone(&connection),
                 b"sparse",
                 "v1",
                 size,
@@ -1173,8 +1177,7 @@ fn arbtest_sparse_plans_collect_every_run_before_fetch() {
             ))
             .unwrap()
             .unwrap();
-            let work = block_on(crate::cache::cache_stores::StoreRound::Client(round).plan_gets())
-                .unwrap();
+            let work = block_on(StoreRound::Client(round).plan_gets()).unwrap();
             assert_eq!(work.fetches.len(), count as usize);
             for (i, fetch) in work.fetches.iter().enumerate() {
                 let start = i as u64 * u64::from(stride) * MIB;
@@ -1192,14 +1195,14 @@ fn arbtest_sparse_plans_collect_every_run_before_fetch() {
 #[cfg(feature = "shuttle")]
 #[test]
 fn dropping_a_client_during_handoff_prevents_late_listener_bind() {
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         let dir = TestDirectory::new();
         let inner = Arc::new(InMemory::new());
         let owner = shared(&inner, &dir).build().unwrap();
 
         let (entered_tx, entered_rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::channel();
-        let release_rx = crate::io::sync::Mutex::new(release_rx);
+        let release_rx = Mutex::new(release_rx);
         let client = shared(&inner, &dir)
             .with_placement_policy(move |sizes| {
                 let _ = entered_tx.send(());
@@ -1224,7 +1227,7 @@ fn dropping_a_client_during_handoff_prevents_late_listener_bind() {
                 if entered_rx.try_recv().is_ok() {
                     break;
                 }
-                crate::io::sync::thread::yield_now();
+                thread::yield_now();
             }
         }
         drop(client);

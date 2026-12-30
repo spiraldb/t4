@@ -44,6 +44,7 @@ impl ClockPolicy {
         self
     }
 
+    #[expect(clippy::expect_used, reason = "The disk tier owns every disk chunk.")]
     fn clock(&self, tier: Tier) -> &Clock {
         match tier {
             Tier::Memory => &self.memory,
@@ -205,6 +206,10 @@ impl Clock {
         victims
     }
 
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "The tier limits chunk indices and counts to u32."
+    )]
     fn claim_slice(&self, remaining_budget: usize, needed: usize) -> ClaimedSlice {
         let tier_chunks = self.chunk_count as usize;
         let mut pos = self.hand.load(Ordering::Relaxed) % tier_chunks;
@@ -262,6 +267,10 @@ impl Clock {
         unreachable!("loop returns at MAX_HAND_CAS_RETRIES")
     }
 
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "The tier limits chunk indices and counts to u32."
+    )]
     fn sweep(
         &self,
         word_index: usize,
@@ -326,6 +335,10 @@ impl Clock {
     }
 
     #[cfg(any(test, feature = "__fuzz", feature = "simulation"))]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "The tier limits chunk indices and counts to u32."
+    )]
     fn occupied_chunks_at_rest(&self) -> Vec<ChunkId> {
         let mut chunks = Vec::new();
         for (word_index, word) in self.words.iter().enumerate() {
@@ -377,10 +390,18 @@ struct ClockWord {
 #[cfg(not(any(all(loom, test), all(feature = "shuttle", any(test, t4_simulated)))))]
 const _: () = assert!(size_of::<ClockWord>() == 16 && align_of::<ClockWord>() == 16);
 
-#[cfg(all(test, feature = "shuttle"))]
+#[cfg(test)]
+#[cfg(feature = "shuttle")]
 mod shuttle_tests;
 
 #[cfg(test)]
+#[cfg_attr(
+    not(any(feature = "shuttle", loom)),
+    expect(
+        clippy::cast_possible_truncation,
+        reason = "The test fixtures use bounded ranges and low bytes for data patterns."
+    )
+)]
 mod tests {
     use super::*;
     use crate::cache::FileVersionId;
@@ -388,6 +409,9 @@ mod tests {
     use crate::io::sync::atomic::AtomicBool;
     #[cfg(feature = "shuttle")]
     use crate::io::sync::atomic::fence;
+    #[cfg(feature = "shuttle")]
+    use crate::io::sync::thread;
+    use crate::io::test_schedule::TestSchedule;
 
     fn policy(chunk_count: u32) -> ClockPolicy {
         let chunk_count = NonZeroU32::new(chunk_count).unwrap();
@@ -431,7 +455,7 @@ mod tests {
 
     #[test]
     fn a_fetched_block_goes_to_memory_and_picks_take_admitted_chunks_only() {
-        crate::io::test_schedule::TestSchedule::once(|| {
+        TestSchedule::once(|| {
             let policy = policy(200);
             assert_eq!(policy.on_remote_read(&read()), Admit::Memory);
             admit(&policy, Tier::Memory, [3, 64, 130, 199]);
@@ -442,7 +466,7 @@ mod tests {
 
     #[test]
     fn a_chunk_is_picked_once_and_some_picks_find_fewer_than_asked() {
-        crate::io::test_schedule::TestSchedule::once(|| {
+        TestSchedule::once(|| {
             let policy = policy(10);
             admit(&policy, Tier::Memory, 0..10);
             assert_eq!(pick(&policy, 4), [0, 1, 2, 3]);
@@ -455,7 +479,7 @@ mod tests {
 
     #[test]
     fn pick_reserves_the_requested_count_up_to_the_tier_size() {
-        crate::io::test_schedule::TestSchedule::once(|| {
+        TestSchedule::once(|| {
             let policy = policy(11);
             let clock = policy.clock(Tier::Disk);
             admit(&policy, Tier::Disk, [2, 9]);
@@ -477,7 +501,7 @@ mod tests {
 
     #[test]
     fn a_victim_admitted_again_is_picked_again_unreferenced() {
-        crate::io::test_schedule::TestSchedule::once(|| {
+        TestSchedule::once(|| {
             let policy = policy(2);
             admit(&policy, Tier::Memory, [0, 1]);
             assert_eq!(pick(&policy, 2), [0, 1]);
@@ -493,7 +517,7 @@ mod tests {
 
     #[test]
     fn a_chunk_hit_since_the_hand_passed_survives_one_sweep() {
-        crate::io::test_schedule::TestSchedule::once(|| {
+        TestSchedule::once(|| {
             // One word: every pick sweeps it.
             let policy = policy(64);
             admit(&policy, Tier::Memory, 0..4);
@@ -505,7 +529,7 @@ mod tests {
 
     #[test]
     fn a_chunk_hit_before_every_pick_goes_last() {
-        crate::io::test_schedule::TestSchedule::once(|| {
+        TestSchedule::once(|| {
             // Two words: a pick sweeps the other between its two passes of chunk 0's word.
             let policy = policy(100);
             admit(&policy, Tier::Memory, 0..100);
@@ -524,7 +548,7 @@ mod tests {
 
     #[test]
     fn a_tier_of_a_partial_word_picks_its_chunks_only() {
-        crate::io::test_schedule::TestSchedule::once(|| {
+        TestSchedule::once(|| {
             let policy = policy(70);
             assert_eq!(policy.occupied_chunks_at_rest(Tier::Memory), Some(vec![]));
             assert_eq!(policy.occupied_chunks_at_rest(Tier::Disk), Some(vec![]));
@@ -546,7 +570,7 @@ mod tests {
 
     #[test]
     fn a_disk_block_moves_to_memory_on_its_second_hit() {
-        crate::io::test_schedule::TestSchedule::once(|| {
+        TestSchedule::once(|| {
             let policy = policy(2);
             admit(&policy, Tier::Disk, [0, 1]);
             assert_eq!(disk_hit(&policy, 0), DiskHit::Stay);
@@ -563,7 +587,7 @@ mod tests {
 
     #[test]
     fn bypass_below_bypasses_small_cold_reads_only() {
-        crate::io::test_schedule::TestSchedule::once(|| {
+        TestSchedule::once(|| {
             let default_policy = policy(4);
             let small = BlockRead::new(block(), 1024 * 1024, 100..500, b"a", None, true);
             assert_eq!(default_policy.on_remote_read(&small), Admit::Memory);
@@ -606,7 +630,7 @@ mod tests {
 
     #[test]
     fn memory_only_clock_drops_victims_and_disables_disk_spillover() {
-        crate::io::test_schedule::TestSchedule::once(|| {
+        TestSchedule::once(|| {
             let policy = ClockPolicy::new(NonZeroU32::new(4).unwrap(), None);
             assert!(!policy.spill_to_disk_when_memory_full());
             assert!(policy.pick_disk_victims(4).is_empty());
@@ -740,7 +764,7 @@ mod tests {
 
     #[test]
     fn pick_one_preserves_second_chances_of_unvisited_chunks_in_same_word() {
-        crate::io::test_schedule::TestSchedule::once(|| {
+        TestSchedule::once(|| {
             let policy = policy(64);
             admit(&policy, Tier::Memory, 0..64);
             admit(&policy, Tier::Disk, 0..64);
@@ -779,7 +803,7 @@ mod tests {
 
     #[test]
     fn sweep_leaves_unvisited_references_intact_and_never_restores_stale_bits() {
-        crate::io::test_schedule::TestSchedule::once(|| {
+        TestSchedule::once(|| {
             let policy = policy(64);
             admit(&policy, Tier::Disk, 0..64);
             for chunk in 0..64 {
@@ -827,12 +851,12 @@ mod tests {
     #[cfg(feature = "shuttle")]
     #[test]
     fn concurrent_pickers_never_hold_one_chunk_at_once() {
-        crate::io::test_schedule::TestSchedule::check(|| {
+        TestSchedule::check(|| {
             const CHUNKS: u32 = 64;
             let policy = policy(CHUNKS);
             let held: Vec<_> = (0..CHUNKS).map(|_| AtomicBool::new(false)).collect();
             admit(&policy, Tier::Memory, 0..CHUNKS / 2);
-            crate::io::sync::thread::scope(|scope| {
+            thread::scope(|scope| {
                 scope.spawn(|| admit(&policy, Tier::Memory, CHUNKS / 2..CHUNKS));
                 scope.spawn(|| {
                     for _ in 0..3 {

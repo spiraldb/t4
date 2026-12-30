@@ -1,3 +1,15 @@
+#![expect(
+    clippy::unwrap_in_result,
+    reason = "An unexpected result fails the scenario."
+)]
+#![expect(
+    clippy::cast_possible_truncation,
+    reason = "The test fixtures use bounded ranges and low bytes for data patterns."
+)]
+use std::sync::mpsc;
+
+use arbtest::arbitrary;
+
 use super::*;
 use crate::io::test_schedule::TestSchedule;
 
@@ -95,7 +107,7 @@ fn an_output_over_kept_memory_drops_its_keeper_last() {
     TestSchedule::once(|| {
         struct Keeper {
             _memory: OutputMemory,
-            dropped: std::sync::mpsc::Sender<()>,
+            dropped: mpsc::Sender<()>,
         }
         impl Drop for Keeper {
             fn drop(&mut self) {
@@ -104,7 +116,7 @@ fn an_output_over_kept_memory_drops_its_keeper_last() {
         }
         let memory = OutputMemory::new(2 * PAGE as usize).unwrap();
         let ptr = memory.ptr;
-        let (dropped, keeper_gone) = std::sync::mpsc::channel();
+        let (dropped, keeper_gone) = mpsc::channel();
         let keeper = Box::new(Keeper {
             _memory: memory,
             dropped,
@@ -175,7 +187,7 @@ fn into_bytes_rejects_kept_memory() {
         let mut output =
             unsafe { ReadOutput::over(0..PAGE, ptr, PAGE as usize, Box::new(memory)) }.unwrap();
         output.copy_in(0, &[5; PAGE as usize]);
-        let _ = output.into_bytes();
+        drop(output.into_bytes());
     });
 }
 
@@ -334,18 +346,17 @@ fn incomplete_fills_are_rejected_in_all_builds() {
 }
 
 pub(super) fn check_padded_len_and_pages_over(
-    u: &mut arbtest::arbitrary::Unstructured<'_>,
-) -> arbtest::arbitrary::Result<()> {
-    let pick_u64 =
-        |u: &mut arbtest::arbitrary::Unstructured<'_>| -> arbtest::arbitrary::Result<u64> {
-            match u.int_in_range(0u8..=4)? {
-                0 => Ok(u.int_in_range(0..=4 * PAGE)?),
-                1 => Ok(u.int_in_range((u64::MAX - 4 * PAGE)..=u64::MAX)?),
-                2 => Ok(u.int_in_range(0..=32)? * PAGE),
-                3 => Ok((u64::MAX / PAGE - u.int_in_range(0..=4)?) * PAGE),
-                _ => u.arbitrary(),
-            }
-        };
+    u: &mut arbitrary::Unstructured<'_>,
+) -> arbitrary::Result<()> {
+    let pick_u64 = |u: &mut arbitrary::Unstructured<'_>| -> arbitrary::Result<u64> {
+        match u.int_in_range(0u8..=4)? {
+            0 => Ok(u.int_in_range(0..=4 * PAGE)?),
+            1 => Ok(u.int_in_range((u64::MAX - 4 * PAGE)..=u64::MAX)?),
+            2 => Ok(u.int_in_range(0..=32)? * PAGE),
+            3 => Ok((u64::MAX / PAGE - u.int_in_range(0..=4)?) * PAGE),
+            _ => u.arbitrary(),
+        }
+    };
     let start = pick_u64(u)?;
     let end = pick_u64(u)?;
     let range = start..end;
@@ -386,8 +397,8 @@ pub(super) fn check_padded_len_and_pages_over(
 }
 
 pub(super) fn check_fragmented_copy_in_and_lend_fills(
-    u: &mut arbtest::arbitrary::Unstructured<'_>,
-) -> arbtest::arbitrary::Result<()> {
+    u: &mut arbitrary::Unstructured<'_>,
+) -> arbitrary::Result<()> {
     let top_boundary = u64::MAX - (PAGE - 1);
     let base_page = if u.arbitrary::<bool>()? {
         top_boundary - 4 * PAGE

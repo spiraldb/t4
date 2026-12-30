@@ -24,6 +24,11 @@ pub(in crate::cache) struct LandedBlock {
 
 impl LandedBlock {
     /// `None` if the landing's pages are still lent, which they never are.
+    #[expect(
+        clippy::expect_used,
+        clippy::unwrap_in_result,
+        reason = "A block has a nonzero padded length that fits u32."
+    )]
     pub(in crate::cache) fn new(
         block: BlockKey,
         landing: ReadOutput,
@@ -61,6 +66,7 @@ impl LandedBlock {
     }
 
     /// Its pages, for the write, kept alive along with `with` until the write lets go.
+    #[expect(clippy::expect_used, reason = "Bytes supplies a non-null pointer.")]
     pub(in crate::cache) fn write_buffer(&self, with: impl Any + Send + Sync) -> AlignedBuf {
         let start =
             NonNull::new(self.padded_bytes.as_ptr().cast_mut()).expect("bytes are never null");
@@ -90,6 +96,10 @@ impl LandedBlock {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "The test fixtures use bounded ranges and low bytes for data patterns."
+)]
 mod tests {
     use std::sync::atomic::AtomicBool;
     use std::sync::atomic::Ordering;
@@ -97,6 +107,7 @@ mod tests {
     use super::*;
     use crate::PAGE_SIZE;
     use crate::cache::FileVersionId;
+    use crate::io::test_schedule::TestSchedule;
 
     struct DropFlag(Arc<AtomicBool>);
 
@@ -108,7 +119,7 @@ mod tests {
 
     #[test]
     fn write_buffer_preserves_padded_provenance_and_guard_lifetime() {
-        crate::io::test_schedule::TestSchedule::once(|| {
+        TestSchedule::once(|| {
             let key = BlockKey::new(FileVersionId::new(7), 3);
             let mut landing = ReadOutput::new_zeroed_padding(0..100).unwrap();
             landing.copy_in(0, &[0x5A; 100]);
@@ -137,7 +148,7 @@ mod tests {
 
     #[test]
     fn new_rejects_still_lent_landing() {
-        crate::io::test_schedule::TestSchedule::once(|| {
+        TestSchedule::once(|| {
             let key = BlockKey::new(FileVersionId::new(1), 0);
             let mut landing = ReadOutput::new_zeroed_padding(0..PAGE_SIZE as u64).unwrap();
             let (_lent, _fill) = landing.lend(0..PAGE_SIZE as u64).unwrap();

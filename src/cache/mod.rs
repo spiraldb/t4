@@ -152,6 +152,10 @@ type Sleep = Arc<dyn Fn(Duration) -> BoxFuture<'static, ()> + Send + Sync>;
 #[cfg_attr(verus_only, verus_verify)]
 const BLOCK_SIZE_U64: u64 = 1024 * 1024;
 
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "The fixed page and block sizes fit the destination type."
+)]
 const BLOCK_SIZE: usize = BLOCK_SIZE_U64 as usize;
 
 #[cfg_attr(verus_only, verus_verify)]
@@ -345,6 +349,10 @@ impl BlockKey {
         ensures
             index == self@.1,
     ))]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "The remainder is below INDEX_LIMIT."
+    )]
     pub fn index(self) -> u32 {
         (self.0 % u64::from(Self::INDEX_LIMIT)) as u32
     }

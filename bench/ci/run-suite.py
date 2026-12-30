@@ -88,7 +88,9 @@ def build_parser() -> argparse.ArgumentParser:
     cmp_p.add_argument(
         "--monotonic-vs-base",
         default=None,
-        help="Use paired base results.json to excuse anchor drift below the absolute floor or half the percentage gate.",
+        help=(
+            "Use paired base results.json to excuse anchor drift below the absolute floor or half the percentage gate."
+        ),
     )
     cmp_p.set_defaults(func=cmd_compare)
 

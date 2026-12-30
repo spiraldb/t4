@@ -126,12 +126,13 @@ impl CommittedLogPrefixes {
             );
             return;
         }
-        if let Some(&(prefix_end, ref expected)) = self
+        if let Some((prefix_end, expected)) = self
             .prefixes
             .iter()
             .rev()
             .find(|(end, _)| *end <= common_prefix)
         {
+            let prefix_end = *prefix_end;
             let short_tail_header = mutated.len() - prefix_end < DiskLog::RECORD_HEADER_LEN;
             let torn_body_after_intact_header = self
                 .record_ends

@@ -66,6 +66,7 @@ impl Tiers {
     /// still full after eviction falls back to disk when the placement policy allows spillover
     /// and disk can take a block; whenever neither tier can cache a non-`Bypass` block, its bytes
     /// are passed directly to all concurrent `InFlight` waiters via `Landing::Passing`.
+    #[expect(clippy::expect_used, reason = "A nonempty block fits one chunk.")]
     fn landing(&self, key: BlockKey, admit: Admit, len: usize) -> Landing<'_> {
         if self.blocks.get(key).is_some() {
             // A racing fill can lose its chunk before this fetch ends.
@@ -110,6 +111,10 @@ impl Tiers {
         }
     }
 
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "The fixed page and block sizes fit the destination type."
+    )]
     fn disk_landing_or_passing(&self, len: usize) -> Landing<'_> {
         let write_len = (len as u64).next_multiple_of(crate::PAGE_SIZE_U64) as u32;
         if self.takes_disk_block(write_len)
@@ -282,11 +287,16 @@ impl FetchedBlocks<'_> {
         }
     }
 
+    #[expect(
+        clippy::expect_used,
+        reason = "The block count for one fetch fits u32."
+    )]
     fn key(&self, index: usize) -> BlockKey {
         let number = self.first + u32::try_from(index).expect("a fetch's blocks fit a u32");
         BlockKey::new(self.version.id(), number)
     }
 
+    #[expect(clippy::expect_used, reason = "The fetch fits in memory.")]
     fn offset(within_fetch: u64) -> usize {
         usize::try_from(within_fetch).expect("a fetch's bytes fit in memory")
     }
@@ -313,6 +323,7 @@ impl<'c> FetchedBlocks<'c> {
             .collect())
     }
 
+    #[expect(clippy::expect_used, reason = "The plan contains exactly one block.")]
     fn for_read(tiers: &'c Tiers, prepared: PreparedFetch) -> Self {
         let single = prepared.blocks.len() == 1;
         let mut blocks = prepared.blocks.into_iter().map(|(fate, output, claim)| {
@@ -480,10 +491,18 @@ impl Passing {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "The test fixtures use bounded ranges and low bytes for data patterns."
+)]
 mod tests {
     use super::*;
     #[cfg(feature = "shuttle")]
     use crate::cache::policy::FetchRuns;
+    #[cfg(feature = "shuttle")]
+    use crate::io::test_schedule::TestSchedule;
+    #[cfg(feature = "shuttle")]
+    use crate::io::time::Clock;
 
     #[test]
     fn passing_retains_up_to_limit_and_coalesces_beyond_it() {
@@ -516,7 +535,7 @@ mod tests {
         use super::super::test_policy::TestPolicy;
         use crate::cache::storage::index::PathRetirement;
 
-        crate::io::test_schedule::TestSchedule::once(|| {
+        TestSchedule::once(|| {
             for forget_all in [false, true] {
                 let cache =
                     ObjectCache::new(NonZeroU32::MIN, None, Arc::new(TestPolicy::new())).unwrap();
@@ -609,7 +628,7 @@ mod tests {
 
         use futures_util::FutureExt;
 
-        crate::io::test_schedule::TestSchedule::once(|| {
+        TestSchedule::once(|| {
             let cache = one_chunk_cache(|_| panic!("policy rejected the block"));
             let pieces = [Bytes::from_static(b"abc")];
             let result = catch_unwind(AssertUnwindSafe(|| {
@@ -636,7 +655,7 @@ mod tests {
         use crate::cache::storage::index::Location;
         use crate::io::sync::thread;
 
-        crate::io::test_schedule::TestSchedule::check(|| {
+        TestSchedule::check(|| {
             for evict in [false, true] {
                 let cache = one_chunk_cache(|_| {});
                 let file = cache.resolve(b"key", Some("v"), 3).unwrap();
@@ -645,12 +664,7 @@ mod tests {
                 let flights = Arc::clone(&cache.in_flight);
                 let fetch = flights.get(key).unwrap();
                 let waiter = thread::spawn(move || {
-                    block_on(flights.wait_batch(
-                        vec![(key, fetch)],
-                        None,
-                        None,
-                        &crate::io::time::Clock::default(),
-                    ))
+                    block_on(flights.wait_batch(vec![(key, fetch)], None, None, &Clock::default()))
                 });
                 let mut fill = cache
                     .tiers
@@ -680,10 +694,10 @@ mod tests {
 
         use crate::cache::storage::index::Location;
 
-        crate::io::test_schedule::TestSchedule::once(|| {
+        TestSchedule::once(|| {
             for still_indexed in [false, true] {
                 let cache = Arc::<ObjectCache>::new_cyclic(|weak| {
-                    let cache = weak.clone();
+                    let cache = std::sync::Weak::clone(weak);
                     one_chunk_cache(move |chunk| {
                         let cache = cache.upgrade().unwrap();
                         if still_indexed {
@@ -722,7 +736,7 @@ mod tests {
         use crate::io::sync::thread;
 
         const SIZE: u64 = 64;
-        crate::io::test_schedule::TestSchedule::iterations(128, move || {
+        TestSchedule::iterations(128, move || {
             let cache = Arc::new(one_chunk_cache(|_| {}));
             let a = cache.resolve(b"evict-race-a", Some("v1"), SIZE).unwrap();
             let b = cache.resolve(b"evict-race-b", Some("v1"), SIZE).unwrap();

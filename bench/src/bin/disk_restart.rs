@@ -1,3 +1,11 @@
+#![expect(
+    clippy::cast_possible_truncation,
+    reason = "The workload uses bounded sizes and low bits for sample data."
+)]
+#![expect(
+    clippy::unwrap_used,
+    reason = "The benchmark must stop if a fixture or measurement fails."
+)]
 //! The benchmark times cache teardown and restart with disk log replay (doc/13-persistence.md).
 //! The first build starts with an empty cache. Each restart replays and rebases the log.
 //!
@@ -401,7 +409,7 @@ impl RestartBench {
     ) -> Result<(), Error>
     where
         F: Fn(Arc<Self>, u64) -> Fut + Clone + Send + 'static,
-        Fut: std::future::Future<Output = Result<(), Error>> + Send,
+        Fut: Future<Output = Result<(), Error>> + Send,
     {
         if count == 0 {
             return Ok(());

@@ -1,9 +1,10 @@
 use super::*;
+use crate::io::test_schedule::TestSchedule;
 
 #[test]
 fn only_a_store_observation_can_retire_a_sealed_version_on_read() {
     for process in [0, 1] {
-        crate::io::test_schedule::TestSchedule::once(move || {
+        TestSchedule::once(move || {
             let settings = SharedSettings::new(2).on_disk();
             let mut run = ScenarioRun::start(&settings);
             let write = |size| WriteBehind {
@@ -40,7 +41,7 @@ fn spawned_read_can_retire_a_version_across_owner_shutdown() {
             action: SpawnAction::Shutdown,
         },
     ] {
-        crate::io::test_schedule::TestSchedule::once(move || {
+        TestSchedule::once(move || {
             let settings = SharedSettings::new(2).on_disk();
             let mut run = ScenarioRun::start(&settings);
             let write = |size| WriteBehind {
@@ -74,7 +75,7 @@ fn spawned_read_can_retire_a_version_across_owner_shutdown() {
 
 #[test]
 fn reconnect_flush_and_dropped_spawn_retire_sealed_versions_after_owner_shutdown() {
-    crate::io::test_schedule::TestSchedule::once(|| {
+    TestSchedule::once(|| {
         // Reconnecting `Spawn` whose client drops before `Join`.
         let settings = SharedSettings::new(2).on_disk();
         let mut run = ScenarioRun::start(&settings);
@@ -167,7 +168,7 @@ fn reconnect_flush_and_dropped_spawn_retire_sealed_versions_after_owner_shutdown
 
 #[test]
 fn client_refetches_a_failed_owner_disk_read() {
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         let settings = SharedSettings::new(2).with_tiers(4, 4).on_disk();
         let mut run = ScenarioRun::start(&settings);
         let read = Read {
@@ -193,7 +194,7 @@ fn client_refetches_a_failed_owner_disk_read() {
 
 #[test]
 fn disk_admission_recovers_after_low_space_and_a_failed_write() {
-    crate::io::test_schedule::TestSchedule::once(|| {
+    TestSchedule::once(|| {
         let settings = SharedSettings::new(2).with_tiers(4, 4).on_disk();
         let mut run = ScenarioRun::start(&settings);
         let read = Read {
@@ -243,7 +244,7 @@ fn disk_admission_recovers_after_low_space_and_a_failed_write() {
 
 #[test]
 fn reboot_discards_a_block_that_survives_a_same_boot_restart() {
-    crate::io::test_schedule::TestSchedule::once(|| {
+    TestSchedule::once(|| {
         let settings = SharedSettings::new(2).with_tiers(4, 4).on_disk();
         let mut run = ScenarioRun::start(&settings);
         let read = Read {
@@ -271,7 +272,7 @@ fn reboot_discards_a_block_that_survives_a_same_boot_restart() {
 
 #[test]
 fn failed_log_rebase_preserves_warm_log_on_the_same_boot() {
-    crate::io::test_schedule::TestSchedule::once(|| {
+    TestSchedule::once(|| {
         let settings = SharedSettings::new(2).with_tiers(4, 4).on_disk();
         let mut run = ScenarioRun::start(&settings);
         let write = WriteBehind {
@@ -760,7 +761,7 @@ fn a_group_moves_files_once_its_reads_on_threads_are_answered() {
 
 #[test]
 fn a_closed_client_can_retry_after_an_owner_restart_during_backoff() {
-    crate::io::test_schedule::TestSchedule::once(|| {
+    TestSchedule::once(|| {
         let settings = SharedSettings::new(2);
         let mut run = ScenarioRun::start(&settings);
         run.apply(1, &Shutdown { process: 1 });
@@ -781,7 +782,7 @@ fn a_closed_client_can_retry_after_an_owner_restart_during_backoff() {
 
 #[test]
 fn disk_only_shutdown_keeps_old_hits_but_refetches_new_blocks() {
-    crate::io::test_schedule::TestSchedule::once(|| {
+    TestSchedule::once(|| {
         let settings = SharedSettings::new(2).with_tiers(16, 16).on_disk();
         let mut run = ScenarioRun::start(&settings);
         let read = |read| Read { process: 1, read };

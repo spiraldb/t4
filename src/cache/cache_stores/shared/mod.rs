@@ -16,17 +16,26 @@ use super::TierSettings;
 use crate::cache::policy::ReadIntent;
 use crate::cache::policy::ReadPolicy;
 use crate::cache::storage::ObjectCache;
+#[cfg(feature = "object-store")]
+use crate::cache::storage::PathRetirement;
+#[cfg(feature = "object-store")]
+use crate::cache::storage::PathTable;
 use crate::io::error::Error;
 use crate::io::error::Result;
-#[cfg(feature = "object-store")]
 use crate::io::sync::Arc;
 use crate::io::sync::Mutex;
+use crate::io::sync::MutexGuard;
 use crate::io::sync::RwLock;
+#[cfg(test)]
+use crate::io::sync::atomic::AtomicBool;
 #[cfg(feature = "object-store")]
 use crate::io::sync::atomic::AtomicU64;
-#[cfg(feature = "object-store")]
+#[cfg(any(test, feature = "object-store"))]
 use crate::io::sync::atomic::Ordering;
+use crate::io::sync::catch_foreign_unwind;
+use crate::io::sync::cooperative_yield;
 use crate::io::sync::thread;
+use crate::io::time::Clock;
 
 mod client;
 #[cfg(all(
@@ -49,7 +58,7 @@ use owner::OwnerListener;
 pub use protocol::FuzzedFrame;
 
 pub(in crate::cache) struct SharedCacheStore {
-    role: std::sync::Arc<CacheRole>,
+    role: Arc<CacheRole>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -79,7 +88,7 @@ enum ProbeWait {
 /// Broadcasts handoff/disconnect completion to Shuttle-aware waiters without ever cloning,
 /// dropping, or waking caller `Waker`s under an internal mutex.
 #[derive(Clone, Default)]
-struct HandoffWait(std::sync::Arc<Mutex<HandoffWaiters>>);
+struct HandoffWait(Arc<Mutex<HandoffWaiters>>);
 
 #[derive(Default)]
 struct HandoffWaiters {
@@ -104,7 +113,7 @@ impl Drop for HandoffSignal {
             std::mem::take(&mut state.waiters)
         };
         for waiter in waiters.into_iter().flatten() {
-            crate::io::sync::catch_foreign_unwind(|| waiter.wake());
+            catch_foreign_unwind(|| waiter.wake());
         }
     }
 }
@@ -180,13 +189,13 @@ struct HandoffState {
 pub(in crate::cache) struct CacheRole {
     #[cfg(all(feature = "shuttle", any(test, t4_simulated)))]
     transport: protocol::Transport,
-    clock: crate::io::time::Clock,
+    clock: Clock,
     owned: OnceLock<OwnedCache>,
-    client: RwLock<Option<std::sync::Arc<OwnerConnection>>>,
+    client: RwLock<Option<Arc<OwnerConnection>>>,
     hand_off: Mutex<HandOff>,
     state: Mutex<HandoffState>,
     #[cfg(test)]
-    fail_next_spawn: crate::io::sync::atomic::AtomicBool,
+    fail_next_spawn: AtomicBool,
     /// Lock order: `state -> client`, `hand_off -> retirements -> state`,
     /// `retirements -> client -> FrameSender`.
     /// `try_open_local` holds `retirements` across `owned.set` so `record_retirement`'s re-check
@@ -211,16 +220,24 @@ struct HandOff {
 
 enum Server<'s> {
     Owned(&'s InProcessCacheStore),
-    Owner(std::sync::Arc<OwnerConnection>),
+    Owner(Arc<OwnerConnection>),
     NoOwner,
 }
 
 impl SharedCacheStore {
     /// A new owner can refuse connections until its listener starts.
+    #[cfg_attr(
+        feature = "object-store",
+        expect(
+            clippy::unwrap_in_result,
+            clippy::unwrap_used,
+            reason = "A poisoned lock invalidates the protected state."
+        )
+    )]
     pub(in crate::cache) fn open(
         tiers: TierSettings,
         wait: Duration,
-        clock: crate::io::time::Clock,
+        clock: Clock,
         #[cfg(all(feature = "shuttle", any(test, t4_simulated)))] transport: protocol::Transport,
     ) -> Result<Self> {
         #[cfg(feature = "object-store")]
@@ -247,7 +264,7 @@ impl SharedCacheStore {
         };
         store.connect_until(wait)?;
         Ok(Self {
-            role: std::sync::Arc::new(store),
+            role: Arc::new(store),
         })
     }
 }
@@ -288,7 +305,7 @@ impl CacheRole {
         Ok(())
     }
 
-    async fn server(self: &std::sync::Arc<Self>, probe: Probe) -> Server<'_> {
+    async fn server(self: &Arc<Self>, probe: Probe) -> Server<'_> {
         let mut joined_at = None;
         loop {
             match self.live() {
@@ -335,7 +352,7 @@ impl CacheRole {
             return Server::Owned(store);
         }
         match client.as_ref() {
-            Some(owner) if !owner.owner_gone() => Server::Owner(std::sync::Arc::clone(owner)),
+            Some(owner) if !owner.owner_gone() => Server::Owner(Arc::clone(owner)),
             _ => Server::NoOwner,
         }
     }
@@ -345,10 +362,7 @@ impl CacheRole {
         worker: impl FnOnce() + Send + 'static,
     ) -> std::io::Result<thread::JoinHandle<()>> {
         #[cfg(test)]
-        if self
-            .fail_next_spawn
-            .swap(false, std::sync::atomic::Ordering::Relaxed)
-        {
+        if self.fail_next_spawn.swap(false, Ordering::Relaxed) {
             return Err(std::io::Error::other("handoff thread creation failed"));
         }
         thread::Builder::new()
@@ -358,13 +372,9 @@ impl CacheRole {
 
     // Only the worker touches the tier settings. Pollers share its completion and never
     // hold the state lock across replay, a socket handshake, or a thread join.
-    fn probe(
-        self: &std::sync::Arc<Self>,
-        probe: Probe,
-        joined_at: Option<u64>,
-    ) -> Option<ProbeWait> {
+    fn probe(self: &Arc<Self>, probe: Probe, joined_at: Option<u64>) -> Option<ProbeWait> {
         struct FinishHandoff {
-            role: std::sync::Arc<CacheRole>,
+            role: Arc<CacheRole>,
             started: Duration,
             outcome: Option<Result<bool>>,
             _signal: HandoffSignal,
@@ -372,8 +382,7 @@ impl CacheRole {
 
         impl Drop for FinishHandoff {
             fn drop(&mut self) {
-                let after = crate::io::sync::catch_foreign_unwind(|| self.role.clock.now())
-                    .unwrap_or(self.started);
+                let after = catch_foreign_unwind(|| self.role.clock.now()).unwrap_or(self.started);
                 let mut state = self
                     .role
                     .state
@@ -426,7 +435,7 @@ impl CacheRole {
         if generation.is_none() && now < state.next_try {
             return None;
         }
-        let role = std::sync::Arc::clone(self);
+        let role = Arc::clone(self);
         let (signal, done) = HandoffSignal::pair();
         // The first read can populate a new local cache. Release it before a remote
         // handshake. Other reads bypass this attempt and barriers await the full result.
@@ -438,7 +447,7 @@ impl CacheRole {
         };
         let spawned = self.spawn_handoff(move || {
             let mut finish = FinishHandoff {
-                role: std::sync::Arc::clone(&role),
+                role: Arc::clone(&role),
                 started: now,
                 outcome: None,
                 _signal: signal,
@@ -450,7 +459,7 @@ impl CacheRole {
                 .take();
             drop(stale);
             // A user placement policy can panic. Its waiters still need a completion.
-            finish.outcome = crate::io::sync::catch_foreign_unwind(|| {
+            finish.outcome = catch_foreign_unwind(|| {
                 let mut hand_off = role.hand_off();
                 if role.is_closed() {
                     #[cfg(feature = "object-store")]
@@ -571,7 +580,7 @@ impl CacheRole {
                     unreachable!("a process takes the lock once, and owns the cache for good");
                 }
                 drop(guards);
-                crate::io::sync::cooperative_yield();
+                cooperative_yield();
                 Ok(true)
             }
             Err(Error::Busy) => Ok(false),
@@ -586,7 +595,7 @@ impl CacheRole {
         struct WakeWorker(thread::Thread);
 
         impl std::task::Wake for WakeWorker {
-            fn wake(self: std::sync::Arc<Self>) {
+            fn wake(self: Arc<Self>) {
                 self.0.unpark();
             }
         }
@@ -594,7 +603,7 @@ impl CacheRole {
         let Some(owner) = self.connect_owner(hand_off, false)? else {
             return Ok(false);
         };
-        let waker = Waker::from(std::sync::Arc::new(WakeWorker(thread::current())));
+        let waker = Waker::from(Arc::new(WakeWorker(thread::current())));
         let mut cx = std::task::Context::from_waker(&waker);
         let mut barrier = std::pin::pin!(owner.sync_barrier());
         loop {
@@ -642,7 +651,7 @@ impl CacheRole {
         let Some(owner) = self.connect_owner(hand_off, true)? else {
             return Ok(false);
         };
-        let owner = std::sync::Arc::new(owner);
+        let owner = Arc::new(owner);
         #[cfg(feature = "object-store")]
         let mut ret = self
             .retirements
@@ -655,7 +664,7 @@ impl CacheRole {
         Ok(true)
     }
 
-    fn hand_off(&self) -> crate::io::sync::MutexGuard<'_, HandOff> {
+    fn hand_off(&self) -> MutexGuard<'_, HandOff> {
         self.hand_off.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -767,9 +776,9 @@ impl ClientRetirements {
     fn record_path(
         &mut self,
         path: &[u8],
-        scope: crate::cache::storage::PathRetirement<'_>,
+        scope: PathRetirement<'_>,
     ) -> Option<protocol::ClientFrame> {
-        if path.len() > crate::cache::storage::PathTable::MAX_PATH_LEN {
+        if path.len() > PathTable::MAX_PATH_LEN {
             return None;
         }
         let owned = protocol::OwnedPathRetirement::from_retirement(scope)?;
@@ -938,11 +947,7 @@ impl SharedCacheStore {
     }
 
     #[cfg(feature = "object-store")]
-    pub(super) fn forget_path(
-        &self,
-        path: &[u8],
-        scope: crate::cache::storage::PathRetirement<'_>,
-    ) -> u64 {
+    pub(super) fn forget_path(&self, path: &[u8], scope: PathRetirement<'_>) -> u64 {
         self.role.record_retirement(
             |store| store.local_cache().forget_path(path, scope),
             |ret| ret.record_path(path, scope),
@@ -1049,24 +1054,30 @@ impl CacheRole {
             any(test, all(feature = "shuttle", t4_simulated))
         )
     ))]
-    pub(super) fn owner_connection(&self) -> Option<std::sync::Arc<OwnerConnection>> {
+    pub(super) fn owner_connection(&self) -> Option<Arc<OwnerConnection>> {
         let client = self.client.read().unwrap_or_else(PoisonError::into_inner);
-        client.as_ref().map(std::sync::Arc::clone)
+        client.as_ref().map(Arc::clone)
     }
 }
 
-#[cfg(all(test, feature = "object-store"))]
+#[cfg(all(feature = "shuttle", any(test, t4_simulated)))]
+pub(in crate::cache) use protocol::Transport as TestTransport;
+
+#[cfg(test)]
+#[cfg(feature = "object-store")]
 #[allow(dead_code, unused_imports)] // Platform tests use only the handshake fixtures.
 mod tests;
 
-#[cfg(all(test, feature = "object-store"))]
+#[cfg(test)]
+#[cfg(feature = "object-store")]
 mod retirement_unit_tests {
     use super::*;
     use crate::cache::storage::PathRetirement;
+    use crate::io::test_schedule::TestSchedule;
 
     #[test]
     fn failed_eager_flush_prevents_later_eager_flush_from_skipping_unsent_generation() {
-        crate::io::test_schedule::TestSchedule::once(|| {
+        TestSchedule::once(|| {
             let retirements = ClientRetirements::new(16);
             let mut retirements = retirements.lock().unwrap();
             retirements.flush_pending_to(1, |_| {});
@@ -1102,7 +1113,7 @@ mod retirement_unit_tests {
 
     #[test]
     fn partial_receipts_preserve_forget_all_until_the_latest_generation() {
-        crate::io::test_schedule::TestSchedule::once(|| {
+        TestSchedule::once(|| {
             let retirements = ClientRetirements::new(1);
             let mut pending = retirements.lock().unwrap();
             let confirmed_generation = pending.confirmed_generation();
@@ -1138,7 +1149,7 @@ mod retirement_unit_tests {
 
     #[test]
     fn oversize_coalesced_replay_falls_back_to_forget_all_paths() {
-        crate::io::test_schedule::TestSchedule::once(|| {
+        TestSchedule::once(|| {
             let retirements = ClientRetirements::new(16_384);
             let mut retirements = retirements.lock().unwrap();
             for idx in 0..8_500usize {
@@ -1158,6 +1169,3 @@ mod retirement_unit_tests {
         });
     }
 }
-
-#[cfg(all(feature = "shuttle", any(test, t4_simulated)))]
-pub(in crate::cache) use protocol::Transport as TestTransport;

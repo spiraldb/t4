@@ -1,3 +1,7 @@
+#![expect(
+    clippy::cast_possible_truncation,
+    reason = "The workload uses bounded sizes and low bits for sample data."
+)]
 //! Machine CPU is counted too: the kernel takes in packets wherever their interrupts land.
 
 use std::fmt;
@@ -92,7 +96,7 @@ impl ProcessCpuClock {
             tv_nsec: 0,
         };
         // SAFETY: `ts` is a valid stack `timespec` written by `clock_gettime`.
-        let rc = unsafe { libc::clock_gettime(libc::CLOCK_PROCESS_CPUTIME_ID, &mut ts) };
+        let rc = unsafe { libc::clock_gettime(libc::CLOCK_PROCESS_CPUTIME_ID, &raw mut ts) };
         if rc == 0 && ts.tv_sec >= 0 && ts.tv_nsec >= 0 {
             return Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32);
         }

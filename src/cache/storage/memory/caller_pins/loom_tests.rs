@@ -442,7 +442,7 @@ fn loom_caller_pins_unstriped_handoff_to_striped_conserves_single_token() {
         let rel = thread::spawn(move || {
             if s1 == CallerPins::UNSTRIPED_SLICE {
                 h_rel.fetch_sub(1, LoomOrdering::AcqRel);
-                unsafe { CallerPins::release_unstriped_raw(&*p_rel, ChunkId::new(0)) };
+                unsafe { CallerPins::release_unstriped_raw(&raw const *p_rel, ChunkId::new(0)) };
             } else {
                 p_rel.release_striped(s1, ChunkId::new(0), |_| {
                     h_rel.fetch_sub(1, LoomOrdering::AcqRel);
@@ -452,7 +452,7 @@ fn loom_caller_pins_unstriped_handoff_to_striped_conserves_single_token() {
 
         if s2 == CallerPins::UNSTRIPED_SLICE {
             table_holds.fetch_sub(1, LoomOrdering::AcqRel);
-            unsafe { CallerPins::release_unstriped_raw(&*pins, ChunkId::new(0)) };
+            unsafe { CallerPins::release_unstriped_raw(&raw const *pins, ChunkId::new(0)) };
         } else {
             pins.release_striped(s2, ChunkId::new(0), |_| {
                 table_holds.fetch_sub(1, LoomOrdering::AcqRel);
@@ -493,7 +493,7 @@ fn loom_caller_pins_unstriped_release_races_promotion_without_leaking_token() {
         let h1 = Arc::clone(&table_holds);
         let rel = thread::spawn(move || {
             h1.fetch_sub(1, LoomOrdering::AcqRel);
-            unsafe { CallerPins::release_unstriped_raw(&*p1, ChunkId::new(0)) };
+            unsafe { CallerPins::release_unstriped_raw(&raw const *p1, ChunkId::new(0)) };
         });
 
         match pins.try_promote_or_join(

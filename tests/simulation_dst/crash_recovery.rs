@@ -1,3 +1,7 @@
+#![expect(
+    clippy::cast_possible_truncation,
+    reason = "The test fixtures use bounded ranges and low bytes for data patterns."
+)]
 use super::*;
 
 #[test]
@@ -14,7 +18,7 @@ fn log_append_eio_and_torn_tail_invalidate_the_entire_log() {
         ]);
 
         let build = || {
-            RemoteCache::builder(store.clone())
+            RemoteCache::builder(Arc::<ReferenceStore>::clone(&store))
                 .with_memory_capacity(BLOCK)
                 .with_disk_file("disk.cache", 4 * BLOCK)
                 .with_log_file("t4.log")
@@ -87,7 +91,7 @@ fn kill_during_append_keeps_only_complete_records() {
         )
     }));
     let build = || {
-        RemoteCache::builder(store.clone())
+        RemoteCache::builder(Arc::<ReferenceStore>::clone(&store))
             .with_memory_capacity(BLOCK)
             .with_disk_file("disk.cache", 4 * BLOCK)
             .with_log_file("t4.log")
@@ -127,6 +131,10 @@ fn kill_during_append_keeps_only_complete_records() {
 }
 
 #[test]
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "Older Clippy versions count the assertions in this scenario."
+)]
 fn lifecycles_clean_shutdown_vs_process_crash_vs_host_reboot() {
     let sim = Simulation::manual(2025);
     let data0 = PatternBuilder::bytes(40, BLOCK as usize);
@@ -139,7 +147,7 @@ fn lifecycles_clean_shutdown_vs_process_crash_vs_host_reboot() {
     ]);
 
     let build = || {
-        RemoteCache::builder(store.clone())
+        RemoteCache::builder(Arc::<ReferenceStore>::clone(&store))
             .with_memory_capacity(BLOCK)
             .with_disk_file("disk.cache", 4 * BLOCK)
             .with_log_file("t4.log")
@@ -289,7 +297,7 @@ fn cache_open_rejects_reboot_during_placement_policy_construction() {
     let sim = Simulation::new(12);
     let crasher = sim.clone();
     let store = ReferenceStore::new([]);
-    let res = RemoteCache::builder(store.clone())
+    let res = RemoteCache::builder(Arc::<ReferenceStore>::clone(&store))
         .with_memory_capacity(BLOCK)
         .with_disk_file("epoch.cache", 2 * BLOCK)
         .with_placement_policy(move |sizes| {
@@ -317,10 +325,10 @@ fn stale_writer_resumed_across_reboot_in_queue_waker_does_not_consume_next_boot_
     let data = PatternBuilder::bytes(88, BLOCK as usize);
     let store = ReferenceStore::new([
         ("p0".into(), Some("v1".into()), data.clone()),
-        ("p1".into(), Some("v1".into()), data.clone()),
+        ("p1".into(), Some("v1".into()), data),
     ]);
     let build = || {
-        RemoteCache::builder(store.clone())
+        RemoteCache::builder(Arc::<ReferenceStore>::clone(&store))
             .with_memory_capacity(4 * BLOCK)
             .with_disk_file("probe.cache", 2 * BLOCK)
             .with_log_file("probe.log")
@@ -382,7 +390,7 @@ fn bounded_paths_online_compaction_crash_and_warm_recovery() {
     let store = ReferenceStore::new(entries.clone());
 
     let build = || {
-        RemoteCache::builder(store.clone())
+        RemoteCache::builder(Arc::<ReferenceStore>::clone(&store))
             .with_memory_capacity(BLOCK)
             .with_disk_file("bounded_compact.cache", 4 * BLOCK)
             .with_log_file("bounded_compact.log")

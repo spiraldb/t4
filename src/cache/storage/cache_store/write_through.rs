@@ -114,6 +114,11 @@ impl ObjectCache {
         Some((admit, claim))
     }
 
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::expect_used,
+        reason = "The file fits the block limit and a single block fits u32."
+    )]
     async fn admit_written_version_checked(
         &self,
         path: &[u8],
@@ -170,7 +175,7 @@ impl ObjectCache {
                     return;
                 }
             }
-            let _ = fetched.finish().await;
+            drop(fetched.finish().await);
             return;
         }
         let mut cursor = PieceCursor::new(pieces);
@@ -236,6 +241,10 @@ impl<'a> PieceCursor<'a> {
         }
     }
 
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "The slice bounds the number of bytes to skip."
+    )]
     fn skip(&mut self, mut bytes: u64) {
         while bytes > 0 && self.index < self.pieces.len() {
             let piece = &self.pieces[self.index];
@@ -289,7 +298,12 @@ mod tests {
     }
 }
 
-#[cfg(all(test, feature = "shuttle"))]
+#[cfg(test)]
+#[cfg(feature = "shuttle")]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "The test fixtures use bounded ranges and low bytes for data patterns."
+)]
 mod shuttle_tests {
     use bytes::Bytes;
     use shuttle::future::block_on;
@@ -299,11 +313,13 @@ mod shuttle_tests {
     use crate::cache::policy::FetchRuns;
     use crate::cache::policy::FixedPlacementPolicy;
     use crate::cache::policy::PlacementPolicy;
+    use crate::cache::policy::TierSizes;
     use crate::cache::storage::CacheFiles;
     use crate::cache::storage::index::Location;
     use crate::io::sync::Arc;
     use crate::io::sync::thread;
     use crate::io::test_schedule::TestSchedule;
+    use crate::io::time::Clock;
 
     #[test]
     fn at_rest_rejects_a_block_without_a_version() {
@@ -352,7 +368,7 @@ mod shuttle_tests {
             Some(disk),
             policy,
             Some(NonZeroUsize::MIN),
-            crate::io::time::Clock::default(),
+            Clock::default(),
             #[cfg(feature = "simulation")]
             None,
         )
@@ -542,7 +558,7 @@ mod shuttle_tests {
                 clock: ClockPolicy::new(memory, NonZeroU32::new(4)),
                 picks: AtomicUsize::new(0),
             });
-            let cache = ObjectCache::new(memory, disk, policy.clone()).unwrap();
+            let cache = ObjectCache::new(memory, disk, Arc::<CountPicks>::clone(&policy)).unwrap();
 
             let block0 = Bytes::from(vec![0x11u8; 64]);
             let block1 = Bytes::from(vec![0x22u8; 64]);
@@ -601,7 +617,7 @@ mod shuttle_tests {
             let disk =
                 CacheFiles::in_memory(NonZeroU32::new(4).unwrap(), NonZeroU32::MIN, 4).unwrap();
             let policy: Arc<dyn PlacementPolicy> = Arc::new(FixedPlacementPolicy::new(
-                crate::cache::policy::TierSizes::new(memory, NonZeroU32::new(4)),
+                TierSizes::new(memory, NonZeroU32::new(4)),
                 admit,
             ));
             let cache = Arc::new(ObjectCache::new(memory, disk, policy).unwrap());

@@ -397,13 +397,13 @@ def is_informational_record(rec: dict[str, Any]) -> bool:
     return key in INFORMATIONAL_METRICS
 
 
-def require_finite_float(val: Any, label: str) -> float:
+def require_finite_float(val: object, label: str) -> float:
     if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(float(val)):
         raise ValueError(f"{label} must be a finite number, got {val!r}")
     return float(val)
 
 
-def require_positive_float(val: Any, label: str) -> float:
+def require_positive_float(val: object, label: str) -> float:
     val_f = require_finite_float(val, label)
     if val_f <= 0.0:
         raise ValueError(f"{label} must be > 0, got {val!r}")

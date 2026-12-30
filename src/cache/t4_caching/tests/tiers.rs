@@ -1,9 +1,10 @@
 use super::*;
+use crate::io::test_schedule::TestSchedule;
 
 #[cfg(feature = "shuttle")]
 #[test]
 fn a_builder_needs_memory_and_valid_tier_settings() {
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         let dir = CacheDirectory::new();
         let inner = Arc::new(CountingStore::default());
         let store = || {
@@ -43,7 +44,7 @@ fn a_builder_needs_memory_and_valid_tier_settings() {
 
 #[test]
 fn extreme_network_rates_build_without_overflow() {
-    crate::io::test_schedule::TestSchedule::once(|| {
+    TestSchedule::once(|| {
         let inner = Arc::new(CountingStore::default());
         let nanos_2_pow_65 = Duration::new(36_893_488_147, 419_103_232);
         assert_eq!(nanos_2_pow_65.as_nanos(), 1u128 << 65);
@@ -62,7 +63,7 @@ fn extreme_network_rates_build_without_overflow() {
 fn disk_eviction_and_landing_succeed_for_small_queue_depths() {
     let evict_data = file_bytes(32 * MIB, 11);
     let land_data = file_bytes(17 * MIB, 13);
-    crate::io::test_schedule::TestSchedule::check(move || {
+    TestSchedule::check(move || {
         let open = |name: &str, mem: u64, queue_depth: u32, admit: Option<Admit>| {
             let dir = CacheDirectory::new();
             let inner = Arc::new(CountingStore::default());
@@ -128,7 +129,7 @@ fn disk_eviction_and_landing_succeed_for_small_queue_depths() {
 #[cfg(feature = "shuttle")]
 #[test]
 fn a_cache_file_has_one_owner() {
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         let dir = CacheDirectory::new();
         let inner = Arc::new(CountingStore::default());
         let first = dir.builder(&inner).build().unwrap();
@@ -159,7 +160,7 @@ fn a_cache_file_has_one_owner() {
 #[cfg(feature = "shuttle")]
 #[test]
 fn the_disk_tier_stripes_over_its_files() {
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         let dir = CacheDirectory::new();
         let inner = Arc::new(CountingStore::default());
         let sizes = Arc::new(Mutex::new(None));
@@ -217,7 +218,7 @@ fn the_disk_tier_stripes_over_its_files() {
 #[cfg(feature = "shuttle")]
 #[test]
 fn a_custom_policy_is_built_for_the_tiers() {
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         let dir = CacheDirectory::new();
         let inner = Arc::new(CountingStore::default());
         let sizes = Arc::new(Mutex::new(None));
@@ -248,7 +249,7 @@ fn a_custom_policy_is_built_for_the_tiers() {
 
 #[test]
 fn builder_rejects_zero_max_log_bytes_and_formats_debug() {
-    crate::io::test_schedule::TestSchedule::once(|| {
+    TestSchedule::once(|| {
         let dir = CacheDirectory::new();
         let inner = Arc::new(CountingStore::default());
         let builder = dir.builder(&inner).with_max_log_bytes(0);
@@ -281,7 +282,7 @@ fn t4_caching_online_log_compaction_recovers_warm_after_abrupt_drop() {
         .map(|i| Path::from(format!("compact-smoke/object-{i:03}-padding-path.parquet")))
         .collect();
 
-    crate::io::test_schedule::TestSchedule::once(move || {
+    TestSchedule::once(move || {
         let dir = CacheDirectory::new();
         let inner = Arc::new(CountingStore::default());
         let mut metas = Vec::with_capacity(OBJECTS);
@@ -358,7 +359,10 @@ fn shortened_log_in_read_only_dir_starts_cold_and_never_serves_reused_chunk_byte
     struct RestorePerms<'a>(&'a std::path::Path);
     impl Drop for RestorePerms<'_> {
         fn drop(&mut self) {
-            let _ = std::fs::set_permissions(self.0, std::fs::Permissions::from_mode(0o755));
+            drop(std::fs::set_permissions(
+                self.0,
+                std::fs::Permissions::from_mode(0o755),
+            ));
         }
     }
 
@@ -382,9 +386,7 @@ fn shortened_log_in_read_only_dir_starts_cold_and_never_serves_reused_chunk_byte
             .with_disk_file(&cache_path, MIB)
             .with_log_file(&log_path)
             .with_max_log_bytes(256)
-            .with_placement_policy(|sizes| {
-                crate::policy::FixedPlacementPolicy::new(sizes, Admit::Disk)
-            })
+            .with_placement_policy(|sizes| FixedPlacementPolicy::new(sizes, Admit::Disk))
             .build()
             .unwrap()
     };
@@ -403,8 +405,7 @@ fn shortened_log_in_read_only_dir_starts_cold_and_never_serves_reused_chunk_byte
         .unwrap()
         .flush_persistence_log();
     let len_after_a = std::fs::metadata(&log_path).unwrap().len();
-    let base_after_a =
-        crate::cache::storage::ObjectCache::replay_log(&log_path, &cache_path, 1).unwrap();
+    let base_after_a = ObjectCache::replay_log(&log_path, &cache_path, 1).unwrap();
     assert_eq!(base_after_a.versions().len(), 1);
     assert_eq!(base_after_a.versions()[0].path(), b"reuse-a");
 
@@ -426,8 +427,7 @@ fn shortened_log_in_read_only_dir_starts_cold_and_never_serves_reused_chunk_byte
 
     // Precondition: before compaction cleanup, startup replay still accepts the torn-tail prefix
     // naming `reuse-a` at chunk 0 (which physically holds `data_c`).
-    let damaged_base =
-        crate::cache::storage::ObjectCache::replay_log(&log_path, &cache_path, 1).unwrap();
+    let damaged_base = ObjectCache::replay_log(&log_path, &cache_path, 1).unwrap();
     assert_eq!(damaged_base.versions().len(), 1);
     assert_eq!(damaged_base.versions()[0].path(), b"reuse-a");
 
@@ -452,7 +452,7 @@ fn shortened_log_in_read_only_dir_starts_cold_and_never_serves_reused_chunk_byte
     std::fs::set_permissions(&log_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
 
     assert!(
-        crate::cache::storage::ObjectCache::replay_log(&log_path, &cache_path, 1).is_none(),
+        ObjectCache::replay_log(&log_path, &cache_path, 1).is_none(),
         "compaction cleanup must invalidate the damaged log even when unlink fails"
     );
 
@@ -485,9 +485,7 @@ fn replaced_log_snapshot_detected_during_compaction_forces_cold_restart() {
             .with_disk_file(&cache_path, MIB)
             .with_log_file(&log_path)
             .with_max_log_bytes(256)
-            .with_placement_policy(|sizes| {
-                crate::policy::FixedPlacementPolicy::new(sizes, Admit::Disk)
-            })
+            .with_placement_policy(|sizes| FixedPlacementPolicy::new(sizes, Admit::Disk))
             .build()
             .unwrap()
     };

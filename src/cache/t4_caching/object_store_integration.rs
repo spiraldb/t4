@@ -40,9 +40,20 @@ use super::known_files::ObservedFileStream;
 use super::write_staging::MultipartStaging;
 use super::write_staging::WriteStagingBudget;
 use crate::cache::BLOCK_SIZE_U64;
+#[cfg(all(
+    unix,
+    any(test, all(feature = "__fuzz", feature = "shuttle", t4_simulated))
+))]
+use crate::cache::cache_stores::CacheStore;
 use crate::cache::network::RangeReader;
 use crate::cache::policy::ReadIntent;
+#[cfg(any(feature = "__fuzz", feature = "simulation"))]
+use crate::cache::policy::Tier;
+use crate::cache::storage::ObjectCache;
 use crate::cache::storage::PathTable;
+#[cfg(feature = "__fuzz")]
+use crate::cache::storage::VersionBytes;
+use crate::io::error as io_error;
 use crate::io::sync::Arc;
 
 pub(super) struct ObjectBackend {
@@ -198,9 +209,7 @@ impl T4Caching {
     /// For the fuzz target, not part of the API.
     #[cfg(any(feature = "__fuzz", feature = "simulation"))]
     #[doc(hidden)]
-    pub fn check_at_rest(
-        &self,
-    ) -> Result<Vec<(crate::cache::policy::Tier, crate::cache::ChunkId)>, String> {
+    pub fn check_at_rest(&self) -> Result<Vec<(Tier, crate::cache::ChunkId)>, String> {
         self.backend
             .staging
             .wait_until_at_rest(std::time::Duration::ZERO)?;
@@ -212,7 +221,7 @@ impl T4Caching {
     pub fn wait_until_at_rest(
         &self,
         timeout: std::time::Duration,
-    ) -> Result<Vec<(crate::cache::policy::Tier, crate::cache::ChunkId)>, String> {
+    ) -> Result<Vec<(Tier, crate::cache::ChunkId)>, String> {
         let start = std::time::Instant::now();
         self.backend.staging.wait_until_at_rest(timeout)?;
         self.backend
@@ -223,10 +232,7 @@ impl T4Caching {
     /// For the fuzz target, not part of the API.
     #[cfg(feature = "__fuzz")]
     #[doc(hidden)]
-    pub async fn check_what_a_kill_keeps(
-        &self,
-        expected: &crate::cache::storage::VersionBytes<'_>,
-    ) -> Result<(), String> {
+    pub async fn check_what_a_kill_keeps(&self, expected: &VersionBytes<'_>) -> Result<(), String> {
         self.backend.cache.check_what_a_kill_keeps(expected).await
     }
 
@@ -240,7 +246,7 @@ impl T4Caching {
         unix,
         any(test, all(feature = "__fuzz", feature = "shuttle", t4_simulated))
     ))]
-    pub(in crate::cache) fn cache_store(&self) -> Arc<crate::cache::cache_stores::CacheStore> {
+    pub(in crate::cache) fn cache_store(&self) -> Arc<CacheStore> {
         self.backend.cache.cache_store()
     }
 
@@ -969,12 +975,12 @@ impl ObjectBackend {
     }
 
     #[inline]
-    pub(super) fn direct_local_cache(&self) -> Option<Arc<crate::cache::storage::ObjectCache>> {
+    pub(super) fn direct_local_cache(&self) -> Option<Arc<ObjectCache>> {
         self.cache.direct_local_cache()
     }
 
     #[inline]
-    pub(super) fn local_cache(&self) -> Option<&crate::cache::storage::ObjectCache> {
+    pub(super) fn local_cache(&self) -> Option<&ObjectCache> {
         self.cache.local_cache()
     }
 
@@ -1161,12 +1167,12 @@ impl RangeReader for ObjectRead<'_> {
         let snapshot = known.remember_answer(&meta.location, &answer, &before);
         self.store.sync_retirement(&snapshot).await;
         if let Some(capture) = self.answer {
-            let _ = capture.set(snapshot);
+            drop(capture.set(snapshot));
         }
         Ok(known.observe_file_stream(self.file, answer.into_stream()))
     }
 
-    fn cache_error(error: crate::io::error::Error) -> object_store::Error {
+    fn cache_error(error: io_error::Error) -> object_store::Error {
         object_store::Error::Generic {
             store: "t4",
             source: Box::new(error),

@@ -1,3 +1,7 @@
+#![expect(
+    clippy::cast_possible_truncation,
+    reason = "The test fixtures use bounded ranges and low bytes for data patterns."
+)]
 use std::collections::HashMap;
 use std::collections::VecDeque;
 use std::future::Future;
@@ -221,8 +225,8 @@ fn deleted_disk_version_stays_retired_after_fifo_eviction() {
         let store = Arc::new(InMemory::new());
         let placement = ControlledPlacement::new();
         let build = |cap| {
-            let inner = placement.clone();
-            t4::T4Caching::builder(store.clone())
+            let inner = Arc::clone(&placement);
+            t4::T4Caching::builder(Arc::<InMemory>::clone(&store))
                 .with_memory_capacity(BLOCK_SIZE)
                 .with_disk_file(dir.path().join("fifo.cache"), 4 * BLOCK_SIZE)
                 .with_log_file(&log)
@@ -515,7 +519,7 @@ impl ReadPlanHarness {
         let placement = ControlledPlacement::new();
         let reads = ControlledReads::new();
 
-        let builder = RemoteCache::builder(source.clone())
+        let builder = RemoteCache::builder(Arc::<GateableSource>::clone(&source))
             .with_memory_capacity(16 * BLOCK_SIZE)
             .with_placement_policy({
                 let placement = Arc::clone(&placement);
@@ -861,7 +865,7 @@ fn arbtest_fetch_runs_plans_satisfy_validated_read_plan_and_skip_bypass() {
     let source = GateableSource::new();
     let placement = ControlledPlacement::new();
     let reads = ControlledReads::new();
-    let cache = RemoteCache::builder(source.clone())
+    let cache = RemoteCache::builder(Arc::<GateableSource>::clone(&source))
         .with_memory_capacity(16 * BLOCK_SIZE)
         .with_placement_policy({
             let placement = Arc::clone(&placement);

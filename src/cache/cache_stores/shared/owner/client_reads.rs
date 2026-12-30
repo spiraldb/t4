@@ -47,8 +47,10 @@ use crate::cache::storage::ObjectCache;
 use crate::cache::storage::PathRetirement;
 use crate::cache::storage::PathTable;
 use crate::cache::storage::WaitDeadline;
+use crate::io::error as io_error;
 use crate::io::error::Result;
 use crate::io::sync::Mutex;
+use crate::io::sync::MutexGuard;
 use crate::io::sync::atomic::AtomicU64;
 use crate::io::sync::atomic::Ordering;
 use crate::io::waker_relay::WakerRelay;
@@ -288,7 +290,7 @@ impl<'c> ClientReads<'c> {
         ReadOutput::padded_len(&(start..end)).ok()
     }
 
-    fn no_read() -> crate::io::error::Error {
+    fn no_read() -> io_error::Error {
         FrameReader::malformed("read number: of no read started")
     }
 }
@@ -336,6 +338,10 @@ struct ReadTask<'c>(Rc<RefCell<ReadTaskSlot<'c>>>);
 impl Future for ReadTask<'_> {
     type Output = ();
 
+    #[expect(
+        clippy::expect_used,
+        reason = "The task registers its waker before this poll."
+    )]
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
         let mut slot = self.0.borrow_mut();
         let ReadTaskSlot {
@@ -519,7 +525,7 @@ impl Outbox {
         }
     }
 
-    fn frames(&self) -> crate::io::sync::MutexGuard<'_, OutboxFrames> {
+    fn frames(&self) -> MutexGuard<'_, OutboxFrames> {
         self.frames.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
@@ -596,6 +602,10 @@ struct ServedRead<'c> {
 }
 
 impl<'c> ServedRead<'c> {
+    #[expect(
+        clippy::expect_used,
+        reason = "A live read owns its start, output reservation and final reply."
+    )]
     async fn serve(mut self) {
         let ReadStart {
             call,

@@ -1,3 +1,7 @@
+#![expect(
+    clippy::unwrap_in_result,
+    reason = "An unexpected result fails the scenario."
+)]
 //! Which of a store's answers the cache keeps when one comes late. An e_tag can't always tell them
 //! apart: S3 can give the same content the same e_tag, and some stores give none.
 
@@ -148,7 +152,7 @@ impl ObjectStore for OneFileStore {
         _: &Path,
         _: PutMultipartOptions,
     ) -> object_store::Result<Box<dyn MultipartUpload>> {
-        unimplemented!()
+        unreachable!("the test does not request this operation")
     }
 
     async fn get_opts(&self, _: &Path, options: GetOptions) -> object_store::Result<GetResult> {
@@ -194,12 +198,12 @@ impl ObjectStore for OneFileStore {
                 };
                 if pause.swap(false, Ordering::Relaxed) {
                     let mut yielded = false;
-                    std::future::poll_fn(|_| {
+                    poll_fn(|_| {
                         if yielded {
-                            std::task::Poll::Ready(())
+                            Poll::Ready(())
                         } else {
                             yielded = true;
-                            std::task::Poll::Pending
+                            Poll::Pending
                         }
                     })
                     .await;
@@ -234,7 +238,7 @@ impl ObjectStore for OneFileStore {
     }
 
     async fn copy_opts(&self, _: &Path, _: &Path, _: CopyOptions) -> object_store::Result<()> {
-        unimplemented!()
+        unreachable!("the test does not request this operation")
     }
 }
 
@@ -728,7 +732,7 @@ fn one_delete_result_respects_the_inner_buffer_limit() {
     TestSchedule::once(|| {
         let (_dir, cache, _) = t4_caching();
         let known = Arc::new(KnownFiles::new(
-            std::num::NonZeroUsize::MIN,
+            NonZeroUsize::MIN,
             Arc::downgrade(&cache.cache_store()),
         ));
         let pulls = Arc::new(AtomicUsize::new(0));

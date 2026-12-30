@@ -42,6 +42,10 @@ impl FileVersion {
             version is Some <==> size <= Self::MAX_SIZE,
             version is Some ==> version->0.id() == id && version->0.size() == size,
     ))]
+    #[expect(
+        clippy::if_then_some_else_none,
+        reason = "Verus cannot verify bool::then_some."
+    )]
     pub(in crate::cache) fn named(id: FileVersionId, size: u64) -> Option<Self> {
         if size <= Self::MAX_SIZE {
             Some(Self { id, size })

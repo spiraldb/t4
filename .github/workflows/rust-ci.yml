@@ -43,7 +43,7 @@ jobs:
 
       - name: Run Linux checks in parallel
         # Keep result-* links out of the package check.
-        run: nix build --max-jobs auto --keep-going -L .#fmt .#clippy .#tests .#loom .#proofs .#deslop --no-link
+        run: nix build --max-jobs auto --keep-going -L .#fmt .#lint .#clippy .#tests .#loom .#proofs .#deslop --no-link
 
       - name: Install pinned stable Rust toolchain
         uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31  # master
@@ -238,7 +238,7 @@ jobs:
           fi
 
           # Always check pushes and manual runs. If the base or diff fails, run the checks.
-          paths=(Cargo.lock '*Cargo.toml' src models bench ephyra fuzz tests/support 'flake.*' .github)
+          paths=(Cargo.lock '*Cargo.toml' clippy.toml deny.toml src models bench ephyra fuzz tests/support 'flake.*' .github)
           if [ -z "$base" ] || ! git diff --quiet "$base" HEAD -- "${paths[@]}"; then
             echo workspace=true >> "$GITHUB_OUTPUT"
           fi
