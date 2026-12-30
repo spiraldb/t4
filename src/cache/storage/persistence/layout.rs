@@ -43,6 +43,10 @@ impl CacheLayout {
             .checked_mul(self.chunks_per_file)
     }
 
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "The log format limits counts and lengths to u32."
+    )]
     pub(super) fn encode(&self, out: &mut LogWriter) {
         out.u32(self.chunks_per_file);
         out.u32(self.files.len() as u32);

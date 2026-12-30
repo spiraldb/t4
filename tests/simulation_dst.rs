@@ -1,4 +1,9 @@
+#![cfg(test)]
 #![cfg(feature = "simulation")]
+#![expect(
+    clippy::cast_possible_truncation,
+    reason = "The simulation uses bounded ranges and low bytes for data patterns."
+)]
 
 use std::collections::BTreeMap;
 use std::io;
@@ -259,7 +264,7 @@ impl ThreadInspector {
         let mut list: *mut u32 = std::ptr::null_mut();
         let mut count: u32 = 0;
         // SAFETY: `task_threads` populates `list` and `count` for the current task.
-        let kr = unsafe { task_threads(mach_task_self(), &mut list, &mut count) };
+        let kr = unsafe { task_threads(mach_task_self(), &raw mut list, &raw mut count) };
         assert_eq!(kr, 0, "task_threads failed");
         // SAFETY: `list` holds `count` Mach thread ports owned by this call.
         let threads = unsafe { std::slice::from_raw_parts(list, count as usize) };
@@ -282,7 +287,7 @@ impl ThreadInspector {
             vm_deallocate(
                 mach_task_self(),
                 list as usize,
-                count as usize * std::mem::size_of::<u32>(),
+                count as usize * size_of::<u32>(),
             );
         }
     }
@@ -399,7 +404,7 @@ fn zero_background_threads_across_full_lifecycle_auto_mode() {
     let data = PatternBuilder::bytes(7, (3 * BLOCK) as usize);
     let store = ReferenceStore::new([("alpha".into(), Some("v1".into()), data.clone())]);
 
-    let cache = RemoteCache::builder(store.clone())
+    let cache = RemoteCache::builder(Arc::<ReferenceStore>::clone(&store))
         .with_memory_capacity(BLOCK)
         .with_disk_file("nvme0.cache", 4 * BLOCK)
         .with_log_file("t4.log")
@@ -456,7 +461,7 @@ fn manual_stepping_reorders_concurrent_disk_io_lifo_and_seeded_random() {
                 .map(|(p, b)| (p.clone(), Some("v1".into()), b.clone())),
         );
 
-        let cache = RemoteCache::builder(store.clone())
+        let cache = RemoteCache::builder(Arc::<ReferenceStore>::clone(&store))
             .with_memory_capacity(2 * BLOCK)
             .with_disk_file("nvme0.cache", 8 * BLOCK)
             .with_disk_file("nvme1.cache", 8 * BLOCK)
@@ -543,7 +548,7 @@ fn manual_stepping_reorders_concurrent_disk_io_lifo_and_seeded_random() {
         random_a, fifo,
         "SeededRandom with seed 99 must reorder concurrent reads"
     );
-    let mut sorted = random_a.clone();
+    let mut sorted = random_a;
     sorted.sort_unstable();
     assert_eq!(sorted, vec![0, 1, 2, 3, 4, 5, 6, 7]);
 }
@@ -555,7 +560,7 @@ fn virtual_clock_drives_race_stragglers_late_racer_without_wall_clock_wait() {
     let source = StragglerSource::new(sim.clone(), data.clone(), "slow_object");
 
     // Note: `.with_sleep(...)` is intentionally NOT called; `.with_simulation(&sim)` wires it.
-    let cache = RemoteCache::builder(source.clone())
+    let cache = RemoteCache::builder(Arc::<StragglerSource>::clone(&source))
         .with_memory_capacity(4 * BLOCK)
         .with_read_policy(RaceStragglers::at(0.9))
         .with_placement_policy(|sizes| FixedPlacementPolicy::new(sizes, Admit::Discard))

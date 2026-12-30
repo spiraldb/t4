@@ -1,3 +1,12 @@
+#![expect(
+    clippy::expect_used,
+    clippy::unwrap_in_result,
+    reason = "The benchmark must stop if a fixture or measurement fails."
+)]
+#![expect(
+    clippy::cast_possible_truncation,
+    reason = "The workload uses bounded sizes and low bits for sample data."
+)]
 use std::fs::File;
 use std::fs::OpenOptions;
 use std::io::ErrorKind;

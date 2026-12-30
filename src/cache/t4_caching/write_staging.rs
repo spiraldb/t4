@@ -12,6 +12,10 @@ use crate::cache::storage::PathTable;
 use crate::io::sync::Arc;
 use crate::io::sync::Mutex;
 use crate::io::sync::MutexGuard;
+#[cfg(any(test, feature = "__fuzz", feature = "simulation"))]
+use crate::io::sync::thread;
+#[cfg(test)]
+use crate::io::test_schedule::TestSchedule;
 
 /// Shared aggregate staging budget for in-flight `T4Caching` writes (`put_opts` and
 /// `put_multipart_opts`) across a [`T4Caching`](super::T4Caching) instance and all its clones.
@@ -78,7 +82,7 @@ impl WriteStagingBudget {
                     "The write budget still reserves {bytes} bytes and {pieces} pieces."
                 ));
             }
-            crate::io::sync::thread::yield_now();
+            thread::yield_now();
         }
     }
 
@@ -316,15 +320,19 @@ impl Drop for PartTracker {
     }
 }
 
-#[test]
-fn an_empty_part_holds_a_piece_until_cancellation() {
-    crate::io::test_schedule::TestSchedule::once(|| {
-        let budget = WriteStagingBudget::new(1);
-        let upload = budget.start_multipart().unwrap();
-        let part = upload.stage_part(&PutPayload::new()).unwrap();
-        assert_eq!(budget.usage(), (0, 1));
-        assert!(budget.wait_until_at_rest(Duration::ZERO).is_err());
-        drop(part);
-        budget.wait_until_at_rest(Duration::ZERO).unwrap();
-    });
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn an_empty_part_holds_a_piece_until_cancellation() {
+        TestSchedule::once(|| {
+            let budget = WriteStagingBudget::new(1);
+            let upload = budget.start_multipart().unwrap();
+            let part = upload.stage_part(&PutPayload::new()).unwrap();
+            assert_eq!(budget.usage(), (0, 1));
+            assert!(budget.wait_until_at_rest(Duration::ZERO).is_err());
+            drop(part);
+            budget.wait_until_at_rest(Duration::ZERO).unwrap();
+        });
+    }
 }

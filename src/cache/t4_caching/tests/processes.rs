@@ -48,8 +48,8 @@ impl ChildProcess {
 
 impl Drop for ChildProcess {
     fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        drop(self.0.kill());
+        drop(self.0.wait());
     }
 }
 
@@ -126,8 +126,8 @@ impl SharedProcess {
     fn read_on_thread(&self, range: Range<u64>) -> mpsc::Receiver<Bytes> {
         let (done, read) = mpsc::channel();
         let file = self.cache.open_listed(self.meta.clone());
-        std::thread::spawn(move || {
-            let _ = done.send(block_on(file.read(range, None)).unwrap());
+        thread::spawn(move || {
+            drop(done.send(block_on(file.read(range, None)).unwrap()));
         });
         read
     }
@@ -189,7 +189,7 @@ fn a_child_process_plays_its_role() {
         }
     }
     // EOF means the parent finished, or died: no wall-clock deadline or orphan.
-    let _ = std::io::stdin().read(&mut [0]);
+    drop(std::io::stdin().read(&mut [0]));
     drop(held);
 }
 
@@ -333,12 +333,10 @@ impl PersistenceProcess {
             // I/O it had in flight after the process is reaped, holding the files until then.
             loop {
                 let built = builder()
-                    .with_placement_policy(|sizes| {
-                        crate::cache::policy::FixedPlacementPolicy::new(sizes, Admit::Disk)
-                    })
+                    .with_placement_policy(|sizes| FixedPlacementPolicy::new(sizes, Admit::Disk))
                     .build();
                 match built {
-                    Err(crate::Error::Busy) => std::thread::yield_now(),
+                    Err(crate::Error::Busy) => thread::yield_now(),
                     built => break built.unwrap(),
                 }
             }
@@ -375,7 +373,7 @@ impl PersistenceProcess {
                 ),
             );
         }
-        let _ = std::io::stdin().read(&mut [0]);
+        drop(std::io::stdin().read(&mut [0]));
     }
 }
 
@@ -391,7 +389,7 @@ struct PersistencePlacement {
 }
 
 impl PersistencePlacement {
-    fn new(sizes: crate::cache::policy::TierSizes, activity: Arc<PersistenceActivity>) -> Self {
+    fn new(sizes: TierSizes, activity: Arc<PersistenceActivity>) -> Self {
         Self {
             clock: ClockPolicy::new(sizes.memory_chunks(), sizes.disk_chunks()),
             activity,
@@ -399,7 +397,7 @@ impl PersistencePlacement {
     }
 }
 
-impl crate::cache::policy::PlacementPolicy for PersistencePlacement {
+impl PlacementPolicy for PersistencePlacement {
     fn on_remote_read(&self, _: &BlockRead<'_>) -> Admit {
         Admit::Disk
     }
@@ -448,12 +446,9 @@ fn kills_during_fills_promotions_and_evictions_keep_only_coherent_logged_blocks(
             "the child wrote enough records",
         );
         child.kill();
-        let kept = crate::cache::storage::ObjectCache::replay_log(
-            &dir.path().join("cache.log"),
-            &dir.path().join("cache"),
-            32,
-        )
-        .unwrap();
+        let kept =
+            ObjectCache::replay_log(&dir.path().join("cache.log"), &dir.path().join("cache"), 32)
+                .unwrap();
         let blocks: usize = kept
             .versions()
             .iter()

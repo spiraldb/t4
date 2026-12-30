@@ -8,6 +8,10 @@ use crate::io::aligned_buf::AlignedBuf;
 use crate::io::backend_loop::BackendLoop;
 #[cfg(any(unix, all(feature = "shuttle", any(test, t4_simulated))))]
 use crate::io::backend_loop::IoDriver;
+#[cfg(all(unix, test))]
+use crate::io::backend_loop::ReadGate;
+#[cfg(all(unix, test))]
+use crate::io::backend_loop::ReadPause;
 use crate::io::file_system::OpenFile;
 use crate::io::file_system::UnlockOnDrop;
 use crate::io::io_task::FilePosition;
@@ -86,7 +90,7 @@ struct WorkerThread {
     thread: Option<JoinHandle<()>>,
     _unlock: Arc<UnlockOnDrop>,
     #[cfg(all(unix, test))]
-    read_gate: Option<Arc<crate::io::backend_loop::ReadGate>>,
+    read_gate: Option<Arc<ReadGate>>,
     #[cfg(feature = "simulation")]
     _sim_worker: Option<Box<dyn Send + Sync>>,
 }
@@ -99,7 +103,7 @@ impl Drop for WorkerThread {
         if let Some(thread) = self.thread.take()
             && thread.thread().id() != thread::current().id()
         {
-            let _ = thread.join();
+            drop(thread.join());
         }
     }
 }
@@ -149,7 +153,7 @@ impl IoWorker {
         }
         #[cfg(not(any(unix, all(feature = "shuttle", any(test, t4_simulated)))))]
         {
-            let _ = (queue_depth, files);
+            drop((queue_depth, files));
             Err(std::io::Error::from(std::io::ErrorKind::Unsupported).into())
         }
     }
@@ -163,7 +167,7 @@ impl IoWorker {
                     .map_err(|_| Error::InvalidArgument("cannot mix simulated and OS files"))
             })
             .collect::<Result<Vec<_>>>()?;
-        let host = std::sync::Arc::clone(sim_files[0].host());
+        let host = Arc::clone(sim_files[0].host());
         let (tx, rx) = mpsc::channel();
         let (registration, notify) =
             host.start_io_worker(sim_files, queue_depth.get() as usize, rx)?;
@@ -195,7 +199,8 @@ impl IoWorker {
     }
 
     #[cfg(all(unix, test))]
-    pub(crate) fn pausing_next_read(&self) -> crate::io::backend_loop::ReadPause {
+    #[expect(clippy::expect_used, reason = "Only an OS worker can pause a read.")]
+    pub(crate) fn pausing_next_read(&self) -> ReadPause {
         self._thread
             .read_gate
             .as_ref()
@@ -231,7 +236,7 @@ impl IoWorker {
         let read_waker = Arc::new(WakerRelay::new("t4-io-waker"));
         let worker_waker = Arc::clone(&read_waker);
         #[cfg(all(unix, test))]
-        let read_gate = Arc::new(crate::io::backend_loop::ReadGate::default());
+        let read_gate = Arc::new(ReadGate::default());
         #[cfg(all(unix, test))]
         let worker_read_gate = Arc::clone(&read_gate);
 
@@ -245,11 +250,11 @@ impl IoWorker {
                 let _close_waker = CloseRelayOnDrop(worker_waker);
                 let mut backend = match backend(rx) {
                     Ok((backend, wake)) => {
-                        let _ = init_tx.send(Ok(wake));
+                        drop(init_tx.send(Ok(wake)));
                         backend
                     }
                     Err(err) => {
-                        let _ = init_tx.send(Err(err));
+                        drop(init_tx.send(Err(err)));
                         return;
                     }
                 };
@@ -278,12 +283,12 @@ impl IoWorker {
                 }),
             }),
             Ok(Err(err)) => {
-                let _ = thread.join();
+                drop(thread.join());
                 read_waker.close();
                 Err(err)
             }
             Err(_) => {
-                let _ = thread.join();
+                drop(thread.join());
                 read_waker.close();
                 Err(Error::worker_disconnected())
             }
@@ -339,7 +344,12 @@ impl IoWorker {
     }
 }
 
-#[cfg(all(test, any(unix, feature = "shuttle")))]
+#[cfg(test)]
+#[cfg(any(unix, feature = "shuttle"))]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "The test fixtures use bounded ranges and low bytes for data patterns."
+)]
 mod test {
     use std::cell::UnsafeCell;
     use std::mem::MaybeUninit;
@@ -367,6 +377,10 @@ mod test {
     use crate::io::file_system::OpenFile;
     use crate::io::io_task::FilePosition;
     use crate::io::io_task::PageWrite;
+    use crate::io::sync::mpsc;
+    #[cfg(feature = "shuttle")]
+    use crate::io::sync::thread;
+    use crate::io::test_schedule::TestSchedule;
 
     #[repr(C, align(4096))]
     struct UninitPage {
@@ -437,6 +451,7 @@ mod test {
         use crate::io::io_task::FileWriteTask;
         use crate::io::io_task::WorkerRequest;
         use crate::io::sync::mpsc;
+        use crate::io::waker_relay::WakerRelay;
 
         struct FatalWaitDriver {
             slots: usize,
@@ -543,7 +558,7 @@ mod test {
                 waits: Arc::clone(&waits),
             };
             let mut backend = BackendLoop::new(1, rx, driver);
-            backend.set_read_waker(Arc::new(crate::io::waker_relay::WakerRelay::inline()));
+            backend.set_read_waker(Arc::new(WakerRelay::inline()));
             backend.run();
 
             assert_eq!(waits.load(Ordering::Relaxed), 2);
@@ -637,7 +652,7 @@ mod test {
 
     #[test]
     fn basic_io_worker_test() {
-        crate::io::test_schedule::TestSchedule::check(|| {
+        TestSchedule::check(|| {
             let io_worker = IoWorker::new(NonZero::new(12).unwrap(), scratch_files(1)).unwrap();
             let start = FilePosition::new(0, 0);
 
@@ -660,7 +675,7 @@ mod test {
 
     #[test]
     fn one_worker_reads_and_writes_several_files() {
-        crate::io::test_schedule::TestSchedule::check(|| {
+        TestSchedule::check(|| {
             let io_worker = IoWorker::new(NonZero::new(4).unwrap(), scratch_files(2)).unwrap();
             let writes = ["zero", "one"]
                 .iter()
@@ -686,7 +701,7 @@ mod test {
 
     #[test]
     fn reads_into_uninitialized_lent_buffer() {
-        crate::io::test_schedule::TestSchedule::check(|| {
+        TestSchedule::check(|| {
             const HALF: usize = PAGE_SIZE / 2;
             let expected: Vec<u8> = (0..PAGE_SIZE).map(|i| (i % 251) as u8).collect();
             let files = scratch_files(2);
@@ -717,7 +732,7 @@ mod test {
             let eof_page = UninitPage::new();
             let err = block_on(io_worker.read_exact_at(eof_page.lend(), eof)).unwrap_err();
             assert!(
-                matches!(err, Error::Io(ref io_err) if io_err.kind() == std::io::ErrorKind::UnexpectedEof),
+                matches!(&err, Error::Io(io_err) if io_err.kind() == std::io::ErrorKind::UnexpectedEof),
                 "expected UnexpectedEof, got {err:?}"
             );
 
@@ -746,7 +761,7 @@ mod test {
     ))]
     #[test]
     fn large_queue_depth_reads_and_writes_without_preallocating() {
-        crate::io::test_schedule::TestSchedule::check(|| {
+        TestSchedule::check(|| {
             let io_worker =
                 IoWorker::new(NonZero::new(u32::MAX).unwrap(), scratch_files(1)).unwrap();
             let start = FilePosition::new(0, 0);
@@ -771,7 +786,7 @@ mod test {
     #[cfg(feature = "shuttle")]
     #[test]
     fn pool_io_worker_test() {
-        crate::io::test_schedule::TestSchedule::check(|| {
+        TestSchedule::check(|| {
             const THREADS: u64 = 4;
             const PAGES_PER_THREAD: u64 = 8;
             const QUEUE_DEPTH: u32 = 32;
@@ -784,7 +799,7 @@ mod test {
             let mut handles = Vec::with_capacity(THREADS as usize);
             for t in 0..THREADS {
                 let worker = io_worker.clone();
-                handles.push(crate::io::sync::thread::spawn(move || {
+                handles.push(thread::spawn(move || {
                     let base = t * PAGES_PER_THREAD;
 
                     let mut writes = Vec::with_capacity(PAGES_PER_THREAD as usize);
@@ -818,7 +833,7 @@ mod test {
     #[cfg(feature = "shuttle")]
     #[test]
     fn dropping_the_worker_finishes_its_reads_and_closes_its_files() {
-        crate::io::test_schedule::TestSchedule::check(|| {
+        TestSchedule::check(|| {
             const READS: u32 = 64;
             const MIB: u32 = 1 << 20;
             let file_system = FileSystem::default();
@@ -842,8 +857,8 @@ mod test {
                 .try_lock()
                 .expect("the worker's file is closed once it drops");
             // Shuttle detects a deadlock if a read was dropped unanswered.
-            let (done_tx, done_rx) = crate::io::sync::mpsc::channel();
-            crate::io::sync::thread::spawn(move || {
+            let (done_tx, done_rx) = mpsc::channel();
+            thread::spawn(move || {
                 for read in reads {
                     let (buf, read_len) = block_on(read).unwrap();
                     assert_eq!(read_len, buf.len());
@@ -907,7 +922,7 @@ mod test {
             }
         }
 
-        crate::io::test_schedule::TestSchedule::once(|| {
+        TestSchedule::once(|| {
             let fs = FileSystem::default();
             #[cfg(not(feature = "shuttle"))]
             let _dir = tempfile::tempdir().unwrap();
@@ -916,7 +931,7 @@ mod test {
             #[cfg(not(feature = "shuttle"))]
             let path: &std::path::Path = &path_buf;
             #[cfg(feature = "shuttle")]
-            let path: &std::path::Path = std::path::Path::new("locked.cache");
+            let path: &Path = Path::new("locked.cache");
 
             let file = fs.open_cache_file(path, false).unwrap();
             file.try_lock().unwrap();
@@ -960,7 +975,7 @@ mod test {
 
     #[test]
     fn empty_write_completes_immediately_without_panicking_worker() {
-        crate::io::test_schedule::TestSchedule::check(|| {
+        TestSchedule::check(|| {
             let io_worker = IoWorker::new(NonZero::new(4).unwrap(), scratch_files(1)).unwrap();
             block_on(io_worker.write(Vec::new()).unwrap()).unwrap();
             let start = FilePosition::new(0, 0);
@@ -1052,7 +1067,7 @@ mod test {
             fn wake(self: Arc<Self>) {
                 drop(self.0.lock().unwrap().take());
                 let name = std::thread::current().name().unwrap_or("").to_owned();
-                let _ = self.1.send((name, std::thread::panicking()));
+                drop(self.1.send((name, std::thread::panicking())));
             }
         }
 
@@ -1233,21 +1248,22 @@ mod test {
         impl Wake for LockingWake {
             fn wake(self: Arc<Self>) {
                 let _guard = self.lock.lock().unwrap();
-                let _ = self
-                    .thread_name
-                    .send(std::thread::current().name().map(str::to_owned));
+                drop(
+                    self.thread_name
+                        .send(std::thread::current().name().map(str::to_owned)),
+                );
             }
         }
 
-        let relay = crate::io::sync::Arc::new(WakerRelay::new("t4-orphan-read-relay"));
+        let relay = Arc::new(WakerRelay::new("t4-orphan-read-relay"));
         assert!(relay.try_start().unwrap());
         let exited = relay.exited_flag();
-        let (tx, rx) = crate::io::sync::mpsc::channel();
+        let (tx, rx) = mpsc::channel();
         let buf = AlignedBuf::new_zeroed(PAGE_SIZE_NZ_U32).unwrap();
         let mut read = Box::pin(
             FileReadTask::submit(
                 &tx,
-                Some(crate::io::sync::Arc::clone(&relay)),
+                Some(Arc::clone(&relay)),
                 #[cfg(feature = "simulation")]
                 None,
                 buf,

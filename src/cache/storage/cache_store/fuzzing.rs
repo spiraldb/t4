@@ -1,3 +1,13 @@
+#![expect(
+    clippy::cast_possible_truncation,
+    reason = "The workload uses bounded sizes and low bits for sample data."
+)]
+#![expect(
+    clippy::expect_used,
+    clippy::panic,
+    clippy::unwrap_used,
+    reason = "An unexpected result fails the scenario."
+)]
 use std::collections::BTreeMap;
 use std::collections::HashSet;
 use std::num::NonZeroU32;
@@ -1068,7 +1078,8 @@ impl<'a> Arbitrary<'a> for FuzzedLogRecords {
     }
 }
 
-#[cfg(all(test, not(feature = "shuttle")))]
+#[cfg(test)]
+#[cfg(not(feature = "shuttle"))]
 mod tests {
     use super::*;
 

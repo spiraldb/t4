@@ -19,6 +19,10 @@ impl SimRng {
     }
 
     /// Uniformly samples `0..upper` without modulo bias.
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "The remainder is below the usize bound."
+    )]
     pub fn next_usize(&mut self, upper: usize) -> usize {
         debug_assert!(upper > 0);
         let bound = upper as u64;

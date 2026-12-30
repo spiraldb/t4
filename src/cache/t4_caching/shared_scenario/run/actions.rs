@@ -188,6 +188,10 @@ impl ScenarioRun<'_> {
         block_on(self.remote.record(file, version));
     }
 
+    #[expect(
+        clippy::cognitive_complexity,
+        reason = "The assertions follow one scenario in execution order."
+    )]
     fn complete(&mut self, start: ActionStart, outcome: Outcome, step: usize) {
         self.finish_flush(&start.flush);
         if matches!(outcome, Outcome::Listed(Some(_)) | Outcome::Write(_))

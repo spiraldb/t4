@@ -5,11 +5,17 @@ edition = "2024"
 description = "A cache for object stores, in memory and optionally on local NVMe drives, over io_uring on Linux."
 license = "Apache-2.0"
 repository = "https://github.com/spiraldb/t4"
+readme = "README.md"
+keywords = ["cache", "object-store", "io-uring", "nvme"]
+categories = ["caching", "filesystem"]
 exclude = [
     "/.envrc",
     "/.github",
     "/.yamllint.yaml",
     "/AGENTS.md",
+    "/_typos.toml",
+    "/clippy.toml",
+    "/deny.toml",
     "/doc/archive/08-spiral-presentation",
     "/doc/archive/08-spiral-presentation.md",
     "/flake.lock",
@@ -92,20 +98,73 @@ features = ["io-uring", "object-store", "simulation"]
 [package.metadata.verus]
 verify = true
 
-[lints.rust]
+[lints]
+workspace = true
+
+[workspace.lints.rust]
+let_underscore_drop = "deny"
+macro_use_extern_crate = "deny"
+redundant_lifetimes = "deny"
 # Verus sets `verus_only` while it verifies; ghost-only imports sit behind it.
 # `t4_simulated` builds the shuttle tests' simulated world outside the test binary, for the
 # `shared_owner` and `shared_mode` fuzz targets (`fuzz/README.md`).
-unexpected_cfgs = { level = "warn", check-cfg = [
-    'cfg(verus_only)',
-    'cfg(t4_simulated)',
-    'cfg(loom)',
+unexpected_cfgs = { level = "deny", check-cfg = [
+    "cfg(loom)",
+    "cfg(t4_simulated)",
+    "cfg(verus_only)",
 ] }
+unsafe_op_in_unsafe_fn = "deny"
+unused_lifetimes = "deny"
+unused_qualifications = "deny"
+warnings = "warn"
 
-[lints.clippy]
-# A module with submodules is a `mod.rs` in its own directory, never a
-# `foo.rs` beside a `foo/`: one place to look for a module.
+[workspace.lints.clippy]
+absolute_paths = "deny"
+all = { level = "deny", priority = -1 }
+as_ptr_cast_mut = "deny"
+borrow_as_ptr = "deny"
+cargo = { level = "deny", priority = -1 }
+cast_possible_truncation = "deny"
+clone_on_ref_ptr = "deny"
+cognitive_complexity = "deny"
+collection_is_never_read = "deny"
+dbg_macro = "deny"
+debug_assert_with_mut_call = "deny"
+derive_partial_eq_without_eq = "deny"
+equatable_if_let = "deny"
+exit = "deny"
+expect_fun_call = "deny"
+expect_used = "deny"
+fallible_impl_from = "deny"
+get_unwrap = "deny"
+host_endian_bytes = "deny"
+if_then_some_else_none = "deny"
+inconsistent_struct_constructor = "deny"
+inline_always = "deny"
+manual_assert = "deny"
+manual_is_variant_and = "deny"
+many_single_char_names = "deny"
+mem_forget = "deny"
+multiple_crate_versions = "allow"
+needless_range_loop = "allow"
+or_fun_call = "deny"
+panic = "deny"
+redundant_clone = "deny"
+redundant_static_lifetimes = "deny"
+ref_binding_to_reference = "deny"
+ref_option = "deny"
+ref_option_ref = "deny"
+ref_patterns = "deny"
+repeat_vec_with_capacity = "deny"
+reserve_after_initialization = "deny"
+same_name_method = "deny"
 self_named_module_files = "deny"
+tests_outside_test_module = "deny"
+todo = "deny"
+unimplemented = "deny"
+unwrap_in_result = "deny"
+unwrap_used = "deny"
+use_debug = "deny"
 
 [profile.bench]
 # Keep divan benchmarks in one codegen unit so adding or removing `#[divan::bench]`

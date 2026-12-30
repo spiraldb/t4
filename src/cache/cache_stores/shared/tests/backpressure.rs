@@ -1,6 +1,10 @@
 use super::*;
 use crate::cache::cache_stores::CacheStoreFetch;
+#[cfg(not(feature = "shuttle"))]
+use crate::cache::cache_stores::RoundEnd;
 use crate::cache::cache_stores::StoreRound;
+#[cfg(feature = "shuttle")]
+use crate::io::test_schedule::TestSchedule;
 
 #[cfg(not(feature = "shuttle"))]
 #[test]
@@ -14,7 +18,7 @@ fn concurrent_reads_past_owner_cap_fall_back_without_disconnecting() {
     let connection = store.owner_connection().unwrap();
 
     let mut rounds = Vec::new();
-    for _ in 0..super::protocol::MAX_OPEN_READS {
+    for _ in 0..protocol::MAX_OPEN_READS {
         let round = block_on(store.start_read(b"a", "v1", MIB, 0..4096, None, &policy)).unwrap();
         assert!(round.is_some(), "reads within cap use the shared owner");
         rounds.push(round.unwrap());
@@ -67,7 +71,7 @@ fn slow_shared_fetch_survives_recheck_without_disconnecting() {
         // Landing 4 * 384 KiB = 1.5 MiB crosses block 0 (sending `LandStaged`) while leaving
         // block 1 open until the final 512 KiB lands below.
         for _ in 0..4 {
-            std::thread::sleep(Duration::from_millis(300));
+            thread::sleep(Duration::from_millis(300));
             if streaming {
                 block_on(get.land(Bytes::from(vec![1; 384 << 10]))).unwrap();
             }
@@ -128,7 +132,7 @@ fn inline_land_past_sender_cap_chunks_and_backpressures_without_disconnecting_si
     block_on(fetch.land(Bytes::from(vec![7; size as usize]))).unwrap();
     block_on(fetch.finish()).unwrap();
     match block_on(planned.ended).unwrap() {
-        crate::cache::cache_stores::RoundEnd::Served(output) => {
+        RoundEnd::Served(output) => {
             let served = output.into_bytes().unwrap();
             assert_eq!(served.len(), size as usize);
             assert!(served.iter().all(|&b| b == 7));
@@ -157,7 +161,7 @@ fn tiny_staged_pieces_preserve_sibling_reads_while_disk_landing_stalls() {
     use crate::cache::storage::ObjectCache;
     use crate::io::io_worker::IoWorker;
 
-    crate::io::test_schedule::TestSchedule::once(|| {
+    TestSchedule::once(|| {
         let dir = TestDirectory::new();
         let path = dir.path().join("cache");
         let file = dir.file_system.open_cache_file(&path, false).unwrap();
@@ -168,15 +172,15 @@ fn tiny_staged_pieces_preserve_sibling_reads_while_disk_landing_stalls() {
         let sizes = TierSizes::new(NonZeroU32::MIN, NonZeroU32::new(8));
         let placement = Arc::new(FixedPlacementPolicy::new(sizes, Admit::Disk));
         let cache = ObjectCache::new(NonZeroU32::MIN, disk, placement).unwrap();
-        let _owner = super::OwnerListener::listen(Arc::new(cache), identity, &dir.transport)
+        let _owner = OwnerListener::listen(Arc::new(cache), identity, &dir.transport)
             .unwrap()
             .unwrap();
         let policy = FetchRuns::default();
-        let connection = std::sync::Arc::new(
-            super::OwnerConnection::connect(
+        let connection = Arc::new(
+            OwnerConnection::connect(
                 &dir.file_system,
                 &path,
-                super::ClientRetirements::new(16),
+                ClientRetirements::new(16),
                 1,
                 true,
                 &dir.transport,
@@ -186,8 +190,8 @@ fn tiny_staged_pieces_preserve_sibling_reads_while_disk_landing_stalls() {
         );
         let start = |path, size| {
             StoreRound::Client(
-                block_on(super::ClientRead::start(
-                    connection.clone(),
+                block_on(ClientRead::start(
+                    Arc::clone(&connection),
                     path,
                     "v1",
                     size,
@@ -263,19 +267,19 @@ fn a_shared_claim_outlives_the_waiting_clients_call_timeout() {
         .set_read_timeout(Some(Duration::from_millis(15)))
         .unwrap();
     let timeout = Duration::from_millis(100);
-    let waiting = std::sync::Arc::new(
-        super::OwnerConnection::start_with_call_timeout(
+    let waiting = Arc::new(
+        OwnerConnection::start_with_call_timeout(
             client.socket,
             client.frames,
             None,
-            super::ClientRetirements::new(16),
+            ClientRetirements::new(16),
             2,
             timeout,
         )
         .unwrap(),
     );
-    let read = block_on(super::ClientRead::start(
-        waiting.clone(),
+    let read = block_on(ClientRead::start(
+        Arc::clone(&waiting),
         b"a",
         "v1",
         1,
@@ -298,7 +302,7 @@ fn a_shared_claim_outlives_the_waiting_clients_call_timeout() {
             !waiting.owner_gone() && std::time::Instant::now() < deadline,
             "no heartbeat reply"
         );
-        std::thread::sleep(Duration::from_millis(5));
+        thread::sleep(Duration::from_millis(5));
     }
     block_on(fetch.land(Bytes::from_static(b"x"))).unwrap();
     block_on(fetch.finish()).unwrap();

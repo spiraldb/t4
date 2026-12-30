@@ -1,3 +1,7 @@
+#![expect(
+    clippy::cast_possible_truncation,
+    reason = "The test fixtures use bounded ranges and low bytes for data patterns."
+)]
 //! Shuttle runs one thread at a time: it finds bad interleavings, not too-weak memory orderings.
 
 use std::num::NonZeroU32;
@@ -25,6 +29,9 @@ use crate::io::file_system::WritePause;
 use crate::io::io_worker::IoWorker;
 use crate::io::sync::Arc;
 use crate::io::sync::Barrier;
+use crate::io::sync::Mutex;
+use crate::io::sync::cooperative_yield;
+use crate::io::sync::mpsc;
 use crate::io::sync::thread;
 use crate::io::test_schedule::TestSchedule;
 
@@ -230,34 +237,31 @@ fn retirement_races_the_first_memory_install() {
     // neck-and-neck across the 2-step `live()` -> `install` -> `still_live` window, rather than
     // spending Shuttle steps inside `MemoryPool::allocate` while retirement finishes first.
     for seed in 0..512_u64 {
-        crate::io::test_schedule::TestSchedule::fuzzed(
-            0x57bf_0283_u64.wrapping_add(seed),
-            move || {
-                let cache = memory_only_cache();
-                let old = resolve(&cache, b"a");
-                let key = BlockKey::new(old.version().id(), 0);
-                let publisher_cache = Arc::clone(&cache);
-                let publisher = crate::io::sync::thread::spawn(move || {
-                    let reader = publisher_cache
-                        .tiers
-                        .memory
-                        .allocate()
-                        .unwrap()
-                        .publish(key);
-                    crate::io::sync::cooperative_yield();
-                    publisher_cache.tiers.publish_memory(&reader, None);
-                });
-                // Let the publisher finish allocation and park right before `publish_memory` on a
-                // fraction of schedules, while also exploring interleavings from thread start.
-                if seed % 2 == 0 {
-                    crate::io::sync::cooperative_yield();
-                }
-                let retirer = spawn_retire(&cache);
-                join_all([retirer, publisher]);
-                assert_eq!(location(&cache, &old), None);
-                cache.check_at_rest().unwrap();
-            },
-        );
+        TestSchedule::fuzzed(0x57bf_0283_u64.wrapping_add(seed), move || {
+            let cache = memory_only_cache();
+            let old = resolve(&cache, b"a");
+            let key = BlockKey::new(old.version().id(), 0);
+            let publisher_cache = Arc::clone(&cache);
+            let publisher = thread::spawn(move || {
+                let reader = publisher_cache
+                    .tiers
+                    .memory
+                    .allocate()
+                    .unwrap()
+                    .publish(key);
+                cooperative_yield();
+                publisher_cache.tiers.publish_memory(&reader, None);
+            });
+            // Let the publisher finish allocation and park right before `publish_memory` on a
+            // fraction of schedules, while also exploring interleavings from thread start.
+            if seed % 2 == 0 {
+                cooperative_yield();
+            }
+            let retirer = spawn_retire(&cache);
+            join_all([retirer, publisher]);
+            assert_eq!(location(&cache, &old), None);
+            cache.check_at_rest().unwrap();
+        });
     }
 }
 
@@ -619,7 +623,7 @@ fn a_full_queue_returns_only_the_unqueued_victim_to_clock() {
         let (disk, pause) = paused_disk(1, 3);
         let chunks = NonZeroU32::new(3).unwrap();
         let policy = Arc::new(ClockPolicy::new(chunks, chunks));
-        let cache = ObjectCache::new(chunks, disk, policy.clone()).unwrap();
+        let cache = ObjectCache::new(chunks, disk, Arc::<ClockPolicy>::clone(&policy)).unwrap();
         for path in [b"a", b"b", b"c"] {
             read(&cache, &resolve(&cache, path), true);
         }
@@ -685,7 +689,12 @@ fn a_dropped_batch_keeps_its_chunks_until_its_io_completes() {
     explore(|| {
         let (disk, pause) = paused_disk(4, 1);
         let policy = Arc::new(TestPolicy::new());
-        let cache = ObjectCache::new(NonZeroU32::new(2).unwrap(), disk, policy.clone()).unwrap();
+        let cache = ObjectCache::new(
+            NonZeroU32::new(2).unwrap(),
+            disk,
+            Arc::<TestPolicy>::clone(&policy),
+        )
+        .unwrap();
         let (a, b) = (resolve(&cache, b"a"), resolve(&cache, b"b"));
         read(&cache, &a, true);
         read(&cache, &b, true);
@@ -784,27 +793,29 @@ fn giving_up_a_read_does_not_cancel_its_queued_write() {
 fn a_dropped_eviction_gives_its_victim_back() {
     explore(|| {
         let (cache, _policy) = cache(1, 1);
-        let (a, b, c) = (
+        let (file_a, file_b, file_c) = (
             resolve(&cache, b"a"),
             resolve(&cache, b"b"),
             resolve(&cache, b"c"),
         );
-        read(&cache, &a, true);
+        read(&cache, &file_a, true);
         // Giving up the fill must not give up the victim's queued write.
         let mut remote =
-            block_on(cache.read(&b, 0..FILE_SIZE, None, &FetchRuns::default())).unwrap();
-        let _ = cache
-            .take_fetched(&mut remote, 0..FILE_SIZE, &contents(b.path))
-            .now_or_never();
+            block_on(cache.read(&file_b, 0..FILE_SIZE, None, &FetchRuns::default())).unwrap();
+        drop(
+            cache
+                .take_fetched(&mut remote, 0..FILE_SIZE, &contents(file_b.path))
+                .now_or_never(),
+        );
         if let Err(error) = cache.yield_until_at_rest(1000) {
             panic!("the dropped write's chunks never went free: {error}");
         }
-        read(&cache, &c, true);
-        if memory_chunk(&cache, &c).is_none() {
-            read(&cache, &c, true);
+        read(&cache, &file_c, true);
+        if memory_chunk(&cache, &file_c).is_none() {
+            read(&cache, &file_c, true);
         }
         assert!(
-            memory_chunk(&cache, &c).is_some(),
+            memory_chunk(&cache, &file_c).is_some(),
             "memory made room for it"
         );
     });
@@ -814,19 +825,19 @@ fn a_dropped_eviction_gives_its_victim_back() {
 fn insertions_racing_for_a_full_memory_keep_the_tiers_in_step() {
     explore(|| {
         let (cache, _policy) = cache(1, 2);
-        let (a, b, c) = (
+        let (file_a, file_b, file_c) = (
             resolve(&cache, b"a"),
             resolve(&cache, b"b"),
             resolve(&cache, b"c"),
         );
-        read(&cache, &c, true);
+        read(&cache, &file_c, true);
         join_all([
-            spawn(&cache, move |cache| read(cache, &a, true)),
-            spawn(&cache, move |cache| read(cache, &b, true)),
-            spawn(&cache, move |cache| read(cache, &c, false)),
+            spawn(&cache, move |cache| read(cache, &file_a, true)),
+            spawn(&cache, move |cache| read(cache, &file_b, true)),
+            spawn(&cache, move |cache| read(cache, &file_c, false)),
         ]);
         cache.check_at_rest().unwrap();
-        for file in [a, b, c] {
+        for file in [file_a, file_b, file_c] {
             read(&cache, &file, false);
         }
     });
@@ -977,15 +988,15 @@ fn holding_zero_copy_bytes_across_fills_and_evictions_on_small_pool_never_deadlo
     explore(|| {
         // Tiny 2-chunk RAM pool: caller-pin budget allows 1 chunk pinned and keeps 1 evictable.
         let (cache, _policy) = cache(2, 2);
-        let (a, b, c, d) = (
+        let (file_a, file_b, file_c, file_d) = (
             resolve(&cache, b"a"),
             resolve(&cache, b"b"),
             resolve(&cache, b"c"),
             resolve(&cache, b"d"),
         );
-        read(&cache, &a, true);
-        read(&cache, &b, true);
-        let chunk_a = memory_chunk(&cache, &a).unwrap();
+        read(&cache, &file_a, true);
+        read(&cache, &file_b, true);
+        let chunk_a = memory_chunk(&cache, &file_a).unwrap();
 
         // Hold Bytes for both resident blocks before concurrent fills and evictions run.
         let held_a = cache
@@ -1006,13 +1017,13 @@ fn holding_zero_copy_bytes_across_fills_and_evictions_on_small_pool_never_deadlo
         );
 
         let filler = spawn(&cache, move |cache| {
-            read(cache, &c, true);
-            read(cache, &d, true);
+            read(cache, &file_c, true);
+            read(cache, &file_d, true);
         });
         let evictor = spawn(&cache, move |cache| {
             cache.tiers.evict_from_memory(chunk_a);
             let read_c =
-                block_on(cache.read(&c, 0..FILE_SIZE, None, &FetchRuns::default())).unwrap();
+                block_on(cache.read(&file_c, 0..FILE_SIZE, None, &FetchRuns::default())).unwrap();
             if read_c.fetches().is_empty() {
                 assert_eq!(read_c.into_bytes().unwrap(), contents(b"c"));
             }
@@ -1033,14 +1044,14 @@ fn holding_zero_copy_bytes_across_fills_and_evictions_on_small_pool_never_deadlo
 fn dropping_zero_copy_bytes_concurrently_with_fills_and_evictions_never_corrupts_or_leaks() {
     explore(|| {
         let (cache, _policy) = cache(2, 2);
-        let (a, b, c) = (
+        let (file_a, file_b, file_c) = (
             resolve(&cache, b"a"),
             resolve(&cache, b"b"),
             resolve(&cache, b"c"),
         );
-        read(&cache, &a, true);
-        read(&cache, &b, true);
-        let chunk_a = memory_chunk(&cache, &a).unwrap();
+        read(&cache, &file_a, true);
+        read(&cache, &file_b, true);
+        let chunk_a = memory_chunk(&cache, &file_a).unwrap();
 
         let held_a = cache
             .try_read_resident_block(b"a", "v1", FILE_SIZE, 0..FILE_SIZE, None, None)
@@ -1069,11 +1080,11 @@ fn dropping_zero_copy_bytes_concurrently_with_fills_and_evictions_never_corrupts
         });
         let evictor = spawn(&cache, move |cache| {
             cache.tiers.evict_from_memory(chunk_a);
-            read(cache, &c, true);
+            read(cache, &file_c, true);
         });
         let reader = spawn(&cache, move |cache| {
-            read(cache, &b, true);
-            read(cache, &c, true);
+            read(cache, &file_b, true);
+            read(cache, &file_c, true);
         });
         join_all([dropper, evictor, reader]);
 
@@ -1347,9 +1358,9 @@ fn memory_only_cache_handles_to_disk_victims_bypass_and_full_memory_fallback() {
     use crate::io::sync::atomic::Ordering;
 
     struct DisklessPolicy {
-        admit: crate::io::sync::Mutex<Admit>,
+        admit: Mutex<Admit>,
         allow_victims: AtomicBool,
-        victims: crate::io::sync::Mutex<Vec<ChunkId>>,
+        victims: Mutex<Vec<ChunkId>>,
     }
 
     impl PlacementPolicy for DisklessPolicy {
@@ -1391,9 +1402,9 @@ fn memory_only_cache_handles_to_disk_victims_bypass_and_full_memory_fallback() {
 
     explore(|| {
         let policy = Arc::new(DisklessPolicy {
-            admit: crate::io::sync::Mutex::new(Admit::Memory),
+            admit: Mutex::new(Admit::Memory),
             allow_victims: AtomicBool::new(true),
-            victims: crate::io::sync::Mutex::new(Vec::new()),
+            victims: Mutex::new(Vec::new()),
         });
         let cache = Arc::new(
             ObjectCache::new(
@@ -1403,9 +1414,9 @@ fn memory_only_cache_handles_to_disk_victims_bypass_and_full_memory_fallback() {
             )
             .unwrap(),
         );
-        let a = resolve(&cache, b"a");
-        let b = resolve(&cache, b"b");
-        let c = resolve(&cache, b"c");
+        let file_a = resolve(&cache, b"a");
+        let file_b = resolve(&cache, b"b");
+        let file_c = resolve(&cache, b"c");
 
         // 1. Fill memory with A, then evict A via VictimAction::ToDisk (drops cleanly with no disk).
         let read_once = |cache: &ObjectCache, file: &CacheableFile<'static>| {
@@ -1419,14 +1430,14 @@ fn memory_only_cache_handles_to_disk_victims_bypass_and_full_memory_fallback() {
             assert_eq!(read.into_bytes().unwrap(), contents(file.path));
             fetches.len()
         };
-        assert_eq!(read_once(&cache, &a), 1);
+        assert_eq!(read_once(&cache, &file_a), 1);
         assert_eq!(
             cache
                 .try_read_memory(b"a", "v1", FILE_SIZE, 0..FILE_SIZE, None)
                 .unwrap(),
             contents(b"a")
         );
-        assert_eq!(read_once(&cache, &b), 1);
+        assert_eq!(read_once(&cache, &file_b), 1);
         assert!(
             cache
                 .try_read_memory(b"a", "v1", FILE_SIZE, 0..FILE_SIZE, None)
@@ -1441,7 +1452,7 @@ fn memory_only_cache_handles_to_disk_victims_bypass_and_full_memory_fallback() {
 
         // 2. Admit::Bypass serves exact range without evicting B.
         *policy.admit.lock().unwrap() = Admit::Bypass;
-        let mut bypass = block_on(cache.read(&c, 8..40, None, &FetchRuns::default())).unwrap();
+        let mut bypass = block_on(cache.read(&file_c, 8..40, None, &FetchRuns::default())).unwrap();
         let bypass_fetches = bypass.fetches();
         assert_eq!(bypass_fetches.len(), 1);
         assert_eq!(bypass_fetches[0], 8..40);
@@ -1463,12 +1474,12 @@ fn memory_only_cache_handles_to_disk_victims_bypass_and_full_memory_fallback() {
         //    concurrent readers of C must share ONE GET via Landing::Passing.
         *policy.admit.lock().unwrap() = Admit::Memory;
         policy.allow_victims.store(false, Ordering::Release);
-        let (started_tx, started_rx) = crate::io::sync::mpsc::channel();
-        let (release_tx, release_rx) = crate::io::sync::mpsc::channel();
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
 
         let first = spawn(&cache, move |cache| {
             let mut read =
-                block_on(cache.read(&c, 0..FILE_SIZE, None, &FetchRuns::default())).unwrap();
+                block_on(cache.read(&file_c, 0..FILE_SIZE, None, &FetchRuns::default())).unwrap();
             let planned = read.fetches();
             assert_eq!(planned.len(), 1);
             assert_eq!(planned[0], 0..FILE_SIZE);
@@ -1482,7 +1493,7 @@ fn memory_only_cache_handles_to_disk_victims_bypass_and_full_memory_fallback() {
         let second = spawn(&cache, move |cache| {
             let reads = FetchRuns::default();
             let (mut read, work) = cache
-                .start_planned_read(&c, 0..FILE_SIZE, None, &reads)
+                .start_planned_read(&file_c, 0..FILE_SIZE, None, &reads)
                 .unwrap();
             assert!(
                 read.fetches().is_empty(),

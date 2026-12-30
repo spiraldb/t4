@@ -1,3 +1,7 @@
+#![expect(
+    clippy::cast_possible_truncation,
+    reason = "The test fixtures use bounded ranges and low bytes for data patterns."
+)]
 use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -174,7 +178,7 @@ fn self_wakes_allow_the_disk_read_and_timer_to_advance_on_successive_turns() {
     let exec = LocalExecutor::new(sim.clone());
     let data = Bytes::from(vec![42; BLOCK as usize]);
     let store = ReferenceStore::new([("key".into(), Some("v1".into()), data.clone())]);
-    let cache = RemoteCache::builder(store.clone())
+    let cache = RemoteCache::builder(Arc::<ReferenceStore>::clone(&store))
         .with_memory_capacity(BLOCK)
         .with_disk_file("self-wake.cache", BLOCK)
         .with_placement_policy(|sizes| FixedPlacementPolicy::new(sizes, Admit::Disk))

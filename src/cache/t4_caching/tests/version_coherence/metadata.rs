@@ -16,7 +16,7 @@ fn open_listed_write_through_fence_and_many_writes() {
             .with_write_through()
             .with_placement_policy(move |tiers: TierSizes| {
                 let gate = Arc::clone(&gate);
-                ScriptedPlacement::new(tiers, |_| Admit::Memory).on_write(move |w| {
+                ScriptedPlacement::new(tiers, |_| Admit::Memory).with_write_policy(move |w| {
                     if w.path() == b"fence-during"
                         && let Some((entered, release)) = gate.lock().unwrap().take()
                     {
@@ -293,7 +293,7 @@ fn in_place_replacement_advances_observation_generation_blocking_delayed_list() 
         assert_eq!(forwarded.meta.e_tag, meta_a2.e_tag);
 
         // 4. HEAD(B) evicts A, recording A's updated `observed_gen` in `max_evicted_observation`.
-        let _ = head(&store, &pb);
+        drop(head(&store, &pb));
 
         // 5. Delayed LIST(A/V1) completes and must be rejected.
         release_tx.send(()).unwrap();
@@ -334,7 +334,7 @@ fn retained_handle_etag_restoration_and_unrelated_admission_preserve_newest_veri
 
         // Restore V1 bytes carrying ETag A on the inner store, then read via `retained_v1`
         // (`read_from_inner` with `If-Match: A`, since `KnownFiles` currently holds `Verified(B)`).
-        let v1_tag = meta_v1.e_tag.clone();
+        let v1_tag = meta_v1.e_tag;
         let v1_for_hook = v1.clone();
         inner.on_get(move |mem, loc, opts| {
             let (v1_tag, v1_bytes) = (v1_tag.clone(), v1_for_hook.clone());
@@ -375,7 +375,7 @@ fn retained_handle_etag_restoration_and_unrelated_admission_preserve_newest_veri
         //    cause a concurrent V2 conditional HEAD to lose its `Arc::ptr_eq` check.
         put(inner.as_ref(), &path_a, &v1);
         let meta_a1 = head(inner.as_ref(), &path_a);
-        let store2 = T4Caching::builder(inner.clone())
+        let store2 = T4Caching::builder(Arc::<CountingStore>::clone(&inner))
             .with_memory_capacity(16 * MIB)
             .with_write_through()
             .build()
@@ -448,7 +448,7 @@ fn astra_p1_2_compatible_precondition_bumps_observation_and_evicted_304_retires_
 
         put(inner.as_ref(), &path, &bytes_b);
         let meta_b = head(inner.as_ref(), &path);
-        let tag_b = meta_b.e_tag.clone().unwrap();
+        let tag_b = meta_b.e_tag.unwrap();
         assert_ne!(tag_a, tag_b);
 
         let (captured_rx, release_tx) = inner.gate_next_meta();
@@ -473,7 +473,7 @@ fn astra_p1_2_compatible_precondition_bumps_observation_and_evicted_304_retires_
         let rev_hook = Arc::clone(&reverted);
         let tag_a_hook = tag_a.clone();
         let a_time = meta_a.last_modified;
-        let a_data = bytes_a.clone();
+        let a_data = bytes_a;
         inner.on_get(move |_, loc, opts| {
             let (tag_a, a_data) = (tag_a_hook.clone(), a_data.clone());
             let is_rev = rev_hook.load(Ordering::Acquire);
@@ -758,7 +758,7 @@ fn open_listed_pins_conflicting_hints_without_replacing_verified_metadata() {
         assert_eq!(block_on(store.known_size(&path)), Some(64));
 
         // Hint without an ETag stays unpinned and forwards unconditioned range GETs.
-        let mut unversioned = fresh.clone();
+        let mut unversioned = fresh;
         unversioned.e_tag = None;
         let unpinned = store.open_listed(unversioned);
         assert_eq!(unpinned.meta().e_tag, None);
@@ -767,7 +767,7 @@ fn open_listed_pins_conflicting_hints_without_replacing_verified_metadata() {
 
         // Once a multi-block detached hint is verified and later superseded by a newer version,
         // reusing the superseded handle forwards only the requested range instead of widening to 1 MiB.
-        let v2_bytes = file_bytes(2 * crate::cache::BLOCK_SIZE_U64, 3);
+        let v2_bytes = file_bytes(2 * BLOCK_SIZE_U64, 3);
         put(inner.as_ref(), &path, &v2_bytes);
         let v2_meta = head(inner.as_ref(), &path);
         let v2_handle = store.open_listed(v2_meta);
@@ -775,24 +775,17 @@ fn open_listed_pins_conflicting_hints_without_replacing_verified_metadata() {
             block_on(v2_handle.read(0..64, None)).unwrap(),
             v2_bytes.slice(0..64)
         );
-        let v3_bytes = file_bytes(2 * crate::cache::BLOCK_SIZE_U64 + 64, 4);
+        let v3_bytes = file_bytes(2 * BLOCK_SIZE_U64 + 64, 4);
         put(inner.as_ref(), &path, &v3_bytes);
         // Reading past `v2`'s 2 MiB EOF forces `store` to refresh `KnownFiles` to `Verified(v3)`.
-        get_range(
-            &store,
-            &path,
-            2 * crate::cache::BLOCK_SIZE_U64..(2 * crate::cache::BLOCK_SIZE_U64 + 64),
-        );
+        get_range(&store, &path, 2 * BLOCK_SIZE_U64..(2 * BLOCK_SIZE_U64 + 64));
         inner.take_asked();
-        assert_precondition(block_on(v2_handle.read(
-            crate::cache::BLOCK_SIZE_U64..(crate::cache::BLOCK_SIZE_U64 + 64),
-            None,
-        )));
+        assert_precondition(block_on(
+            v2_handle.read(BLOCK_SIZE_U64..(BLOCK_SIZE_U64 + 64), None),
+        ));
         assert_eq!(
             inner.take_asked(),
-            [bounded(
-                crate::cache::BLOCK_SIZE_U64..(crate::cache::BLOCK_SIZE_U64 + 64)
-            )]
+            [bounded(BLOCK_SIZE_U64..(BLOCK_SIZE_U64 + 64))]
         );
     });
 }

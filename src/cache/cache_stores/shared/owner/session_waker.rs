@@ -106,12 +106,13 @@ impl Wake for SessionWaker {
     fn wake_by_ref(self: &std::sync::Arc<Self>) {
         if self.latch.try_ring() {
             // A full bell has a byte to wake the thread already.
-            let _ = (&self.ring).write(&[1]);
+            drop((&self.ring).write(&[1]));
         }
     }
 }
 
-#[cfg(all(loom, test, not(feature = "shuttle")))]
+#[cfg(test)]
+#[cfg(all(loom, not(feature = "shuttle")))]
 mod loom_tests {
     use loom::sync::Arc;
     use loom::thread;

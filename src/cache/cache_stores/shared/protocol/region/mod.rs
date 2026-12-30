@@ -178,6 +178,10 @@ impl SharedMapping {
         }
     }
 
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "The mapping bounds each span and its offsets."
+    )]
     fn at(&self, span: SpanName) -> Option<NonNull<u8>> {
         let end = span.offset.checked_add(span.len)?;
         if end > self.len as u64 {
@@ -266,6 +270,13 @@ impl ClientRegion {
         })
     }
 
+    #[cfg_attr(
+        not(all(feature = "shuttle", any(test, t4_simulated))),
+        expect(
+            clippy::cast_possible_truncation,
+            reason = "The mapping bounds each span and its offsets."
+        )
+    )]
     pub(in crate::cache::cache_stores::shared) fn make() -> io::Result<Arc<Self>> {
         #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
         {
@@ -416,6 +427,10 @@ impl ClientRegion {
         feature = "object-store",
         any(test, all(feature = "__fuzz", t4_simulated))
     ))]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "The mapping bounds each span and its offsets."
+    )]
     pub(in crate::cache::cache_stores::shared) fn scribble(&self, span: SpanName, byte: u8) {
         if let Some(start) = self.mapping.at(span) {
             // SAFETY: within the mapping, which the owner reads as another process's bytes.
@@ -468,6 +483,11 @@ impl RegionSpan {
         SpanName::new(self.first_page * PAGE_SIZE_U64, self.pages * PAGE_SIZE_U64)
     }
 
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::expect_used,
+        reason = "The mapping bounds each span and its offsets."
+    )]
     pub(in crate::cache::cache_stores::shared) fn copy_in(&mut self, at: usize, bytes: &[u8]) {
         let name = self.name();
         assert!(
@@ -497,6 +517,10 @@ impl RegionSpan {
         Arc::new(self).into_shared_bytes(within)
     }
 
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "The mapping bounds each span and its offsets."
+    )]
     pub(in crate::cache::cache_stores::shared) fn into_output_bytes(
         self: Arc<Self>,
         asked: Range<u64>,
@@ -533,6 +557,10 @@ impl RegionSpan {
         out.into_bytes()
     }
 
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "The mapping bounds each span and its offsets."
+    )]
     fn into_shared_bytes(self: Arc<Self>, within: Range<usize>) -> Bytes {
         assert!(
             within.end <= self.name().len() as usize,
@@ -559,6 +587,11 @@ impl Drop for RegionSpan {
 struct ServedSpan(Arc<RegionSpan>);
 
 impl AsRef<[u8]> for ServedSpan {
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::expect_used,
+        reason = "The mapping bounds each span and its offsets."
+    )]
     fn as_ref(&self) -> &[u8] {
         let name = self.0.name();
         let start = self
@@ -598,6 +631,10 @@ pub(in crate::cache::cache_stores::shared) struct BorrowedOwnerSpan<'a> {
 impl BorrowedOwnerSpan<'_> {
     /// The client can change its bytes at any time. Only the private
     /// snapshot permits a slice. The guard excludes owner writes.
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "The mapping bounds each span and its offsets."
+    )]
     pub(in crate::cache::cache_stores::shared) fn copy_staged_into<'a>(
         &mut self,
         out: &'a mut Vec<u8>,
@@ -778,6 +815,10 @@ impl OwnerRegion {
     }
 
     #[cfg(all(test, not(feature = "shuttle")))]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "The mapping bounds each span and its offsets."
+    )]
     pub(in crate::cache::cache_stores::shared) fn copy_staged(
         &self,
         span: SpanName,
@@ -793,6 +834,11 @@ impl OwnerRegion {
 
     /// `keeper` is held till the output and every buffer it lends drop: the span is done then.
     /// Page-aligned only: the output lends its pages to reads from disk, past the page cache.
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::expect_used,
+        reason = "The mapping bounds each span and its offsets."
+    )]
     pub(in crate::cache::cache_stores::shared) fn output(
         self: &Arc<Self>,
         span: SpanName,
@@ -866,5 +912,6 @@ impl FreeSpans {
     }
 }
 
-#[cfg(all(test, not(feature = "shuttle")))]
+#[cfg(test)]
+#[cfg(not(feature = "shuttle"))]
 mod tests;

@@ -1,6 +1,12 @@
 //! The fuzz binaries and corpus tests use the same checks.
 
 #[path = "../../tests/support/equivalence.rs"]
+#[expect(
+    clippy::expect_used,
+    clippy::panic,
+    clippy::unwrap_used,
+    reason = "An unexpected result fails the fuzz case."
+)]
 mod equivalence;
 
 use arbitrary::Arbitrary;

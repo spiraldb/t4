@@ -1,8 +1,10 @@
 use super::*;
+use crate::cache::storage::AtRestError;
+use crate::io::test_schedule::TestSchedule;
 
 #[test]
 fn an_opened_file_reads_through_the_cache() {
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         let (_dir, store, inner) = t4_caching();
         let path = Path::from("a");
         let data = file_bytes(2 * MIB, 0);
@@ -26,7 +28,7 @@ fn an_opened_file_reads_through_the_cache() {
 
 #[test]
 fn a_listed_file_opens_without_a_head() {
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         let (_dir, store, inner) = t4_caching();
         let path = Path::from("a");
         let data = file_bytes(2 * MIB, 0);
@@ -50,7 +52,7 @@ fn a_listed_file_opens_without_a_head() {
 
 #[test]
 fn a_file_with_no_e_tag_is_read_from_the_store_aligned() {
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         let (_dir, store, inner) = t4_caching();
         let path = Path::from("a");
         let data = file_bytes(2 * MIB, 0);
@@ -73,7 +75,7 @@ fn a_file_with_no_e_tag_is_read_from_the_store_aligned() {
 
 #[test]
 fn an_opened_file_changed_since_fails_to_read() {
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         let (_dir, store, inner) = t4_caching();
         let path = Path::from("a");
         let old = file_bytes(2 * MIB, 0);
@@ -93,7 +95,7 @@ fn an_opened_file_changed_since_fails_to_read() {
 
 #[test]
 fn the_default_read_policy_sends_one_get_for_cold_parquet_and_vortex_tails() {
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         let (_dir, store, inner) = t4_caching();
         // Yield once on each GET so any duplicate racer gets polled and counted.
         inner.answer_gets_late(true);
@@ -132,7 +134,7 @@ fn the_default_read_policy_sends_one_get_for_cold_parquet_and_vortex_tails() {
 
 #[test]
 fn racing_footers_races_cold_tails_when_opted_in() {
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         let dir = CacheDirectory::new();
         let inner = Arc::new(CountingStore::default());
         inner.answer_gets_late(true);
@@ -172,7 +174,7 @@ fn racing_footers_races_cold_tails_when_opted_in() {
 
 #[test]
 fn warm_single_chunk_file_handle_read_is_zero_copy_and_aligned() {
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         let (_dir, store, inner) = t4_caching();
         let path = Path::from("hot");
         let size = 2 * MIB + 100;
@@ -200,7 +202,7 @@ fn warm_single_chunk_file_handle_read_is_zero_copy_and_aligned() {
             assert!(
                 matches!(
                     held,
-                    crate::cache::storage::AtRestError::ChunkHeld {
+                    AtRestError::ChunkHeld {
                         tier: Tier::Memory,
                         ..
                     }
@@ -224,7 +226,7 @@ fn warm_single_chunk_file_handle_read_is_zero_copy_and_aligned() {
 
 #[test]
 fn a_scan_larger_than_memory_hits_disk_on_the_second_pass() {
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         let dir = CacheDirectory::new();
         let inner = Arc::new(CountingStore::default());
         let store = dir
@@ -264,7 +266,7 @@ fn a_scan_larger_than_memory_hits_disk_on_the_second_pass() {
 
 #[test]
 fn try_read_memory_returns_none_on_cold_miss_without_io() {
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         let dir = CacheDirectory::new();
         let inner = Arc::new(CountingStore::default());
         let reads = ScriptedReads::new(|read| FetchRuns::default().plan(read));
@@ -293,7 +295,7 @@ fn try_read_memory_returns_none_on_cold_miss_without_io() {
 
 #[test]
 fn try_read_memory_serves_single_and_multi_block_ram_hits_aligned() {
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         let dir = CacheDirectory::new();
         let inner = Arc::new(CountingStore::default());
         let reads = ScriptedReads::new(|read| FetchRuns::default().plan(read));
@@ -335,7 +337,7 @@ fn try_read_memory_serves_single_and_multi_block_ram_hits_aligned() {
                 assert!(
                     matches!(
                         held,
-                        crate::cache::storage::AtRestError::ChunkHeld {
+                        AtRestError::ChunkHeld {
                             tier: Tier::Memory,
                             ..
                         }
@@ -355,7 +357,7 @@ fn try_read_memory_serves_single_and_multi_block_ram_hits_aligned() {
 
 #[test]
 fn try_read_memory_returns_none_for_partial_ram_and_disk_resident_blocks() {
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         let dir = CacheDirectory::new();
         let inner = Arc::new(CountingStore::default());
         let reads = ScriptedReads::new(|read| FetchRuns::default().plan(read));
@@ -406,7 +408,7 @@ fn try_read_memory_returns_none_for_partial_ram_and_disk_resident_blocks() {
 
 #[test]
 fn try_read_memory_handles_missing_etag_clamping_and_invalid_ranges() {
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         let (_dir, store, inner) = t4_caching();
         let path = Path::from("edges");
         let data = file_bytes(2 * MIB, 14);
@@ -448,7 +450,7 @@ fn try_read_memory_handles_missing_etag_clamping_and_invalid_ranges() {
 
 #[test]
 fn bypass_fetches_exact_range_without_widening_or_caching() {
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         let dir = CacheDirectory::new();
         let inner = Arc::new(CountingStore::default());
         let store = dir
@@ -474,7 +476,7 @@ fn bypass_fetches_exact_range_without_widening_or_caching() {
             assert!(agrees_with_its_offset(&bytes, range.start), "{range:?}");
             assert_eq!(inner.take_asked(), [bounded(range.clone())], "{range:?}");
             assert_eq!(
-                file.try_read_memory(range.clone()),
+                file.try_read_memory(range),
                 None,
                 "bypassed bytes are not cached"
             );
@@ -489,7 +491,7 @@ fn bypass_fetches_exact_range_without_widening_or_caching() {
 
 #[test]
 fn bypass_serves_warm_ram_and_disk_hits_without_remote_gets() {
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         let dir = CacheDirectory::new();
         let inner = Arc::new(CountingStore::default());
         let store = dir
@@ -548,7 +550,7 @@ fn bypass_serves_warm_ram_and_disk_hits_without_remote_gets() {
 
 #[test]
 fn bypass_coalesces_with_in_flight_block_fetch() {
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         let dir = CacheDirectory::new();
         let inner = Arc::new(CountingStore::default());
         let store = dir
@@ -584,7 +586,7 @@ fn bypass_coalesces_with_in_flight_block_fetch() {
 
 #[test]
 fn bypass_does_not_claim_in_flight_block_slot() {
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         let dir = CacheDirectory::new();
         let inner = Arc::new(CountingStore::default());
         let store = dir
@@ -611,7 +613,7 @@ fn bypass_does_not_claim_in_flight_block_slot() {
         let bypass_file = file.clone();
         let (bypass_done, bypass_rx) = mpsc::channel();
         thread::spawn(move || {
-            let _ = bypass_done.send(block_on(bypass_file.read(100..500, None)).unwrap());
+            drop(bypass_done.send(block_on(bypass_file.read(100..500, None)).unwrap()));
         });
         entered.recv().unwrap();
 
@@ -633,7 +635,7 @@ fn bypass_does_not_claim_in_flight_block_slot() {
 
 #[test]
 fn bypass_handles_mixed_cached_remote_and_exact_ranges_aligned() {
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         let dir = CacheDirectory::new();
         let inner = Arc::new(CountingStore::default());
         let store = dir
@@ -682,7 +684,7 @@ fn bypass_handles_mixed_cached_remote_and_exact_ranges_aligned() {
 
 #[test]
 fn bypass_invalidates_known_files_on_precondition_and_not_found() {
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         let dir = CacheDirectory::new();
         let inner = Arc::new(CountingStore::default());
         let store = dir
@@ -739,7 +741,7 @@ fn bypass_invalidates_known_files_on_precondition_and_not_found() {
 
 #[test]
 fn clock_policy_with_bypass_below_routes_small_cold_reads_exact_and_caches_warm_or_large() {
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         let dir = CacheDirectory::new();
         let inner = Arc::new(CountingStore::default());
         let store = dir
@@ -788,7 +790,7 @@ fn clock_policy_with_bypass_below_routes_small_cold_reads_exact_and_caches_warm_
 
 #[test]
 fn bypass_carves_read_policy_plan_around_bypassed_block() {
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         let dir = CacheDirectory::new();
         let inner = Arc::new(CountingStore::default());
         // Widens/merges across the whole read, including bypassed block 0.

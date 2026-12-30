@@ -223,7 +223,7 @@ fn arbtest_take_gets_wire_size_and_round_trip() {
     arbtest::arbtest(|u| {
         let len = u.int_in_range(0usize..=64)?;
         let mut gets = Vec::with_capacity(len);
-        let mut lates = 0usize;
+        let mut late_count = 0usize;
         for _ in 0..len {
             let start = u.arbitrary::<u32>()?;
             let end = u.arbitrary::<u32>()?;
@@ -231,7 +231,7 @@ fn arbtest_take_gets_wire_size_and_round_trip() {
             let mut get = PlannedGet::new(start..end, race);
             if u.arbitrary::<bool>()? {
                 get = get.with_late_race(Duration::from_nanos(u.arbitrary::<u64>()?));
-                lates += 1;
+                late_count += 1;
             }
             gets.push(get);
         }
@@ -243,7 +243,7 @@ fn arbtest_take_gets_wire_size_and_round_trip() {
             plan,
         };
         let wire_body = body(&frame.encode());
-        assert_eq!(wire_body.len(), 21 + 10 * len + 8 * lates);
+        assert_eq!(wire_body.len(), 21 + 10 * len + 8 * late_count);
         assert_eq!(ClientFrame::decode(wire_body).unwrap(), frame);
         Ok(())
     })

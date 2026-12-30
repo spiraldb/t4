@@ -10,6 +10,7 @@ use crate::cache::policy::PlacementPolicy;
 use crate::cache::policy::Tier;
 use crate::io::sync::Arc;
 use crate::io::sync::thread;
+use crate::io::test_schedule::TestSchedule;
 
 fn block() -> BlockKey {
     BlockKey::new(FileVersionId::new(1), 0)
@@ -34,7 +35,7 @@ fn pick(policy: &ClockPolicy, count: usize) -> Vec<u32> {
 /// Picker 0 reuses its first victim's chunk for another block, as the cache does.
 #[test]
 fn every_admission_is_picked_once() {
-    crate::io::test_schedule::TestSchedule::iterations(500, || {
+    TestSchedule::iterations(500, || {
         let policy = Arc::new(ClockPolicy::new(
             NonZeroU32::new(66).unwrap(),
             NonZeroU32::MIN,
@@ -86,7 +87,7 @@ fn every_admission_is_picked_once() {
 
 #[test]
 fn of_two_racing_first_disk_hits_one_promotes() {
-    crate::io::test_schedule::TestSchedule::iterations(500, || {
+    TestSchedule::iterations(500, || {
         let policy = Arc::new(ClockPolicy::new(NonZeroU32::MIN, NonZeroU32::MIN));
         admit(&policy, Tier::Disk, 0);
         let hits: Vec<_> = (0..2)

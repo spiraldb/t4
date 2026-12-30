@@ -18,6 +18,7 @@ use crate::io::sync::Arc;
 use crate::io::sync::Mutex;
 use crate::io::sync::MutexGuard;
 use crate::io::time::Clock;
+use crate::io::waker_relay::WakerRelay;
 
 #[derive(Debug, Default)]
 pub(in crate::cache::storage) struct WakerSlots {
@@ -62,12 +63,12 @@ impl WakerSlots {
         slot.take().and_then(|id| self.remove(id))
     }
 
-    fn is_current(&self, slot: &Option<u64>, waker: &Waker) -> bool {
+    fn is_current(&self, slot: Option<u64>, waker: &Waker) -> bool {
         slot.is_some_and(|id| self.will_wake(id, waker))
     }
 
     fn wake_all(wakers: Vec<Waker>) {
-        crate::io::waker_relay::WakerRelay::wake_inline(wakers);
+        WakerRelay::wake_inline(wakers);
     }
 
     /// Polls `access` under `lock` and registers `cx.waker()` into `slot` when pending, cloning
@@ -88,7 +89,7 @@ impl WakerSlots {
                 drop(old);
                 return Poll::Ready(output);
             }
-            if slots.is_current(slot, cx.waker()) {
+            if slots.is_current(*slot, cx.waker()) {
                 return Poll::Pending;
             }
         }
@@ -433,7 +434,7 @@ impl WaitDeadline {
             let mut slot = self.lock();
             slot.take_if(|(at, _)| now >= *at).map(|(_, waker)| waker)
         };
-        crate::io::waker_relay::WakerRelay::wake_inline(waker);
+        WakerRelay::wake_inline(waker);
     }
 
     fn set(&self, armed: Option<(Duration, Waker)>) {
@@ -489,6 +490,13 @@ impl<'a> WaitTimer<'a> {
         }
     }
 
+    #[cfg_attr(
+        unix,
+        expect(
+            clippy::expect_used,
+            reason = "The first poll samples the clock before it registers waiters."
+        )
+    )]
     fn poll_expired(
         &mut self,
         timeout: Duration,
@@ -693,6 +701,10 @@ impl FetchClaim {
             .end_requests(None, std::mem::take(&mut self.requests), passed);
     }
 
+    #[expect(
+        clippy::unwrap_used,
+        reason = "The single-piece branch checks the length first."
+    )]
     pub(in crate::cache) fn passed(mut self, mut pieces: Vec<Bytes>) {
         let block = if pieces.len() == 1 {
             FetchEnd::Passed(pieces.pop().unwrap())

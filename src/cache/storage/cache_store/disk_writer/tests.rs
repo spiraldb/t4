@@ -1,5 +1,13 @@
+#![cfg_attr(
+    all(unix, not(feature = "shuttle")),
+    expect(
+        clippy::cast_possible_truncation,
+        reason = "The test fixtures use bounded ranges and low bytes for data patterns."
+    )
+)]
 use std::num::NonZeroU32;
 use std::pin::pin;
+use std::sync::atomic::Ordering;
 use std::task::Context;
 use std::task::Poll;
 use std::task::Wake;
@@ -8,6 +16,11 @@ use std::task::Waker;
 use super::*;
 use crate::cache::FileVersionId;
 use crate::cache::read_output::ReadOutput;
+#[cfg(all(unix, not(feature = "shuttle")))]
+use crate::cache::storage::index::Location;
+use crate::io::test_schedule::TestSchedule;
+#[cfg(all(unix, not(feature = "shuttle")))]
+use crate::io::time::Clock;
 
 fn landed_block(index: u32) -> LandedBlock {
     let key = BlockKey::new(FileVersionId::new(1), index);
@@ -19,8 +32,8 @@ fn landed_block(index: u32) -> LandedBlock {
 struct RecordThreadWaker(mpsc::Sender<Option<String>>);
 
 impl Wake for RecordThreadWaker {
-    fn wake(self: std::sync::Arc<Self>) {
-        let _ = self.0.send(thread::current().name().map(str::to_owned));
+    fn wake(self: Arc<Self>) {
+        drop(self.0.send(thread::current().name().map(str::to_owned)));
     }
 }
 
@@ -77,7 +90,7 @@ fn compaction_wakes_a_partial_batch_and_keeps_it_active_until_complete() {
 
 #[test]
 fn lazy_waker_stays_unspawned_until_full_and_declines_cleanly_on_spawn_failure() {
-    crate::io::test_schedule::TestSchedule::once(|| {
+    TestSchedule::once(|| {
         let pending = PendingDisk::new(
             2,
             NonZeroU32::MIN,
@@ -114,7 +127,7 @@ fn lazy_waker_stays_unspawned_until_full_and_declines_cleanly_on_spawn_failure()
         //    `t4-disk-waker` and dispatches wakeups on that helper thread.
         pending.set_fail_waker_spawn(false);
         let (tx, rx) = mpsc::channel();
-        let waker = Waker::from(std::sync::Arc::new(RecordThreadWaker(tx)));
+        let waker = Waker::from(Arc::new(RecordThreadWaker(tx)));
         let mut wake_cx = Context::from_waker(&waker);
         let mut parked = pin!(pending.enqueue_landed(landed_block(2)));
         assert!(parked.as_mut().poll(&mut wake_cx).is_pending());
@@ -139,14 +152,14 @@ fn waker_channel_closes_on_finish_and_drop_without_blocking() {
     }
 
     impl Wake for DropOwnerOnWake {
-        fn wake(self: std::sync::Arc<Self>) {
+        fn wake(self: Arc<Self>) {
             let owner = self.owner.lock().unwrap().take();
             drop(owner);
-            let _ = self.done.send(thread::current().name().map(str::to_owned));
+            drop(self.done.send(thread::current().name().map(str::to_owned)));
         }
     }
 
-    crate::io::test_schedule::TestSchedule::once(|| {
+    TestSchedule::once(|| {
         let noop = futures_util::task::noop_waker();
         let mut noop_cx = Context::from_waker(&noop);
 
@@ -224,7 +237,7 @@ fn waker_channel_closes_on_finish_and_drop_without_blocking() {
                 Poll::Ready(Ok(()))
             ));
             let (done_tx, done_rx) = mpsc::channel();
-            let waker = Waker::from(std::sync::Arc::new(DropOwnerOnWake {
+            let waker = Waker::from(Arc::new(DropOwnerOnWake {
                 owner: Mutex::new(Some(Arc::clone(&pending))),
                 done: done_tx,
             }));
@@ -272,12 +285,12 @@ fn dropping_final_cache_from_io_worker_waker_with_queued_write_batch_releases_fl
     }
 
     impl Wake for DropCacheOnIoWorkerWake {
-        fn wake(self: std::sync::Arc<Self>) {
+        fn wake(self: Arc<Self>) {
             let _ = self.entered.send(());
             let _ = self.go.lock().unwrap().recv();
             drop(self.cache.lock().unwrap().take());
-            let name = std::thread::current().name().unwrap_or("").to_owned();
-            let _ = self.done.send((name, std::thread::panicking()));
+            let name = thread::current().name().unwrap_or("").to_owned();
+            drop(self.done.send((name, thread::panicking())));
         }
     }
 
@@ -306,7 +319,7 @@ fn dropping_final_cache_from_io_worker_waker_with_queued_write_batch_releases_fl
             Some(disk),
             placement,
             None,
-            crate::io::time::Clock::default(),
+            Clock::default(),
             #[cfg(feature = "simulation")]
             None,
         )
@@ -323,7 +336,7 @@ fn dropping_final_cache_from_io_worker_waker_with_queued_write_batch_releases_fl
     cache.wait_for_disk_writes();
 
     let disk_chunk = match cache.tiers.blocks.get(block0_key) {
-        Some(crate::cache::storage::index::Location::Disk(chunk)) => chunk,
+        Some(Location::Disk(chunk)) => chunk,
         other => panic!("expected seed block on disk, got {other:?}"),
     };
 
@@ -331,7 +344,7 @@ fn dropping_final_cache_from_io_worker_waker_with_queued_write_batch_releases_fl
     let (entered_tx, entered_rx) = mpsc::channel();
     let (go_tx, go_rx) = mpsc::channel();
     let (done_tx, done_rx) = mpsc::channel();
-    let waker_state = std::sync::Arc::new(DropCacheOnIoWorkerWake {
+    let waker_state = Arc::new(DropCacheOnIoWorkerWake {
         cache: Mutex::new(Some(Arc::clone(&cache))),
         entered: entered_tx,
         go: Mutex::new(go_rx),
@@ -387,7 +400,7 @@ fn dropping_final_cache_from_io_worker_waker_with_queued_write_batch_releases_fl
     assert!(pollster::block_on(pending.enqueue_landed(make_landed(1))).is_ok());
     let deadline = Instant::now() + Duration::from_secs(5);
     while !pending.queue.lock().unwrap().active && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(1));
+        thread::sleep(Duration::from_millis(1));
     }
     assert!(
         pending.queue.lock().unwrap().active,
@@ -412,7 +425,7 @@ fn dropping_final_cache_from_io_worker_waker_with_queued_write_batch_releases_fl
     let probe = fs.open_existing(&cache_path, true).unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
     while matches!(probe.try_lock(), Err(crate::Error::Busy)) && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(5));
+        thread::sleep(Duration::from_millis(5));
     }
     probe
         .try_lock()
@@ -452,8 +465,8 @@ fn dropping_final_cache_on_io_worker_thread_fails_files_without_deadlocking_writ
             };
             let on_worker = cache.tiers.disk().files.is_io_worker_thread();
             drop(cache);
-            let name = std::thread::current().name().unwrap_or("").to_owned();
-            let _ = self.done.send((name, on_worker, std::thread::panicking()));
+            let name = thread::current().name().unwrap_or("").to_owned();
+            drop(self.done.send((name, on_worker, thread::panicking())));
         }
     }
 
@@ -480,7 +493,7 @@ fn dropping_final_cache_on_io_worker_thread_fails_files_without_deadlocking_writ
             Some(disk),
             placement,
             None,
-            crate::io::time::Clock::default(),
+            Clock::default(),
             #[cfg(feature = "simulation")]
             None,
         )
@@ -497,7 +510,7 @@ fn dropping_final_cache_on_io_worker_thread_fails_files_without_deadlocking_writ
     cache.wait_for_disk_writes();
 
     let disk_chunk = match cache.tiers.blocks.get(block0_key) {
-        Some(crate::cache::storage::index::Location::Disk(chunk)) => chunk,
+        Some(Location::Disk(chunk)) => chunk,
         other => panic!("expected seed block on disk, got {other:?}"),
     };
 
@@ -524,7 +537,7 @@ fn dropping_final_cache_on_io_worker_thread_fails_files_without_deadlocking_writ
     let (done_tx, done_rx) = mpsc::channel();
     let mut backing = AlignedBuf::new_zeroed(crate::PAGE_SIZE_NZ_U32).unwrap();
     let ptr = NonNull::new(backing.as_mut_ptr()).unwrap();
-    let guard = std::sync::Arc::new(DropOnIoWorker {
+    let guard = Arc::new(DropOnIoWorker {
         _backing: Mutex::new(backing),
         cache: Mutex::new(Some(Arc::clone(&cache))),
         done: done_tx,
@@ -552,7 +565,7 @@ fn dropping_final_cache_on_io_worker_thread_fails_files_without_deadlocking_writ
     assert!(pollster::block_on(pending.enqueue_landed(make_landed(1))).is_ok());
     let deadline = Instant::now() + Duration::from_secs(5);
     while !pending.queue.lock().unwrap().active && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(1));
+        thread::sleep(Duration::from_millis(1));
     }
     assert!(
         pending.queue.lock().unwrap().active,
@@ -579,7 +592,7 @@ fn dropping_final_cache_on_io_worker_thread_fails_files_without_deadlocking_writ
     );
     let deadline = Instant::now() + Duration::from_secs(5);
     while matches!(reopened, Err(crate::Error::Busy)) && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(5));
+        thread::sleep(Duration::from_millis(5));
         reopened = CacheFiles::open(
             &fs,
             &[DiskFile::new(

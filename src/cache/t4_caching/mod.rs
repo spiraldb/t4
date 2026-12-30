@@ -48,8 +48,11 @@ use super::policy::TierSizes;
 use super::storage::DiskFile;
 use super::storage::ObjectCache;
 use super::storage::PathTable;
+#[cfg(all(unix, feature = "shuttle", any(test, t4_simulated)))]
+use crate::cache::cache_stores::TestTransport;
 use crate::io::file_system::FileSystem;
 use crate::io::sync::Arc;
+use crate::io::time::Clock;
 
 struct Cache {
     /// Inline handle for in-process caches (`None` in shared mode), declared before `cache_store`
@@ -77,9 +80,9 @@ struct CacheResources {
 /// in a local cache or the shared owner process. A connected client queues path
 /// retirement on the owner. It does not stage payloads or populate the owner's blocks.
 pub struct CacheBuilder<T> {
-    clock: Option<crate::io::time::Clock>,
+    clock: Option<Clock>,
     #[cfg(all(unix, feature = "shuttle", any(test, t4_simulated)))]
-    transport: crate::cache::cache_stores::TestTransport,
+    transport: TestTransport,
     file_system: FileSystem,
     #[cfg(feature = "simulation")]
     simulation: Option<crate::sim::Simulation>,
@@ -137,7 +140,7 @@ impl<T> CacheBuilder<T> {
     }
 
     #[cfg(all(unix, test, feature = "shuttle", feature = "object-store"))]
-    fn with_test_clock(mut self, clock: crate::io::time::Clock) -> Self {
+    fn with_test_clock(mut self, clock: Clock) -> Self {
         self.clock = Some(clock);
         self
     }
@@ -148,10 +151,7 @@ impl<T> CacheBuilder<T> {
         feature = "object-store",
         any(test, t4_simulated)
     ))]
-    pub(in crate::cache) fn with_test_transport(
-        mut self,
-        transport: crate::cache::cache_stores::TestTransport,
-    ) -> Self {
+    pub(in crate::cache) fn with_test_transport(mut self, transport: TestTransport) -> Self {
         self.clock = Some(transport.clock().clone());
         self.transport = transport;
         self
@@ -356,6 +356,10 @@ impl<T> CacheBuilder<T> {
         self
     }
 
+    #[cfg_attr(
+        feature = "object-store",
+        expect(clippy::expect_used, reason = "The default path limit is positive.")
+    )]
     pub fn build(mut self) -> crate::Result<T> {
         let memory_chunks = Self::chunks(self.memory_capacity)?;
         #[cfg(feature = "simulation")]
@@ -481,6 +485,10 @@ impl<T> CacheBuilder<T> {
         }))
     }
 
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "The capacity check bounds the chunk count to u32."
+    )]
     fn chunks(capacity: Option<u64>) -> crate::Result<NonZeroU32> {
         let capacity = capacity.ok_or(crate::Error::InvalidArgument(
             "cache needs a memory capacity",
@@ -561,6 +569,10 @@ impl Cache {
     #[expect(
         clippy::manual_async_fn,
         reason = "explicit + Send bound avoids rustc higher-ranked Send inference failure across ObjectRead<'a>"
+    )]
+    #[expect(
+        clippy::expect_used,
+        reason = "The branch checks for exactly one fetch."
     )]
     fn read_through_slow<'a, R: RangeReader>(
         &'a self,
@@ -843,6 +855,10 @@ pub use shared_scenario::SharedSettings;
     test,
     any(not(feature = "shuttle"), all(unix, feature = "object-store"))
 ))]
+#[expect(
+    clippy::unwrap_used,
+    reason = "An unexpected result fails the scenario."
+)]
 mod test_support {
     use std::future::poll_fn;
     use std::sync::atomic::AtomicUsize;
@@ -921,6 +937,7 @@ mod test_support {
     }
 }
 
-#[cfg(all(unix, test, feature = "object-store"))]
+#[cfg(test)]
+#[cfg(all(unix, feature = "object-store"))]
 #[allow(dead_code, unused_imports)] // OS process tests use a subset of these fixtures.
 mod tests;

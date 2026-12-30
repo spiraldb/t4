@@ -17,7 +17,6 @@ from typing import Any
 
 from inventory import WORKLOAD_SCHEMA_VERSION
 
-
 try:
     import resource
 except ImportError:
@@ -371,7 +370,7 @@ def collect_system_info(nvme_dirs: list[str], nvme_backed: bool, bench_cpus: str
                 break
 
     info: dict[str, Any] = {
-        "timestamp_utc": dt.datetime.now(dt.timezone.utc).isoformat(),
+        "timestamp_utc": dt.datetime.now(dt.UTC).isoformat(),
         "commit": commit,
         "rustc_version": detect_rustc_version(),
         "workload_schema_version": WORKLOAD_SCHEMA_VERSION,

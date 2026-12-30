@@ -1,3 +1,11 @@
+#![expect(
+    clippy::cast_possible_truncation,
+    reason = "The workload uses bounded sizes and low bits for sample data."
+)]
+#![expect(
+    clippy::expect_used,
+    reason = "The benchmark must stop if a fixture or measurement fails."
+)]
 //! Dropping the page cache takes root:
 //!
 //! ```text
@@ -438,6 +446,10 @@ impl ColdReads {
 }
 
 #[tokio::main]
+#[expect(
+    clippy::use_debug,
+    reason = "The benchmark reports the selected configuration."
+)]
 async fn main() -> Result<(), Error> {
     let args = Args::parse();
     if args.read_bytes == 0 || args.read_bytes > Blocks::SIZE {

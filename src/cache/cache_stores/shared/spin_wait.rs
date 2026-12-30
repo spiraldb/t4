@@ -3,6 +3,9 @@
 
 use std::time::Duration;
 
+#[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
+use crate::io::time::Clock;
+
 #[derive(Clone, Copy)]
 pub(super) struct SpinWait {
     budget: Duration,
@@ -19,7 +22,7 @@ impl SpinWait {
     /// to sleep on.
     #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
     pub(super) fn until<E>(self, mut ready: impl FnMut() -> Result<bool, E>) -> Result<bool, E> {
-        let clock = crate::io::time::Clock::default();
+        let clock = Clock::default();
         loop {
             if ready()? {
                 return Ok(true);
@@ -39,12 +42,14 @@ impl SpinWait {
     }
 }
 
-#[cfg(all(test, not(feature = "shuttle")))]
+#[cfg(test)]
+#[cfg(not(feature = "shuttle"))]
 mod tests {
     use std::cell::Cell;
     use std::time::Duration;
 
     use super::SpinWait;
+    use crate::io::time::Clock;
 
     /// A budget no preemption spends: ready comes first.
     const UNSPENT: SpinWait = SpinWait {
@@ -66,7 +71,7 @@ mod tests {
         let wait = SpinWait {
             budget: Duration::from_millis(2),
         };
-        let clock = crate::io::time::Clock::default();
+        let clock = Clock::default();
         assert_eq!(wait.until(|| Ok::<_, ()>(false)), Ok(false));
         assert!(clock.now() >= Duration::from_millis(2));
     }

@@ -6,10 +6,10 @@ import importlib.util
 import stat
 import sys
 from pathlib import Path
+from types import ModuleType
 from typing import Any
 
 import inventory
-
 
 CI_DIR = Path(__file__).resolve().parent
 RUN_SUITE_PATH = CI_DIR / "run-suite.py"
@@ -84,7 +84,7 @@ FE898A0_RETIRED_WORKLOAD_CASES = (
 )
 
 
-def load_run_suite():
+def load_run_suite() -> ModuleType:
     spec = importlib.util.spec_from_file_location("run_suite", RUN_SUITE_PATH)
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)

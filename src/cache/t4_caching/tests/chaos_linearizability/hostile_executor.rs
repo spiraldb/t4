@@ -1,4 +1,6 @@
 use super::*;
+#[cfg(feature = "shuttle")]
+use crate::cache::cache_stores::TestTransport;
 
 /// Wrapper future storing its inner `'static` future in a shared slot so an `arm_on_wake` callback
 /// can drop the inner future (and the SOLE remaining `T4Caching` clone it owns!) right inside
@@ -82,6 +84,10 @@ impl<T> Future for DroppableFutureSlot<T> {
 }
 
 #[test]
+#[expect(
+    clippy::cognitive_complexity,
+    reason = "The assertions follow one scenario in execution order."
+)]
 fn hostile_executor_waker_lock_and_last_handle_drop_sweep() {
     TestSchedule::check(|| {
         // 1. Cold miss, warm RAM hit, warm disk hit, DiskWriter queue backpressure (`queue_depth=1`),
@@ -180,12 +186,12 @@ fn hostile_executor_waker_lock_and_last_handle_drop_sweep() {
             .build()
             .unwrap();
         for p in [&p_q0, &p_q1, &p_q2] {
-            let _ = exec.drive(queue_store.head(p)).unwrap();
+            drop(exec.drive(queue_store.head(p)).unwrap());
         }
 
         let (entered_rx, release_tx) = chaos.gate_next_get();
         let holder_store = queue_store.clone();
-        let p_q0_bg = p_q0.clone();
+        let p_q0_bg = p_q0;
         let holder = thread::spawn(move || {
             let holder_exec = HostileExecutor::new();
             holder_exec.drive(holder_store.get_range(&p_q0_bg, 0..MIB))
@@ -206,7 +212,7 @@ fn hostile_executor_waker_lock_and_last_handle_drop_sweep() {
         // Park a live waiter on `p_q2`, then release `p_q0` to verify turn handoff wakes `p_q2`.
         let (parked_tx, parked_rx) = mpsc::channel();
         let waiter_store = queue_store.clone();
-        let p_q2_bg = p_q2.clone();
+        let p_q2_bg = p_q2;
         let waiter = thread::spawn(move || {
             let waiter_exec = HostileExecutor::new();
             let mut fut = Box::pin(waiter_store.get_range(&p_q2_bg, 0..MIB));
@@ -231,7 +237,7 @@ fn hostile_executor_waker_lock_and_last_handle_drop_sweep() {
         //    `HostileExecutor::arm_on_wake` while holding the task lock!
         let shared_dir = CacheDirectory::new();
         #[cfg(feature = "shuttle")]
-        let transport = crate::cache::cache_stores::TestTransport::default();
+        let transport = TestTransport::default();
         let build_shared = || {
             let builder = shared_dir.holding(
                 T4Caching::builder(Arc::clone(&chaos) as Arc<dyn ObjectStore>)
@@ -268,9 +274,9 @@ fn hostile_executor_waker_lock_and_last_handle_drop_sweep() {
             .local_cache()
             .unwrap()
             .wait_for_disk_writes();
-        let _ = exec.drive(client.head(&p_shared)).unwrap();
-        let _ = exec.drive(owner.head(&p_inflight)).unwrap();
-        let _ = exec.drive(client.head(&p_inflight)).unwrap();
+        drop(exec.drive(client.head(&p_shared)).unwrap());
+        drop(exec.drive(owner.head(&p_inflight)).unwrap());
+        drop(exec.drive(client.head(&p_inflight)).unwrap());
 
         let owner_bg = owner.clone();
         let p_shared_o = p_shared.clone();
@@ -313,7 +319,7 @@ fn hostile_executor_waker_lock_and_last_handle_drop_sweep() {
         let client_dropped_in_wake = Arc::new(AtomicBool::new(false));
         let p_client_drop = Path::from("hostile/client-final-drop.bin");
         chaos.write_behind(&p_client_drop, shared_bytes.clone());
-        let _ = exec.drive(client.head(&p_client_drop)).unwrap();
+        drop(exec.drive(client.head(&p_client_drop)).unwrap());
 
         let (c_entered_rx, c_release_tx) = chaos.gate_next_get();
         let owner_holder = owner.clone();
@@ -336,7 +342,7 @@ fn hostile_executor_waker_lock_and_last_handle_drop_sweep() {
             // Arm `on_wake` before spawning `client_drive_job` so whichever `t4-client-reader`
             // frame wakeup fires first drops the final `client` handle (`OwnerConnection::drop`)
             // under `HostileExecutor`'s held task lock.
-            let weak_check = weak_client_store.clone();
+            let weak_check = weak_client_store;
             let flag = Arc::clone(&client_dropped_in_wake);
             client_wake_arm.arm_on_wake(move || {
                 client_slot_state.drop_now();
@@ -373,7 +379,7 @@ fn hostile_executor_waker_lock_and_last_handle_drop_sweep() {
         drop(owner);
 
         let reopened_owner = build_shared();
-        let _ = exec.drive(reopened_owner.head(&p_shared)).unwrap();
+        drop(exec.drive(reopened_owner.head(&p_shared)).unwrap());
         let pause = reopened_owner
             .cache_store()
             .local_cache()
@@ -388,7 +394,7 @@ fn hostile_executor_waker_lock_and_last_handle_drop_sweep() {
             }));
         assert!(weak_reopened.upgrade().is_some());
         {
-            let weak_check = weak_reopened.clone();
+            let weak_check = weak_reopened;
             let flag = Arc::clone(&owner_dropped_in_wake);
             owner_wake_exec.arm_on_wake(move || {
                 reopened_slot_state.drop_now();

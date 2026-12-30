@@ -1,5 +1,9 @@
 use std::future::poll_fn;
 use std::num::NonZeroU32;
+#[cfg(feature = "simulation")]
+use std::sync::atomic::AtomicBool;
+#[cfg(feature = "simulation")]
+use std::sync::atomic::Ordering;
 use std::task::Context;
 use std::task::Poll;
 use std::task::Wake;
@@ -15,8 +19,6 @@ use crate::io::error::Result;
 use crate::io::sync::Arc;
 use crate::io::sync::Condvar;
 use crate::io::sync::Mutex;
-#[cfg(test)]
-use crate::io::sync::atomic::Ordering;
 #[cfg(test)]
 use crate::io::sync::mpsc;
 use crate::io::sync::thread::Thread;
@@ -105,6 +107,10 @@ struct SlotGuard<'a> {
 }
 
 impl Drop for SlotGuard<'_> {
+    #[expect(
+        clippy::unwrap_used,
+        reason = "A poisoned lock invalidates the protected state."
+    )]
     fn drop(&mut self) {
         let landing = self.landing;
         WakerSlots::clear_locked(
@@ -194,6 +200,7 @@ enum EnqueueOutcome {
 
 impl DiskQueue {
     #[cfg(all(unix, test, not(any(loom, feature = "shuttle"))))]
+    #[expect(clippy::unwrap_used, reason = "The test waits for this signal.")]
     fn signal_wait(&mut self) {
         if let Some(signal) = self.on_wait.take() {
             signal.send(()).unwrap();
@@ -264,6 +271,10 @@ pub(super) enum VictimEnqueue {
     Closed,
 }
 
+#[expect(
+    clippy::unwrap_used,
+    reason = "A poisoned lock invalidates the queue state."
+)]
 impl PendingDisk {
     /// A batch, and the most blocks that wait behind the one being written.
     const BATCH: usize = 16;
@@ -371,6 +382,10 @@ impl PendingDisk {
 
     /// Waits while the queue is full, as the writer always empties it a batch at a time; gives
     /// the block back if the writer stops.
+    #[expect(
+        clippy::expect_used,
+        reason = "Only the final poll consumes the block."
+    )]
     async fn enqueue_landed(&self, landed: LandedBlock) -> std::result::Result<(), LandedBlock> {
         let mut landed = Some(landed);
         let mut slot = SlotGuard {
@@ -713,7 +728,7 @@ impl DiskWriter {
         };
         // A writer panic already failed the files before publishing completion.
         if !panicked {
-            let _ = files.seal();
+            drop(files.seal());
         }
     }
 
@@ -755,16 +770,16 @@ impl DiskWriter {
 }
 
 #[cfg(feature = "simulation")]
-struct SimWriterWakeFlag(std::sync::atomic::AtomicBool);
+struct SimWriterWakeFlag(AtomicBool);
 
 #[cfg(feature = "simulation")]
 impl Wake for SimWriterWakeFlag {
-    fn wake(self: std::sync::Arc<Self>) {
-        self.0.store(true, std::sync::atomic::Ordering::Release);
+    fn wake(self: Arc<Self>) {
+        self.0.store(true, Ordering::Release);
     }
 
-    fn wake_by_ref(self: &std::sync::Arc<Self>) {
-        self.0.store(true, std::sync::atomic::Ordering::Release);
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.0.store(true, Ordering::Release);
     }
 }
 
@@ -772,7 +787,7 @@ impl Wake for SimWriterWakeFlag {
 struct SimDiskWriter {
     tiers: Arc<Tiers>,
     active_batch: Option<futures_util::future::BoxFuture<'static, QueueBatch<()>>>,
-    wake_flag: std::sync::Arc<SimWriterWakeFlag>,
+    wake_flag: Arc<SimWriterWakeFlag>,
     finished: bool,
 }
 
@@ -782,9 +797,7 @@ impl SimDiskWriter {
         Self {
             tiers,
             active_batch: None,
-            wake_flag: std::sync::Arc::new(SimWriterWakeFlag(std::sync::atomic::AtomicBool::new(
-                false,
-            ))),
+            wake_flag: Arc::new(SimWriterWakeFlag(AtomicBool::new(false))),
             finished: false,
         }
     }
@@ -797,7 +810,7 @@ impl crate::sim::SimWriterTask for SimDiskWriter {
             return false;
         }
         if self.active_batch.is_some() {
-            return self.wake_flag.0.load(std::sync::atomic::Ordering::Acquire);
+            return self.wake_flag.0.load(Ordering::Acquire);
         }
         self.tiers.disk().pending.has_ready_batch()
     }
@@ -820,10 +833,8 @@ impl crate::sim::SimWriterTask for SimDiskWriter {
                 }
             })
         });
-        self.wake_flag
-            .0
-            .store(false, std::sync::atomic::Ordering::Release);
-        let waker = Waker::from(std::sync::Arc::clone(&self.wake_flag));
+        self.wake_flag.0.store(false, Ordering::Release);
+        let waker = Waker::from(Arc::clone(&self.wake_flag));
         let mut context = Context::from_waker(&waker);
         let Poll::Ready(outcome) = flush.as_mut().poll(&mut context) else {
             return true;
@@ -863,6 +874,10 @@ impl crate::sim::SimWriterTask for SimDiskWriter {
 }
 
 impl DiskWriter {
+    #[expect(
+        clippy::expect_used,
+        reason = "The guard retains the tiers until the writer exits."
+    )]
     fn run_writer_thread(tiers: Arc<Tiers>) {
         struct FinishGuard {
             tiers: Option<Arc<Tiers>>,
@@ -891,7 +906,7 @@ impl DiskWriter {
         let tiers = guard.tiers.as_ref().expect("held while writer runs");
         tiers.write_batches_until_stopped();
         if guard.pending.should_finalize_on_exit() {
-            let _ = tiers.disk().files.seal();
+            drop(tiers.disk().files.seal());
         }
         drop(guard.tiers.take());
         guard.completed_normally = true;
@@ -907,7 +922,7 @@ impl Tiers {
     }
 
     fn write_batches_until_stopped(&self) {
-        let wake = Waker::from(std::sync::Arc::new(WriterWake(thread::current())));
+        let wake = Waker::from(Arc::new(WriterWake(thread::current())));
         let pending = &self.disk().pending;
         while let Some(batch) = pending.take_batch() {
             let mut flush = std::pin::pin!(self.write_disk_batch(self.guard_batch(batch)));
@@ -963,11 +978,11 @@ impl Tiers {
 struct WriterWake(Thread);
 
 impl Wake for WriterWake {
-    fn wake(self: std::sync::Arc<Self>) {
+    fn wake(self: Arc<Self>) {
         self.0.unpark();
     }
 
-    fn wake_by_ref(self: &std::sync::Arc<Self>) {
+    fn wake_by_ref(self: &Arc<Self>) {
         self.0.unpark();
     }
 }
@@ -975,7 +990,12 @@ impl Wake for WriterWake {
 #[cfg(test)]
 mod tests;
 
-#[cfg(all(test, unix, feature = "object-store", not(feature = "shuttle")))]
+#[cfg(test)]
+#[cfg(all(unix, feature = "object-store", not(feature = "shuttle")))]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "The test fixtures use bounded ranges and low bytes for data patterns."
+)]
 mod restart_tests {
     use std::sync::Arc;
     use std::sync::Mutex;
@@ -998,6 +1018,8 @@ mod restart_tests {
     use crate::cache::policy::ChunkId;
     use crate::cache::policy::ClockPolicy;
     use crate::cache::policy::DiskHit;
+    #[cfg(feature = "simulation")]
+    use crate::cache::policy::FixedPlacementPolicy;
     use crate::cache::policy::MemoryVictim;
     use crate::cache::policy::PlacementPolicy;
     use crate::cache::policy::Tier;
@@ -1034,7 +1056,7 @@ mod restart_tests {
         backend: &Arc<InMemory>,
         on_admit: impl Fn() + Send + Sync + 'static,
     ) -> T4Caching {
-        T4Caching::builder(backend.clone())
+        T4Caching::builder(Arc::<InMemory>::clone(backend))
             .with_memory_capacity(MIB)
             .with_disk_file(dir.path().join("data"), 4 * MIB)
             .with_log_file(dir.path().join("log"))
@@ -1194,14 +1216,12 @@ mod restart_tests {
             let meta = block_on(backend.head(&path)).unwrap();
 
             let build = || {
-                T4Caching::builder(backend.clone())
+                T4Caching::builder(Arc::<InMemory>::clone(&backend))
                     .with_simulation(&sim)
                     .with_memory_capacity(MIB)
                     .with_disk_file("sim.cache", 2 * MIB)
                     .with_log_file("sim.log")
-                    .with_placement_policy(|sizes| {
-                        crate::cache::policy::FixedPlacementPolicy::new(sizes, Admit::Disk)
-                    })
+                    .with_placement_policy(|sizes| FixedPlacementPolicy::new(sizes, Admit::Disk))
                     .build()
                     .unwrap()
             };

@@ -145,7 +145,7 @@ fn listing_replays_fifo_watermarks_at_capacity_one_followed_by_open_listed() {
                     if preseed_listed_first {
                         let first_meta = store.memory.head(&paths[0]).await.unwrap();
                         let first_etag = first_meta.e_tag.clone().unwrap();
-                        let _ = cache.open_listed(first_meta);
+                        drop(cache.open_listed(first_meta));
                         provenance.open_listed_path(paths[0].clone(), Some(first_etag));
                     }
 
@@ -337,7 +337,7 @@ fn timestamp_only_not_modified_requires_a_fresh_observation_after_external_overw
         let path = ObjectName::First.path();
         for rollback in [Duration::ZERO, Duration::from_secs(1)] {
             let store = Arc::new(TimestampStore::default());
-            let cache = T4Caching::builder(store.clone())
+            let cache = T4Caching::builder(Arc::<TimestampStore>::clone(&store))
                 .with_memory_capacity(2 * BLOCK_SIZE)
                 .build()
                 .unwrap();

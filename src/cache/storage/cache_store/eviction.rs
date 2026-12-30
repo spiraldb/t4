@@ -15,15 +15,17 @@ use crate::cache::storage::index::PlannedBlock;
 use crate::cache::storage::memory::MemoryChunkReader;
 use crate::cache::storage::memory::MemoryChunkWriter;
 use crate::io::error::Result;
+use crate::io::time::Clock;
 
 impl Tiers {
     /// If the block left disk meanwhile, the memory copy still serves the caller, then goes back.
+    #[expect(clippy::expect_used, reason = "A nonempty block fits one chunk.")]
     pub(super) async fn promote<'c>(
         &'c self,
         on_disk: DiskChunkReader<'c>,
         block: &PlannedBlock,
         reads: &dyn ReadPolicy,
-        clock: &crate::io::time::Clock,
+        clock: &Clock,
     ) -> Result<Promotion<'c>> {
         let Some(writer) = self.allocate_memory() else {
             return Ok(Promotion::NoRoom(on_disk));
@@ -168,7 +170,8 @@ pub(super) enum Promotion<'cache> {
     NoRoom(DiskChunkReader<'cache>),
 }
 
-#[cfg(all(test, any(unix, feature = "shuttle")))]
+#[cfg(test)]
+#[cfg(any(unix, feature = "shuttle"))]
 mod tests {
     use std::num::NonZeroU32;
     use std::path::Path;
@@ -197,7 +200,10 @@ mod tests {
     use crate::cache::storage::index::Location;
     use crate::io::file_system::FileSystem;
     use crate::io::sync::Arc;
+    use crate::io::sync::mpsc;
     use crate::io::sync::thread;
+    use crate::io::test_schedule::TestSchedule;
+    use crate::io::time::Clock;
 
     struct CountingToDiskPolicy {
         inner: ClockPolicy,
@@ -277,7 +283,7 @@ mod tests {
 
     #[test]
     fn degraded_two_tier_evicts_memory_victims_and_bounds_async_eviction_rounds() {
-        crate::io::test_schedule::TestSchedule::check(|| {
+        TestSchedule::check(|| {
             let fs = FileSystem::default();
             #[cfg(not(feature = "shuttle"))]
             let dir = tempfile::tempdir().unwrap();
@@ -295,7 +301,7 @@ mod tests {
                 Some(disk),
                 Arc::clone(&policy) as Arc<dyn PlacementPolicy>,
                 None,
-                crate::io::time::Clock::default(),
+                Clock::default(),
                 #[cfg(feature = "simulation")]
                 None,
             )
@@ -352,7 +358,7 @@ mod tests {
 
     #[test]
     fn degraded_two_tier_full_pinned_memory_coalesces_concurrent_readers_via_passing() {
-        crate::io::test_schedule::TestSchedule::check(|| {
+        TestSchedule::check(|| {
             let fs = FileSystem::default();
             #[cfg(not(feature = "shuttle"))]
             let dir = tempfile::tempdir().unwrap();
@@ -372,7 +378,7 @@ mod tests {
                     Some(disk),
                     policy,
                     None,
-                    crate::io::time::Clock::default(),
+                    Clock::default(),
                     #[cfg(feature = "simulation")]
                     None,
                 )
@@ -398,8 +404,8 @@ mod tests {
             cache.tiers.disk().files.close_writes();
 
             let _ = cache.resolve(b"coalesced", Some("v1"), 4096).unwrap();
-            let (claimed_tx, claimed_rx) = crate::io::sync::mpsc::channel();
-            let (release_tx, release_rx) = crate::io::sync::mpsc::channel();
+            let (claimed_tx, claimed_rx) = mpsc::channel();
+            let (release_tx, release_rx) = mpsc::channel();
 
             let leader_cache = Arc::clone(&cache);
             let leader = thread::spawn(move || {
@@ -460,7 +466,7 @@ mod tests {
         use crate::io::io_worker::IoWorker;
 
         for parked in [3, 4] {
-            crate::io::test_schedule::TestSchedule::check(move || {
+            TestSchedule::check(move || {
                 let file = FileSystem::default()
                     .open_cache_file(Path::new("partial"), false)
                     .unwrap();
@@ -469,7 +475,8 @@ mod tests {
                 let io = IoWorker::new(count, vec![file]).unwrap();
                 let disk = CacheFiles::on(io, NonZeroU32::MIN, count.get()).unwrap();
                 let policy = Arc::new(ClockPolicy::new(count, Some(count)));
-                let cache = ObjectCache::new(count, disk, policy.clone()).unwrap();
+                let cache =
+                    ObjectCache::new(count, disk, Arc::<ClockPolicy>::clone(&policy)).unwrap();
                 let tiers = &cache.tiers;
                 let held: Vec<_> = (0..12).map(|_| tiers.memory.allocate().unwrap()).collect();
                 let object = cache.resolve(b"a", Some("v1"), 4 * BLOCK_SIZE_U64).unwrap();
@@ -531,7 +538,7 @@ mod tests {
                 Some(disk),
                 policy,
                 None,
-                crate::io::time::Clock::default(),
+                Clock::default(),
                 Some((sim.clone(), epoch)),
             )
             .unwrap();
@@ -577,7 +584,7 @@ mod tests {
         use crate::io::io_worker::IoWorker;
 
         for double_panic in [false, true] {
-            crate::io::test_schedule::TestSchedule::check(move || {
+            TestSchedule::check(move || {
                 let file = FileSystem::default()
                     .open_cache_file(Path::new("cache"), false)
                     .unwrap();
@@ -625,7 +632,7 @@ mod tests {
         use super::super::disk_writer::PendingWrite;
         use crate::io::io_worker::IoWorker;
 
-        crate::io::test_schedule::TestSchedule::check(|| {
+        TestSchedule::check(|| {
             let file = FileSystem::default()
                 .open_cache_file(Path::new("unlogged"), false)
                 .unwrap();
@@ -637,9 +644,9 @@ mod tests {
                 ObjectCache::open(
                     NonZeroU32::MIN,
                     Some(disk),
-                    policy.clone(),
+                    Arc::<ClockPolicy>::clone(&policy),
                     Some(NonZeroUsize::MIN),
-                    crate::io::time::Clock::default(),
+                    Clock::default(),
                     #[cfg(feature = "simulation")]
                     None,
                 )
@@ -687,7 +694,7 @@ mod tests {
         use super::super::disk_writer::PendingWrite;
         use crate::cache::read_output::ReadOutput;
 
-        crate::io::test_schedule::TestSchedule::check(|| {
+        TestSchedule::check(|| {
             let disk = CacheFiles::open(
                 &FileSystem::default(),
                 &[DiskFile::new("cache".into(), 3 * BLOCK_SIZE_U64)],
@@ -739,7 +746,7 @@ mod tests {
         use std::panic::AssertUnwindSafe;
         use std::panic::catch_unwind;
 
-        crate::io::test_schedule::TestSchedule::once(|| {
+        TestSchedule::once(|| {
             let policy = Arc::new(CountingToDiskPolicy::new(
                 NonZeroU32::MIN,
                 NonZeroU32::MIN,
@@ -750,7 +757,7 @@ mod tests {
                 None,
                 Arc::clone(&policy) as Arc<dyn PlacementPolicy>,
                 None,
-                crate::io::time::Clock::default(),
+                Clock::default(),
                 #[cfg(feature = "simulation")]
                 None,
             )

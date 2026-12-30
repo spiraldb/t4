@@ -1,3 +1,7 @@
+#![expect(
+    clippy::cast_possible_truncation,
+    reason = "The test fixtures use bounded ranges and low bytes for data patterns."
+)]
 use super::*;
 
 #[test]
@@ -6,7 +10,7 @@ fn fault_injection_chunk_read_eio_and_short_read_fall_back_to_remote() {
     let data = PatternBuilder::bytes(11, BLOCK as usize);
     let store = ReferenceStore::new([("obj".into(), Some("v1".into()), data.clone())]);
 
-    let cache = RemoteCache::builder(store.clone())
+    let cache = RemoteCache::builder(Arc::<ReferenceStore>::clone(&store))
         .with_memory_capacity(BLOCK)
         .with_disk_file("disk.cache", 4 * BLOCK)
         .with_placement_policy(|sizes| FixedPlacementPolicy::new(sizes, Admit::Disk))
@@ -64,7 +68,7 @@ fn fault_injection_chunk_write_eio_and_enospc_preserve_correctness() {
         ("c".into(), Some("v1".into()), data_c.clone()),
     ]);
 
-    let cache = RemoteCache::builder(store.clone())
+    let cache = RemoteCache::builder(Arc::<ReferenceStore>::clone(&store))
         .with_memory_capacity(BLOCK)
         .with_disk_file("disk.cache", 4 * BLOCK)
         .with_placement_policy(|sizes| FixedPlacementPolicy::new(sizes, Admit::Disk))
@@ -119,7 +123,7 @@ fn fault_injection_chunk_write_eio_and_enospc_preserve_correctness() {
             ("r".into(), Some("v2".into()), data_v2.clone()),
         ]);
         let build_race = || {
-            RemoteCache::builder(store_race.clone())
+            RemoteCache::builder(Arc::<ReferenceStore>::clone(&store_race))
                 .with_memory_capacity(BLOCK)
                 .with_disk_file("race.cache", 4 * BLOCK)
                 .with_log_file("race.log")
@@ -189,7 +193,7 @@ fn fault_injection_chunk_write_eio_and_enospc_preserve_correctness() {
     // Also verify true mid-flight ENOSPC (free_space drops to 0 after write submission).
     let sim_enospc = Simulation::manual(14);
     let store_enospc = ReferenceStore::new([("d".into(), Some("v1".into()), data_a.clone())]);
-    let cache = RemoteCache::builder(store_enospc.clone())
+    let cache = RemoteCache::builder(Arc::<ReferenceStore>::clone(&store_enospc))
         .with_memory_capacity(BLOCK)
         .with_disk_file("disk.cache", 4 * BLOCK)
         .with_placement_policy(|sizes| FixedPlacementPolicy::new(sizes, Admit::Disk))
@@ -224,7 +228,7 @@ fn truncate_file_and_read_file_inspect_simulated_disk() {
     let store = ReferenceStore::new([("k".into(), Some("v1".into()), data.clone())]);
 
     let build = || {
-        RemoteCache::builder(store.clone())
+        RemoteCache::builder(Arc::<ReferenceStore>::clone(&store))
             .with_memory_capacity(BLOCK)
             .with_disk_file("disk.cache", 2 * BLOCK)
             .with_log_file("t4.log")
@@ -271,7 +275,7 @@ fn positive_short_chunk_writes_resume_tail_pages_and_write_zero_recovers() {
             ("short-zero".into(), Some("v1".into()), data_zero.clone()),
         ]);
 
-        let cache = RemoteCache::builder(store.clone())
+        let cache = RemoteCache::builder(Arc::<ReferenceStore>::clone(&store))
             .with_memory_capacity(BLOCK)
             .with_disk_file("short_write.cache", 4 * BLOCK)
             .with_log_file("short_write.log")

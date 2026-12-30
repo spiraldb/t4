@@ -38,9 +38,14 @@ use super::model::Version;
 use crate::cache::BLOCK_SIZE_U64;
 use crate::cache::T4Caching;
 use crate::cache::t4_caching::known_files::KnownFiles;
+use crate::io::io_task::TaskCompletion;
 use crate::io::sync::Arc;
 use crate::io::sync::Mutex;
+use crate::io::sync::atomic::AtomicBool;
+use crate::io::sync::atomic::Ordering;
 use crate::io::sync::mpsc;
+use crate::io::sync::thread;
+use crate::io::time::Clock;
 
 type FetchCounts = Arc<Mutex<BTreeMap<(String, u64), u32>>>;
 
@@ -483,25 +488,24 @@ impl ObjectStore for ProcessStore {
 
 // A cancelled timer must release its thread even if the script never ticks again.
 struct Timer {
-    thread: crate::io::sync::thread::Thread,
-    cancelled: Arc<crate::io::sync::atomic::AtomicBool>,
+    thread: thread::Thread,
+    cancelled: Arc<AtomicBool>,
 }
 
 impl Drop for Timer {
     fn drop(&mut self) {
-        self.cancelled
-            .store(true, crate::io::sync::atomic::Ordering::Release);
+        self.cancelled.store(true, Ordering::Release);
         self.thread.unpark();
     }
 }
 
 impl Remote {
-    pub(super) async fn sleep(clock: crate::io::time::Clock, delay: std::time::Duration) {
+    pub(super) async fn sleep(clock: Clock, delay: std::time::Duration) {
         use crate::io::sync::atomic::AtomicBool;
         use crate::io::sync::atomic::Ordering;
         use crate::io::sync::thread;
         let deadline = clock.now() + delay;
-        let done = Arc::new(crate::io::io_task::TaskCompletion::new());
+        let done = Arc::new(TaskCompletion::new());
         let signal = Arc::clone(&done);
         let cancelled = Arc::new(AtomicBool::new(false));
         let stop = Arc::clone(&cancelled);

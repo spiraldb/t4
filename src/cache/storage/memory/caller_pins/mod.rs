@@ -1,3 +1,5 @@
+#[cfg(all(loom, test))]
+use loom::sync::atomic::AtomicBool;
 #[cfg(verus_only)]
 use vstd::prelude::*;
 
@@ -6,6 +8,9 @@ use crate::cache::ChunkId;
 use crate::io::sync::atomic::AtomicU32;
 use crate::io::sync::atomic::AtomicU64;
 use crate::io::sync::atomic::Ordering;
+use crate::io::sync::atomic::fence;
+#[cfg(not(all(loom, test)))]
+use crate::io::sync::cooperative_yield;
 
 #[cfg_attr(verus_only, verus_verify)]
 const STRIPE_ENABLED: u32 = 1 << 31;
@@ -232,7 +237,7 @@ pub(super) struct CallerPins {
     #[cfg(all(loom, test))]
     creator: loom::thread::ThreadId,
     #[cfg(all(loom, test))]
-    pool_live: std::sync::Arc<loom::sync::atomic::AtomicBool>,
+    pool_live: std::sync::Arc<AtomicBool>,
     stripes: Box<[StripeWordBlock]>,
     blocks_per_stripe: usize,
     ctrls: Box<[ChunkCtrl]>,
@@ -266,7 +271,7 @@ impl CallerPins {
             #[cfg(all(loom, test))]
             creator: loom::thread::current().id(),
             #[cfg(all(loom, test))]
-            pool_live: std::sync::Arc::new(loom::sync::atomic::AtomicBool::new(true)),
+            pool_live: std::sync::Arc::new(AtomicBool::new(true)),
             stripes: (0..Self::STRIPE_COUNT * blocks_per_stripe)
                 .map(|_| StripeWordBlock::new())
                 .collect(),
@@ -413,6 +418,10 @@ impl CallerPins {
 
     // The probe is only a hint. Eviction can disable the stripe before the increment.
     #[inline]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "The fixed stripe count fits u8."
+    )]
     fn acquire_after_probe(
         &self,
         stripe_idx: usize,
@@ -507,7 +516,7 @@ impl CallerPins {
             // SAFETY: The final drain token owns the pool share through the token updates.
             // The sentinel survives even if the callback drops the last pool share.
             #[cfg(all(loom, test))]
-            let live = unsafe { (*this).pool_live.clone() };
+            let live = unsafe { std::sync::Arc::clone(&(*this).pool_live) };
             let _keepalive = on_unpin(chunk);
             #[cfg(all(loom, test))]
             assert!(
@@ -523,6 +532,10 @@ impl CallerPins {
     /// Promotes `chunk` (currently pinned by caller's `ChunkPin` for `block`) into `STRIPED` mode
     /// or joins it if another thread promoted it concurrently. `on_adopted` runs before stripes go
     /// live when this call wins `UNSTRIPED -> STRIPED`.
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "The fixed stripe count fits u8."
+    )]
     pub(super) fn try_promote_or_join(
         &self,
         chunk: ChunkId,
@@ -648,7 +661,7 @@ impl CallerPins {
                     debug_assert_eq!(prev & (STRIPE_ENABLED | STRIPE_DRAINING), 0);
                     ctrl.enabled_mask.store(bit, Ordering::Release);
                     ctrl.phase.store(ChunkCtrl::STRIPED, Ordering::Release);
-                    crate::io::sync::atomic::fence(Ordering::SeqCst);
+                    fence(Ordering::SeqCst);
                     // Paired with the fence in drain_chunk. Either eviction sees
                     // STRIPED or the promoter sees that eviction cleared PUBLISHED.
                     if !is_published_for(chunk, block) {
@@ -667,7 +680,7 @@ impl CallerPins {
     /// shared `ChunkTable` hold and budget token as soon as all active striped holds drain.
     pub(super) fn drain_chunk(&self, chunk: ChunkId, on_unpin: impl FnOnce(ChunkId)) {
         // Order the PUBLISHED clear before the phase load, even if it reads UNSTRIPED.
-        crate::io::sync::atomic::fence(Ordering::SeqCst);
+        fence(Ordering::SeqCst);
         let ctrl = &self.ctrls[chunk.index() as usize];
         loop {
             match ctrl.phase.load(Ordering::Acquire) {
@@ -761,6 +774,10 @@ impl CallerPins {
     }
 
     // The cursor counts probes. Map each window into the same permutation.
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "The tier limits chunk indices and counts to u32."
+    )]
     fn reclaim_window(&self) -> impl Iterator<Item = ChunkId> {
         let len = self.ctrls.len() as u64;
         let window = len.min(16) as u32;
@@ -840,13 +857,17 @@ impl CallerPins {
         loom::thread::yield_now();
         #[cfg(not(all(loom, test)))]
         {
-            crate::io::sync::cooperative_yield();
+            cooperative_yield();
             std::hint::spin_loop();
         }
     }
 
     /// Number of distinct chunks currently held by at least one live caller slice.
     #[cfg(test)]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "The tier limits chunk indices and counts to u32."
+    )]
     pub(super) fn pinned_chunks(&self) -> u32 {
         (0..self.ctrls.len() as u32)
             .map(ChunkId::new)
@@ -882,7 +903,9 @@ impl CallerPins {
 const _: () = assert!(CallerPins::STRIPE_COUNT <= u64::BITS as usize);
 const _: () = assert!(CallerPins::STRIPE_COUNT < CallerPins::UNSTRIPED_SLICE as usize);
 
-#[cfg(all(loom, test, not(feature = "shuttle")))]
+#[cfg(test)]
+#[cfg(all(loom, not(feature = "shuttle")))]
 mod loom_tests;
-#[cfg(all(test, not(loom)))]
+#[cfg(test)]
+#[cfg(not(loom))]
 mod tests;

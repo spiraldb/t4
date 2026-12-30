@@ -1,3 +1,7 @@
+#![expect(
+    clippy::cast_possible_truncation,
+    reason = "The test fixtures use bounded ranges and low bytes for data patterns."
+)]
 use std::num::NonZeroU8;
 use std::ops::Range;
 
@@ -136,6 +140,10 @@ fn kill_replay_rejects_retired_bytes_even_when_history_matches() {
 }
 
 #[test]
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "Older Clippy versions count the assertions in this scenario."
+)]
 fn reference_store_enforces_pinned_handle_version_coherence() {
     let mut store = ReferenceStore::new();
     let f0 = FileName::new(0);
@@ -290,6 +298,10 @@ fn reference_store_tracks_permitted_etags_across_repeated_copy() {
 }
 
 #[test]
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "Older Clippy versions count the assertions in this scenario."
+)]
 fn reference_store_retires_superseded_versions_after_witnessed_refresh() {
     let mut store = ReferenceStore::new();
     let f0 = FileName::new(0);
@@ -406,6 +418,10 @@ fn reference_store_retires_superseded_versions_after_witnessed_refresh() {
 }
 
 #[test]
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "Older Clippy versions count the assertions in this scenario."
+)]
 fn reference_store_forbids_stale_clamping_or_oob_after_external_growth() {
     let mut store = ReferenceStore::new();
     let f0 = FileName::new(0);
@@ -829,24 +845,24 @@ fn not_modified_refresh_retires_contradicted_tags_per_log_slot_even_after_restar
 fn not_modified_preserves_cached_metadata_without_installing_an_absent_version() {
     let mut store = ReferenceStore::default();
     let file = FileName::new(0);
-    let a = store.next_content(FileSize::new(64));
-    store.write_through(file, Some(a));
+    let version_a = store.next_content(FileSize::new(64));
+    store.write_through(file, Some(version_a));
     store.bind_current_etag(file, "A");
     store.observe_refresh(file, "A");
     store.observe_not_modified(file, "A");
     assert!(store.file(file).is_observed_by_cache());
 
-    let b = store.next_content(FileSize::new(96));
-    store.write_behind(file, Some(b));
+    let version_b = store.next_content(FileSize::new(96));
+    store.write_behind(file, Some(version_b));
     store.bind_current_etag(file, "B");
     assert!(store.allows_opened_etag(file, "A"));
     store.observe_not_modified(file, "B");
     assert!(!store.allows_opened_etag(file, "A"));
-    assert!(!store.allows_pinned_memory_hit(file, "A", 0..16, Some(&a.bytes(0..16))));
+    assert!(!store.allows_pinned_memory_hit(file, "A", 0..16, Some(&version_a.bytes(0..16))));
     assert!(!store.file(file).is_observed_by_cache());
 
-    let c = store.next_content(FileSize::new(128));
-    store.write_behind(file, Some(c));
+    let version_c = store.next_content(FileSize::new(128));
+    store.write_behind(file, Some(version_c));
     store.bind_current_etag(file, "C");
     assert!(!store.allows_opened_etag(file, "B"));
     assert!(store.allows_opened_etag(file, "C"));

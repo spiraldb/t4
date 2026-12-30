@@ -1,3 +1,12 @@
+#![expect(
+    clippy::cast_possible_truncation,
+    reason = "The workload uses bounded sizes and low bits for sample data."
+)]
+#![expect(
+    clippy::expect_used,
+    clippy::unwrap_used,
+    reason = "An unexpected result fails the scenario."
+)]
 use std::collections::BTreeMap;
 use std::collections::VecDeque;
 use std::path::Path;
@@ -42,7 +51,7 @@ use crate::io::sync::thread::{self};
 /// answered only to land a shared file's true bytes; everything else it sends as told.
 pub(in crate::cache) struct MisbehavingClient {
     socket: FrameSocket,
-    region: Option<std::sync::Arc<ClientRegion>>,
+    region: Option<Arc<ClientRegion>>,
     /// Held to the end: no span the owner was lent is ever reused.
     spans: Vec<RegionSpan>,
     heard: Arc<HeardFrames>,
@@ -402,7 +411,7 @@ impl MisbehavingClient {
     }
 
     /// Kills the connection, mid-frame or not, and hands back its region, if it has one.
-    fn close(mut self) -> Option<std::sync::Arc<ClientRegion>> {
+    fn close(mut self) -> Option<Arc<ClientRegion>> {
         self.take_heard();
         self.socket.shut_down();
         if let Some(listener) = self.listener.take() {
@@ -460,7 +469,7 @@ impl MisbehavingClient {
             return;
         }
         self.stream.sent(bytes);
-        let _ = self.socket.send(bytes);
+        drop(self.socket.send(bytes));
     }
 
     fn take_heard(&mut self) {

@@ -1,4 +1,8 @@
 use super::*;
+#[cfg(feature = "shuttle")]
+use crate::io::sync::thread;
+#[cfg(feature = "shuttle")]
+use crate::io::test_schedule::TestSchedule;
 
 fn answer_to(address: &OwnerAddress, hello: impl FnOnce(&FrameSocket)) -> Option<OwnerFrame> {
     let socket = FrameSocket::new(address.connect(geteuid()).unwrap()).unwrap();
@@ -23,7 +27,7 @@ fn answer_to(address: &OwnerAddress, hello: impl FnOnce(&FrameSocket)) -> Option
 #[cfg(feature = "shuttle")]
 #[test]
 fn the_owner_admits_only_a_writer_of_its_first_cache_file() {
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         let dir = TestDirectory::new();
         let inner = Arc::new(InMemory::new());
         let _owner = shared(&inner, &dir).build().unwrap();
@@ -114,7 +118,7 @@ fn a_hellos_descriptors_close_on_exec() {
 #[cfg(feature = "shuttle")]
 #[test]
 fn the_owner_tells_a_client_of_another_version_its_own() {
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         let dir = TestDirectory::new();
         let inner = Arc::new(InMemory::new());
         let _owner = shared(&inner, &dir).build().unwrap();
@@ -147,7 +151,7 @@ fn the_owner_tells_a_client_of_another_version_its_own() {
 #[cfg(feature = "shuttle")]
 #[test]
 fn a_cache_whose_owner_speaks_another_version_is_busy_at_once() {
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         let dir = TestDirectory::new();
         let inner = Arc::new(InMemory::new());
         let cache_file = (dir.file_system)
@@ -161,7 +165,7 @@ fn a_cache_whose_owner_speaks_another_version_is_busy_at_once() {
         )
         .unwrap();
         let listener = address.listen().unwrap();
-        let other_owner = crate::io::sync::thread::spawn(move || {
+        let other_owner = thread::spawn(move || {
             let (connection, _) = listener.accept().unwrap();
             let socket = FrameSocket::new(connection).unwrap();
             Hello::receive(&socket).unwrap();
@@ -229,8 +233,8 @@ fn the_owner_maps_a_clients_region_that_cannot_shrink() {
 #[cfg(feature = "shuttle")]
 #[test]
 fn a_silent_hello_expires_only_when_the_test_advances_time() {
-    crate::io::test_schedule::TestSchedule::check(|| {
-        let transport = super::protocol::Transport::default();
+    TestSchedule::check(|| {
+        let transport = protocol::Transport::default();
         let file = FileIdentity::new(1, 1);
         let address = OwnerAddress::of(file, &transport).unwrap();
         let listener = address.listen().unwrap();
@@ -238,7 +242,7 @@ fn a_silent_hello_expires_only_when_the_test_advances_time() {
         let (socket, _) = listener.accept().unwrap();
         socket.set_read_timeout(Some(Hello::WAIT)).unwrap();
         let (done, result) = mpsc::channel();
-        let serving = crate::io::sync::thread::spawn(move || {
+        let serving = thread::spawn(move || {
             done.send(Hello::receive(&socket).is_err()).unwrap();
         });
         wait_until(|| transport.clock().timers_waiting() == 1);

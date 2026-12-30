@@ -56,7 +56,7 @@ impl Drop for Ticker {
         self.state.stopped.store(true, Ordering::Relaxed);
         if let Some(thread) = self.thread.take() {
             thread.thread().unpark();
-            let _ = thread.join();
+            drop(thread.join());
         }
     }
 }

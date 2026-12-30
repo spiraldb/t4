@@ -1,3 +1,7 @@
+#![expect(
+    clippy::expect_used,
+    reason = "The benchmark must stop if a fixture or measurement fails."
+)]
 use std::num::NonZeroU64;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
@@ -310,83 +314,91 @@ impl WorkloadRunner<'_> {
 }
 
 #[cfg(test)]
-#[tokio::test]
-async fn straggler_counts_distinguish_small_and_large_gets() {
-    use t4_bench::synthetic_objects::SyntheticObjects;
+mod tests {
+    use super::super::Args;
+    use super::super::ScenarioFilter;
+    use super::super::WorkloadConfig;
+    use super::*;
+    #[tokio::test]
+    async fn straggler_counts_distinguish_small_and_large_gets() {
+        use t4_bench::synthetic_objects::SyntheticObjects;
 
-    let small = (Path::from("small"), 16 << 10);
-    let large = (Path::from("large"), 4 << 20);
-    let objects = Arc::new(SyntheticObjects::new([small.clone(), large.clone()]));
-    let counter = Arc::new(RequestCounter::default());
-    let counted = CountedStore::new(objects.clone(), counter.clone());
-    let cache = T4Caching::builder(Arc::new(counted) as Arc<dyn ObjectStore>)
-        .with_memory_capacity(8 << 20)
-        .with_placement_policy(|sizes| FixedPlacementPolicy::new(sizes, Admit::Discard))
-        .with_read_policy(RaceStragglers::at(0.90))
-        .with_sleep(|_| Box::pin(std::future::pending()))
-        .build()
-        .unwrap();
-
-    // The timer never fires. Each object fits in one GET, independent of the learned delay.
-    for (path, size) in [&small, &large, &small, &large] {
-        let handle = cache.open_listed(objects.head(path).await.unwrap());
-        let before = counter.counts();
-        let bytes = handle
-            .read(0..*size, Some(ReadIntent::Latency))
-            .await
-            .unwrap();
-        ReadBatch::verify_block(&objects, path, 0..*size, &bytes).unwrap();
-        let counts = counter.counts().since(&before);
-        assert_eq!(counts.gets(), 1);
-        assert_eq!(counts.get_bytes(), *size);
-    }
-    // These four GETs pass the count limit for three reads. Their sizes do not
-    // match three primary blocks and one suffix retry.
-    let mut config = straggler_config(false);
-    config.net_straggler_measured_reads = 3;
-    let runner = WorkloadRunner::new(&config, super::ScenarioFilter::SimulatedNetwork);
-    assert!(
-        runner
-            .verify_straggler_amplification(counter.counts(), 0)
-            .is_err()
-    );
-}
-
-#[cfg(test)]
-fn straggler_config(smoke: bool) -> super::WorkloadConfig {
-    use clap::Parser;
-
-    let args = ["tier_workload", "--dir", "."]
-        .into_iter()
-        .chain(smoke.then_some("--smoke"));
-    super::WorkloadConfig::from_args(&super::Args::parse_from(args))
-}
-
-#[tokio::test]
-async fn only_smoke_credits_late_responses_above_the_get_limit() {
-    use t4_bench::synthetic_objects::SyntheticObjects;
-
-    for (smoke, limit) in [(false, 172), (true, 129)] {
-        let config = straggler_config(smoke);
-        let runner = WorkloadRunner::new(&config, super::ScenarioFilter::SimulatedNetwork);
-        let block = Path::from("block");
-        let suffix = Path::from("suffix");
-        let objects = SyntheticObjects::new([
-            (block.clone(), BLOCK_BYTES),
-            (suffix.clone(), BLOCK_BYTES - STREAM_PIECE_BYTES as u64),
-        ]);
+        let small = (Path::from("small"), 16 << 10);
+        let large = (Path::from("large"), 4 << 20);
+        let objects = Arc::new(SyntheticObjects::new([small.clone(), large.clone()]));
         let counter = Arc::new(RequestCounter::default());
-        let store = CountedStore::new(Arc::new(objects), counter.clone());
-        store.get(&suffix).await.unwrap();
-        for _ in 1..limit {
-            store.get(&block).await.unwrap();
+        let counted = CountedStore::new(
+            Arc::<SyntheticObjects>::clone(&objects),
+            Arc::clone(&counter),
+        );
+        let cache = T4Caching::builder(Arc::new(counted) as Arc<dyn ObjectStore>)
+            .with_memory_capacity(8 << 20)
+            .with_placement_policy(|sizes| FixedPlacementPolicy::new(sizes, Admit::Discard))
+            .with_read_policy(RaceStragglers::at(0.90))
+            .with_sleep(|_| Box::pin(std::future::pending()))
+            .build()
+            .unwrap();
+
+        // The timer never fires. Each object fits in one GET, independent of the learned delay.
+        for (path, size) in [&small, &large, &small, &large] {
+            let handle = cache.open_listed(objects.head(path).await.unwrap());
+            let before = counter.counts();
+            let bytes = handle
+                .read(0..*size, Some(ReadIntent::Latency))
+                .await
+                .unwrap();
+            ReadBatch::verify_block(&objects, path, 0..*size, &bytes).unwrap();
+            let counts = counter.counts().since(&before);
+            assert_eq!(counts.gets(), 1);
+            assert_eq!(counts.get_bytes(), *size);
         }
-        let verify = |late| runner.verify_straggler_amplification(counter.counts(), late);
-        verify(0).unwrap();
-        store.get(&block).await.unwrap();
-        assert!(verify(0).is_err());
-        assert_eq!(verify(1).is_ok(), smoke);
-        store.get(&block).await.unwrap();
-        assert!(verify(1).is_err());
+        // These four GETs pass the count limit for three reads. Their sizes do not
+        // match three primary blocks and one suffix retry.
+        let mut config = straggler_config(false);
+        config.net_straggler_measured_reads = 3;
+        let runner = WorkloadRunner::new(&config, ScenarioFilter::SimulatedNetwork);
+        assert!(
+            runner
+                .verify_straggler_amplification(counter.counts(), 0)
+                .is_err()
+        );
+    }
+
+    fn straggler_config(smoke: bool) -> WorkloadConfig {
+        use clap::Parser;
+
+        let args = ["tier_workload", "--dir", "."]
+            .into_iter()
+            .chain(smoke.then_some("--smoke"));
+        WorkloadConfig::from_args(&Args::parse_from(args))
+    }
+
+    #[tokio::test]
+    async fn only_smoke_credits_late_responses_above_the_get_limit() {
+        use t4_bench::synthetic_objects::SyntheticObjects;
+
+        for (smoke, limit) in [(false, 172), (true, 129)] {
+            let config = straggler_config(smoke);
+            let runner = WorkloadRunner::new(&config, ScenarioFilter::SimulatedNetwork);
+            let block = Path::from("block");
+            let suffix = Path::from("suffix");
+            let objects = SyntheticObjects::new([
+                (block.clone(), BLOCK_BYTES),
+                (suffix.clone(), BLOCK_BYTES - STREAM_PIECE_BYTES as u64),
+            ]);
+            let counter = Arc::new(RequestCounter::default());
+            let store = CountedStore::new(Arc::new(objects), Arc::clone(&counter));
+            store.get(&suffix).await.unwrap();
+            for _ in 1..limit {
+                store.get(&block).await.unwrap();
+            }
+            let verify = |late| runner.verify_straggler_amplification(counter.counts(), late);
+            verify(0).unwrap();
+            store.get(&block).await.unwrap();
+            assert!(verify(0).is_err());
+            assert_eq!(verify(1).is_ok(), smoke);
+            store.get(&block).await.unwrap();
+            assert!(verify(1).is_err());
+        }
     }
 }

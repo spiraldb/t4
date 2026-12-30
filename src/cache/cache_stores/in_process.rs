@@ -25,6 +25,8 @@ use crate::cache::storage::FetchedBlocks;
 use crate::cache::storage::HeldRun;
 use crate::cache::storage::ObjectCache;
 use crate::cache::storage::PartialRead;
+#[cfg(all(unix, feature = "object-store"))]
+use crate::cache::storage::PathTable;
 use crate::cache::storage::ProvisionalRead;
 use crate::cache::storage::TierWork;
 #[cfg(unix)]
@@ -36,6 +38,7 @@ use crate::io::error::Result;
 use crate::io::file_system::FileIdentity;
 use crate::io::file_system::FileSystem;
 use crate::io::sync::Arc;
+use crate::io::time::Clock;
 
 pub(in crate::cache) type PlacementMaker =
     Box<dyn FnOnce(TierSizes) -> Arc<dyn PlacementPolicy> + Send>;
@@ -51,7 +54,7 @@ enum PlacementSource {
 }
 
 pub(in crate::cache) struct TierSettings {
-    clock: crate::io::time::Clock,
+    clock: Clock,
     in_flight_wait_timeout: Option<Duration>,
     sleep: Option<Sleep>,
     #[cfg(feature = "simulation")]
@@ -82,7 +85,7 @@ impl TierSettings {
         queue_depth: NonZeroU32,
         direct_io: bool,
         placement: Option<PlacementMaker>,
-        clock: crate::io::time::Clock,
+        clock: Clock,
         in_flight_wait_timeout: Option<Duration>,
         sleep: Option<Sleep>,
         #[cfg(feature = "simulation")] simulation: Option<crate::sim::Simulation>,
@@ -125,7 +128,7 @@ impl TierSettings {
             queue_depth,
             direct_io,
             placement,
-            crate::io::time::Clock::default(),
+            Clock::default(),
             None,
             None,
             #[cfg(feature = "simulation")]
@@ -140,10 +143,8 @@ impl TierSettings {
 
     #[cfg(all(unix, feature = "object-store"))]
     pub(super) fn client_retirement_capacity(&self) -> usize {
-        self.max_tracked_paths.map_or(
-            crate::cache::storage::PathTable::DEFAULT_MIN_CAPACITY,
-            NonZeroUsize::get,
-        )
+        self.max_tracked_paths
+            .map_or(PathTable::DEFAULT_MIN_CAPACITY, NonZeroUsize::get)
     }
 
     fn take_placement(
@@ -179,7 +180,7 @@ impl TierSettings {
         {
             let disk = self.open_disk_files()?;
             let (placement, store) = self.build_store(disk)?;
-            let _ = placement;
+            drop(placement);
             Ok(store)
         }
     }
@@ -220,6 +221,10 @@ impl TierSettings {
         Ok((store, prepared))
     }
 
+    #[expect(
+        clippy::expect_used,
+        reason = "Each disk file holds at least one chunk."
+    )]
     fn build_store(
         &mut self,
         disk: Option<CacheFiles>,
@@ -435,6 +440,13 @@ impl<'s> FetchingRound<'s> {
 }
 
 #[cfg(test)]
+#[cfg_attr(
+    feature = "shuttle",
+    expect(
+        clippy::cast_possible_truncation,
+        reason = "The test fixtures use bounded ranges and low bytes for data patterns."
+    )
+)]
 mod tests {
     use std::num::NonZeroU32;
 
@@ -445,10 +457,11 @@ mod tests {
     use crate::io::sync::Arc;
     use crate::io::sync::atomic::AtomicUsize;
     use crate::io::sync::atomic::Ordering;
+    use crate::io::test_schedule::TestSchedule;
 
     #[test]
     fn placement_maker_survives_failed_open_and_is_reused_on_retry() {
-        crate::io::test_schedule::TestSchedule::once(|| {
+        TestSchedule::once(|| {
             let calls = Arc::new(AtomicUsize::new(0));
             let made = Arc::clone(&calls);
             let mut tiers = TierSettings::for_test(
@@ -494,7 +507,7 @@ mod tests {
         use crate::cache::policy::ReadPlan;
         use crate::cache::storage::ObjectCache;
 
-        crate::io::test_schedule::TestSchedule::once(|| {
+        TestSchedule::once(|| {
             let policy = Arc::new(ClockPolicy::new(NonZeroU32::MIN, None));
             let cache = ObjectCache::new(NonZeroU32::MIN, None, policy).unwrap();
             let file = cache.resolve(b"fragmented", Some("v1"), 64 * MIB).unwrap();
@@ -560,7 +573,7 @@ mod tests {
             fn on_io(&self, _: &IoEvent<'_>) {}
         }
 
-        crate::io::test_schedule::TestSchedule::once(|| {
+        TestSchedule::once(|| {
             let policy = Arc::new(ClockPolicy::new(NonZeroU32::MIN, None));
             let cache = ObjectCache::new(NonZeroU32::MIN, None, policy).unwrap();
             let size = 258 * MIB;

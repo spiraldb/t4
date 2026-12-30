@@ -1,3 +1,7 @@
+#![expect(
+    clippy::cast_possible_truncation,
+    reason = "The test fixtures use bounded ranges and low bytes for data patterns."
+)]
 //! Shared `T4Caching` vs `t4_models::ReferenceStore` equivalence runner used by both
 //! `tests/properties.rs` and `fuzz/fuzz_targets/cache_equivalence.rs`.
 
@@ -513,11 +517,15 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
     #[cfg(all(test, unix))]
     // With `--all-targets`, `fuzz/src/lib.rs` includes this file via `#[path]` but its tests never call `run_shared`.
     #[allow(dead_code)]
+    #[expect(
+        clippy::cognitive_complexity,
+        reason = "The assertions follow one scenario in execution order."
+    )]
     pub(super) async fn run_shared(scenario: &Scenario, operations: &[Op]) {
         let mut harness = Self::unbuilt(scenario);
         let dir = harness.dir.as_ref().unwrap().path();
         let build = || {
-            T4Caching::builder(harness.store.clone())
+            T4Caching::builder(Arc::<RaceStore>::clone(&harness.store))
                 .with_memory_capacity(16 * BLOCK_SIZE)
                 .with_disk_file(dir.join("cache"), 4 * BLOCK_SIZE)
                 .with_log_file(dir.join("cache.log"))
@@ -908,7 +916,7 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
         }
         self.cache = None;
         let dir = self.dir.as_ref().unwrap().path();
-        let mut builder = T4Caching::builder(self.store.clone())
+        let mut builder = T4Caching::builder(Arc::<RaceStore>::clone(&self.store))
             .with_memory_capacity(BLOCK_SIZE)
             .with_direct_io(false)
             .with_log_file(stale);
@@ -931,7 +939,7 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
             .unwrap();
     }
 
-    async fn restart(&mut self, operation: &Op, on: &Option<t4_models::CacheFileNames>) {
+    async fn restart(&mut self, operation: &Op, on: Option<&t4_models::CacheFileNames>) {
         let kill = matches!(operation, Op::Kill { .. });
         let pins = self.retain_slices().await;
         if kill {
@@ -943,7 +951,7 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
                 .model
                 .files()
                 .find(|(_, state)| !state.stale().is_empty())
-                .map_or(FileName::new(0), |(file, _)| file);
+                .map_or_else(|| FileName::new(0), |(file, _)| file);
             self.conditional(file, &ByteRange::Full, false, false, true)
                 .await;
         }
@@ -1019,9 +1027,13 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
         self.retire_after_read(&read, &answer);
     }
 
+    #[expect(
+        clippy::cognitive_complexity,
+        reason = "The match covers every operation in the scenario."
+    )]
     async fn apply(&mut self, step: usize, operation: &Op) {
-        match *operation {
-            Op::Put { file, size } => {
+        match operation {
+            &Op::Put { file, size } => {
                 let content = self.model.next_content(size);
                 self.cache()
                     .put(&StoreAdapter::path(file), StoreAdapter::payload(content))
@@ -1029,14 +1041,14 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
                     .unwrap();
                 self.model.write_through(file, Some(content));
             }
-            Op::PutMultipart { file, size } => {
+            &Op::PutMultipart { file, size } => {
                 let content = self.model.next_content(size);
                 self.multipart(&StoreAdapter::path(file), content)
                     .await
                     .unwrap();
                 self.model.write_through(file, Some(content));
             }
-            Op::GiveUpWrite {
+            &Op::GiveUpWrite {
                 file,
                 size,
                 multipart,
@@ -1045,7 +1057,7 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
                 let content = self.model.next_content(size);
                 self.cancel_write(file, content, multipart, polls).await;
             }
-            Op::PutBehind { file, size } => {
+            &Op::PutBehind { file, size } => {
                 let content = self.model.next_content(size);
                 self.store
                     .put(&StoreAdapter::path(file), StoreAdapter::payload(content))
@@ -1053,18 +1065,18 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
                     .unwrap();
                 self.model.write_behind(file, Some(content));
             }
-            Op::Delete { file } => {
+            &Op::Delete { file } => {
                 self.cache()
                     .delete(&StoreAdapter::path(file))
                     .await
                     .unwrap();
                 self.model.write_through(file, None);
             }
-            Op::DeleteBehind { file } => {
+            &Op::DeleteBehind { file } => {
                 self.store.delete(&StoreAdapter::path(file)).await.unwrap();
                 self.model.write_behind(file, None);
             }
-            Op::Copy { from, to } | Op::Rename { from, to } => {
+            &Op::Copy { from, to } | &Op::Rename { from, to } => {
                 let rename = matches!(operation, Op::Rename { .. });
                 let (source, dest) = (StoreAdapter::path(from), StoreAdapter::path(to));
                 // A fork preserves the pre-operation state even for a rename to the same path.
@@ -1102,17 +1114,17 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
                     self.model.apply_copy(from, to, succeeded)
                 });
             }
-            Op::GetRanges { file, ref spans } => self.check_ranges(file, spans).await,
+            Op::GetRanges { file, spans } => self.check_ranges(*file, spans).await,
             Op::ConditionalGet {
                 file,
-                ref range,
+                range,
                 head,
                 cond,
             } => {
-                self.conditional(file, range, head, cond.if_match(), cond.stale())
+                self.conditional(*file, range, *head, cond.if_match(), cond.stale())
                     .await
             }
-            Op::RaceWriteAndObserve {
+            &Op::RaceWriteAndObserve {
                 file,
                 size,
                 observe,
@@ -1122,7 +1134,7 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
                 self.race(file, content, observe.operation(file), after_commit)
                     .await;
             }
-            Op::List { delimited, prefix } => {
+            &Op::List { delimited, prefix } => {
                 let prefix = prefix.then(|| StoreAdapter::path(FileName::new(0)));
                 let objects = if delimited {
                     let listed = self
@@ -1150,7 +1162,7 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
                     self.observe_list_entry(index, meta);
                 }
             }
-            Op::OpenListedHint { file, kind } => {
+            &Op::OpenListedHint { file, kind } => {
                 let path = StoreAdapter::path(file);
                 let Ok(mut meta) = self.store.head(&path).await else {
                     return;
@@ -1219,7 +1231,7 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
                     self.model.mark_observed(file);
                 }
             }
-            Op::Head { file } => {
+            &Op::Head { file } => {
                 let head = self.cache().head(&StoreAdapter::path(file)).await;
                 match head {
                     Ok(meta) => {
@@ -1257,13 +1269,13 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
                     }
                 }
             }
-            Op::Get(ref read) => {
+            Op::Get(read) => {
                 let result = StoreAdapter::read(read, self.cache()).await;
                 self.check_answer(read, &result);
                 self.retire_after_read(read, &result);
             }
-            Op::GiveUp { ref read, polls } => {
-                let completed = Self::poll_budget(StoreAdapter::read(read, self.cache()), polls);
+            Op::GiveUp { read, polls } => {
+                let completed = Self::poll_budget(StoreAdapter::read(read, self.cache()), *polls);
                 if let Some(result) = completed {
                     self.check_answer(read, &result);
                     self.retire_after_read(read, &result);
@@ -1271,10 +1283,10 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
                     self.model.mark_observed(read.file());
                 }
             }
-            Op::Restart { ref on } | Op::Kill { ref on } => {
-                self.restart(operation, on).await;
+            Op::Restart { on } | Op::Kill { on } => {
+                self.restart(operation, on.as_ref()).await;
             }
-            Op::GetAtOnce(ref reads) => {
+            Op::GetAtOnce(reads) => {
                 let results = join_all(
                     reads
                         .iter()
@@ -1418,6 +1430,10 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
     /// Opens handles via `T4Caching::open` and `T4Caching::open_listed` and exercises
     /// `FileHandle::read` and `FileHandle::try_read_memory` on both newly opened and
     /// previously retained handles.
+    #[expect(
+        clippy::cognitive_complexity,
+        reason = "The assertions follow one scenario in execution order."
+    )]
     async fn exercise_pinned_handles(&mut self, step: usize, operation: &Op) {
         if step.is_multiple_of(3) {
             for index in 0..self.config.active_file_count() {
@@ -1526,7 +1542,7 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
                 pinned.file,
                 pinned.e_tag
             );
-            if let Some(ref bytes) = mem_hit {
+            if let Some(bytes) = &mem_hit {
                 PageAlignment::assert_offset(
                     bytes,
                     probe_range.start,
@@ -1542,7 +1558,7 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
                         bytes,
                     }
                 }
-                Err(ref error) => store_error_kind!(error).into(),
+                Err(error) => store_error_kind!(&error).into(),
             };
             assert!(
                 self.model.allows_pinned_read(

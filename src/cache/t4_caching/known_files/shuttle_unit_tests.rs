@@ -143,7 +143,7 @@ fn listed_if_match_read_concurrent_with_forget_write_never_deadlocks() {
         }
         let reader = Arc::clone(&files);
         let job = shuttle::thread::spawn(move || {
-            let _ = reader.get_if_match(&Path::from("a"), "v1");
+            drop(reader.get_if_match(&Path::from("a"), "v1"));
         });
         files.forget_path(&Path::from("a"));
         job.join().unwrap();
@@ -153,7 +153,7 @@ fn listed_if_match_read_concurrent_with_forget_write_never_deadlocks() {
 #[test]
 fn duplicate_verified_remember_never_skips_ticket_revocation_during_admission_close() {
     TestSchedule::dfs(|| {
-        let store = super::unit_tests::test_store();
+        let store = unit_tests::test_store();
         let known = Arc::new(KnownFiles::new(
             NonZeroUsize::new(4).unwrap(),
             Arc::downgrade(&store),
@@ -161,7 +161,7 @@ fn duplicate_verified_remember_never_skips_ticket_revocation_during_admission_cl
         let meta = verified("mc29-dfs");
         let path = meta.location.clone();
         let v1 = known.remember_meta(&meta, &known.before(&path));
-        let mut guard = known.reserve_write(&path, super::unit_tests::staged(&path));
+        let mut guard = known.reserve_write(&path, unit_tests::staged(&path));
         let reader_known = Arc::clone(&known);
         let reader_v1 = Arc::clone(&v1);
         let reader_path = path.clone();

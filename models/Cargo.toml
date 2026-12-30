@@ -3,7 +3,11 @@ name = "t4-models"
 version = "0.0.0"
 publish = false
 edition = "2024"
+license = "Apache-2.0"
 description = "Shared operation generators and reference models for t4 property tests, fuzzing, and simulation."
+
+[lints]
+workspace = true
 
 [dependencies]
 arbitrary = "1"

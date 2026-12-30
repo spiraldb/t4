@@ -1,3 +1,7 @@
+#![expect(
+    clippy::cast_possible_truncation,
+    reason = "The test fixtures use bounded ranges and low bytes for data patterns."
+)]
 use super::*;
 use crate::cache::FileVersionId;
 #[cfg(feature = "shuttle")]
@@ -8,6 +12,7 @@ use crate::io::sync::Arc;
 use crate::io::sync::Barrier;
 #[cfg(feature = "shuttle")]
 use crate::io::sync::thread;
+use crate::io::test_schedule::TestSchedule;
 
 fn block(id: u64) -> BlockKey {
     BlockKey::new(FileVersionId::new(id), 0)
@@ -170,7 +175,7 @@ fn striped_slice_drops_race_pool_teardown_and_the_last_drain() {
 
 #[test]
 fn reserves_at_least_one_chunk_and_counts_distinct_chunks() {
-    crate::io::test_schedule::TestSchedule::once(|| {
+    TestSchedule::once(|| {
         let zero = CallerPins::new(0);
         assert_eq!(zero.limit(), 0);
 
@@ -223,7 +228,7 @@ fn reserves_at_least_one_chunk_and_counts_distinct_chunks() {
 
 #[test]
 fn reclaim_windows_visit_each_chunk_before_the_first_repeat() {
-    crate::io::test_schedule::TestSchedule::once(|| {
+    TestSchedule::once(|| {
         for count in [2, 7, 16, 17, 20, 255, 256, 257] {
             let pins = CallerPins::new(count);
             let mut seen = vec![false; count as usize];
@@ -240,7 +245,7 @@ fn reclaim_windows_visit_each_chunk_before_the_first_repeat() {
 
 #[test]
 fn reclaim_probes_one_window_per_attempt() {
-    crate::io::test_schedule::TestSchedule::once(|| {
+    TestSchedule::once(|| {
         let pins = CallerPins::new(256);
         let holds: Vec<_> = (0..256).map(|_| AtomicU32::new(0)).collect();
         let mut active = Vec::new();
@@ -275,7 +280,7 @@ fn reclaim_probes_one_window_per_attempt() {
 #[cfg(not(loom))]
 #[test]
 fn parked_pins_cover_sequential_zero_copy_reads_across_the_reserve() {
-    crate::io::test_schedule::TestSchedule::once(|| {
+    TestSchedule::once(|| {
         let pins = CallerPins::new(256);
         let holds: Vec<_> = (0..256).map(|_| AtomicU32::new(0)).collect();
         let limit = pins.limit();
@@ -308,7 +313,7 @@ fn parked_pins_cover_sequential_zero_copy_reads_across_the_reserve() {
 #[cfg(feature = "shuttle")]
 #[test]
 fn concurrent_acquire_and_release_never_leak_or_exceed_limit() {
-    crate::io::test_schedule::TestSchedule::iterations(500, || {
+    TestSchedule::iterations(500, || {
         let pins = Arc::new(CallerPins::new(4));
         let table_holds: Arc<Vec<AtomicU32>> =
             Arc::new((0..4).map(|_| AtomicU32::new(0)).collect());
@@ -384,6 +389,10 @@ impl PinnedTable {
             .drain_chunk(chunk, |c| self.table.release_shared_hold(c));
     }
 
+    #[expect(
+        clippy::mem_forget,
+        reason = "The test transfers the pin to the raw release path."
+    )]
     fn acquire(&self, stripe: usize, chunk: ChunkId, generation: u32) -> Option<u8> {
         let key = Self::key(chunk, generation);
         let is_published = |c, block| self.table.has_published_block(c, block);
@@ -420,7 +429,7 @@ impl PinnedTable {
         if stripe == CallerPins::UNSTRIPED_SLICE {
             self.table.release_shared_hold(chunk);
             // SAFETY: an unstriped slice owns `UNSTRIPED_OWNER` until this release.
-            unsafe { CallerPins::release_unstriped_raw(&self.pins, chunk) };
+            unsafe { CallerPins::release_unstriped_raw(&raw const self.pins, chunk) };
             return;
         }
         self.pins
@@ -434,7 +443,7 @@ fn promotions_joins_and_drains_race_for_reclaimed_tokens_across_cursor_wraparoun
     const CHUNKS: u32 = 68;
     const BUSY: u32 = 57;
     const PARKED: u32 = 60;
-    crate::io::test_schedule::TestSchedule::iterations(500, || {
+    TestSchedule::iterations(500, || {
         let table = Arc::new(PinnedTable::published(CHUNKS));
         assert_eq!(table.pins.limit(), PARKED);
         // Busy and parked chunks own every token. A cold chunk must reclaim a parked one.
@@ -533,7 +542,7 @@ fn promotions_joins_and_drains_race_for_reclaimed_tokens_across_cursor_wraparoun
 
 #[test]
 fn stripe_counter_saturation_falls_back_cleanly_without_wrapping_control_bits() {
-    crate::io::test_schedule::TestSchedule::once(|| {
+    TestSchedule::once(|| {
         let pins = CallerPins::new(2);
         let chunk = ChunkId::new(0);
         let key = block(1);
@@ -599,7 +608,7 @@ fn stripe_counter_saturation_falls_back_cleanly_without_wrapping_control_bits() 
 
 #[test]
 fn full_pool_sweeps_reuse_stripes_without_spending_the_reserve() {
-    crate::io::test_schedule::TestSchedule::once(|| {
+    TestSchedule::once(|| {
         let pins = CallerPins::new(64);
         let holds: Vec<_> = (0..64).map(|_| AtomicU32::new(0)).collect();
         let chunks = (0..64).map(ChunkId::new);

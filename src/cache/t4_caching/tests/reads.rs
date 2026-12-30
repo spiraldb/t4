@@ -1,8 +1,9 @@
 use super::*;
+use crate::io::test_schedule::TestSchedule;
 
 #[test]
 fn a_hit_asks_the_store_nothing() {
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         let (_dir, store, inner) = t4_caching();
         let path = Path::from("a");
         let data = file_bytes(2 * MIB, 0);
@@ -18,7 +19,7 @@ fn a_hit_asks_the_store_nothing() {
 
 #[test]
 fn a_read_fetches_only_the_blocks_the_cache_lacks() {
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         let (_dir, store, inner) = t4_caching();
         let path = Path::from("a");
         let size = 3 * MIB + MIB / 2;
@@ -37,7 +38,7 @@ fn a_read_fetches_only_the_blocks_the_cache_lacks() {
 
 #[test]
 fn ranges_read_through_the_cache() {
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         let (_dir, store, inner) = t4_caching();
         let path = Path::from("a");
         let data = file_bytes(3 * MIB, 0);
@@ -57,7 +58,7 @@ fn ranges_read_through_the_cache() {
 /// Each is near a range that reads, so that the two are merged.
 #[test]
 fn an_invalid_range_among_others_fails() {
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         let (_dir, store, inner) = t4_caching();
         let path = Path::from("a");
         put(inner.as_ref(), &path, &file_bytes(1000, 0));
@@ -78,7 +79,7 @@ fn an_invalid_range_among_others_fails() {
 /// The cache knows the longer file's size until a remote read catches the change.
 #[test]
 fn a_range_past_the_end_of_a_file_cut_short_behind_the_cache_fails() {
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         let (_dir, store, inner) = t4_caching();
         let path = Path::from("a");
         put(inner.as_ref(), &path, &file_bytes(1000, 0));
@@ -94,7 +95,7 @@ fn a_range_past_the_end_of_a_file_cut_short_behind_the_cache_fails() {
 /// A hit asks the store nothing, so the old file reads on until a remote read catches it.
 #[test]
 fn a_file_changed_behind_the_cache_is_caught_by_a_remote_read() {
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         let (_dir, store, inner) = t4_caching();
         let path = Path::from("a");
         let old = file_bytes(2 * MIB, 0);
@@ -116,7 +117,7 @@ fn a_file_changed_behind_the_cache_is_caught_by_a_remote_read() {
 
 #[test]
 fn overlapping_reads_of_a_block_send_one_get() {
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         let (_dir, store, inner) = t4_caching();
         let path = Path::from("a");
         let data = file_bytes(2 * MIB, 0);
@@ -165,10 +166,10 @@ fn overlapping_reads_of_a_discarded_block_send_one_get() {
         assert_eq!(inner.take_asked(), [bounded(0..MIB)], "nothing cached");
     }
 
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         let reads = ScriptedReads::new(|read| FetchRuns::default().plan(read));
         let (_dir, store, inner, _, data) = planned_by(&reads, Admit::Discard);
-        let memory_only = T4Caching::builder(inner.clone())
+        let memory_only = T4Caching::builder(Arc::<CountingStore>::clone(&inner))
             .with_memory_capacity(MIB)
             .with_placement_policy(|sizes| FixedPlacementPolicy::new(sizes, Admit::Disk))
             .build()
@@ -180,7 +181,7 @@ fn overlapping_reads_of_a_discarded_block_send_one_get() {
 
 #[test]
 fn a_file_deleted_behind_the_cache_is_forgotten_on_remote_read() {
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         let (_dir, store, inner) = t4_caching();
         let path = Path::from("a");
         let old = file_bytes(2 * MIB, 0);
@@ -205,7 +206,7 @@ fn a_file_deleted_behind_the_cache_is_forgotten_on_remote_read() {
 
 #[test]
 fn a_transient_get_error_does_not_hide_not_found_invalidation() {
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         let reads = ScriptedReads::one_per_block();
         let transient = || object_store::Error::Generic {
             store: "test",
@@ -247,7 +248,7 @@ fn a_transient_get_error_does_not_hide_not_found_invalidation() {
 /// sibling GET instead of waiting for the stalled body to finish.
 #[test]
 fn a_read_given_up_forgets_a_file_a_sibling_get_found_missing() {
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         for missing in [
             object_store::Error::NotFound {
                 path: "a".to_owned(),
@@ -267,7 +268,7 @@ fn a_read_given_up_forgets_a_file_a_sibling_get_found_missing() {
             inner.script_get_errors([None, Some(missing)]);
 
             let mut read = Box::pin(handle.read(0..2 * MIB, None));
-            let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+            let mut context = Context::from_waker(std::task::Waker::noop());
             let mut aborted = false;
             wait_until(
                 || {
@@ -358,7 +359,7 @@ impl WriteThrough {
 
 #[test]
 fn a_write_given_up_on_after_it_lands_is_read_back() {
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         let stale: Vec<_> = WriteThrough::ALL
             .into_iter()
             .filter(|&write| {
@@ -385,7 +386,7 @@ fn a_write_given_up_on_after_it_lands_is_read_back() {
 
 #[test]
 fn conditional_reads_go_to_the_store() {
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         let (_dir, store, inner) = t4_caching();
         let path = Path::from("a");
         let data = file_bytes(MIB, 0);
@@ -420,7 +421,7 @@ fn conditional_reads_go_to_the_store() {
 
 #[test]
 fn conditional_and_ranged_head_goes_to_the_store() {
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         let (_dir, store, inner) = t4_caching();
         let path = Path::from("a");
         let data = file_bytes(MIB, 0);
@@ -505,7 +506,7 @@ fn conditional_and_ranged_head_goes_to_the_store() {
 
 #[test]
 fn a_listed_file_is_read_without_a_head() {
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         let (_dir, store, inner) = t4_caching();
         let data = file_bytes(2 * MIB, 0);
         for name in ["x/1", "x/2", "y/3"] {
@@ -523,7 +524,7 @@ fn a_listed_file_is_read_without_a_head() {
 
 #[test]
 fn a_delayed_list_does_not_resurrect_overwritten_or_deleted_metadata() {
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         let (_dir, store, inner) = t4_caching();
         let (a, b) = (Path::from("a"), Path::from("b"));
         put(inner.as_ref(), &a, &file_bytes(MIB, 0));
@@ -560,7 +561,7 @@ fn a_delayed_list_does_not_resurrect_overwritten_or_deleted_metadata() {
 
 #[test]
 fn stale_head_and_delimiter_list_do_not_resurrect_after_put() {
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         for via_head in [true, false] {
             let (_dir, store, inner) = t4_caching();
             let path = Path::from("a");
@@ -571,7 +572,7 @@ fn stale_head_and_delimiter_list_do_not_resurrect_after_put() {
             let (observer, observe_path) = (store.clone(), path.clone());
             let reader = thread::spawn(move || {
                 if via_head {
-                    let _ = block_on(observer.head(&observe_path)).unwrap();
+                    drop(block_on(observer.head(&observe_path)).unwrap());
                 } else {
                     block_on(observer.list_with_delimiter(None)).unwrap();
                 }
@@ -592,8 +593,12 @@ fn stale_head_and_delimiter_list_do_not_resurrect_after_put() {
 }
 
 #[test]
+#[expect(
+    clippy::cognitive_complexity,
+    reason = "The assertions follow one scenario in execution order."
+)]
 fn large_get_fetches_only_the_next_window_until_eof_drop_or_overwrite() {
-    crate::io::test_schedule::TestSchedule::once(|| {
+    TestSchedule::once(|| {
         const WINDOW: u64 = 32 * MIB;
         let path = Path::from("windows");
         let attributes = object_store::Attributes::from_iter([(
@@ -611,7 +616,7 @@ fn large_get_fetches_only_the_next_window_until_eof_drop_or_overwrite() {
         ] {
             let inner = Arc::new(CountingStore::default());
             // One GET per contiguous run exposes each window directly.
-            let store = T4Caching::builder(inner.clone())
+            let store = T4Caching::builder(Arc::<CountingStore>::clone(&inner))
                 .with_memory_capacity(WINDOW + MIB)
                 .with_read_policy(ScriptedReads::new(|read| {
                     ReadPlan::new(read.remote_runs().map(PlannedGet::once).collect())
@@ -681,7 +686,7 @@ fn large_get_fetches_only_the_next_window_until_eof_drop_or_overwrite() {
 
 #[test]
 fn rejected_block_headers_retire_the_pin_without_publication() {
-    crate::io::test_schedule::TestSchedule::once(|| {
+    TestSchedule::once(|| {
         for fault in ["tag", "size", "range"] {
             let (_dir, store, inner) = t4_caching();
             let path = Path::from(fault);
@@ -715,7 +720,7 @@ fn rejected_block_headers_retire_the_pin_without_publication() {
 
 #[test]
 fn untagged_spans_ignore_the_backend_prefix_and_compare_version_evidence() {
-    crate::io::test_schedule::TestSchedule::once(|| {
+    TestSchedule::once(|| {
         let (_dir, store, inner) = t4_caching();
         let path = Path::from("object");
         let data = file_bytes(2 * MIB + 1, 3);
@@ -760,7 +765,7 @@ fn untagged_spans_ignore_the_backend_prefix_and_compare_version_evidence() {
 
 #[test]
 fn final_untagged_span_mismatch_retires_the_last_head() {
-    crate::io::test_schedule::TestSchedule::once(|| {
+    TestSchedule::once(|| {
         for pinned in [false, true] {
             let (_dir, store, inner) = t4_caching();
             let path = Path::from("object");
@@ -794,7 +799,7 @@ fn final_untagged_span_mismatch_retires_the_last_head() {
 
 #[test]
 fn ambiguous_conditions_retire_warm_metadata_and_blocks() {
-    crate::io::test_schedule::TestSchedule::once(|| {
+    TestSchedule::once(|| {
         for case in [
             "wildcard",
             "list",
@@ -854,7 +859,7 @@ fn ambiguous_conditions_retire_warm_metadata_and_blocks() {
 
 #[test]
 fn large_get_retries_an_overwrite_before_it_returns_headers() {
-    crate::io::test_schedule::TestSchedule::once(|| {
+    TestSchedule::once(|| {
         let old = Bytes::from(vec![1; (37 * MIB) as usize]);
         for range in [None, Some(GetRange::Offset(4 * MIB))] {
             let (_dir, store, inner) = t4_caching();
@@ -885,7 +890,7 @@ fn large_get_retries_an_overwrite_before_it_returns_headers() {
 
 #[test]
 fn an_uncacheable_large_get_forwards_the_original_range_once() {
-    crate::io::test_schedule::TestSchedule::once(|| {
+    TestSchedule::once(|| {
         let (_dir, store, inner) = t4_caching();
         let path = Path::from("x".repeat(PathTable::MAX_PATH_LEN + 1));
         let data = Bytes::from(vec![3; (34 * MIB) as usize]);
@@ -908,7 +913,7 @@ fn an_uncacheable_large_get_forwards_the_original_range_once() {
 
 #[test]
 fn large_ranges_and_listed_if_match_fetch_one_window_per_poll() {
-    crate::io::test_schedule::TestSchedule::once(|| {
+    TestSchedule::once(|| {
         const WINDOW: u64 = 32 * MIB;
         let path = Path::from("ranges");
         let size = WINDOW + 3 * MIB;
@@ -920,7 +925,7 @@ fn large_ranges_and_listed_if_match_fetch_one_window_per_poll() {
             Some(GetRange::Suffix(size - MIB)),
         ] {
             let inner = Arc::new(CountingStore::default());
-            let store = T4Caching::builder(inner.clone())
+            let store = T4Caching::builder(Arc::<CountingStore>::clone(&inner))
                 .with_memory_capacity(size)
                 .with_read_policy(ScriptedReads::new(|read| {
                     ReadPlan::new(read.remote_runs().map(PlannedGet::once).collect())

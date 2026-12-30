@@ -52,6 +52,10 @@ impl SubmissionBell {
         self.state.close(|| self.wake());
     }
 
+    #[expect(
+        clippy::host_endian_bytes,
+        reason = "Linux eventfd reads and writes a native-endian u64."
+    )]
     fn wake(&self) {
         // EAGAIN means that the counter is already readable.
         let _ = retry_on_intr(|| write(&self.fd, &1u64.to_ne_bytes()));
@@ -309,6 +313,10 @@ impl UringDriver {
         None
     }
 
+    #[expect(
+        clippy::expect_used,
+        reason = "The ring reserves one slot for the wake poll."
+    )]
     fn queue_wake_poll(&mut self) {
         let poll = opcode::PollAdd::new(types::Fd(self.bell.fd.as_raw_fd()), libc::POLLIN as u32)
             .build()
@@ -332,8 +340,8 @@ impl IoDriver for UringDriver {
 
     fn push(&mut self, entry: SubmissionEntry) -> Result<()> {
         if self.available_submission_slots() == 0 {
-            return Err(Error::Io(std::io::Error::new(
-                std::io::ErrorKind::WouldBlock,
+            return Err(Error::Io(io::Error::new(
+                io::ErrorKind::WouldBlock,
                 "submission queue is full",
             )));
         }
@@ -346,8 +354,8 @@ impl IoDriver for UringDriver {
         // untouched until it reaps the CQE. A fatal drain retains all unreaped buffers.
         unsafe {
             sq.push(&sqe).map_err(|_| {
-                Error::Io(std::io::Error::new(
-                    std::io::ErrorKind::WouldBlock,
+                Error::Io(io::Error::new(
+                    io::ErrorKind::WouldBlock,
                     "submission queue is full",
                 ))
             })?;
@@ -451,6 +459,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::host_endian_bytes,
+        reason = "Linux eventfd reads and writes a native-endian u64."
+    )]
     fn early_notification_skips_wait_and_parked_senders_coalesce() {
         let bell = SubmissionBell::new().unwrap();
         bell.notify();

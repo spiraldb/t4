@@ -199,6 +199,10 @@ impl OutputLayout {
             pad.2 == self.end - self.asked_end,
             pad.1 + pad.2 == self.alloc_len,
     ))]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "The layout fits the allocation that backs the output."
+    )]
     fn padding(self) -> (usize, usize, usize) {
         #[cfg(verus_only)]
         proof! {
@@ -217,6 +221,10 @@ impl OutputLayout {
             slice.1 == self.asked_end - self.asked_start,
             slice.0 + slice.1 <= self.alloc_len,
     ))]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "The layout fits the allocation that backs the output."
+    )]
     fn asked_slice(self) -> (usize, usize) {
         #[cfg(verus_only)]
         proof! {
@@ -247,6 +255,10 @@ impl OutputLayout {
                 }
             },
     ))]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "The layout fits the allocation that backs the output."
+    )]
     fn checked_span_offset(
         window_start: u64,
         window_end: u64,
@@ -321,6 +333,10 @@ impl OutputLayout {
                 }
             },
     ))]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "The layout fits the allocation that backs the output."
+    )]
     fn checked_loan(
         self,
         pages_start: u64,
@@ -369,6 +385,10 @@ impl OutputLayout {
                 }
             },
     ))]
+    #[expect(
+        clippy::if_then_some_else_none,
+        reason = "Verus cannot verify bool::then_some."
+    )]
     fn pages_over(self, bytes_start: u64, bytes_end: u64) -> Option<(u64, u64)> {
         #[cfg(verus_only)]
         proof! {
@@ -978,6 +998,10 @@ impl ReadOutput {
         }
     }
 
+    #[expect(
+        clippy::expect_used,
+        reason = "The caller must keep the output loan live and respect its bounds."
+    )]
     fn memory_for_write(&mut self) -> Result<&Arc<OutputMemory>> {
         if self.memory.is_none() {
             self.memory = Some(Arc::new(OutputMemory::new(self.layout.alloc_len())?));
@@ -985,6 +1009,10 @@ impl ReadOutput {
         Ok(self.memory.as_ref().expect("output storage"))
     }
 
+    #[expect(
+        clippy::panic,
+        reason = "The caller must keep the output loan live and respect its bounds."
+    )]
     pub(super) fn lend(&mut self, pages: Range<u64>) -> Result<(AlignedBuf, OutputFill)> {
         let (offset, len) = match self.layout.checked_loan(pages.start, pages.end) {
             Ok(loan) => loan,
@@ -1017,6 +1045,10 @@ impl ReadOutput {
 
     /// On Linux, the caller faults in large loans before the I/O worker pins them.
     /// Small loans skip the extra system call. See `doc/04-multi-device.md`.
+    #[expect(
+        clippy::expect_used,
+        reason = "The caller must keep the output loan live and respect its bounds."
+    )]
     pub(super) fn lend_to_disk_read(
         &mut self,
         pages: Range<u64>,
@@ -1041,6 +1073,11 @@ impl ReadOutput {
             .map(|(start, end)| start..end)
     }
 
+    #[expect(
+        clippy::expect_used,
+        clippy::panic,
+        reason = "The caller must keep the output loan live and respect its bounds."
+    )]
     pub(super) fn copy_in(&mut self, at: u64, bytes: &[u8]) {
         let (end, dst_offset) = match self.layout.checked_copy(at, bytes.len()) {
             Ok(copy) => copy,
@@ -1136,6 +1173,11 @@ pub(super) struct OutputFill {
 }
 
 impl OutputFill {
+    #[expect(
+        clippy::expect_used,
+        clippy::panic,
+        reason = "The caller must keep the output loan live and respect its bounds."
+    )]
     pub(super) fn copy_in(&mut self, buf: &mut AlignedBuf, at: u64, bytes: &[u8]) {
         let memory = self
             .memory

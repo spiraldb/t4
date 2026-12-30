@@ -156,6 +156,11 @@ impl<T> TaskCompletion<T> {
         }
     }
 
+    #[expect(
+        clippy::expect_used,
+        clippy::panic,
+        reason = "A task must complete once and its consumer must take the result once."
+    )]
     pub(crate) fn complete_taking_waker(&self, result: Result<T>) -> Option<Waker> {
         let mut inner = self
             .inner
@@ -199,6 +204,11 @@ impl<T> TaskCompletion<T> {
         drop(waker);
     }
 
+    #[expect(
+        clippy::expect_used,
+        clippy::panic,
+        reason = "A task must complete once and its consumer must take the result once."
+    )]
     pub(crate) fn poll_result(&self, cx: &mut Context<'_>) -> Poll<Result<T>> {
         // A clone can reenter completion. Check the authoritative state after
         // the clone, and release the lock before either waker can drop.
@@ -330,7 +340,7 @@ pub(crate) trait SimTaskNotify: Send + Sync {
 }
 
 #[cfg(feature = "simulation")]
-pub(crate) type SimTaskHandle = std::sync::Arc<dyn SimTaskNotify>;
+pub(crate) type SimTaskHandle = Arc<dyn SimTaskNotify>;
 
 struct WorkerTask<T> {
     completion: Option<Arc<TaskCompletion<T>>>,
@@ -366,6 +376,7 @@ impl<T> WorkerTask<T> {
         })
     }
 
+    #[expect(clippy::panic, reason = "The caller must not poll a completed task.")]
     fn poll(&mut self, cx: &mut Context<'_>, name: &str) -> Poll<Result<T>> {
         let completion = self
             .completion
@@ -486,11 +497,13 @@ impl Future for FileWriteTask {
 #[cfg(test)]
 mod tests {
     use std::sync::Arc as StdArc;
+    use std::sync::Mutex as StdMutex;
     use std::sync::atomic::AtomicBool;
     use std::sync::atomic::Ordering;
     use std::task::Wake;
 
     use super::*;
+    use crate::io::test_schedule::TestSchedule;
 
     struct PanickingWaker {
         called: AtomicBool,
@@ -505,7 +518,7 @@ mod tests {
 
     #[test]
     fn panicking_waker_does_not_unwind_or_poison_completion() {
-        crate::io::test_schedule::TestSchedule::once(|| {
+        TestSchedule::once(|| {
             let completion = TaskCompletion::<usize>::new();
             let flag = StdArc::new(PanickingWaker {
                 called: AtomicBool::new(false),
@@ -535,7 +548,7 @@ mod tests {
         struct TrackingWaker {
             wakes: StdArc<AtomicUsize>,
             drops: StdArc<AtomicUsize>,
-            drop_thread: StdArc<std::sync::Mutex<Option<std::thread::ThreadId>>>,
+            drop_thread: StdArc<StdMutex<Option<std::thread::ThreadId>>>,
         }
 
         impl Wake for TrackingWaker {
@@ -551,7 +564,7 @@ mod tests {
             }
         }
 
-        crate::io::test_schedule::TestSchedule::once(|| {
+        TestSchedule::once(|| {
             // 1. Cancelling a pending task extracts and drops its waker on the caller thread so
             //    a subsequent completion never invokes the cancelled waker.
             let completion = Arc::new(TaskCompletion::<usize>::new());
@@ -562,7 +575,7 @@ mod tests {
             };
             let wakes = StdArc::new(AtomicUsize::new(0));
             let drops = StdArc::new(AtomicUsize::new(0));
-            let drop_thread = StdArc::new(std::sync::Mutex::new(None));
+            let drop_thread = StdArc::new(StdMutex::new(None));
             let tracker = StdArc::new(TrackingWaker {
                 wakes: StdArc::clone(&wakes),
                 drops: StdArc::clone(&drops),
@@ -614,7 +627,8 @@ mod tests {
     }
 }
 
-#[cfg(all(loom, test, not(feature = "shuttle")))]
+#[cfg(test)]
+#[cfg(all(loom, not(feature = "shuttle")))]
 mod loom_tests {
     use std::io::ErrorKind;
     use std::sync::Arc as StdArc;
@@ -759,8 +773,8 @@ mod loom_tests {
                 }
             };
             assert!(matches!(
-                result,
-                Err(Error::Io(ref err)) if err.kind() == ErrorKind::BrokenPipe
+                &result,
+                Err(Error::Io(err)) if err.kind() == ErrorKind::BrokenPipe
             ));
             assert_eq!(StdArc::strong_count(&tracker), 1);
         });

@@ -198,6 +198,13 @@ impl FrameSocket {
     }
 
     #[cfg(target_vendor = "apple")]
+    #[cfg_attr(
+        target_os = "macos",
+        expect(
+            clippy::cast_possible_truncation,
+            reason = "The fixed control buffer fits the socket length field."
+        )
+    )]
     fn receive_message(
         &self,
         dst: &mut [MaybeUninit<u8>],
@@ -220,7 +227,7 @@ impl FrameSocket {
         let mut message = libc::msghdr {
             msg_name: std::ptr::null_mut(),
             msg_namelen: 0,
-            msg_iov: &mut iov,
+            msg_iov: &raw mut iov,
             msg_iovlen: 1,
             msg_control: control.0.as_mut_ptr().cast(),
             msg_controllen: control.0.len() as _,
@@ -229,7 +236,7 @@ impl FrameSocket {
         // SAFETY: both output buffers live through recvmsg and match their lengths.
         // Unlike rustix's IoSliceMut, iovec accepts uninitialized spare capacity.
         let bytes =
-            unsafe { libc::recvmsg(self.stream.as_raw_fd(), &mut message, flags.bits() as _) };
+            unsafe { libc::recvmsg(self.stream.as_raw_fd(), &raw mut message, flags.bits() as _) };
         if bytes < 0 {
             return Err(io::Error::last_os_error());
         }
@@ -268,9 +275,13 @@ impl FrameSocket {
     /// `IOV_MAX` on Linux and macOS.
     const MOST_SLICES: usize = 1024;
 
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "RECHECK fits in a u64 count of nanoseconds."
+    )]
     pub(in crate::cache::cache_stores::shared) fn new(stream: UnixStream) -> io::Result<Self> {
         #[cfg(target_vendor = "apple")]
-        rustix::net::sockopt::set_socket_nosigpipe(&stream, true).map_err(|err| match err {
+        sockopt::set_socket_nosigpipe(&stream, true).map_err(|err| match err {
             rustix::io::Errno::INVAL => io::Error::from(io::ErrorKind::BrokenPipe),
             other => other.into(),
         })?;
@@ -410,6 +421,11 @@ impl FrameSocket {
     /// Polls this socket alongside `wake_fd` and any attached `ShutdownBell`.
     ///
     /// Returns `(timed_out, wake_ready, socket_ready_without_shutdown)`.
+    #[expect(
+        clippy::expect_used,
+        clippy::unwrap_in_result,
+        reason = "RECHECK bounds the timeout in seconds."
+    )]
     pub(in crate::cache::cache_stores::shared) fn poll_with_wake(
         &self,
         wake_fd: impl AsFd,
@@ -499,7 +515,7 @@ impl FrameSocket {
 
     pub(in crate::cache::cache_stores::shared) fn shut_down(&self) {
         // Fails only if the peer shut it first: shut either way.
-        let _ = self.stream.shutdown(Shutdown::Both);
+        drop(self.stream.shutdown(Shutdown::Both));
     }
 }
 

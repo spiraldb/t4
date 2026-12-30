@@ -130,6 +130,10 @@ impl Tiers {
     }
 
     #[inline]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "The slice lies within one cache block."
+    )]
     fn try_read_single_memory_block(
         &self,
         version: FileVersion,

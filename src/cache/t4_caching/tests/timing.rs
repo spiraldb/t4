@@ -1,4 +1,5 @@
 use super::*;
+use crate::io::test_schedule::TestSchedule;
 use crate::io::time::Clock;
 
 /// Move time at explicit I/O boundaries, and record exactly what the policy hears.
@@ -25,7 +26,7 @@ impl ReadPolicy for TimedReads {
 
 #[test]
 fn network_timings_come_from_the_builders_owned_clock() {
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         let clock = Clock::default();
         let reads = TimedReads {
             clock: clock.clone(),
@@ -59,7 +60,7 @@ fn network_timings_come_from_the_builders_owned_clock() {
 
 #[test]
 fn a_late_timer_counts_the_first_poll_against_its_deadline() {
-    crate::io::test_schedule::TestSchedule::once(|| {
+    TestSchedule::once(|| {
         let clock = Clock::default();
         let inner = Arc::new(CountingStore::default());
         let dir = CacheDirectory::new();

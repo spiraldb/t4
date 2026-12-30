@@ -37,7 +37,7 @@ impl SharedScenario {
         let settings = Self::settings(u)?;
         let mut operations = (0..Self::FILES)
             .map(|file| {
-                Ok(SharedOperation::WriteBehind {
+                Ok(WriteBehind {
                     file,
                     size: Some(Self::size(u)?),
                 })
@@ -106,7 +106,7 @@ impl SharedScenario {
     ) -> arbitrary::Result<SharedOperation> {
         let process = u.choose_index(Self::PROCESSES)?;
         Ok(match u.choose_index(operation_count)? {
-            0..=2 => SharedOperation::Read {
+            0..=2 => Read {
                 process,
                 read: Self::read(u)?,
             },
@@ -114,7 +114,7 @@ impl SharedScenario {
                 process,
                 read: Self::read(u)?,
             },
-            4 => SharedOperation::ReadAtOnce {
+            4 => ReadAtOnce {
                 process,
                 reads: (0..u.int_in_range(2..=3)?)
                     .map(|_| Self::read(u))
@@ -125,38 +125,38 @@ impl SharedScenario {
                 process,
                 file: u.choose_index(Self::FILES)?,
             },
-            5..=8 | 35..=36 => SharedOperation::Spawn {
+            5..=8 | 35..=36 => Spawn {
                 process,
                 action: Self::action(u)?,
             },
-            9 => SharedOperation::Join,
-            10 => SharedOperation::GiveUp {
+            9 => Join,
+            10 => GiveUp {
                 process,
                 read: Self::read(u)?,
                 polls: u.int_in_range(1..=4)?,
             },
-            11 | 12 => SharedOperation::WriteBehind {
+            11 | 12 => WriteBehind {
                 file: u.choose_index(Self::FILES)?,
                 size: match u.ratio(1, 5)? {
                     true => None,
                     false => Some(Self::size(u)?),
                 },
             },
-            13 => SharedOperation::Drop { process },
-            14 => SharedOperation::Kill { process },
-            15 => SharedOperation::DropMidRead {
+            13 => Drop { process },
+            14 => Kill { process },
+            15 => DropMidRead {
                 process,
                 read: Self::read(u)?,
                 polls: u.int_in_range(1..=4)?,
             },
-            16 => SharedOperation::Restart { process },
-            17 | 18 => SharedOperation::HoldGets { process },
-            19 => SharedOperation::ReleaseGets,
-            20 => SharedOperation::Tick,
-            21 => SharedOperation::MoveFiles {
+            16 => Restart { process },
+            17 | 18 => HoldGets { process },
+            19 => ReleaseGets,
+            20 => Tick,
+            21 => MoveFiles {
                 files: Self::cache_files(u)?,
             },
-            22 => SharedOperation::Write {
+            22 => Write {
                 process,
                 file: u.choose_index(Self::FILES)?,
                 size: if u.ratio(1, 5)? {
@@ -165,7 +165,7 @@ impl SharedScenario {
                     Some(Self::size(u)?)
                 },
             },
-            23 => SharedOperation::Forget {
+            23 => Forget {
                 process,
                 file: u.choose_index(Self::FILES)?,
             },
@@ -242,7 +242,7 @@ impl SharedScenario {
                 size: Self::size(u)?,
                 abort: u.ratio(1, 4)?,
             },
-            _ => SharedOperation::Settle,
+            _ => Settle,
         })
     }
 

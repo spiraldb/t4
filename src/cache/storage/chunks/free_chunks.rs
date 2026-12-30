@@ -118,6 +118,10 @@ impl FreeChunks {
             },
             final(self).is_closed() == old(self).is_closed(),
     ))]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "The tier limits chunk indices and counts to u32."
+    )]
     pub(super) fn allocate(&mut self) -> Option<ChunkId> {
         if self.free_count == 0 || self.closed {
             return None;
@@ -203,6 +207,10 @@ impl FreeChunks {
                 &&& accept.is_none() || exists|f: A| #[trigger] call_ensures(f, (chunk,), true)
             },
     ))]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "The tier limits chunk indices and counts to u32."
+    )]
     fn find_masked<A: FnMut(ChunkId) -> bool>(
         &self,
         mask: (usize, impl Fn(usize) -> u64),
@@ -599,6 +607,10 @@ impl FreeChunks {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "The test fixtures use bounded ranges and low bytes for data patterns."
+)]
 mod tests {
     use std::collections::BTreeSet;
 

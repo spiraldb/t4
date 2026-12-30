@@ -1,4 +1,6 @@
 use super::*;
+#[cfg(feature = "shuttle")]
+use crate::cache::cache_stores::TestTransport;
 
 #[cfg(feature = "shuttle")]
 #[test]
@@ -6,7 +8,7 @@ fn shared_client_open_listed_recovers_caching_after_write_overflow() {
     TestSchedule::check(|| {
         let dir = CacheDirectory::new();
         let inner = Arc::new(CountingStore::default());
-        let transport = crate::cache::cache_stores::TestTransport::default();
+        let transport = TestTransport::default();
         let build = || {
             dir.builder(&inner)
                 .with_max_tracked_paths(1)
@@ -114,7 +116,7 @@ fn failed_stale_read_preserves_warm_v2_in_process_and_shared_owner() {
             assert_eq!(inner.take_asked(), Vec::<Asked>::new());
         }
         #[cfg(not(all(unix, not(feature = "shuttle"))))]
-        let _ = meta_v1;
+        drop((meta_v1, meta_v2, v2));
     });
 }
 
@@ -124,7 +126,7 @@ fn shared_client_write_protection_survives_head_eviction_and_owner_takeover() {
         let dir = CacheDirectory::new();
         let inner = Arc::new(CountingStore::default());
         #[cfg(feature = "shuttle")]
-        let transport = crate::cache::cache_stores::TestTransport::default();
+        let transport = TestTransport::default();
         let build = |max_paths: usize| {
             let b = dir
                 .builder(&inner)
@@ -173,7 +175,7 @@ fn shared_client_write_protection_survives_head_eviction_and_owner_takeover() {
         let meta_a2 = head(&client, &pa);
         assert_ne!(meta_a1.e_tag, meta_a2.e_tag);
         // Evict metadata without a third verified path that forces full replay.
-        let _ = head(&client, &pb);
+        drop(head(&client, &pb));
         client.open_listed(head(inner.as_ref(), &pc));
         inner.take_asked();
         assert_precondition(block_on(
@@ -203,8 +205,8 @@ fn shared_client_write_protection_survives_head_eviction_and_owner_takeover() {
 
         // Evict `KnownFiles` to ensure `can_read_cache` / `get_if_match` fall back to
         // `is_client_unverified`, which must still protect against log-replayed A/V1.
-        let _ = head(&client, &pb);
-        let _ = head(&client, &pc);
+        drop(head(&client, &pb));
+        drop(head(&client, &pc));
         inner.take_asked();
         assert_precondition(block_on(
             client.open_listed(meta_a1.clone()).read(0..64, None),
@@ -225,7 +227,7 @@ fn shared_client_not_modified_and_late_not_found_block_stale_owner_blocks() {
         let dir = CacheDirectory::new();
         let inner = Arc::new(CountingStore::default());
         #[cfg(feature = "shuttle")]
-        let transport = crate::cache::cache_stores::TestTransport::default();
+        let transport = TestTransport::default();
         let build = || {
             let b = dir
                 .builder(&inner)
@@ -296,7 +298,7 @@ fn mc28_client_write_racing_takeover_and_compatible_304_preserve_coherence() {
         let dir = CacheDirectory::new();
         let inner = Arc::new(CountingStore::default());
         #[cfg(feature = "shuttle")]
-        let transport = crate::cache::cache_stores::TestTransport::default();
+        let transport = TestTransport::default();
         let build = |max_paths: usize, disk_only: bool| {
             let b = dir
                 .builder(&inner)
@@ -383,10 +385,10 @@ fn mc28_client_write_racing_takeover_and_compatible_304_preserve_coherence() {
 
         // 2. MC-28 race: `open(A)` obtains V1 metadata while `put(A, V2)` races owner shutdown +
         // client->owner takeover. After `put(A, V2)` finishes, no handle may serve stale V1 bytes.
-        let _ = head(&client, &pa);
+        drop(head(&client, &pa));
         let client_writer = client.clone();
-        let pa_writer = pa.clone();
-        let a2_writer = a2.clone();
+        let pa_writer = pa;
+        let a2_writer = a2;
         let client_opener = client.clone();
 
         let open_job = thread::spawn(move || {
@@ -519,7 +521,7 @@ fn warm_head_confirms_a_cancelled_probes_retirement() {
     TestSchedule::check(|| {
         let dir = CacheDirectory::new();
         let inner = Arc::new(CountingStore::default());
-        let transport = crate::cache::cache_stores::TestTransport::default();
+        let transport = TestTransport::default();
         let build = || {
             dir.builder(&inner)
                 .with_multiprocess_sharing()

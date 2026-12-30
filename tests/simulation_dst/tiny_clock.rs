@@ -1,3 +1,7 @@
+#![expect(
+    clippy::cast_possible_truncation,
+    reason = "The test fixtures use bounded ranges and low bytes for data patterns."
+)]
 use super::*;
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -91,8 +95,8 @@ impl TinyClockDstWorkload {
 
     fn pick_range(rng: &mut SimRng, size: u64) -> Range<u64> {
         debug_assert!(size > 0);
-        let r = rng.next_u64();
-        let mode = r % 5;
+        let sample = rng.next_u64();
+        let mode = sample % 5;
         match mode {
             // Whole object (unaligned tail included).
             0 => 0..size,
@@ -104,21 +108,21 @@ impl TinyClockDstWorkload {
             }
             // Tail slice probing exact unaligned EOF and clamped over-read.
             2 => {
-                let len = 1 + (r >> 8) % 8192;
+                let len = 1 + (sample >> 8) % 8192;
                 let start = size.saturating_sub(len.min(size));
-                start..(size + ((r >> 24) % 64))
+                start..(size + ((sample >> 24) % 64))
             }
             // Small read near page edge.
             3 => {
-                let start = ((r >> 8) % size).min(size - 1);
-                let len = 1 + ((r >> 20) % (2 * PAGE_SIZE as u64));
+                let start = ((sample >> 8) % size).min(size - 1);
+                let len = 1 + ((sample >> 20) % (2 * PAGE_SIZE as u64));
                 start..(start + len)
             }
             // Arbitrary valid span.
             _ => {
-                let a = (r >> 8) % size;
-                let b = (rng.next_u64() % size).max(a) + 1;
-                a..b
+                let start = (sample >> 8) % size;
+                let end = (rng.next_u64() % size).max(start) + 1;
+                start..end
             }
         }
     }
@@ -156,6 +160,10 @@ impl TinyClockDstWorkload {
         }
     }
 
+    #[expect(
+        clippy::cognitive_complexity,
+        reason = "The assertions follow one scenario in execution order."
+    )]
     fn run(&self, entries: &[(String, Option<String>, Bytes)]) -> TinyClockDstSummary {
         const STEP_COUNT: usize = 64;
 
@@ -170,7 +178,7 @@ impl TinyClockDstWorkload {
         Arc::get_mut(&mut store).unwrap().yield_on_get = true;
         let build = || {
             // Intentionally uses production-default `ClockPolicy` (no `.with_placement_policy`).
-            let builder = RemoteCache::builder(store.clone())
+            let builder = RemoteCache::builder(Arc::<ReferenceStore>::clone(&store))
                 .with_memory_capacity(2 * BLOCK)
                 .with_disk_file("drive0/a.cache", 2 * BLOCK)
                 .with_disk_file("drive1/b.cache", 2 * BLOCK)
@@ -285,12 +293,16 @@ impl TinyClockDstWorkload {
                     // then coalesce two concurrent readers on another unaligned object.
                     let mut pins = Vec::new();
                     for pin_idx in [1usize, 2] {
-                        let p = Self::path_name(pin_idx);
-                        let v = Self::VERSIONS[active_ver[pin_idx]];
+                        let pin_path = Self::path_name(pin_idx);
+                        let pin_version = Self::VERSIONS[active_ver[pin_idx]];
                         let sz = Self::object_size(pin_idx);
-                        let f = cache.open(p.as_str(), v.map(str::to_owned), sz);
-                        if let Some(mem) = f.try_read_memory(0..sz.min(4096)) {
-                            pins.push((mem, store.expected(&p, v, 0..sz.min(4096))));
+                        let pin_file =
+                            cache.open(pin_path.as_str(), pin_version.map(str::to_owned), sz);
+                        if let Some(mem) = pin_file.try_read_memory(0..sz.min(4096)) {
+                            pins.push((
+                                mem,
+                                store.expected(&pin_path, pin_version, 0..sz.min(4096)),
+                            ));
                         }
                     }
                     let target_idx = 1 + ((rng.next_u64() as usize) % (Self::PATH_COUNT - 1));
@@ -341,7 +353,7 @@ impl TinyClockDstWorkload {
                         for poll_idx in 0..polls {
                             if let Poll::Ready(result) = fut.as_mut().poll(&mut cx) {
                                 let bytes = result.unwrap();
-                                assert_eq!(bytes, store.expected(&path, version, clamped.clone()));
+                                assert_eq!(bytes, store.expected(&path, version, clamped));
                                 break;
                             }
                             if poll_idx + 1 < polls {
@@ -727,7 +739,7 @@ impl ClockTierFixture {
     }
 
     fn open_cache(&self, on_disk_only: bool) -> RemoteCache {
-        let builder = RemoteCache::builder(self.store.clone())
+        let builder = RemoteCache::builder(Arc::<ReferenceStore>::clone(&self.store))
             .with_memory_capacity(self.memory_blocks * BLOCK)
             .with_disk_file("tiers.cache", self.disk_blocks * BLOCK)
             .with_log_file(Self::LOG)
@@ -996,6 +1008,10 @@ fn clock_skips_pinned_disk_chunks_and_releases_excess_ram_victims() {
 ///
 /// The path table holds fewer entries than RAM. The log keeps the initial versions reachable.
 #[test]
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "Older Clippy versions count the assertions in this scenario."
+)]
 fn batched_clock_policy_partial_victim_compaction_and_faults() {
     const BATCH: usize = ClockTierFixture::QUEUE_DEPTH;
     let logged: Vec<_> = (0..20).map(|index| format!("logged-{index:02}")).collect();

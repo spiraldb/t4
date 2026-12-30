@@ -1,4 +1,5 @@
 use super::*;
+use crate::io::test_schedule::TestSchedule;
 
 #[cfg(not(feature = "shuttle"))]
 #[derive(Debug, PartialEq, Eq)]
@@ -62,7 +63,7 @@ fn admit_committed_serves_single_multi_block_and_empty_objects_with_zero_gets() 
     );
     let source = TestStorage::bytes(multi.clone());
     let writes = Arc::new(Mutex::new(Vec::new()));
-    let cache = RemoteCache::builder(source.clone())
+    let cache = RemoteCache::builder(Arc::<TestStorage>::clone(&source))
         .with_memory_capacity(8 << 20)
         .with_placement_policy({
             let writes = Arc::clone(&writes);
@@ -113,8 +114,7 @@ fn admit_committed_serves_single_multi_block_and_empty_objects_with_zero_gets() 
         );
 
         // 0-byte object: zero blocks, zero GETs, out-of-bounds on nonempty read.
-        let empty =
-            block_on(cache.admit_committed("dir/empty.bin", version.clone(), std::iter::empty()));
+        let empty = block_on(cache.admit_committed("dir/empty.bin", version, std::iter::empty()));
         assert_eq!(empty.size(), 0);
         assert_eq!(empty.try_read_memory(0..1), None);
         assert!(block_on(empty.read(0..1, None)).is_err());
@@ -148,7 +148,7 @@ fn admit_committed_serves_single_multi_block_and_empty_objects_with_zero_gets() 
 fn warm_remote_hint_tracks_rollback_and_fifo_eviction() {
     #[cfg(feature = "shuttle")]
     use shuttle::future::block_on;
-    crate::io::test_schedule::TestSchedule::once(|| {
+    TestSchedule::once(|| {
         let source = TestStorage::new(|_, _, _| panic!("unexpected remote read"));
         let cache = RemoteCache::builder(source)
             .with_memory_capacity(4 << 20)
@@ -177,7 +177,7 @@ fn warm_remote_hint_tracks_rollback_and_fifo_eviction() {
 #[test]
 fn admit_committed_replaces_prior_version_including_with_empty_object() {
     let source = TestStorage::bytes(Bytes::from_static(b"remote-fallback"));
-    let cache = RemoteCache::builder(source.clone())
+    let cache = RemoteCache::builder(Arc::<TestStorage>::clone(&source))
         .with_memory_capacity(4 << 20)
         .build()
         .unwrap();
@@ -221,7 +221,7 @@ fn admit_committed_falls_back_gracefully_for_uncacheable_long_paths() {
     let payload = Bytes::from_static(b"long-path-payload");
     let pieces = [Bytes::new(), payload.slice(0..5), payload.slice(5..)];
     let source = TestStorage::bytes(payload.clone());
-    let cache = RemoteCache::builder(source.clone())
+    let cache = RemoteCache::builder(Arc::<TestStorage>::clone(&source))
         .with_memory_capacity(4 << 20)
         .build()
         .unwrap();
@@ -287,7 +287,7 @@ fn admit_committed_multi_piece_preserves_alignment_across_blocks_and_ignores_emp
         Bytes::new(),
     ];
     let source = TestStorage::bytes(expected.clone());
-    let cache = RemoteCache::builder(source.clone())
+    let cache = RemoteCache::builder(Arc::<TestStorage>::clone(&source))
         .with_memory_capacity(8 << 20)
         .build()
         .unwrap();
@@ -326,7 +326,7 @@ fn empty_payload_and_piece_overflow_both_replace_resident_bytes() {
     #[cfg(feature = "shuttle")]
     use shuttle::future::block_on;
 
-    crate::io::test_schedule::TestSchedule::once(|| {
+    TestSchedule::once(|| {
         let source = TestStorage::new(|_, _, _| panic!("admission must not fetch bytes"));
         let cache = RemoteCache::builder(source)
             .with_memory_capacity(4 << 20)
@@ -376,14 +376,14 @@ fn admit_committed_caps_retained_pieces_and_falls_back_cleanly() {
         }
     }
 
-    let cap = super::AdmittedPieces::MAX_ADMITTED_PIECES;
+    let cap = AdmittedPieces::MAX_ADMITTED_PIECES;
     let over_count = cap + 8;
     let expected: Bytes = (0..over_count)
         .map(|i| ((i * 7 + 3) % 251) as u8)
         .collect::<Vec<_>>()
         .into();
     let source = TestStorage::bytes(expected.clone());
-    let cache = RemoteCache::builder(source.clone())
+    let cache = RemoteCache::builder(Arc::<TestStorage>::clone(&source))
         .with_memory_capacity(4 << 20)
         .build()
         .unwrap();
@@ -443,7 +443,7 @@ fn shared_client_releases_each_committed_piece_before_the_next() {
     let dir = tempfile::tempdir().unwrap();
     let source = TestStorage::bytes(Bytes::new());
     let build = || {
-        RemoteCache::builder(source.clone())
+        RemoteCache::builder(Arc::<TestStorage>::clone(&source))
             .with_memory_capacity(1 << 20)
             .with_disk_file(dir.path().join("cache"), 4 << 20)
             .with_direct_io(false)
@@ -472,7 +472,7 @@ fn admit_committed_respects_bypass_and_discard_policies() {
     let payload = Bytes::from_static(b"uncached-write");
     for admit in [Admit::Bypass, Admit::Discard] {
         let source = TestStorage::bytes(payload.clone());
-        let cache = RemoteCache::builder(source.clone())
+        let cache = RemoteCache::builder(Arc::<TestStorage>::clone(&source))
             .with_memory_capacity(4 << 20)
             .with_placement_policy(move |sizes| FixedPlacementPolicy::new(sizes, admit))
             .build()
@@ -506,7 +506,7 @@ fn admit_committed_to_disk_and_spillover_persist_across_restart() {
         let dir = tempfile::tempdir().unwrap();
         let source = TestStorage::bytes(disk_payload.clone());
         let build = || {
-            RemoteCache::builder(source.clone())
+            RemoteCache::builder(Arc::<TestStorage>::clone(&source))
                 .with_memory_capacity(4 << 20)
                 .with_disk_file(dir.path().join("cache"), 8 << 20)
                 .with_log_file(dir.path().join("log"))
@@ -546,7 +546,7 @@ fn admit_committed_to_disk_and_spillover_persist_across_restart() {
         let dir = tempfile::tempdir().unwrap();
         let source = TestStorage::bytes(spill_payload.clone());
         let build = || {
-            RemoteCache::builder(source.clone())
+            RemoteCache::builder(Arc::<TestStorage>::clone(&source))
                 .with_memory_capacity(1 << 20)
                 .with_disk_file(dir.path().join("cache"), 8 << 20)
                 .with_log_file(dir.path().join("log"))
@@ -602,7 +602,7 @@ fn admit_committed_to_disk_and_spillover_persist_across_restart() {
         let admitted_v2 = Bytes::from_static(b"cached-v2-fresh!!!");
         let source = TestStorage::bytes(admitted_v2.clone());
         let build = |admit: Admit| {
-            RemoteCache::builder(source.clone())
+            RemoteCache::builder(Arc::<TestStorage>::clone(&source))
                 .with_memory_capacity(mib)
                 .with_disk_file(&disk_path, 4 * mib)
                 .with_log_file(&log_path)
@@ -613,8 +613,11 @@ fn admit_committed_to_disk_and_spillover_persist_across_restart() {
         };
         {
             let cache = build(Admit::Disk);
-            let _ =
-                block_on(cache.admit_committed("target", Some("v1".into()), [admitted_v1.clone()]));
+            drop(block_on(cache.admit_committed(
+                "target",
+                Some("v1".into()),
+                [admitted_v1.clone()],
+            )));
             cache
                 .inner
                 .cache_store()
@@ -642,20 +645,23 @@ fn admit_committed_to_disk_and_spillover_persist_across_restart() {
                 admitted_v2
             );
             assert_eq!(source.get_count(), 1);
-            let _ =
-                block_on(warm.admit_committed("target", Some("v2".into()), [admitted_v2.clone()]));
+            drop(block_on(warm.admit_committed(
+                "target",
+                Some("v2".into()),
+                [admitted_v2],
+            )));
             // Overflow `max_tracked_paths = 2` and drop without `shutdown()` so only the eager
             // `Free` flush prevents `<log>` from replaying `v1` on same-boot reopen.
             for filler in ["filler-a", "filler-b", "filler-c"] {
-                let _ = block_on(warm.admit_committed(
+                drop(block_on(warm.admit_committed(
                     filler,
                     Some("v1".into()),
                     [Bytes::from_static(b"filler")],
-                ));
+                )));
             }
         }
         let fallback_source = TestStorage::bytes(fallback_v1.clone());
-        let reopened = RemoteCache::builder(fallback_source.clone())
+        let reopened = RemoteCache::builder(Arc::<TestStorage>::clone(&fallback_source))
             .with_memory_capacity(mib)
             .with_disk_file(&disk_path, 4 * mib)
             .with_log_file(&log_path)
@@ -710,7 +716,7 @@ fn concurrent_admit_committed_races_remote_file_read_safely() {
             block_on(writer_cache.admit_committed("raced/object", Some("v1".into()), writer_pieces))
         });
 
-        let reader_cache = cache.clone();
+        let reader_cache = cache;
         let expected_read = expected.clone();
         let reader = thread::spawn(move || {
             let file = reader_cache.open("raced/object", Some("v1".into()), len);

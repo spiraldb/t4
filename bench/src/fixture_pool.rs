@@ -1,3 +1,7 @@
+#![expect(
+    clippy::unwrap_used,
+    reason = "The benchmark must stop if a fixture or measurement fails."
+)]
 use std::sync::Mutex;
 
 /// Hooks invoked once when a pooled fixture becomes active for a Divan round and once when all

@@ -23,6 +23,7 @@ use crate::io::error::Result;
 use crate::io::file_system::FileIdentity;
 use crate::io::sync::Arc;
 use crate::io::sync::Mutex;
+use crate::io::sync::MutexGuard;
 use crate::io::sync::atomic::AtomicBool;
 use crate::io::sync::atomic::Ordering;
 use crate::io::sync::thread::JoinHandle;
@@ -49,8 +50,8 @@ pub(super) struct OwnerListener {
     cache: Arc<ObjectCache>,
     #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
     wake: ShutdownWake,
-    stopping: std::sync::Arc<AtomicBool>,
-    sessions: std::sync::Arc<Mutex<Vec<Session>>>,
+    stopping: Arc<AtomicBool>,
+    sessions: Arc<Mutex<Vec<Session>>>,
     accepting: Option<JoinHandle<()>>,
 }
 
@@ -91,10 +92,10 @@ impl OwnerListener {
         let mut unlink = UnlinkGuard(Some(Arc::clone(&address)));
         #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
         listener.set_nonblocking(true)?;
-        let stopping = std::sync::Arc::default();
-        let sessions = std::sync::Arc::default();
-        let worker_stopping = std::sync::Arc::clone(&stopping);
-        let worker_sessions = std::sync::Arc::clone(&sessions);
+        let stopping = Arc::default();
+        let sessions = Arc::default();
+        let worker_stopping = Arc::clone(&stopping);
+        let worker_sessions = Arc::clone(&sessions);
         let worker_cache = Arc::clone(&cache);
         let accepting = thread::Builder::new()
             .name("t4-owner".into())
@@ -102,7 +103,7 @@ impl OwnerListener {
                 Acceptor {
                     listener,
                     #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
-                    bell: std::sync::Arc::new(bell),
+                    bell: Arc::new(bell),
                     user: rustix::process::geteuid(),
                     max_live_sessions: Acceptor::MAX_LIVE_SESSIONS,
                     stopping: worker_stopping,
@@ -112,7 +113,7 @@ impl OwnerListener {
                 }
                 .run();
             })?;
-        let _ = unlink.0.take();
+        drop(unlink.0.take());
         Ok(Some(Self {
             address,
             cache,
@@ -136,6 +137,10 @@ impl OwnerListener {
 }
 
 impl Drop for OwnerListener {
+    #[expect(
+        clippy::expect_used,
+        reason = "The owner joins the accept thread once."
+    )]
     fn drop(&mut self) {
         self.stopping.store(true, Ordering::Release);
         // Wakes the accept thread, which finds itself stopping, without allocating any new FD.
@@ -161,9 +166,9 @@ impl Drop for OwnerListener {
         let address = Arc::clone(&self.address);
         let cache = Arc::clone(&self.cache);
         let cleanup = move || {
-            let _ = accepting.join();
+            drop(accepting.join());
             for session in sessions {
-                let _ = session.thread.join();
+                drop(session.thread.join());
             }
             address.remove();
             drop(cache);
@@ -191,11 +196,11 @@ struct Session {
 struct Acceptor {
     listener: UnixListener,
     #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
-    bell: std::sync::Arc<ShutdownBell>,
+    bell: Arc<ShutdownBell>,
     user: rustix::fs::Uid,
     max_live_sessions: usize,
-    stopping: std::sync::Arc<AtomicBool>,
-    sessions: std::sync::Arc<Mutex<Vec<Session>>>,
+    stopping: Arc<AtomicBool>,
+    sessions: Arc<Mutex<Vec<Session>>>,
     cache: Arc<ObjectCache>,
     first_file: FileIdentity,
 }
@@ -282,12 +287,12 @@ impl Acceptor {
                 continue;
             };
             #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
-            let socket = socket.with_shutdown_bell(std::sync::Arc::clone(&self.bell));
-            let socket = std::sync::Arc::new(socket);
-            let shut = std::sync::Arc::downgrade(&socket);
+            let socket = socket.with_shutdown_bell(Arc::clone(&self.bell));
+            let socket = Arc::new(socket);
+            let shut = Arc::downgrade(&socket);
             let session = ClientSession {
                 socket,
-                stopping: std::sync::Arc::clone(&self.stopping),
+                stopping: Arc::clone(&self.stopping),
                 cache: Arc::clone(&self.cache),
                 first_file: self.first_file,
             };
@@ -304,7 +309,7 @@ impl Acceptor {
         }
     }
 
-    fn session_slot(&self) -> Option<crate::io::sync::MutexGuard<'_, Vec<Session>>> {
+    fn session_slot(&self) -> Option<MutexGuard<'_, Vec<Session>>> {
         let sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
         if self.stopping.load(Ordering::Acquire) {
             return None;
@@ -326,8 +331,8 @@ impl Acceptor {
 }
 
 struct ClientSession {
-    socket: std::sync::Arc<FrameSocket>,
-    stopping: std::sync::Arc<AtomicBool>,
+    socket: Arc<FrameSocket>,
+    stopping: Arc<AtomicBool>,
     cache: Arc<ObjectCache>,
     first_file: FileIdentity,
 }
@@ -338,7 +343,7 @@ impl ClientSession {
 
     fn run(self) {
         // Shut it however the session ended: the listener's handle would keep it open.
-        let _ = self.serve();
+        drop(self.serve());
         self.socket.shut_down();
     }
 
@@ -357,7 +362,7 @@ impl ClientSession {
         let region = hello
             .into_region()
             .and_then(|memory| OwnerRegion::accept(memory).ok())
-            .map(std::sync::Arc::new);
+            .map(Arc::new);
         let welcome = OwnerFrame::Welcome {
             version: PROTOCOL_VERSION,
             region: region.is_some(),
@@ -372,11 +377,11 @@ impl ClientSession {
     fn serve_reads(
         &self,
         frames: &mut FrameReceiver,
-        region: Option<std::sync::Arc<OwnerRegion>>,
+        region: Option<Arc<OwnerRegion>>,
     ) -> Result<()> {
-        let waker = std::sync::Arc::new(SessionWaker::new()?);
-        let mut reads = ClientReads::new(&self.cache, region, std::sync::Arc::clone(&waker));
-        let task_waker = Waker::from(std::sync::Arc::clone(&waker));
+        let waker = Arc::new(SessionWaker::new()?);
+        let mut reads = ClientReads::new(&self.cache, region, Arc::clone(&waker));
+        let task_waker = Waker::from(Arc::clone(&waker));
         let mut context = Context::from_waker(&task_waker);
         loop {
             // Drain any complete frames buffered in `FrameReceiver` before waiting on the socket,
@@ -400,7 +405,7 @@ impl ClientSession {
                 && let Err(error) = self.socket.send_parts(&outgoing, 0)
             {
                 frames.fill_queued(Self::MOST_CLIENT_FRAME_BYTES);
-                let _ = Self::drain_closing_retirements(frames, &mut reads);
+                drop(Self::drain_closing_retirements(frames, &mut reads));
                 return Err(error.into());
             }
             let accept_incoming = !reads.is_inbox_backpressured();
@@ -430,7 +435,7 @@ impl ClientSession {
                         frames.check_incomplete_frame(Self::MOST_CLIENT_FRAME_BYTES)?;
                     }
                     Err(error) => {
-                        let _ = Self::drain_closing_retirements(frames, &mut reads);
+                        drop(Self::drain_closing_retirements(frames, &mut reads));
                         return Err(error.into());
                     }
                 }
@@ -465,5 +470,6 @@ impl ClientSession {
 #[cfg(test)]
 mod tests;
 
-#[cfg(all(test, feature = "shuttle"))]
+#[cfg(test)]
+#[cfg(feature = "shuttle")]
 mod shuttle_tests;

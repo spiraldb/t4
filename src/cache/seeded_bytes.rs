@@ -13,6 +13,10 @@ impl SeededBytes {
         Self(seed)
     }
 
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "The fixture range fits in memory."
+    )]
     pub(in crate::cache) fn over(self, range: Range<u64>) -> Vec<u8> {
         let word = Self::WORD as u64;
         let len = range.end.saturating_sub(range.start) as usize;
@@ -36,6 +40,10 @@ impl SeededBytes {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "The test fixtures use bounded ranges and low bytes for data patterns."
+)]
 mod tests {
     use super::SeededBytes;
 

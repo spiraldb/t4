@@ -84,6 +84,10 @@ impl<'r> LocatedRead<'r> {
         }
     }
 
+    #[expect(
+        clippy::expect_used,
+        reason = "The file size limit bounds the block count to u32."
+    )]
     pub fn blocks(&self) -> Range<u32> {
         let count = u32::try_from(self.sources.len()).expect("a file's block numbers fit a u32");
         self.first..self.first + count
@@ -94,6 +98,10 @@ impl<'r> LocatedRead<'r> {
         self.sources.get(index as usize).copied()
     }
 
+    #[expect(
+        clippy::expect_used,
+        reason = "The file size limit bounds the block count to u32."
+    )]
     pub fn file_blocks(&self) -> u32 {
         u32::try_from(self.file_size.div_ceil(BLOCK_SIZE_U64))
             .expect("a file's block numbers fit a u32")
@@ -221,6 +229,10 @@ impl ValidatedReadPlan {
                 &&& Self::in_flight_blocks_raced(validated.spec_gets(), first, sources@)
             },
     ))]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "The file size limit bounds the block count to u32."
+    )]
     fn validate(
         gets: Vec<VerifiedGet>,
         first: u32,
@@ -406,6 +418,10 @@ impl FetchRuns {
         Self { footer_race: race }
     }
 
+    #[expect(
+        clippy::expect_used,
+        reason = "The file size limit bounds the block count to u32."
+    )]
     fn footer_start(&self, read: &LocatedRead<'_>) -> u32 {
         if self.footer_race == NonZeroU8::MIN
             || read.is_bulk()
@@ -421,6 +437,10 @@ impl FetchRuns {
 }
 
 impl ReadPolicy for FetchRuns {
+    #[expect(
+        clippy::expect_used,
+        reason = "The file size limit bounds the block count to u32."
+    )]
     fn plan(&self, read: &LocatedRead<'_>) -> ReadPlan {
         let most = if read.is_bulk() {
             u32::MAX
@@ -518,6 +538,10 @@ pub enum IoPhase {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "The test fixtures use bounded ranges and low bytes for data patterns."
+)]
 mod tests {
     use super::*;
 

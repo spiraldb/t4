@@ -1,4 +1,5 @@
 use super::*;
+use crate::cache::policy::VictimAction;
 
 #[test]
 fn online_compaction_retires_stalled_provisional_read_below_next_id() {
@@ -134,7 +135,7 @@ fn not_found_invalidates_listed_verified_delayed_list_and_direct_body() {
         let store = build();
         let (inner_del, path_del) = (Arc::clone(&inner), long_path.clone());
         inner.next_body(move |_| {
-            let _ = inner_del.delete(&path_del).now_or_never();
+            drop(inner_del.delete(&path_del).now_or_never());
             stream::once(ready(Err(object_store::Error::NotFound {
                 path: path_del.to_string(),
                 source: "deleted after headers".into(),
@@ -286,9 +287,7 @@ fn rejected_etag_retires_stale_version_even_behind_verified_v2() {
             store.open_listed(meta_v1.clone()).try_read_memory(0..64),
             None
         );
-        assert_precondition(block_on(
-            store.open_listed(meta_v1.clone()).read(0..64, None),
-        ));
+        assert_precondition(block_on(store.open_listed(meta_v1).read(0..64, None)));
 
         // Multi-tag `NotModified` behind `Verified(v3)` also retires warm `v2` from `PathTable`.
         assert_eq!(get_range(&store, &path, 0..4096), v2);
@@ -572,7 +571,7 @@ fn copy_and_rename_already_exists_preserve_path_table_mappings() {
         ));
         assert_eq!(
             store.open_listed(src_meta).try_read_memory(0..4096),
-            Some(src_data.clone())
+            Some(src_data)
         );
         assert_eq!(
             store.open_listed(dst_meta).try_read_memory(0..4096),
@@ -801,7 +800,7 @@ fn mc14_restart_after_overwrite_or_delete_never_resurrects_retired_disk_blocks()
 #[test]
 fn a4_hot_ram_only_version_stays_zero_get_hit_across_online_compaction() {
     struct HotRamPolicy;
-    impl crate::cache::policy::PlacementPolicy for HotRamPolicy {
+    impl PlacementPolicy for HotRamPolicy {
         fn on_memory_hit(&self, _: ChunkId, _: &BlockRead<'_>) {}
         fn on_disk_hit(&self, _: ChunkId, _: &BlockRead<'_>) -> DiskHit {
             DiskHit::Stay
@@ -815,10 +814,7 @@ fn a4_hot_ram_only_version_stays_zero_get_hit_across_online_compaction() {
         }
         fn on_admit(&self, _: Tier, _: ChunkId, _: BlockKey) {}
         fn pick_memory_victims(&self, _: usize) -> Vec<MemoryVictim> {
-            vec![MemoryVictim::new(
-                ChunkId::new(0),
-                crate::cache::policy::VictimAction::Drop,
-            )]
+            vec![MemoryVictim::new(ChunkId::new(0), VictimAction::Drop)]
         }
         fn pick_disk_victims(&self, count: usize) -> Vec<ChunkId> {
             (0..count as u32).map(ChunkId::new).collect()

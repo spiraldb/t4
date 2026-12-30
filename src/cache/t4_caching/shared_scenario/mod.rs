@@ -1,7 +1,20 @@
+#![expect(
+    clippy::cast_possible_truncation,
+    reason = "The test fixtures use bounded ranges and low bytes for data patterns."
+)]
+#![expect(
+    clippy::expect_used,
+    clippy::panic,
+    clippy::unwrap_used,
+    reason = "An unexpected result fails the scenario."
+)]
 //! An owner and its clients in one process, driven by a script, on the simulated socket and
 //! clock; shuttle's PCT picks the interleaving. The multi-process counterpart of the
 //! `cache_equivalence` fuzz target (`fuzz/README.md`).
 
+use crate::cache::cache_stores::CacheStore;
+use crate::io::sync::atomic::AtomicUsize;
+use crate::io::test_schedule::TestSchedule;
 mod fetches;
 mod generate;
 mod model;
@@ -246,13 +259,13 @@ impl SharedScenario {
     /// Runs the one schedule `seed` picks: an input replays exactly.
     #[cfg(t4_simulated)]
     pub fn run(self, seed: u64) {
-        crate::io::test_schedule::TestSchedule::fuzzed(seed, move || self.play());
+        TestSchedule::fuzzed(seed, move || self.play());
     }
 
     /// Under the checked-in schedule corpus.
     #[cfg(test)]
     fn check(self) {
-        crate::io::test_schedule::TestSchedule::check(move || self.play());
+        TestSchedule::check(move || self.play());
     }
 
     /// Each schedule on a disk of its own: one schedule's log would warm the next.
@@ -422,7 +435,7 @@ impl ScenarioRead {
             }
             false
         }
-        let invalid = std::ops::Range { start: 1, end: 0 };
+        let invalid = Range { start: 1, end: 0 };
         has_cause(
             &GetRange::Bounded(invalid).is_valid().unwrap_err(),
             Some(error),
@@ -482,7 +495,7 @@ enum Outcome {
     Shutdown(crate::Result<()>, Option<T4Caching>),
 }
 
-fn connected(store: &crate::cache::cache_stores::CacheStore) -> bool {
+fn connected(store: &CacheStore) -> bool {
     store.local_cache().is_some() || store.owner_connection().is_some_and(|o| !o.owner_gone())
 }
 
@@ -582,7 +595,7 @@ impl SpawnAction {
 
 struct ScriptedReads {
     custom: bool,
-    next: crate::io::sync::atomic::AtomicUsize,
+    next: AtomicUsize,
 }
 
 impl ReadPolicy for ScriptedReads {

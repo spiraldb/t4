@@ -3,6 +3,10 @@ name = "t4-fuzz"
 version = "0.0.0"
 publish = false
 edition = "2024"
+license = "Apache-2.0"
+
+[lints]
+workspace = true
 
 [package.metadata]
 cargo-fuzz = true
@@ -61,6 +65,3 @@ path = "fuzz_targets/shared_mode.rs"
 test = false
 doc = false
 bench = false
-
-[lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(t4_simulated)'] }

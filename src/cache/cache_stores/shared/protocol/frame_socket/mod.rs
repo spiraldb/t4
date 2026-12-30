@@ -489,7 +489,7 @@ impl Drop for FrameSender {
         if let Some(writer) = self.writer.take()
             && thread::current().id() != writer.thread().id()
         {
-            let _ = writer.join();
+            drop(writer.join());
         }
         self.queue.relay.close();
     }
@@ -743,6 +743,10 @@ impl SenderQueue {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "The test fixtures use bounded ranges and low bytes for data patterns."
+)]
 mod tests {
     use std::io::Read;
     use std::io::Write;
@@ -754,6 +758,8 @@ mod tests {
     use super::FrameReceiver;
     use super::FrameSender;
     use super::FrameSocket;
+    use crate::io::sync::thread;
+    use crate::io::test_schedule::TestSchedule;
 
     #[test]
     fn miri_partial_write_resumes_at_every_byte_across_the_stack_slice_limit() {
@@ -833,7 +839,7 @@ mod tests {
 
     #[test]
     fn next_frame_does_not_preallocate_claimed_header_length() {
-        crate::io::test_schedule::TestSchedule::once(|| {
+        TestSchedule::once(|| {
             #[cfg(not(feature = "shuttle"))]
             let (mut sender, receiver) = {
                 let (sender, receiver) = UnixStream::pair().unwrap();
@@ -870,7 +876,7 @@ mod tests {
 
     #[test]
     fn frame_sender_closes_and_shuts_down_when_queue_limits_are_exceeded() {
-        crate::io::test_schedule::TestSchedule::once(|| {
+        TestSchedule::once(|| {
             for (max_frames, max_bytes, payload_len, sends) in [
                 // Exceed frame count limit while peer does not read.
                 (4, 4 << 20, 64 << 10, 64),
@@ -1153,7 +1159,7 @@ mod tests {
             }
         }
 
-        crate::io::test_schedule::TestSchedule::once(|| {
+        TestSchedule::once(|| {
             for failure in [
                 Failure::BrokenPipe,
                 Failure::RemainderOverflow,
@@ -1187,7 +1193,7 @@ mod tests {
                 };
                 sender.send(vec![vec![2]]);
                 let woke = Arc::new(Woke(AtomicBool::new(false)));
-                let waker = WakerRelay::inline_safe_waker(Waker::from(woke.clone()));
+                let waker = WakerRelay::inline_safe_waker(Waker::from(Arc::clone(&woke)));
                 let mut cx = Context::from_waker(&waker);
                 let mut bulk = std::pin::pin!(sender.send_backpressured(vec![3]));
                 assert!(bulk.as_mut().poll(&mut cx).is_pending());
@@ -1224,7 +1230,7 @@ mod tests {
 
         use futures_util::task::noop_waker_ref;
 
-        crate::io::test_schedule::TestSchedule::once(|| {
+        TestSchedule::once(|| {
             #[cfg(not(feature = "shuttle"))]
             let (socket, peer) = {
                 let (a, b) = UnixStream::pair().unwrap();
@@ -1267,7 +1273,7 @@ mod tests {
 
     #[test]
     fn send_backpressured_waits_for_drain_without_closing_sender() {
-        crate::io::test_schedule::TestSchedule::check(|| {
+        TestSchedule::check(|| {
             #[cfg(not(feature = "shuttle"))]
             let (sender_sock, mut receiver_sock) = {
                 let (a, b) = UnixStream::pair().unwrap();
@@ -1284,11 +1290,11 @@ mod tests {
             let chunks = 48usize;
             let total_bytes = chunk_len * chunks;
 
-            let reader = crate::io::sync::thread::spawn(move || {
+            let reader = thread::spawn(move || {
                 #[cfg(not(feature = "shuttle"))]
-                std::thread::sleep(Duration::from_millis(40));
+                thread::sleep(Duration::from_millis(40));
                 #[cfg(feature = "shuttle")]
-                crate::io::sync::thread::yield_now();
+                thread::yield_now();
                 let mut got = Vec::with_capacity(total_bytes);
                 let mut buf = [0_u8; 8192];
                 while got.len() < total_bytes {
@@ -1324,7 +1330,7 @@ mod tests {
     #[cfg(feature = "object-store")]
     #[test]
     fn oversized_backpressured_send_closes_empty_queue_without_parking() {
-        crate::io::test_schedule::TestSchedule::once(|| {
+        TestSchedule::once(|| {
             #[cfg(not(feature = "shuttle"))]
             let (socket, _peer) = {
                 let (a, b) = UnixStream::pair().unwrap();

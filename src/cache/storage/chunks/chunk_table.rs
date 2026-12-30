@@ -34,6 +34,10 @@ impl ChunkTable {
     const PUBLISHED: u32 = 1 << 31;
     const ACTIVE: u32 = 1 << 30;
     const READERS: u32 = Self::ACTIVE - 1;
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "The fixed page and block sizes fit the destination type."
+    )]
     const FULL_CHUNK_LEN: NonZeroU32 =
         NonZeroU32::new(BLOCK_SIZE as u32).expect("a chunk has bytes");
 
@@ -44,6 +48,10 @@ impl ChunkTable {
         }
     }
 
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "The tier limits chunk indices and counts to u32."
+    )]
     pub(in crate::cache::storage) fn chunk_count(&self) -> u32 {
         // `new` made one slot per chunk of a `u32` count.
         self.slots.len() as u32
@@ -357,7 +365,7 @@ struct ChunkSlot {
 }
 
 #[cfg(not(any(all(loom, test), all(feature = "shuttle", any(test, t4_simulated)))))]
-const _: () = assert!(std::mem::size_of::<ChunkSlot>() == 16);
+const _: () = assert!(size_of::<ChunkSlot>() == 16);
 
 impl ChunkSlot {
     fn new() -> Self {
@@ -376,6 +384,7 @@ impl ChunkSlot {
         self.owner.store(block.packed(), Ordering::Relaxed);
     }
 
+    #[expect(clippy::expect_used, reason = "Each published chunk contains data.")]
     fn initialized_len(&self) -> NonZeroU32 {
         NonZeroU32::new(self.initialized_bytes.load(Ordering::Relaxed))
             .expect("published chunk length is non-zero")
@@ -407,6 +416,10 @@ impl<'table> ChunkLease<'table> {
         self.publish_with_len(block, ChunkTable::FULL_CHUNK_LEN)
     }
 
+    #[expect(
+        clippy::mem_forget,
+        reason = "The new pin takes ownership of the lease."
+    )]
     pub(in crate::cache::storage) fn publish_with_len(
         self,
         block: BlockKey,
@@ -511,7 +524,8 @@ impl<T: ChunkTier> Drop for OwnedChunkHold<T> {
     }
 }
 
-#[cfg(all(test, not(feature = "shuttle")))]
+#[cfg(test)]
+#[cfg(not(feature = "shuttle"))]
 mod tests {
     use super::*;
     use crate::cache::FileVersionId;
@@ -686,7 +700,8 @@ mod tests {
     }
 }
 
-#[cfg(all(loom, test, not(feature = "shuttle")))]
+#[cfg(test)]
+#[cfg(all(loom, not(feature = "shuttle")))]
 mod loom_tests {
     use loom::cell::UnsafeCell;
     use loom::sync::Arc;
@@ -709,7 +724,7 @@ mod loom_tests {
     // `loom_publish_unpublish_and_is_published_never_leaves_stale_index`), and `CallerPins`
     // stripes plus the persistence-log lock (which only removes interleavings) are omitted.
     struct TierIndexModel {
-        index: loom::sync::Mutex<Option<Location>>,
+        index: Mutex<Option<Location>>,
         memory: ChunkTable,
         disk: ChunkTable,
     }
@@ -723,7 +738,7 @@ mod loom_tests {
             let memory = ChunkTable::new(1);
             drop(memory.allocate().unwrap().publish(block(1)));
             Arc::new(Self {
-                index: loom::sync::Mutex::new(Some(Self::source())),
+                index: Mutex::new(Some(Self::source())),
                 memory,
                 disk: ChunkTable::new(1),
             })
@@ -1103,14 +1118,22 @@ mod loom_tests {
     }
 }
 
-#[cfg(all(test, not(loom), any(feature = "shuttle", feature = "__fuzz")))]
+#[cfg(test)]
+#[cfg(all(not(loom), any(feature = "shuttle", feature = "__fuzz")))]
 mod at_rest_tests {
     use super::*;
     use crate::cache::FileVersionId;
+    #[cfg(feature = "shuttle")]
+    use crate::io::sync::thread;
+    use crate::io::test_schedule::TestSchedule;
 
     #[test]
+    #[expect(
+        clippy::mem_forget,
+        reason = "The test transfers the pin to the raw release path."
+    )]
     fn blocks_at_rest_distinguishes_held_releasing_and_both_invariant_corruptions() {
-        crate::io::test_schedule::TestSchedule::once(|| {
+        TestSchedule::once(|| {
             let table = ChunkTable::new(1);
             let chunk = ChunkId::new(0);
             let key = BlockKey::new(FileVersionId::new(1), 0);
@@ -1156,13 +1179,13 @@ mod at_rest_tests {
     #[cfg(feature = "shuttle")]
     #[test]
     fn concurrent_allocate_and_drop_never_reports_invariant_at_rest() {
-        crate::io::test_schedule::TestSchedule::iterations(256, || {
+        TestSchedule::iterations(256, || {
             let table = Arc::new(ChunkTable::new(1));
             let worker_table = Arc::clone(&table);
-            let worker = crate::io::sync::thread::spawn(move || {
+            let worker = thread::spawn(move || {
                 drop(worker_table.allocate().unwrap());
             });
-            crate::io::sync::thread::yield_now();
+            thread::yield_now();
             if let Err(ChunkAtRestError::Invariant(message)) = table.blocks_at_rest() {
                 panic!("concurrent allocate/drop reported false invariant: {message}");
             }

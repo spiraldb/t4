@@ -7,6 +7,7 @@ import contextlib
 import json
 import shutil
 import time
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -75,7 +76,7 @@ def cmd_run(args: argparse.Namespace) -> int:
     with contextlib.ExitStack() as run_cleanup:
 
         @contextlib.contextmanager
-        def phase_temp_dirs(parent_dirs: list[str], prefix: str) -> Any:
+        def phase_temp_dirs(parent_dirs: list[str], prefix: str) -> Iterator[list[Path]]:
             dirs = make_temp_dirs(parent_dirs, prefix)
             try:
                 if keep_temp_dirs:

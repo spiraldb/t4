@@ -1,3 +1,7 @@
+#![expect(
+    clippy::cast_possible_truncation,
+    reason = "The test fixtures use bounded ranges and low bytes for data patterns."
+)]
 //! Extended multi-waker and writer-panic teardown verification for [`RemoteCache::shutdown`].
 
 use std::sync::Mutex;
@@ -17,6 +21,7 @@ use super::*;
 use crate::cache::ChunkId;
 use crate::cache::policy::Admit;
 use crate::cache::policy::BlockRead;
+use crate::cache::policy::ClockPolicy;
 use crate::cache::policy::DiskHit;
 use crate::cache::policy::FixedPlacementPolicy;
 use crate::cache::policy::MemoryVictim;
@@ -76,7 +81,7 @@ impl Wake for TaskMutexWaker {
     }
 }
 
-type EvictGate = Arc<Mutex<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>>>;
+type EvictGate = Arc<Mutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>>>;
 type RemoteReadHook = Box<dyn Fn(&BlockRead<'_>) -> Option<Admit> + Send + Sync>;
 type AdmitHook = Box<dyn Fn(Tier, ChunkId, crate::cache::BlockKey) + Send + Sync>;
 type EvictHook = Box<dyn Fn(usize) + Send + Sync>;
@@ -193,7 +198,7 @@ impl GatedDiskEvict {
         dir: &std::path::Path,
         name: &str,
         source: Arc<TestStorage>,
-    ) -> (RemoteCache, std::sync::mpsc::Sender<()>) {
+    ) -> (RemoteCache, mpsc::Sender<()>) {
         let (cache, _, _, release_tx, _) = Self::build_and_park_with_gate(dir, name, source);
         (cache, release_tx)
     }
@@ -204,7 +209,7 @@ impl GatedDiskEvict {
         dir: &std::path::Path,
         name: &str,
         source: Arc<TestStorage>,
-    ) -> (RemoteCache, std::sync::mpsc::Sender<()>) {
+    ) -> (RemoteCache, mpsc::Sender<()>) {
         let (cache, release_tx) = Self::build_and_park(dir, name, source);
         Self::poll_ready_read(&cache, "q-1");
         (cache, release_tx)
@@ -218,7 +223,7 @@ impl GatedDiskEvict {
         RemoteCache,
         std::path::PathBuf,
         std::path::PathBuf,
-        std::sync::mpsc::Sender<()>,
+        mpsc::Sender<()>,
         EvictGate,
     ) {
         use std::sync::mpsc;
@@ -276,8 +281,8 @@ fn threaded_os_shutdown_polled_from_disk_queue_waiter_and_dropping_last_cache_do
     use std::time::Duration;
 
     struct ShutdownOnWake {
-        live_read: Mutex<Option<futures_util::future::BoxFuture<'static, ()>>>,
-        shutdown_fut: Mutex<Option<futures_util::future::BoxFuture<'static, crate::Result<()>>>>,
+        live_read: Mutex<Option<BoxFuture<'static, ()>>>,
+        shutdown_fut: Mutex<Option<BoxFuture<'static, crate::Result<()>>>>,
         q1_release_tx: Mutex<Option<mpsc::Sender<()>>>,
         saw_pending_on_waker_thread: AtomicBool,
         completed_on_writer_thread: AtomicBool,
@@ -362,8 +367,8 @@ fn threaded_os_shutdown_polled_from_disk_queue_waiter_and_dropping_last_cache_do
     let (q1_entered_tx, _q1_entered_rx) = mpsc::channel();
     let (q1_release_tx, q1_release_rx) = mpsc::channel();
     let f2 = cache.open("q-2", Some("v1".into()), mib);
-    let mut fut2: futures_util::future::BoxFuture<'static, ()> = Box::pin(async move {
-        let _ = f2.read(0..4096, None).await;
+    let mut fut2: BoxFuture<'static, ()> = Box::pin(async move {
+        drop(f2.read(0..4096, None).await);
     });
     let shutdown_cache = cache.clone();
     let probe = Arc::new(ShutdownOnWake {
@@ -554,6 +559,10 @@ fn threaded_os_concurrent_shutdown_poll_and_drop_under_task_mutex_does_not_deadl
 }
 
 #[test]
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "Older Clippy versions count the assertions in this scenario."
+)]
 fn threaded_os_writer_panic_unblocks_waiting_read_shutdown_and_drop() {
     use std::sync::atomic::AtomicBool;
     use std::sync::mpsc;
@@ -576,7 +585,7 @@ fn threaded_os_writer_panic_unblocks_waiting_read_shutdown_and_drop() {
         let gate_for_policy = Arc::clone(&gate);
         let panic_flag = Arc::new(AtomicBool::new(false));
         let panic_for_policy = Arc::clone(&panic_flag);
-        let cache = RemoteCache::builder(source.clone())
+        let cache = RemoteCache::builder(Arc::<TestStorage>::clone(&source))
             .with_memory_capacity(4 * mib)
             .with_disk_file(dir.path().join("panic-async.cache"), mib)
             .with_log_file(dir.path().join("panic-async.log"))
@@ -587,9 +596,10 @@ fn threaded_os_writer_panic_unblocks_waiting_read_shutdown_and_drop() {
                 HookedPlacement::new(FixedPlacementPolicy::new(sizes, Admit::Disk))
                     .with_evict_gate(Arc::clone(&gate_for_policy))
                     .with_on_admit(move |tier, _, _| {
-                        if tier == Tier::Disk && panic_flag.load(Ordering::Acquire) {
-                            panic!("injected disk on_admit panic");
-                        }
+                        assert!(
+                            !(tier == Tier::Disk && panic_flag.load(Ordering::Acquire)),
+                            "injected disk on_admit panic"
+                        );
                     })
             })
             .build()
@@ -756,9 +766,10 @@ fn threaded_os_writer_panic_unblocks_waiting_read_shutdown_and_drop() {
                 let panic_flag = Arc::clone(&panic_for_policy);
                 HookedPlacement::new(FixedPlacementPolicy::new(sizes, Admit::Disk)).with_on_admit(
                     move |tier, _, _| {
-                        if tier == Tier::Disk && panic_flag.load(Ordering::Acquire) {
-                            panic!("injected disk on_admit panic");
-                        }
+                        assert!(
+                            !(tier == Tier::Disk && panic_flag.load(Ordering::Acquire)),
+                            "injected disk on_admit panic"
+                        );
                     },
                 )
             })
@@ -796,7 +807,7 @@ fn threaded_os_writer_panic_unblocks_waiting_read_shutdown_and_drop() {
         let (done_tx, done_rx) = mpsc::channel();
         std::thread::spawn(move || {
             let post = cache.open("after-boom-before-drop", Some("v1".into()), mib);
-            let _ = block_on(post.read(0..4096, None)).unwrap();
+            drop(block_on(post.read(0..4096, None)).unwrap());
             drop(post);
             drop(cache);
             let _ = done_tx.send(());
@@ -826,29 +837,28 @@ fn disk_writer_panic_returns_memory_victims_to_policy_without_double_panic() {
         let gate_panic_readmit = Arc::new(AtomicBool::new(false));
         let pe = Arc::clone(&gate_panic_evict);
         let pr = Arc::clone(&gate_panic_readmit);
-        let cache = RemoteCache::builder(source.clone())
+        let cache = RemoteCache::builder(Arc::<TestStorage>::clone(&source))
             .with_memory_capacity(mib)
             .with_disk_file(dir.path().join(format!("armed-{panic_readmit}.cache")), mib)
             .with_direct_io(false)
             .with_placement_policy(move |sizes| {
                 let pe = Arc::clone(&pe);
                 let pr = Arc::clone(&pr);
-                HookedPlacement::new(crate::cache::policy::ClockPolicy::new(
-                    sizes.memory_chunks(),
-                    sizes.disk_chunks(),
-                ))
-                .with_remote_read(|read| (read.path() == b"a").then_some(Admit::Disk))
-                .with_on_admit(move |tier, _, _| {
-                    if tier == Tier::Memory && pr.swap(false, Ordering::AcqRel) {
-                        panic!("injected memory re-admit panic before policy records chunk");
-                    }
-                })
-                .with_disk_evict(move |_| {
-                    if pe.swap(false, Ordering::AcqRel) {
-                        panic!("injected disk eviction panic");
-                    }
-                })
-                .forcing_spill()
+                HookedPlacement::new(ClockPolicy::new(sizes.memory_chunks(), sizes.disk_chunks()))
+                    .with_remote_read(|read| (read.path() == b"a").then_some(Admit::Disk))
+                    .with_on_admit(move |tier, _, _| {
+                        assert!(
+                            !(tier == Tier::Memory && pr.swap(false, Ordering::AcqRel)),
+                            "injected memory re-admit panic before policy records chunk"
+                        );
+                    })
+                    .with_disk_evict(move |_| {
+                        assert!(
+                            !pe.swap(false, Ordering::AcqRel),
+                            "injected disk eviction panic"
+                        );
+                    })
+                    .forcing_spill()
             })
             .build()
             .unwrap();
@@ -946,7 +956,7 @@ fn post_shutdown_reads_serve_hits_without_growing_sealed_persistence_log() {
     let data = Bytes::from(vec![0x7Du8; mib as usize]);
     let source = TestStorage::bytes(data.clone());
 
-    let cache = RemoteCache::builder(source.clone())
+    let cache = RemoteCache::builder(Arc::<TestStorage>::clone(&source))
         .with_memory_capacity(4 * mib)
         .with_disk_file(&cache_path, 4 * mib)
         .with_log_file(&log_path)
@@ -1029,7 +1039,7 @@ fn post_shutdown_reads_serve_hits_without_growing_sealed_persistence_log() {
 
     // Reopening replays `disk-file` cleanly from the sealed log with zero remote fetches.
     let gets_before_reopen_hit = source.get_count();
-    let reopened = RemoteCache::builder(source.clone())
+    let reopened = RemoteCache::builder(Arc::<TestStorage>::clone(&source))
         .with_memory_capacity(4 * mib)
         .with_disk_file(&cache_path, 4 * mib)
         .with_log_file(&log_path)

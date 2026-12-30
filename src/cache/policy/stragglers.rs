@@ -163,6 +163,10 @@ struct HeardTimes {
 }
 
 impl HeardTimes {
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "The quantile selects the integer part of a sample index."
+    )]
     fn hear(&mut self, time: Duration, quantile: f64) {
         let us = Self::micros(time);
         if self.times.len() < RaceStragglers::HEARD {
@@ -192,6 +196,7 @@ mod tests {
     use crate::cache::BLOCK_SIZE_U64;
     use crate::cache::policy::BlockSource;
     use crate::cache::policy::ReadIntent;
+    use crate::io::test_schedule::TestSchedule;
 
     fn landed_get(bytes: u64, answered: Duration, received: Duration) -> IoEvent<'static> {
         IoEvent::new(
@@ -228,7 +233,7 @@ mod tests {
 
     #[test]
     fn races_a_normal_reads_gets_at_the_start_then_the_quantile_heard() {
-        crate::io::test_schedule::TestSchedule::once(|| {
+        TestSchedule::once(|| {
             let policy = RaceStragglers::at(0.9);
             for ms in 1..RaceStragglers::HEARD as u64 {
                 policy.on_io(&landed(ms));
@@ -256,10 +261,10 @@ mod tests {
     #[test]
     fn a_poisoned_sample_lock_still_accepts_samples_and_plans_reads() {
         let policy = RaceStragglers::default();
-        let _ = std::panic::catch_unwind(|| {
+        drop(std::panic::catch_unwind(|| {
             let _guard = policy.heard();
             panic!("interrupt a sample");
-        });
+        }));
         assert!(policy.heard.is_poisoned());
         for _ in 0..RaceStragglers::HEARD {
             policy.on_io(&landed(10));
@@ -270,7 +275,7 @@ mod tests {
 
     #[test]
     fn learns_from_the_latest_times() {
-        crate::io::test_schedule::TestSchedule::once(|| {
+        TestSchedule::once(|| {
             let policy = RaceStragglers::at(0.5);
             for _ in 0..RaceStragglers::HEARD {
                 policy.on_io(&landed(1000));
@@ -284,7 +289,7 @@ mod tests {
 
     #[test]
     fn small_gets_do_not_set_the_transfer_rate_for_large_gets() {
-        crate::io::test_schedule::TestSchedule::once(|| {
+        TestSchedule::once(|| {
             let policy = RaceStragglers::default();
             let small = 4096;
             let large = 4 * BLOCK_SIZE_U64;
@@ -437,11 +442,11 @@ mod tests {
 
     #[test]
     fn arbtest_trigger_is_monotonic_in_size_and_isolates_small_transfer_rates() {
-        crate::io::test_schedule::TestSchedule::once(|| {
+        TestSchedule::once(|| {
             arbtest::arbtest(|u| {
-                let q = f64::from(u.int_in_range(1u8..=99)?) / 100.0;
-                let policy = RaceStragglers::at(q);
-                let fast_small_only = RaceStragglers::at(q);
+                let quantile = f64::from(u.int_in_range(1u8..=99)?) / 100.0;
+                let policy = RaceStragglers::at(quantile);
+                let fast_small_only = RaceStragglers::at(quantile);
                 let steps = u.int_in_range(64usize..=160)?;
 
                 for _ in 0..steps {

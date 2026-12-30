@@ -186,7 +186,19 @@
           ciChecks =
             let
               craneLib = (crane.mkLib pkgs).overrideToolchain ciRustToolchain;
-              src = craneLib.cleanCargoSource ./.;
+              src = pkgs.lib.cleanSourceWith {
+                src = ./.;
+                filter =
+                  path: type:
+                  let
+                    rel = pkgs.lib.removePrefix "${toString ./.}/" (toString path);
+                  in
+                  rel == "clippy.toml" || rel == "deny.toml" || craneLib.filterCargoSources path type;
+              };
+              lintSrc = pkgs.lib.cleanSourceWith {
+                src = ./.;
+                filter = path: _: !(builtins.elem (baseNameOf path) [ "target" ".git" ]);
+              };
               fmtSrc = pkgs.lib.cleanSourceWith {
                 src = ./.;
                 filter =
@@ -273,20 +285,24 @@
                 }
               );
 
-              # Type-checks bench (including query-bench), ephyra, and fuzz, and runs query-bench,
+              # Checks workspace lints and dependencies, then runs query-bench,
               # t4's Linux non-io_uring GenericIoDriver tests, and ephyra's fixed-seed suite.
               workspaceArgs = commonArgs // {
                 pname = "t4-workspace";
                 cargoExtraArgs = "--locked --offline --workspace --all-features";
                 # Provides libclang and C headers for workspace C/FFI build scripts.
-                nativeBuildInputs = [ pkgs.rustPlatform.bindgenHook ];
+                nativeBuildInputs = [
+                  pkgs.rustPlatform.bindgenHook
+                  pkgs.cargo-deny
+                ];
                 doCheck = false;
                 buildPhaseCargoCommand = ''
-                  cargoWithProfile check --locked --offline --workspace --all-targets --all-features
+                  cargoWithProfile clippy --locked --offline --workspace --all-targets --all-features -- -D warnings
                   cargoWithProfile test --locked --offline --package t4-bench --features query-bench --all-targets
-                  cargoWithProfile check --locked --offline --package t4 --no-default-features --features object-store --all-targets
+                  cargoWithProfile clippy --locked --offline --package t4 --no-default-features --features object-store --all-targets -- -D warnings
                   cargoWithProfile test --locked --offline --package t4 --no-default-features --features object-store --lib
-                  RUSTFLAGS="--cfg t4_simulated" cargoWithProfile check --locked --offline --package t4-fuzz --bins
+                  RUSTFLAGS="--cfg t4_simulated" cargoWithProfile clippy --locked --offline --package t4-fuzz --bins -- -D warnings
+                  cargo deny --workspace --offline check bans licenses sources
                   EPHYRA_SEED=1 EPHYRA_TESTS=20000 cargoWithProfile test --locked --offline --package t4-ephyra
                 '';
               };
@@ -321,6 +337,20 @@
                     taplo fmt --check
                     yamllint -c .yamllint.yaml .github .yamllint.yaml
                     ruff format --no-cache --check bench/ci
+                    touch "$out"
+                  '';
+              lint =
+                pkgs.runCommand "t4-lint"
+                  {
+                    nativeBuildInputs = [
+                      pkgs.ruff
+                      pkgs.typos
+                    ];
+                  }
+                  ''
+                    cd "${lintSrc}"
+                    typos
+                    ruff check --no-cache bench/ci
                     touch "$out"
                   '';
               deslop =
@@ -518,6 +548,8 @@
           devShells.ci = pkgs.mkShell {
             packages = [
               ciRustToolchain
+              pkgs.cargo-deny
+              pkgs.typos
               pkgs.ruff
               pkgs.taplo
               pkgs.yamllint
@@ -536,6 +568,8 @@
           devShells.default = pkgs.mkShell {
             packages = [
               rustToolchain
+              pkgs.cargo-deny
+              pkgs.typos
               pkgs.ruff
               pkgs.taplo
               pkgs.yamllint

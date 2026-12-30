@@ -1,3 +1,7 @@
+#![expect(
+    clippy::unwrap_in_result,
+    reason = "An unexpected result fails the scenario."
+)]
 use std::collections::BTreeMap;
 use std::collections::VecDeque;
 use std::fmt;
@@ -732,7 +736,7 @@ impl ChaosObjectStore {
 
     /// Deletes from the backing `InMemory` store directly without notifying `T4Caching`.
     fn delete_behind(&self, location: &Path) {
-        let _ = self.apply_delete_inner(location, MutationOrigin::ExternalBehind);
+        drop(self.apply_delete_inner(location, MutationOrigin::ExternalBehind));
     }
 
     fn read_backing_direct(&self, location: &Path) -> Option<Bytes> {
@@ -819,7 +823,7 @@ impl ChaosObjectStore {
             .put_opts(location, payload, opts)
             .now_or_never()
             .expect("InMemory put_opts is immediate")?;
-        if let Some(ref oracle) = self.oracle
+        if let Some(oracle) = &self.oracle
             && let Some(path_idx) = oracle.catalog().path_index(location)
         {
             let answer = self
@@ -854,7 +858,7 @@ impl ChaosObjectStore {
             .delete(location)
             .now_or_never()
             .expect("InMemory delete is immediate");
-        if let Some(ref oracle) = self.oracle
+        if let Some(oracle) = &self.oracle
             && let Some(path_idx) = oracle.catalog().path_index(location)
         {
             oracle.record_store_delete(path_idx, origin);
@@ -1042,10 +1046,10 @@ impl ObjectStore for ChaosObjectStore {
             self.next_fault(location, &options)
         };
         if let Some(ProxyFault::ExternalOverwriteOnRange {
-            ref target,
-            ref trigger_range,
-            ref replacement,
-        }) = fault
+            target,
+            trigger_range,
+            replacement,
+        }) = &fault
         {
             if options.range == Some(GetRange::Bounded(trigger_range.clone())) {
                 self.write_behind(target, replacement.clone());
@@ -1104,18 +1108,14 @@ impl ObjectStore for ChaosObjectStore {
         let body = answer.bytes().await?;
 
         let fault = fault.or_else(|| {
-            if chaos
+            (chaos
                 && self.inject_chaos_stream_errors.load(Ordering::Acquire)
                 && body.len() >= 1024
-                && self.rng.chance(1, 14)
-            {
-                Some(ProxyFault::MidStreamError {
-                    first_chunk_bytes: 512,
-                    kind: MidStreamErrorKind::Generic,
-                })
-            } else {
-                None
-            }
+                && self.rng.chance(1, 14))
+            .then(|| ProxyFault::MidStreamError {
+                first_chunk_bytes: 512,
+                kind: MidStreamErrorKind::Generic,
+            })
         });
 
         if let Some(fault) = fault {
@@ -1168,7 +1168,7 @@ impl ObjectStore for ChaosObjectStore {
                             .delete(&path)
                             .now_or_never()
                             .expect("InMemory delete is immediate");
-                        if let Some(ref oracle) = oracle
+                        if let Some(oracle) = &oracle
                             && let Some(path_idx) = oracle.catalog().path_index(&path)
                         {
                             oracle.record_store_delete(path_idx, MutationOrigin::LocalCache);

@@ -137,6 +137,10 @@ impl Drop for AlignedBuf {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "The test fixtures use bounded ranges and low bytes for data patterns."
+)]
 mod tests {
     use std::sync::atomic::AtomicBool;
     use std::sync::atomic::Ordering;

@@ -1,8 +1,9 @@
 use super::*;
+use crate::io::test_schedule::TestSchedule;
 
 #[test]
 fn completed_read_advances_the_floor_before_join() {
-    crate::io::test_schedule::TestSchedule::once(|| {
+    TestSchedule::once(|| {
         let settings = SharedSettings::new(1);
         let mut run = ScenarioRun::start(&settings);
         let read = ScenarioRead::new(0, None);
@@ -60,7 +61,7 @@ fn only_a_client_barrier_after_shutdown_can_excuse_log_loss() {
             polls: 255,
         },
     ] {
-        crate::io::test_schedule::TestSchedule::once(move || {
+        TestSchedule::once(move || {
             let settings = SharedSettings::new(3).on_disk();
             let mut run = ScenarioRun::start(&settings);
             let read = Read {
@@ -126,7 +127,7 @@ fn only_a_client_barrier_after_shutdown_can_excuse_log_loss() {
 #[test]
 fn held_client_slices_leave_a_transport_reserve_across_owner_rounds() {
     use SharedOperation::*;
-    crate::io::test_schedule::TestSchedule::once(|| {
+    TestSchedule::once(|| {
         let page = crate::PAGE_SIZE_U64;
         let settings = SharedSettings::new(2).with_region_bytes(16 * page);
         let mut run = ScenarioRun::start(&settings);
@@ -176,7 +177,7 @@ fn held_client_slices_leave_a_transport_reserve_across_owner_rounds() {
 #[test]
 fn overlapping_shutdown_requires_the_earlier_retirement_receipt() {
     use SharedOperation::*;
-    crate::io::test_schedule::TestSchedule::once(|| {
+    TestSchedule::once(|| {
         let settings = SharedSettings::new(2);
         let mut run = ScenarioRun::start(&settings);
         run.apply(
@@ -220,7 +221,7 @@ fn overlapping_shutdown_requires_the_earlier_retirement_receipt() {
 fn closed_client_retries_compatible_conditional_retirements_on_warm_metadata() {
     use SharedOperation::*;
     for not_modified in [false, true] {
-        crate::io::test_schedule::TestSchedule::once(move || {
+        TestSchedule::once(move || {
             let settings = SharedSettings::new(2);
             let mut run = ScenarioRun::start(&settings);
             run.apply(
@@ -272,7 +273,7 @@ fn closed_client_retries_compatible_conditional_retirements_on_warm_metadata() {
 #[test]
 fn adapter_reads_confirm_the_snapshot_before_return() {
     use SharedOperation::*;
-    crate::io::test_schedule::TestSchedule::once(|| {
+    TestSchedule::once(|| {
         let settings = SharedSettings::new(2);
         let mut run = ScenarioRun::start(&settings);
         run.apply(
@@ -341,7 +342,7 @@ fn a_stream_error_confirms_the_same_generation_as_a_warm_read() {
     use crate::cache::storage::PathRetirement;
     use crate::cache::t4_caching::known_files::KnownFiles;
 
-    crate::io::test_schedule::TestSchedule::once(|| {
+    TestSchedule::once(|| {
         let settings = SharedSettings::new(2);
         let mut run = ScenarioRun::start(&settings);
         run.apply(
@@ -383,31 +384,28 @@ fn a_stream_error_confirms_the_same_generation_as_a_warm_read() {
 #[test]
 fn self_rename_leaves_no_live_version_at_the_retirement_floor() {
     use SharedOperation::*;
-    crate::io::test_schedule::TestSchedule::once_panics(
-        "known size 64 of file 0 predates floor 2",
-        || {
-            let settings = SharedSettings::new(2);
-            let mut run = ScenarioRun::start(&settings);
-            run.apply(
-                1,
-                &WriteBehind {
-                    file: 0,
-                    size: Some(64),
-                },
-            );
-            run.apply(
-                2,
-                &Rename {
-                    process: 1,
-                    from: 0,
-                    to: 0,
-                    if_not_exists: false,
-                },
-            );
-            assert_eq!(run.floor(0), 2);
-            run.model.check_size(0, run.floor(0), 0, 64);
-        },
-    );
+    TestSchedule::once_panics("known size 64 of file 0 predates floor 2", || {
+        let settings = SharedSettings::new(2);
+        let mut run = ScenarioRun::start(&settings);
+        run.apply(
+            1,
+            &WriteBehind {
+                file: 0,
+                size: Some(64),
+            },
+        );
+        run.apply(
+            2,
+            &Rename {
+                process: 1,
+                from: 0,
+                to: 0,
+                if_not_exists: false,
+            },
+        );
+        assert_eq!(run.floor(0), 2);
+        run.model.check_size(0, run.floor(0), 0, 64);
+    });
 }
 
 #[test]
@@ -415,7 +413,7 @@ fn concurrent_forwarded_match_only_witnesses_the_returned_version() {
     use SharedOperation::*;
 
     use super::super::Condition;
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         let settings = SharedSettings::new(2);
         let mut run = ScenarioRun::start(&settings);
         let write = |size| WriteBehind {
@@ -456,7 +454,7 @@ fn concurrent_forwarded_match_only_witnesses_the_returned_version() {
 #[test]
 fn aborted_uploads_and_create_conflicts_do_not_flush_a_disconnected_client() {
     use SharedOperation::*;
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         let settings = SharedSettings::new(2).on_disk();
         let mut run = ScenarioRun::start(&settings);
         for file in 0..2 {
@@ -523,7 +521,7 @@ fn aborted_uploads_and_create_conflicts_do_not_flush_a_disconnected_client() {
 #[test]
 fn spawned_forget_can_reach_the_owner_after_reconnection() {
     use SharedOperation::*;
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         let settings = SharedSettings::new(2).on_disk();
         let mut run = ScenarioRun::start(&settings);
         run.apply(1, &Drop { process: 0 });

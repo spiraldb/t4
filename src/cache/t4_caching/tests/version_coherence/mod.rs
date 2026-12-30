@@ -13,6 +13,8 @@ use object_store::RenameOptions;
 use object_store::RenameTargetMode;
 
 use super::*;
+#[cfg(feature = "shuttle")]
+use crate::cache::cache_stores::TestTransport;
 use crate::io::test_schedule::TestSchedule;
 
 mod metadata;
@@ -82,7 +84,7 @@ fn shared_pair() -> (CacheDirectory, Arc<CountingStore>, T4Caching, T4Caching) {
     let dir = CacheDirectory::new();
     let inner = Arc::new(CountingStore::default());
     #[cfg(feature = "shuttle")]
-    let transport = crate::cache::cache_stores::TestTransport::default();
+    let transport = TestTransport::default();
     let build = |cap| {
         let builder = dir
             .builder(&inner)

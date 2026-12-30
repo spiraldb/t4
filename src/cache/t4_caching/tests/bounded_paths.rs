@@ -1,4 +1,7 @@
 use super::*;
+#[cfg(feature = "shuttle")]
+use crate::cache::cache_stores::TestTransport;
+use crate::io::test_schedule::TestSchedule;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct SpiralFetchToken(u64);
@@ -153,7 +156,7 @@ fn spiral_get(
 
 #[test]
 fn bounded_builder_rejects_zero_max_tracked_paths_and_checks_defaults_and_debug() {
-    crate::io::test_schedule::TestSchedule::once(|| {
+    TestSchedule::once(|| {
         let dir = CacheDirectory::new();
         let inner = Arc::new(CountingStore::default());
         let builder = dir.builder(&inner).with_max_tracked_paths(0);
@@ -188,11 +191,7 @@ fn bounded_builder_rejects_zero_max_tracked_paths_and_checks_defaults_and_debug(
             T4CachingBuilder::DEFAULT_MIN_TRACKED_PATHS
         );
         assert_eq!(
-            crate::cache::storage::ObjectCache::default_tracked_paths(
-                std::num::NonZeroU32::new(2).unwrap(),
-                20_000,
-            )
-            .get(),
+            ObjectCache::default_tracked_paths(NonZeroU32::new(2).unwrap(), 20_000,).get(),
             4 * 20_002
         );
     });
@@ -200,7 +199,7 @@ fn bounded_builder_rejects_zero_max_tracked_paths_and_checks_defaults_and_debug(
 
 #[test]
 fn bounded_path_table_and_known_files_under_churn_and_discard_compaction() {
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         let dir = CacheDirectory::new();
         let inner = Arc::new(CountingStore::default());
         let store = dir
@@ -304,7 +303,7 @@ fn bounded_path_table_and_known_files_under_churn_and_discard_compaction() {
 
 #[test]
 fn warm_handle_misses_after_fifo_eviction_and_store_overwrite() {
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         let dir = CacheDirectory::new();
         let inner = Arc::new(CountingStore::default());
         let store = dir
@@ -332,8 +331,12 @@ fn warm_handle_misses_after_fifo_eviction_and_store_overwrite() {
 }
 
 #[test]
+#[expect(
+    clippy::cognitive_complexity,
+    reason = "The assertions follow one scenario in execution order."
+)]
 fn bounded_local_overwrite_eviction_stale_open_listed_and_epoch_protection() {
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         let dir = CacheDirectory::new();
         let inner = Arc::new(CountingStore::default());
         let store = dir
@@ -382,7 +385,7 @@ fn bounded_local_overwrite_eviction_stale_open_listed_and_epoch_protection() {
         // with `Precondition` on the inner store with zero HEADs.
         inner.take_asked();
         let stale_if_match = GetOptions {
-            if_match: meta_a1.e_tag.clone(),
+            if_match: meta_a1.e_tag,
             range: Some(GetRange::Bounded(0..64)),
             ..GetOptions::default()
         };
@@ -426,7 +429,7 @@ fn bounded_local_overwrite_eviction_stale_open_listed_and_epoch_protection() {
         let racing = store.open_listed(meta_a2.clone());
         let reader = thread::spawn(move || block_on(racing.read(0..64, None)).unwrap());
         entered_rx.recv().unwrap();
-        block_on(store.put(&path_b, b_bytes.clone().into())).unwrap(); // bumps epoch on unrelated path
+        block_on(store.put(&path_b, b_bytes.into())).unwrap(); // bumps epoch on unrelated path
         drop(release_tx);
         assert_eq!(reader.join().unwrap(), a2_bytes.slice(0..64));
         inner.take_asked();
@@ -499,7 +502,7 @@ fn bounded_local_overwrite_eviction_stale_open_listed_and_epoch_protection() {
 
 #[test]
 fn bounded_overwritten_zero_byte_object_rejects_old_etag_without_head() {
-    crate::io::test_schedule::TestSchedule::once(|| {
+    TestSchedule::once(|| {
         for local_overwrite in [false, true] {
             let inner = Arc::new(CountingStore::default());
             let store = T4Caching::builder(Arc::clone(&inner) as Arc<dyn ObjectStore>)
@@ -562,7 +565,7 @@ fn bounded_overwritten_zero_byte_object_rejects_old_etag_without_head() {
 
 #[test]
 fn bounded_spiral_get_only_store_stays_head_free_across_eviction_and_shared_client() {
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         let dir = CacheDirectory::new();
         let router = GetOnlyRouter::direct();
 
@@ -577,7 +580,7 @@ fn bounded_spiral_get_only_store_stays_head_free_across_eviction_and_shared_clie
         let etag_b = meta_b.e_tag.clone().unwrap();
 
         #[cfg(feature = "shuttle")]
-        let transport = crate::cache::cache_stores::TestTransport::default();
+        let transport = TestTransport::default();
 
         let build_shared = |router: &Arc<GetOnlyRouter>| {
             let builder = dir
@@ -853,7 +856,7 @@ fn bounded_listed_reads_coalesce_under_memory_and_discard_serve_disk_offline_and
 
 #[test]
 fn bounded_restart_with_smaller_max_tracked_paths_preserves_warm_blocks_and_version_ids() {
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         let dir = CacheDirectory::new();
         let inner = Arc::new(CountingStore::default());
         let payloads: Vec<Bytes> = (0..5)
@@ -934,7 +937,7 @@ fn bounded_restart_with_smaller_max_tracked_paths_preserves_warm_blocks_and_vers
 
 #[test]
 fn bounded_path_rewriting_router_isolates_identical_etags_across_stores() {
-    crate::io::test_schedule::TestSchedule::once(|| {
+    TestSchedule::once(|| {
         let raw_table = Path::from("table");
         let router = GetOnlyRouter::rewriting_to(raw_table.clone());
         let template_meta = router.seed(&raw_table, &Bytes::from_static(b"AAA"));
@@ -1179,7 +1182,7 @@ fn discarded_reads_leave_disk_metadata_unchanged_after_restart() {
 
 #[test]
 fn bounded_evicted_replacement_retires_spilling_older_memory_victim_across_restart() {
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         let dir = CacheDirectory::new();
         let inner = Arc::new(CountingStore::default());
         let build = |cap: usize| {
@@ -1267,7 +1270,7 @@ fn bounded_evicted_replacement_retires_spilling_older_memory_victim_across_resta
 #[cfg(feature = "shuttle")]
 #[test]
 fn bounded_shuttle_concurrent_reads_and_evictions_under_small_cap() {
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         let dir = CacheDirectory::new();
         let inner = Arc::new(CountingStore::default());
         let payloads: Vec<Bytes> = (0..4).map(|i| file_bytes(8192, (i + 5) as u8)).collect();
@@ -1313,67 +1316,63 @@ fn bounded_shuttle_concurrent_reads_and_evictions_under_small_cap() {
 #[cfg(feature = "shuttle")]
 #[test]
 fn shuttle_first_put_racing_open_listed_never_restores_stale_metadata() {
-    crate::io::test_schedule::TestSchedule::check_with_default_seeds(
-        &[12074813638214461241],
-        500,
-        || {
-            let inner = Arc::new(CountingStore::default());
-            let store = T4Caching::builder(inner.clone())
-                .with_memory_capacity(4 * MIB)
-                .with_max_tracked_paths(1)
-                .build()
-                .unwrap();
-            let a = Path::from("a");
-            put(inner.as_ref(), &a, &Bytes::from_static(b"old"));
-            let old = block_on(store.head(&a)).unwrap();
-            assert_eq!(get_range(&store, &a, 0..3), Bytes::from_static(b"old"));
-            let clone = store.clone();
-            let worker = thread::spawn(move || {
-                clone.open_listed(old);
-            });
-            block_on(store.put(&a, Bytes::from_static(b"new").into())).unwrap();
-            worker.join().unwrap();
-            assert_eq!(get_range(&store, &a, 0..3), Bytes::from_static(b"new"));
-        },
-    );
+    TestSchedule::check_with_default_seeds(&[12074813638214461241], 500, || {
+        let inner = Arc::new(CountingStore::default());
+        let store = T4Caching::builder(Arc::<CountingStore>::clone(&inner))
+            .with_memory_capacity(4 * MIB)
+            .with_max_tracked_paths(1)
+            .build()
+            .unwrap();
+        let a = Path::from("a");
+        put(inner.as_ref(), &a, &Bytes::from_static(b"old"));
+        let old = block_on(store.head(&a)).unwrap();
+        assert_eq!(get_range(&store, &a, 0..3), Bytes::from_static(b"old"));
+        let clone = store.clone();
+        let worker = thread::spawn(move || {
+            clone.open_listed(old);
+        });
+        block_on(store.put(&a, Bytes::from_static(b"new").into())).unwrap();
+        worker.join().unwrap();
+        assert_eq!(get_range(&store, &a, 0..3), Bytes::from_static(b"new"));
+    });
 }
 
 #[cfg(feature = "shuttle")]
 #[test]
 fn shuttle_put_racing_unverified_hit_never_promotes_overwritten_version() {
-    crate::io::test_schedule::TestSchedule::check_with_default_seeds(
-        &[4661820167612157615],
-        1000,
-        || {
-            let inner = Arc::new(CountingStore::default());
-            let store = T4Caching::builder(inner.clone())
-                .with_memory_capacity(4 * MIB)
-                .with_max_tracked_paths(1)
-                .build()
-                .unwrap();
-            let a = Path::from("a");
-            let b = Path::from("b");
-            put(inner.as_ref(), &a, &Bytes::from_static(b"old"));
-            put(inner.as_ref(), &b, &Bytes::from_static(b"bbb"));
-            let old = block_on(store.head(&a)).unwrap();
-            assert_eq!(get_range(&store, &a, 0..3), Bytes::from_static(b"old"));
-            block_on(store.head(&b)).unwrap();
-            let file = store.open_listed(old);
-            let worker = thread::spawn(move || block_on(file.read(0..3, None)));
-            block_on(store.put(&a, Bytes::from_static(b"new").into())).unwrap();
-            match worker.join().unwrap() {
-                Ok(bytes) => assert_eq!(bytes, Bytes::from_static(b"old")),
-                Err(object_store::Error::Precondition { .. }) => {}
-                Err(other) => panic!("unexpected racing handle outcome: {other:?}"),
-            }
-            assert_eq!(get_range(&store, &a, 0..3), Bytes::from_static(b"new"));
-        },
-    );
+    TestSchedule::check_with_default_seeds(&[4661820167612157615], 1000, || {
+        let inner = Arc::new(CountingStore::default());
+        let store = T4Caching::builder(Arc::<CountingStore>::clone(&inner))
+            .with_memory_capacity(4 * MIB)
+            .with_max_tracked_paths(1)
+            .build()
+            .unwrap();
+        let a = Path::from("a");
+        let b = Path::from("b");
+        put(inner.as_ref(), &a, &Bytes::from_static(b"old"));
+        put(inner.as_ref(), &b, &Bytes::from_static(b"bbb"));
+        let old = block_on(store.head(&a)).unwrap();
+        assert_eq!(get_range(&store, &a, 0..3), Bytes::from_static(b"old"));
+        block_on(store.head(&b)).unwrap();
+        let file = store.open_listed(old);
+        let worker = thread::spawn(move || block_on(file.read(0..3, None)));
+        block_on(store.put(&a, Bytes::from_static(b"new").into())).unwrap();
+        match worker.join().unwrap() {
+            Ok(bytes) => assert_eq!(bytes, Bytes::from_static(b"old")),
+            Err(object_store::Error::Precondition { .. }) => {}
+            Err(other) => panic!("unexpected racing handle outcome: {other:?}"),
+        }
+        assert_eq!(get_range(&store, &a, 0..3), Bytes::from_static(b"new"));
+    });
 }
 
 #[test]
+#[expect(
+    clippy::cognitive_complexity,
+    reason = "The assertions follow one scenario in execution order."
+)]
 fn bounded_if_match_get_opts_promotes_after_write_overflow_and_concurrent_put() {
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         let dir = CacheDirectory::new();
         let inner = Arc::new(CountingStore::default());
         let store = dir
@@ -1383,23 +1382,22 @@ fn bounded_if_match_get_opts_promotes_after_write_overflow_and_concurrent_put() 
             .build()
             .unwrap();
 
-        let if_match_range =
-            |store: &T4Caching, path: &Path, etag: &str, range: std::ops::Range<u64>| {
-                block_on(async {
-                    store
-                        .get_opts(
-                            path,
-                            GetOptions {
-                                if_match: Some(etag.to_owned()),
-                                range: Some(GetRange::Bounded(range)),
-                                ..GetOptions::default()
-                            },
-                        )
-                        .await?
-                        .bytes()
-                        .await
-                })
-            };
+        let if_match_range = |store: &T4Caching, path: &Path, etag: &str, range: Range<u64>| {
+            block_on(async {
+                store
+                    .get_opts(
+                        path,
+                        GetOptions {
+                            if_match: Some(etag.to_owned()),
+                            range: Some(GetRange::Bounded(range)),
+                            ..GetOptions::default()
+                        },
+                    )
+                    .await?
+                    .bytes()
+                    .await
+            })
+        };
 
         let (path_a, path_b, path_c, path_d) = (
             Path::from("if-match/a"),
@@ -1433,14 +1431,14 @@ fn bounded_if_match_get_opts_promotes_after_write_overflow_and_concurrent_put() 
         assert_ne!(tag_a1, tag_a2);
         inner.take_asked();
 
-        let _ = store.open_listed(meta_a1);
+        drop(store.open_listed(meta_a1));
         assert!(matches!(
             if_match_range(&store, &path_a, &tag_a1, 0..64),
             Err(object_store::Error::Precondition { .. })
         ));
         assert_eq!(inner.take_asked(), [bounded(0..4096)]);
 
-        let _ = store.open_listed(meta_a2.clone());
+        drop(store.open_listed(meta_a2.clone()));
         for range in [0..64, 64..128, 128..192, 192..256] {
             assert_eq!(
                 if_match_range(&store, &path_a, &tag_a2, range.clone()).unwrap(),
@@ -1471,7 +1469,7 @@ fn bounded_if_match_get_opts_promotes_after_write_overflow_and_concurrent_put() 
         block_on(store.put(&path_c, c1.clone().into())).unwrap();
         inner.take_asked();
 
-        let _ = store.open_listed(meta_d1.clone());
+        drop(store.open_listed(meta_d1.clone()));
         for range in [0..64, 64..128, 128..192, 192..256] {
             assert_eq!(
                 if_match_range(&store, &path_d, &tag_d1, range.clone()).unwrap(),
@@ -1487,7 +1485,7 @@ fn bounded_if_match_get_opts_promotes_after_write_overflow_and_concurrent_put() 
         // subsequent `head()` and `get()` see `a3`, never pre-write `a2`.
         assert_eq!(get_range(&store, &path_b, 0..64), b1.slice(0..64));
         assert_eq!(get_range(&store, &path_c, 0..64), c1.slice(0..64));
-        let _ = store.open_listed(meta_a2);
+        drop(store.open_listed(meta_a2));
         let (captured_tx, captured_rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::channel::<()>();
         inner.next_body(move |bytes| {
@@ -1588,40 +1586,40 @@ fn bounded_if_match_get_opts_promotes_after_write_overflow_and_concurrent_put() 
 
 #[test]
 fn second_chance_keeps_a_hot_path_and_reclaims_unlogged_blocks() {
-    crate::io::test_schedule::TestSchedule::once(|| {
+    TestSchedule::once(|| {
         for hinted in [false, true] {
             let inner = Arc::new(CountingStore::default());
-            let store = T4Caching::builder(inner.clone())
+            let store = T4Caching::builder(Arc::<CountingStore>::clone(&inner))
                 .with_memory_capacity(8 * MIB)
                 .with_max_tracked_paths(2)
                 .build()
                 .unwrap();
             let bytes = file_bytes(4096, 1);
-            let [a, b, c] = ["a", "b", "c"].map(Path::from);
-            for path in [&a, &b, &c] {
+            let [path_a, path_b, path_c] = ["a", "b", "c"].map(Path::from);
+            for path in [&path_a, &path_b, &path_c] {
                 put(inner.as_ref(), path, &bytes);
             }
-            let handle = block_on(store.open(&a)).unwrap();
+            let handle = block_on(store.open(&path_a)).unwrap();
             assert_eq!(block_on(handle.read(0..4096, None)).unwrap(), bytes);
-            assert_eq!(get_range(&store, &b, 0..4096), bytes);
+            assert_eq!(get_range(&store, &path_b, 0..4096), bytes);
             if hinted {
                 assert_eq!(handle.try_read_memory(0..4096), Some(bytes.clone()));
                 assert_eq!(handle.try_read_memory(0..4096), Some(bytes.clone()));
             } else {
                 // Open a fresh listed handle whose version_hint is empty so `try_read_memory`
                 // resolves `a` via `PathTable::find` (`BoundedPathMap::read`), whereas passive
-                // `store.known_size(&a)` uses `BoundedPathMap::peek` without perturbing recency.
-                assert_eq!(block_on(store.known_size(&a)), Some(4096));
-                let unhinted = store.open_listed(block_on(inner.head(&a)).unwrap());
+                // `store.known_size(&path_a)` uses `BoundedPathMap::peek` without perturbing recency.
+                assert_eq!(block_on(store.known_size(&path_a)), Some(4096));
+                let unhinted = store.open_listed(block_on(inner.head(&path_a)).unwrap());
                 assert_eq!(unhinted.try_read_memory(0..4096), Some(bytes.clone()));
             }
-            assert_eq!(get_range(&store, &c, 0..4096), bytes);
-            assert_eq!(block_on(store.known_size(&b)), None);
+            assert_eq!(get_range(&store, &path_c, 0..4096), bytes);
+            assert_eq!(block_on(store.known_size(&path_b)), None);
             assert_eq!(handle.try_read_memory(0..4096), Some(bytes.clone()));
             // The next pass must see another hint hit after it clears the bit.
-            assert_eq!(get_range(&store, &b, 0..4096), bytes);
-            assert_eq!(block_on(store.known_size(&c)), None);
-            assert_eq!(handle.try_read_memory(0..4096), Some(bytes.clone()));
+            assert_eq!(get_range(&store, &path_b, 0..4096), bytes);
+            assert_eq!(block_on(store.known_size(&path_c)), None);
+            assert_eq!(handle.try_read_memory(0..4096), Some(bytes));
             #[cfg(feature = "shuttle")]
             assert_eq!(
                 store

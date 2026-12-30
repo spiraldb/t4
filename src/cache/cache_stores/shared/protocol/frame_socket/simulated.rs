@@ -13,6 +13,7 @@ use crate::io::sync::Condvar;
 use crate::io::sync::Mutex;
 use crate::io::sync::mpsc;
 use crate::io::sync::thread;
+use crate::io::time::Clock;
 
 struct ListenerRegistration {
     file: FileIdentity,
@@ -21,7 +22,7 @@ struct ListenerRegistration {
 
 #[derive(Clone, Default)]
 pub(crate) struct Transport {
-    clock: crate::io::time::Clock,
+    clock: Clock,
     listeners: Arc<Mutex<Vec<ListenerRegistration>>>,
     fail_listen: Arc<Mutex<bool>>,
     handshakes: Arc<(Mutex<bool>, Condvar)>,
@@ -31,9 +32,15 @@ pub(crate) struct Transport {
     region_bytes: Option<u64>,
     coalesces_frames: bool,
 }
+
+#[expect(
+    clippy::unwrap_in_result,
+    clippy::unwrap_used,
+    reason = "A poisoned lock invalidates the queue state."
+)]
 impl Transport {
     #[cfg(feature = "object-store")]
-    pub(crate) fn clock(&self) -> &crate::io::time::Clock {
+    pub(crate) fn clock(&self) -> &Clock {
         &self.clock
     }
 
@@ -213,11 +220,17 @@ pub(in crate::cache::cache_stores::shared) struct FrameSocket {
     life: Arc<()>,
     partial: bool,
     sender_limits: Option<(usize, usize)>,
-    clock: crate::io::time::Clock,
+    clock: Clock,
     timeout: Arc<Mutex<Option<Duration>>>,
     loses_wakeups: bool,
     coalesces_frames: bool,
 }
+
+#[expect(
+    clippy::unwrap_in_result,
+    clippy::unwrap_used,
+    reason = "A poisoned lock invalidates the queue state."
+)]
 impl FrameSocket {
     const FRAGMENT_STEPS: [usize; 6] = [3, 7, Self::CAPACITY, 1, 19, Self::CAPACITY];
 
@@ -275,15 +288,15 @@ impl FrameSocket {
         Self::pair_on(Default::default(), false, false)
     }
     fn pair_on(
-        clock: crate::io::time::Clock,
+        clock: Clock,
         loses_wakeups: bool,
         coalesces_frames: bool,
     ) -> io::Result<(Self, Self)> {
         let (a, b) = (Arc::new(Pipe::default()), Arc::new(Pipe::default()));
         Ok((
             Self {
-                incoming: a.clone(),
-                outgoing: b.clone(),
+                incoming: Arc::clone(&a),
+                outgoing: Arc::clone(&b),
                 life: Arc::new(()),
                 partial: false,
                 sender_limits: None,
@@ -298,7 +311,7 @@ impl FrameSocket {
                 life: Arc::new(()),
                 partial: false,
                 sender_limits: None,
-                clock: clock.clone(),
+                clock,
                 timeout: Arc::new(Mutex::new(None)),
                 loses_wakeups,
                 coalesces_frames,
@@ -421,6 +434,12 @@ impl FrameSocket {
         self.incoming.state.lock().unwrap().descriptors.take()
     }
 }
+
+#[expect(
+    clippy::unwrap_in_result,
+    clippy::unwrap_used,
+    reason = "A poisoned lock invalidates the queue state."
+)]
 impl Read for &FrameSocket {
     fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
         let timeout = *self.timeout.lock().unwrap();

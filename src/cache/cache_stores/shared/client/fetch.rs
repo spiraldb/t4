@@ -72,6 +72,10 @@ impl ClientFetch {
         self.spec.late_race()
     }
 
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "The response offset lies within the allocated span."
+    )]
     pub(in crate::cache::cache_stores) async fn land(&mut self, mut piece: Bytes) -> Result<()> {
         if let Some(span) = &mut self.staged {
             let range = self.spec.bytes();

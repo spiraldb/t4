@@ -1,9 +1,11 @@
 use super::*;
+use crate::io::sync::thread;
+use crate::io::test_schedule::TestSchedule;
 
 #[cfg(feature = "shuttle")]
 #[test]
 fn the_owner_serves_a_read_into_its_clients_span() {
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         let dir = TestDirectory::new();
         let inner = Arc::new(InMemory::new());
         let path = Path::from("a");
@@ -54,7 +56,7 @@ fn the_owner_serves_a_read_into_its_clients_span() {
 #[cfg(feature = "shuttle")]
 #[test]
 fn an_output_span_off_a_page_boundary_closes_the_connection() {
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         let dir = TestDirectory::new();
         let inner = Arc::new(InMemory::new());
         let (_data, meta) = put_file(&inner, &Path::from("a"), MIB);
@@ -77,7 +79,7 @@ fn an_output_span_off_a_page_boundary_closes_the_connection() {
 #[cfg(feature = "shuttle")]
 #[test]
 fn a_fetch_staged_in_its_reads_output_closes_the_connection() {
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         let dir = TestDirectory::new();
         let inner = Arc::new(InMemory::new());
         let path = Path::from("a");
@@ -112,7 +114,7 @@ fn a_fetch_staged_in_its_reads_output_closes_the_connection() {
 #[cfg(feature = "shuttle")]
 #[test]
 fn the_owner_lands_a_fetch_staged_in_its_clients_region() {
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         let dir = TestDirectory::new();
         let inner = Arc::new(InMemory::new());
         let path = Path::from("a");
@@ -175,7 +177,7 @@ fn the_owner_lands_a_fetch_staged_in_its_clients_region() {
 
 #[test]
 fn oversized_or_settled_staged_land_is_rejected_without_copying() {
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         let dir = TestDirectory::new();
         let inner = Arc::new(InMemory::new());
         let (_small_data, small_meta) = put_file(&inner, &Path::from("small"), 4 << 10);
@@ -288,7 +290,7 @@ fn oversized_or_settled_staged_land_is_rejected_without_copying() {
 
 #[test]
 fn staged_discarded_pieces_survive_region_span_reuse_for_waiters() {
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         let dir = TestDirectory::new();
         let inner = Arc::new(InMemory::new());
         let path = Path::from("discarded");
@@ -410,7 +412,7 @@ fn staged_discarded_pieces_survive_region_span_reuse_for_waiters() {
 
 #[test]
 fn overlapping_active_spans_across_reads_close_the_connection() {
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         let dir = TestDirectory::new();
         let inner = Arc::new(InMemory::new());
         let (_data_a, meta_a) = put_file(&inner, &Path::from("a"), MIB);
@@ -451,7 +453,7 @@ fn retained_warm_hits_reuse_the_transport_reserve_after_ended() {
     use crate::PAGE_SIZE_U64 as PAGE;
     use crate::cache::cache_stores::RoundEnd;
 
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         let mut dir = TestDirectory::new();
         dir.transport = dir.transport.with_region_bytes(16 * PAGE);
         let inner = Arc::new(InMemory::new());
@@ -517,7 +519,7 @@ fn retained_warm_hits_reuse_the_transport_reserve_after_ended() {
 
 #[test]
 fn served_in_span_retains_output_span_until_both_bytes_drop_and_owner_sends_ended() {
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         for owner_sends_ended in [true, false] {
             let dir = TestDirectory::new();
             let inner = Arc::new(InMemory::new());
@@ -545,13 +547,12 @@ fn served_in_span_retains_output_span_until_both_bytes_drop_and_owner_sends_ende
             let (end_read_seen_tx, end_read_seen_rx) = mpsc::channel::<u64>();
             let served_data = data.clone();
 
-            let stand_in = crate::io::sync::thread::spawn(move || {
+            let stand_in = thread::spawn(move || {
                 let socket = FrameSocket::new(listener.accept().unwrap().0).unwrap();
                 let hello = Hello::receive(&socket).unwrap();
                 hello.admit(first_file).unwrap();
                 let region_fd = hello.into_region().expect("client sent region");
-                let owner_region =
-                    std::sync::Arc::new(super::protocol::OwnerRegion::accept(region_fd).unwrap());
+                let owner_region = Arc::new(protocol::OwnerRegion::accept(region_fd).unwrap());
                 socket
                     .send(
                         &OwnerFrame::Welcome {
@@ -648,7 +649,7 @@ fn served_in_span_retains_output_span_until_both_bytes_drop_and_owner_sends_ende
                 wait_until(|| connection.region().unwrap().free_pages() == all_pages);
             } else {
                 wait_until(|| connection.owner_gone());
-                let region = std::sync::Arc::clone(connection.region().unwrap());
+                let region = Arc::clone(connection.region().unwrap());
                 drop((connection, store, client));
                 assert_eq!(
                     region.free_pages(),

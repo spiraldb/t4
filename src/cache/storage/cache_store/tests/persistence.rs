@@ -1,13 +1,18 @@
 use shuttle::rand::Rng;
 
 use super::*;
+use crate::io::error as io_error;
+use crate::io::sync::Barrier;
+use crate::io::sync::thread;
+use crate::io::test_schedule::TestSchedule;
+use crate::io::time::Clock;
 
 #[cfg(all(unix, feature = "object-store"))]
 #[test]
 fn retirement_during_a_disk_write_prevents_publication_and_log_add() {
     use futures_util::FutureExt;
 
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         let (cache, policy) = cache(1, 1);
         let file = cache.resolve(b"a", Some("v1"), 64).unwrap();
         let files = &cache.tiers.disk().files;
@@ -45,7 +50,7 @@ fn retirement_during_a_disk_write_prevents_publication_and_log_add() {
 
 #[test]
 fn cold_restart_and_multi_drive_truncation_guards() {
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         let data = file_bytes(2 * MIB);
 
         // (a) Shortened single cache file starts cold instead of serving zeros.
@@ -75,7 +80,7 @@ fn cold_restart_and_multi_drive_truncation_guards() {
             lock_b.try_lock().unwrap();
             assert!(matches!(
                 fixture.try_open(&["a", "b"], 1, None, Admit::Disk),
-                Err(crate::io::error::Error::Busy)
+                Err(io_error::Error::Busy)
             ));
             assert_eq!(fixture.size("a"), TruncationFixture::OWNER_PAGE);
             drop(lock_b);
@@ -86,7 +91,7 @@ fn cold_restart_and_multi_drive_truncation_guards() {
 
 #[test]
 fn live_disk_read_eof_evicts_only_the_failed_chunk() {
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         let data = file_bytes(2 * MIB);
         let fixture = TruncationFixture::new(2);
         let (cache, policy) = fixture.seed_blocks(b"a", &data, 2);
@@ -98,8 +103,8 @@ fn live_disk_read_eof_evicts_only_the_failed_chunk() {
         let err = block_on(cache.read(&file, MIB..2 * MIB, None, &FetchRuns::default()))
             .expect_err("truncated chunk 1 read must fail with UnexpectedEof");
         assert!(matches!(
-            err,
-            crate::io::error::Error::Io(ref io_err)
+            &err,
+            io_error::Error::Io(io_err)
                 if io_err.kind() == std::io::ErrorKind::UnexpectedEof
         ));
         assert_eq!(location(&cache, &file, 1), None);
@@ -139,7 +144,7 @@ fn online_log_compaction_bounds_log_and_recovers_warm_across_restarts() {
         })
         .collect();
 
-    crate::io::test_schedule::TestSchedule::once(move || {
+    TestSchedule::once(move || {
         for &abandon_on_restart in TruncationFixture::RESTART_MODES {
             let fixture = TruncationFixture::new(4);
             let (cache, _policy) = fixture.open_with_max_log_bytes(2, MAX_LOG_BYTES, Admit::Disk);
@@ -233,7 +238,7 @@ fn ram_versions_demote_and_spill_after_compaction_and_recover_warm() {
     let churn_data = vec![0xC3u8; MIB as usize];
     let sentinel_data = vec![0x99u8; MIB as usize];
 
-    crate::io::test_schedule::TestSchedule::once(move || {
+    TestSchedule::once(move || {
         for &abandon_on_restart in TruncationFixture::RESTART_MODES {
             let fixture = TruncationFixture::new(4);
             let (cache, policy) = fixture.open_with_max_log_bytes(2, 1024, Admit::Memory);
@@ -328,7 +333,7 @@ fn ram_versions_demote_and_spill_after_compaction_and_recover_warm() {
 
 #[test]
 fn fifo_miss_recovers_disk_id_and_ram_commit_retires_it_before_restart() {
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         for &abandon in TruncationFixture::RESTART_MODES {
             let mut fixture = TruncationFixture::new(4);
             fixture.max_paths = Some(NonZeroUsize::MIN);
@@ -383,7 +388,7 @@ fn ram_replacement_retires_disk_chunk_before_reuse() {
     let churn_data = vec![0x44u8; MIB as usize];
     let final_data = vec![0x88u8; MIB as usize];
 
-    crate::io::test_schedule::TestSchedule::once(move || {
+    TestSchedule::once(move || {
         let fixture = TruncationFixture::new(16);
         let (cache, policy) = fixture.open_with_max_log_bytes(2, 512, Admit::Disk);
 
@@ -427,7 +432,7 @@ fn temporary_log_enospc_preserves_disk_writes_and_retries_after_retirement() {
     let churn_data = vec![0x62u8; MIB as usize];
     let post_fail_data = vec![0x63u8; MIB as usize];
 
-    crate::io::test_schedule::TestSchedule::once(move || {
+    TestSchedule::once(move || {
         let fixture = TruncationFixture::new(4);
         let (cache, policy) = fixture.open_with_max_log_bytes(2, 512, Admit::Disk);
         let kept_file = cache.resolve(b"kept-on-disk", Some("v1"), MIB).unwrap();
@@ -463,7 +468,7 @@ fn temporary_log_enospc_preserves_disk_writes_and_retries_after_retirement() {
                 .1
                 .is_empty()
         );
-        cache.forget_path(last, index::PathRetirement::All);
+        cache.forget_path(last, PathRetirement::All);
         cache.wait_for_disk_writes();
         assert_ne!(fixture.file_system.file_identity(live).unwrap(), original);
         let base = files.replay_log().unwrap();
@@ -488,7 +493,7 @@ fn temporary_log_enospc_preserves_disk_writes_and_retries_after_retirement() {
 fn shutdown_waits_for_a_late_rotation_and_preserves_the_sealed_log() {
     use futures_util::FutureExt;
 
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         let fixture = TruncationFixture::new(1);
         let (cache, _) = fixture.open_with_max_log_bytes(1, 256, Admit::Disk);
         let fs = &fixture.file_system;
@@ -518,7 +523,7 @@ fn shutdown_waits_for_a_late_rotation_and_preserves_the_sealed_log() {
 
 #[test]
 fn persistent_temporary_log_failure_bounds_churn_and_preserves_warm_blocks() {
-    crate::io::test_schedule::TestSchedule::once(|| {
+    TestSchedule::once(|| {
         let mut fixture = TruncationFixture::new(4);
         fixture.max_paths = Some(NonZeroUsize::MIN);
         let (cache, _) = fixture.open_drives(&["cache"]);
@@ -574,7 +579,7 @@ fn persistent_temporary_log_failure_bounds_churn_and_preserves_warm_blocks() {
 #[test]
 fn consecutive_failed_data_writes_still_trigger_online_compaction() {
     let block_data = vec![0x64u8; MIB as usize];
-    crate::io::test_schedule::TestSchedule::once(move || {
+    TestSchedule::once(move || {
         let fixture = TruncationFixture::new(4);
         let (cache, _policy) = fixture.open_with_max_log_bytes(2, 512, Admit::Disk);
 
@@ -621,7 +626,7 @@ fn retirement_modes_reach_fifo_evicted_persisted_versions_and_reject_size_mismat
         Mode::ProvisionalCommit,
     ];
 
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         // 1. Size-mismatch guard on `adopt_matching` (M11): an evicted persisted `"a", "v1"` of
         //    size `MIB` must NOT be re-adopted when queried with `2 * MIB`.
         {
@@ -678,7 +683,7 @@ fn retirement_modes_reach_fifo_evicted_persisted_versions_and_reject_size_mismat
             assert!(cache.tiers.disk().files.log_retains_version(old_id));
 
             match mode {
-                Mode::Forget => cache.forget_path(b"a", index::PathRetirement::All),
+                Mode::Forget => cache.forget_path(b"a", PathRetirement::All),
                 Mode::ForgetAll => cache.forget_all_paths(),
                 Mode::WriteNewTag => {
                     cache.tiers.resolve_for_write(b"a", "v2", MIB).unwrap();
@@ -720,7 +725,7 @@ fn retirement_modes_reach_fifo_evicted_persisted_versions_and_reject_size_mismat
 
 #[test]
 fn chunk_close_stays_in_lockstep_with_seal_compact_failure_and_retire_failure() {
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         // Clean `shutdown()` seals `<log>` and closes disk chunk allocation.
         {
             let (cache, _policy) = cache(1, 1);
@@ -745,7 +750,7 @@ fn chunk_close_stays_in_lockstep_with_seal_compact_failure_and_retire_failure() 
             let (cache, _) = fixture.open_with_max_log_bytes(1, 256, Admit::Disk);
             let fs = fixture.file_system;
             let pause = fs.pausing_next_write_to(Path::new("cache.log.tmp"));
-            let remove = crate::io::sync::thread::spawn(move || {
+            let remove = thread::spawn(move || {
                 pause.wait_until_started();
                 fs.remove(Path::new("cache.log")).unwrap();
                 pause.resume();
@@ -767,7 +772,7 @@ fn chunk_close_stays_in_lockstep_with_seal_compact_failure_and_retire_failure() 
             let files = &cache.tiers.disk().files;
             files.inject_log_failure();
             assert!(!files.is_closed());
-            cache.forget_path(b"a", index::PathRetirement::All);
+            cache.forget_path(b"a", PathRetirement::All);
             assert!(files.is_closed());
         }
     });
@@ -775,7 +780,7 @@ fn chunk_close_stays_in_lockstep_with_seal_compact_failure_and_retire_failure() 
 
 #[test]
 fn fifo_evicted_persisted_version_still_demotes_remaining_memory_block_to_disk() {
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         let mut fixture = TruncationFixture::new(2);
         fixture.max_paths = Some(NonZeroUsize::MIN);
         let data = file_bytes(2 * MIB);
@@ -812,7 +817,7 @@ fn fifo_evicted_persisted_version_still_demotes_remaining_memory_block_to_disk()
 
 #[test]
 fn foreground_promotion_and_retirement_survive_online_compaction() {
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         let fixture = TruncationFixture::new(3);
         let (cache, policy) = fixture.open_with_max_log_bytes(2, 512, Admit::Disk);
         let cache = Arc::new(cache);
@@ -824,7 +829,7 @@ fn foreground_promotion_and_retirement_survive_online_compaction() {
             .file_system
             .pausing_next_write_to(Path::new("cache.log.tmp"));
         let foreground = Arc::clone(&cache);
-        let worker = crate::io::sync::thread::spawn(move || {
+        let worker = thread::spawn(move || {
             // The writer must release the log lock before the temporary write.
             pause.wait_until_started();
             policy.set_disk_hit(DiskHit::Promote);
@@ -879,7 +884,7 @@ impl TruncationFixture {
             Some(disk),
             Arc::clone(&policy) as Arc<dyn PlacementPolicy>,
             self.max_paths,
-            crate::io::time::Clock::default(),
+            Clock::default(),
             #[cfg(feature = "simulation")]
             None,
         )
@@ -894,10 +899,10 @@ struct CacheRace;
 
 impl CacheRace {
     fn run<const N: usize>(cache: &Arc<ObjectCache>, racers: [Racer; N]) {
-        let start = Arc::new(crate::io::sync::Barrier::new(N));
+        let start = Arc::new(Barrier::new(N));
         let threads = racers.map(|racer| {
             let (cache, start) = (Arc::clone(cache), Arc::clone(&start));
-            crate::io::sync::thread::spawn(move || {
+            thread::spawn(move || {
                 start.wait();
                 racer(&cache);
             })
@@ -910,7 +915,7 @@ impl CacheRace {
     fn hinted(logged: bool, forget: bool) {
         const SIZE: u64 = MIB + 64;
         let data = Arc::new(file_bytes(SIZE));
-        crate::io::test_schedule::TestSchedule::iterations(200, move || {
+        TestSchedule::iterations(200, move || {
             let mut fixture = TruncationFixture::new(4);
             fixture.max_paths = Some(NonZeroUsize::MIN);
             let (cache, policy) = fixture.open_with_optional_log(logged);
@@ -921,8 +926,8 @@ impl CacheRace {
             read_through(&cache, &hot, &data, 0..MIB);
             policy.set_admit(Admit::Disk);
             let original = hot.version();
-            let hint = Arc::new(index::VersionHint::new());
-            let read_hot = |cache: &ObjectCache, hint: &index::VersionHint, data: &[u8]| {
+            let hint = Arc::new(VersionHint::new());
+            let read_hot = |cache: &ObjectCache, hint: &VersionHint, data: &[u8]| {
                 let bytes = cache.try_read_memory(b"hot", "v1", SIZE, 5..40, Some(hint));
                 if let Some(bytes) = &bytes {
                     assert_eq!(bytes, &data[5..40]);
@@ -1008,7 +1013,7 @@ impl CacheRace {
     fn batch(logged: bool) {
         const SIZE: u64 = 2 * MIB;
         let data = Arc::new(file_bytes(SIZE));
-        crate::io::test_schedule::TestSchedule::iterations(200, move || {
+        TestSchedule::iterations(200, move || {
             let (cache, policy) = TruncationFixture::new(4).open_with_optional_log(logged);
             let gone = cache.resolve(b"gone", Some("v1"), SIZE).unwrap();
             let kept = cache.resolve(b"kept", Some("v1"), SIZE).unwrap();
@@ -1020,8 +1025,7 @@ impl CacheRace {
             assert_eq!(victims.len(), 2);
             let landed = [gone, kept].map(|file| {
                 let index = 1;
-                let mut pages =
-                    crate::cache::read_output::ReadOutput::new_zeroed_padding(0..MIB).unwrap();
+                let mut pages = ReadOutput::new_zeroed_padding(0..MIB).unwrap();
                 let start = index as usize * MIB as usize;
                 pages.copy_in(0, &data[start..start + MIB as usize]);
                 let landed = disk_writer::LandedBlock::new(key(&file, index), pages, None).unwrap();
@@ -1098,7 +1102,7 @@ fn mixed_batch_races_unlogged_retirement() {
 
 #[test]
 fn promotion_races_fifo_eviction_without_leaving_a_logged_copy() {
-    crate::io::test_schedule::TestSchedule::iterations(200, || {
+    TestSchedule::iterations(200, || {
         let mut fixture = TruncationFixture::new(3);
         fixture.max_paths = Some(NonZeroUsize::MIN);
         let (cache, policy) = fixture.open_with_optional_log(true);

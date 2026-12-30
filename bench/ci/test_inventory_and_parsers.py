@@ -439,7 +439,8 @@ class TestCsvAndJsonParsers(unittest.TestCase):
             for misses, wrong, gets in ((1, 0, 0), (0, 1, 0), (0, 0, 1)):
                 bad = tmp_path / "bad.csv"
                 bad.write_text(
-                    "variant,cache,pass,blocks,in_flight,seconds,gb_per_s,source_gets,misses,wrong,p50_us,p99_us,max_us\n"
+                    "variant,cache,pass,blocks,in_flight,seconds,gb_per_s,source_gets,"
+                    "misses,wrong,p50_us,p99_us,max_us\n"
                     f"t4,T4,0,8,4,0.1,4.0,{gets},{misses},{wrong},50.0,90.0,120.0\n",
                     encoding="utf-8",
                 )

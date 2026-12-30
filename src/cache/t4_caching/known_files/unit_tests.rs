@@ -1,4 +1,10 @@
+#![expect(
+    clippy::cast_possible_truncation,
+    reason = "The test fixtures use bounded ranges and low bytes for data patterns."
+)]
 use super::*;
+use crate::cache::storage::PathTable;
+use crate::io::test_schedule::TestSchedule;
 
 pub(super) fn verified(path: &str) -> ObjectMeta {
     ObjectMeta {
@@ -39,7 +45,7 @@ pub(super) fn staged(path: &Path) -> Option<StagedWrite> {
 
 #[test]
 fn cold_probe_can_replace_a_caller_hint_without_a_store_contradiction() {
-    crate::io::test_schedule::TestSchedule::once(|| {
+    TestSchedule::once(|| {
         let known = KnownFiles::with_capacity(NonZeroUsize::MIN);
         let answer = verified("cold");
         let path = &answer.location;
@@ -54,7 +60,7 @@ fn cold_probe_can_replace_a_caller_hint_without_a_store_contradiction() {
 
 #[test]
 fn input_errors_repeat_invalidation_only_after_new_work_or_an_observation() {
-    crate::io::test_schedule::TestSchedule::once(|| {
+    TestSchedule::once(|| {
         let known = Arc::new(KnownFiles::with_capacity(NonZeroUsize::MIN));
         let deletes = InFlightDeletes::new(&known);
         let meta = verified("pending");
@@ -84,7 +90,7 @@ fn ready_delete_errors_retire_each_pending_path_once_per_batch() {
     use futures_util::FutureExt;
     use futures_util::stream;
 
-    crate::io::test_schedule::TestSchedule::once(|| {
+    TestSchedule::once(|| {
         let known = Arc::new(KnownFiles::with_capacity(NonZeroUsize::new(64).unwrap()));
         let metas: Vec<_> = (0..64).map(|i| verified(&format!("delete/{i}"))).collect();
         let inputs = metas
@@ -129,7 +135,7 @@ fn observed_stream_counts_the_error_until_sync_finishes() {
     use futures_util::FutureExt;
     use futures_util::stream;
 
-    crate::io::test_schedule::TestSchedule::once(|| {
+    TestSchedule::once(|| {
         let known = KnownFiles::with_capacity(NonZeroUsize::MIN);
         let file = known.remember_listed(verified("stream"));
         let mut observed =
@@ -147,7 +153,7 @@ fn observed_stream_counts_the_error_until_sync_finishes() {
 
 #[test]
 fn in_flight_deletes_bound_memory_and_clear_only_on_overflowed_error_or_drop() {
-    crate::io::test_schedule::TestSchedule::once(|| {
+    TestSchedule::once(|| {
         let known = Arc::new(KnownFiles::with_capacity(NonZeroUsize::new(8).unwrap()));
         let deletes = InFlightDeletes::new(&known);
 
@@ -207,7 +213,7 @@ fn verification_of_a_listed_hint_retires_old_bytes() {
     #[cfg(feature = "shuttle")]
     use shuttle::future::block_on;
 
-    crate::io::test_schedule::TestSchedule::once(|| {
+    TestSchedule::once(|| {
         let store = test_store();
         let known = KnownFiles::new(NonZeroUsize::MIN, Arc::downgrade(&store));
         let cache = store.local_cache().unwrap();
@@ -226,7 +232,7 @@ fn verification_of_a_listed_hint_retires_old_bytes() {
 
 #[test]
 fn compatible_snapshots_share_one_observation_until_displacement() {
-    crate::io::test_schedule::TestSchedule::once(|| {
+    TestSchedule::once(|| {
         for evict in [false, true] {
             let store = test_store();
             let known = KnownFiles::new(NonZeroUsize::MIN, Arc::downgrade(&store));
@@ -236,7 +242,7 @@ fn compatible_snapshots_share_one_observation_until_displacement() {
             let listed = known.remember_listed(meta.clone());
             assert!(!listed.is_live_verified());
             cache.admit_written_metadata(b"a", "v1", meta.size);
-            let _ = cache.try_read_memory(b"a", "v1", meta.size, 0..1, Some(&listed.version_hint));
+            drop(cache.try_read_memory(b"a", "v1", meta.size, 0..1, Some(&listed.version_hint)));
             let hint = listed.version_hint.get().unwrap();
             let before_refresh = known.before(path);
             let mut snapshots = vec![listed];
@@ -284,7 +290,7 @@ fn compatible_snapshots_share_one_observation_until_displacement() {
 
 #[test]
 fn clear_and_map_drop_revoke_all_retained_snapshots() {
-    crate::io::test_schedule::TestSchedule::once(|| {
+    TestSchedule::once(|| {
         let known = KnownFiles::with_capacity(NonZeroUsize::new(2).unwrap());
         let populate = || {
             let mut retained = Vec::new();
@@ -308,7 +314,7 @@ fn clear_and_map_drop_revoke_all_retained_snapshots() {
 
 #[test]
 fn cold_probe_before_admitted_write_cannot_install() {
-    crate::io::test_schedule::TestSchedule::once(|| {
+    TestSchedule::once(|| {
         let store = test_store();
         let known = KnownFiles::new(NonZeroUsize::MIN, Arc::downgrade(&store));
         let stale_v1 = verified("write");
@@ -332,7 +338,7 @@ fn cold_probe_before_admitted_write_cannot_install() {
 fn cancelled_and_revoked_writes_release_both_tickets() {
     use futures_util::FutureExt;
 
-    crate::io::test_schedule::TestSchedule::once(|| {
+    TestSchedule::once(|| {
         let store = test_store();
         let known = KnownFiles::new(NonZeroUsize::MIN, Arc::downgrade(&store));
         let path = Path::from("write");
@@ -344,7 +350,7 @@ fn cancelled_and_revoked_writes_release_both_tickets() {
             assert_eq!(writes.lock().track_count(), 0);
             assert_eq!(cache.write_admission_tracks(), 0);
         };
-        let oversized = "x".repeat(crate::cache::storage::PathTable::MAX_ETAG_LEN + 1);
+        let oversized = "x".repeat(PathTable::MAX_ETAG_LEN + 1);
         let all = Some(PathRetirement::All);
         assert!(reserve().resolve(Some(&oversized), all).is_none());
         assert_released();
@@ -411,7 +417,7 @@ fn open_listed_retains_live_verified_across_get_opts_attributes_upgrade() {
     use object_store::AttributeValue;
     use object_store::Extensions;
 
-    crate::io::test_schedule::TestSchedule::once(|| {
+    TestSchedule::once(|| {
         for listed_first in [false, true] {
             let known = KnownFiles::with_capacity(NonZeroUsize::MIN);
             let meta = verified("a");

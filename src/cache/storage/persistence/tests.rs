@@ -1,3 +1,7 @@
+#![expect(
+    clippy::cast_possible_truncation,
+    reason = "The test fixtures use bounded ranges and low bytes for data patterns."
+)]
 use std::path::Path;
 
 use super::*;
@@ -310,7 +314,8 @@ fn online_compaction_triggers_at_max_of_cap_and_base_and_preserves_memory_only_p
     for step in 0..16u64 {
         let name = format!("digest/churn-{step:02}-padding-for-record-size");
         let (version, _) = paths.name(name.as_bytes(), "ec", MIB);
-        let freed_version = last_disk_version.map_or(FileVersionId::new(8), FileVersion::id);
+        let freed_version =
+            last_disk_version.map_or_else(|| FileVersionId::new(8), FileVersion::id);
         let mut changes = log.changes();
         changes.path(name.as_bytes(), "ec", version);
         changes.free(freed_version, ChunkId::new(2));
@@ -1166,13 +1171,13 @@ fn large_multi_path_base_with_small_paths_capacity_amortizes_path_compaction() {
 #[test]
 #[should_panic(expected = "LogBase versions must be strictly ascending by path")]
 fn log_base_new_debug_asserts_strictly_ascending_paths() {
-    let _ = LogBase::new(
+    drop(LogBase::new(
         3,
         vec![
             on_disk(b"digest/b", 1, MIB, &[(0, 0)]),
             on_disk(b"digest/a", 2, MIB, &[(0, 1)]),
         ],
-    );
+    ));
 }
 
 #[test]
@@ -1241,7 +1246,7 @@ fn warm_rebase_invalidates_an_offline_hard_link_before_chunk_reuse() {
     let alternate = dir.path().join("alternate.log");
     let source = Arc::new(Source(AtomicUsize::new(0)));
     let build = |log: &Path| {
-        RemoteCache::builder(source.clone())
+        RemoteCache::builder(Arc::<Source>::clone(&source))
             .with_memory_capacity(MIB)
             .with_disk_file(dir.path().join("cache"), MIB)
             .with_direct_io(false)
@@ -1291,7 +1296,7 @@ fn warm_rebase_invalidates_an_offline_hard_link_before_chunk_reuse() {
     let cache_file = FileSystem::default()
         .open_cache_file(&dir.path().join("cache"), false)
         .unwrap();
-    crate::cache::storage::cache_file_owner::CacheFileOwner::fresh(&FileSystem::default())
+    CacheFileOwner::fresh(&FileSystem::default())
         .unwrap()
         .claim(&[cache_file])
         .unwrap();

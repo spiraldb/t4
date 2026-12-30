@@ -133,6 +133,10 @@ impl MemoryPool {
     }
 
     #[inline]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "The fixed stripe count fits u8."
+    )]
     pub(in crate::cache) fn read(
         &self,
         chunk: ChunkId,
@@ -160,6 +164,10 @@ impl MemoryPool {
         self.read_from_table_on_stripe(chunk, block, stripe as u8)
     }
 
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "The fixed stripe count fits u8."
+    )]
     pub(in crate::cache) fn read_from_table(
         &self,
         chunk: ChunkId,
@@ -228,6 +236,11 @@ impl<'pool> MemoryChunkWriter<'pool> {
         MemoryChunkReader::from_table(self.inner, self.lease.publish(block))
     }
 
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::expect_used,
+        reason = "A page-aligned block length fits u32."
+    )]
     pub(in crate::cache) fn prepare_fill(
         self,
         actual_len: NonZeroU32,
@@ -345,6 +358,10 @@ pub(in crate::cache) struct MemoryChunkReader<'pool> {
 
 impl<'pool> MemoryChunkReader<'pool> {
     #[inline]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "The fixed stripe count fits u8."
+    )]
     fn from_table(inner: &'pool Arc<PoolInner>, pin: ChunkPin<'pool>) -> Self {
         Self::from_table_on_stripe(inner, pin, inner.caller_pins.current_stripe() as u8)
     }
@@ -449,7 +466,7 @@ struct PinnedMemorySlice {
 }
 
 #[cfg(target_pointer_width = "64")]
-const _: () = assert!(std::mem::size_of::<PinnedMemorySlice>() == 24);
+const _: () = assert!(size_of::<PinnedMemorySlice>() == 24);
 
 // SAFETY: The pin keeps the pool live and excludes writers. PoolInner is Send + Sync.
 unsafe impl Send for PinnedMemorySlice {}
@@ -457,6 +474,11 @@ unsafe impl Sync for PinnedMemorySlice {}
 
 impl PinnedMemorySlice {
     #[inline]
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::mem_forget,
+        reason = "The slice takes the reader pin and stores offsets within one block."
+    )]
     fn try_pin(
         reader: MemoryChunkReader<'_>,
         range: Range<usize>,
@@ -533,7 +555,7 @@ impl Drop for PinnedMemorySlice {
             // SAFETY: This slice owns the donation and the unstriped token.
             unsafe {
                 let inner = Self::unpin(raw, self.chunk);
-                CallerPins::release_unstriped_raw(&inner.caller_pins, self.chunk);
+                CallerPins::release_unstriped_raw(&raw const inner.caller_pins, self.chunk);
             }
             return;
         }
@@ -584,6 +606,10 @@ impl PoolMemory {
     /// x86-64's, and arm64's with 4 KiB pages.
     const HUGE_PAGE: usize = 2 << 20;
 
+    #[cfg_attr(
+        all(unix, not(any(miri, loom))),
+        expect(clippy::expect_used, reason = "The pool requires a non-null mapping.")
+    )]
     fn map(chunk_count: NonZeroU32) -> Result<Self> {
         #[cfg(all(any(unix, windows), not(any(miri, loom))))]
         let memory = {
@@ -648,6 +674,7 @@ impl PoolMemory {
 
     /// Advice only: if refused, the chunks take small pages.
     #[cfg(all(target_os = "linux", not(any(miri, loom))))]
+    #[expect(clippy::expect_used, reason = "The map operation checked the length.")]
     fn ask_for_huge_pages(&self) {
         let len = Self::len_of(self.chunk_count).expect("`map` checked the length");
         // SAFETY: the range is the chunks', within this mapping; advice changes no byte.
@@ -687,6 +714,7 @@ impl PoolMemory {
 
 #[cfg(all(unix, not(any(miri, loom))))]
 impl Drop for PoolMemory {
+    #[expect(clippy::expect_used, reason = "The map operation checked the length.")]
     fn drop(&mut self) {
         let len = Self::mapping_len(self.chunk_count).expect("`map` checked the length");
         // SAFETY: the mapping is this struct's, and every writer and reader borrows the pool.
@@ -710,15 +738,27 @@ impl Drop for PoolMemory {
     }
 }
 
-#[cfg(all(test, feature = "shuttle"))]
+#[cfg(test)]
+#[cfg(feature = "shuttle")]
 mod shuttle_tests;
 
 #[cfg(test)]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "The test fixtures use bounded ranges and low bytes for data patterns."
+)]
+#[expect(
+    clippy::unwrap_in_result,
+    reason = "An unexpected result fails the scenario."
+)]
 mod tests {
     use super::*;
     use crate::cache::FileVersionId;
     #[cfg(feature = "shuttle")]
     use crate::io::sync::Mutex;
+    #[cfg(not(loom))]
+    use crate::io::sync::thread;
+    use crate::io::test_schedule::TestSchedule;
 
     fn pool(chunk_count: u32) -> MemoryPool {
         MemoryPool::new(NonZeroU32::new(chunk_count).unwrap()).unwrap()
@@ -781,7 +821,7 @@ mod tests {
     #[cfg(not(loom))]
     #[test]
     fn small_reads_share_a_bounded_delay_after_a_multi_stripe_drain() {
-        crate::io::test_schedule::TestSchedule::check(|| {
+        TestSchedule::check(|| {
             let pool = Arc::new(pool(2));
             let key = BlockKey::new(FileVersionId::new(1), 0);
             let chunk = publish(&pool, key);
@@ -800,7 +840,7 @@ mod tests {
 
             // Three displaced stripes defer exactly two page reads across threads.
             let peer = Arc::clone(&pool);
-            let small = crate::io::sync::thread::spawn(move || {
+            let small = thread::spawn(move || {
                 let reader = peer.read(chunk, key).unwrap();
                 assert!(reader.try_into_bytes(0..PAGE_SIZE).is_err());
             });
@@ -826,7 +866,7 @@ mod tests {
             bytes
         }
 
-        crate::io::test_schedule::TestSchedule::once(|| {
+        TestSchedule::once(|| {
             let pool = Arc::new(pool(2));
             let block = BlockKey::new(FileVersionId::new(1), 0);
             let chunk = publish(&pool, block);
@@ -887,7 +927,7 @@ mod tests {
 
     #[test]
     fn two_stripes_keep_one_share_until_the_last_slice_drops() {
-        crate::io::test_schedule::TestSchedule::once(|| {
+        TestSchedule::once(|| {
             let (pool, chunk, block, initial) = striped_chunk();
             enable_stripe(&pool, chunk, block, 0);
             enable_stripe(&pool, chunk, block, 1);
@@ -915,7 +955,7 @@ mod tests {
     #[cfg(not(loom))]
     #[test]
     fn concurrent_two_stripe_slice_drop_after_pool_drop() {
-        crate::io::test_schedule::TestSchedule::check(|| {
+        TestSchedule::check(|| {
             let (pool, chunk, block, initial) = striped_chunk();
             enable_stripe(&pool, chunk, block, 0);
             enable_stripe(&pool, chunk, block, 1);
@@ -924,8 +964,8 @@ mod tests {
             drop(initial);
             drop(pool);
 
-            let one = crate::io::sync::thread::spawn(move || drop(first));
-            let two = crate::io::sync::thread::spawn(move || drop(second));
+            let one = thread::spawn(move || drop(first));
+            let two = thread::spawn(move || drop(second));
             one.join().unwrap();
             two.join().unwrap();
         });
@@ -947,7 +987,7 @@ mod tests {
         assert_eq!(&first[..], &[77]);
         assert_eq!(&second[..], &[77]);
         let gate = std::sync::Barrier::new(2);
-        std::thread::scope(|scope| {
+        thread::scope(|scope| {
             for slice in [first, second] {
                 let gate = &gate;
                 scope.spawn(move || {
@@ -961,7 +1001,7 @@ mod tests {
 
     #[test]
     fn late_speculation_cannot_release_a_second_share() {
-        crate::io::test_schedule::TestSchedule::once(|| {
+        TestSchedule::once(|| {
             let (pool, chunk, block, bytes) = striped_chunk();
             assert!(pool.pin_for_eviction(chunk).unwrap().unpublish());
             drop(bytes);
@@ -1088,7 +1128,7 @@ mod tests {
 
     #[test]
     fn the_chunks_start_at_a_huge_pages_boundary() {
-        crate::io::test_schedule::TestSchedule::once(|| {
+        TestSchedule::once(|| {
             let pool = pool(3);
             let first = pool.inner.memory.chunk_start(ChunkId::new(0)).as_ptr() as usize;
             assert!(first.is_multiple_of(PoolMemory::HUGE_PAGE));
@@ -1097,7 +1137,7 @@ mod tests {
 
     #[test]
     fn chunks_are_page_aligned_and_apart() {
-        crate::io::test_schedule::TestSchedule::once(|| {
+        TestSchedule::once(|| {
             let pool = pool(4);
             let mut writers: Vec<_> = std::iter::from_fn(|| pool.allocate()).collect();
             assert_eq!(writers.len(), 4);
@@ -1117,7 +1157,7 @@ mod tests {
 
     #[test]
     fn a_published_chunk_reads_back_its_block() {
-        crate::io::test_schedule::TestSchedule::once(|| {
+        TestSchedule::once(|| {
             let pool = pool(2);
             let block = BlockKey::new(FileVersionId::new(7), 3);
             let chunk = publish(&pool, block);
@@ -1133,7 +1173,7 @@ mod tests {
 
     #[test]
     fn an_evicted_chunk_is_freed_after_its_last_reader() {
-        crate::io::test_schedule::TestSchedule::once(|| {
+        TestSchedule::once(|| {
             let pool = pool(1);
             let block = BlockKey::new(FileVersionId::new(1), 0);
             let chunk = publish(&pool, block);
@@ -1148,7 +1188,7 @@ mod tests {
 
     #[test]
     fn table_held_reader_joining_striped_chunk_releases_its_table_pin_and_pool_share() {
-        crate::io::test_schedule::TestSchedule::once(|| {
+        TestSchedule::once(|| {
             let pool = pool(2);
             let block = BlockKey::new(FileVersionId::new(1), 0);
             let chunk = publish(&pool, block);
@@ -1181,7 +1221,7 @@ mod tests {
 
     #[test]
     fn try_into_bytes_is_zero_copy_releases_pin_on_drop_and_falls_back_at_limit() {
-        crate::io::test_schedule::TestSchedule::once(|| {
+        TestSchedule::once(|| {
             let pool = Arc::new(pool(2));
             let block_a = BlockKey::new(FileVersionId::new(1), 0);
             let block_b = BlockKey::new(FileVersionId::new(2), 0);
@@ -1254,7 +1294,7 @@ mod tests {
     #[cfg(not(loom))]
     #[test]
     fn direct_fill_reclaims_partial_chunks_and_clears_only_the_final_page_tail() {
-        crate::io::test_schedule::TestSchedule::once(|| {
+        TestSchedule::once(|| {
             let pool = pool(1);
             let mut partial = pool
                 .allocate()
@@ -1285,7 +1325,7 @@ mod tests {
 
     #[test]
     fn lend_for_write_uses_exact_lent_pages_and_zeros_tail_page_residue() {
-        crate::io::test_schedule::TestSchedule::once(|| {
+        TestSchedule::once(|| {
             let pool = Arc::new(pool(1));
             let prior_block = BlockKey::new(FileVersionId::new(1), 0);
             let mut prior_writer = pool.allocate().unwrap();
@@ -1330,13 +1370,13 @@ mod tests {
     #[cfg(feature = "shuttle")]
     #[test]
     fn concurrent_allocate_read_and_evict() {
-        crate::io::test_schedule::TestSchedule::check(|| {
+        TestSchedule::check(|| {
             const THREADS: u64 = 4;
             const ROUNDS: u32 = 3;
             let pool = pool(4);
             // Stands in for the index.
             let published = Mutex::new(Vec::<(ChunkId, BlockKey)>::new());
-            crate::io::sync::thread::scope(|scope| {
+            thread::scope(|scope| {
                 for thread in 0..THREADS {
                     let (pool, published) = (&pool, &published);
                     scope.spawn(move || {
@@ -1406,7 +1446,7 @@ mod tests {
             let first = pin(0);
             let victim = pool.pin_for_eviction(chunk).unwrap();
             let gate = std::sync::Barrier::new(2);
-            std::thread::scope(|scope| {
+            thread::scope(|scope| {
                 let gate = &gate;
                 scope.spawn(move || {
                     // Race both a same-stripe decrement and a separate stripe's drain.
@@ -1433,7 +1473,7 @@ mod tests {
             let (pool, _, _, last) = striped_chunk();
             let inner = Arc::downgrade(&pool.inner);
             let gate = std::sync::Barrier::new(2);
-            std::thread::scope(|scope| {
+            thread::scope(|scope| {
                 scope.spawn(|| {
                     gate.wait();
                     assert_eq!(&last[..], &[77]);

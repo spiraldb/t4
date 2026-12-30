@@ -17,6 +17,7 @@ use crate::cache::policy::PlannedGet;
 use crate::cache::policy::ReadPlan;
 use crate::cache::storage::CacheFiles;
 use crate::cache::storage::ObjectCache;
+use crate::io::error as io_error;
 use crate::io::file_system::FileIdentity;
 use crate::io::sync::Arc;
 use crate::io::sync::atomic::AtomicBool;
@@ -179,8 +180,8 @@ fn closing_client_trailing_forget_after_pending_reply_always_retires_path() {
             assert!(
                 result.is_ok()
                     || matches!(
-                        result,
-                        Err(crate::io::error::Error::Io(ref e))
+                        &result,
+                        Err(io_error::Error::Io(e))
                             if e.kind() == std::io::ErrorKind::BrokenPipe
                     ),
                 "unexpected owner session result: {result:?}"

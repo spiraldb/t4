@@ -1,3 +1,8 @@
+#![expect(
+    clippy::panic,
+    clippy::unwrap_used,
+    reason = "An unexpected result fails the scenario."
+)]
 //! Shared checks for store adapters and asynchronous test gates.
 
 use std::sync::Mutex;

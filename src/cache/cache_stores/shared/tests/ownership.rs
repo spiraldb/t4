@@ -1,9 +1,10 @@
 use super::*;
+use crate::io::test_schedule::TestSchedule;
 
 #[cfg(feature = "shuttle")]
 #[test]
 fn a_cache_built_for_sharing_on_owned_files_is_their_owners_client() {
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         let dir = TestDirectory::new();
         let inner = Arc::new(InMemory::new());
         let path = Path::from("a");
@@ -63,10 +64,10 @@ fn an_owner_whose_address_is_held_still_owns_its_cache() {
 #[cfg(feature = "shuttle")]
 #[test]
 fn an_absent_owner_exhausts_the_builders_wait_on_the_manual_clock() {
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         let dir = TestDirectory::new();
         let inner = Arc::new(InMemory::new());
-        let _holder = T4Caching::builder(inner.clone())
+        let _holder = T4Caching::builder(Arc::<InMemory>::clone(&inner))
             .with_memory_capacity(MIB)
             .with_disk_file(dir.path().join("cache"), MIB)
             .with_test_file_system(dir.file_system.clone())
@@ -84,7 +85,7 @@ fn an_absent_owner_exhausts_the_builders_wait_on_the_manual_clock() {
 
 #[test]
 fn shared_cache_store_drops_dead_client_connection_when_owner_is_gone() {
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         let dir = TestDirectory::new();
         let inner = Arc::new(InMemory::new());
         let path = Path::from("gone");
@@ -103,7 +104,7 @@ fn shared_cache_store_drops_dead_client_connection_when_owner_is_gone() {
             .with_disk_file(dir.path().join("cache"), 8 * MIB)
             .with_log_file(dir.path().join("cache.log"));
         #[cfg(feature = "shuttle")]
-        let holder = holder.with_test_file_system(dir.file_system.clone());
+        let holder = holder.with_test_file_system(dir.file_system);
         let _holder = holder.build().unwrap();
 
         assert_eq!(read_listed(&client, &meta, 0..MIB).unwrap(), data);
@@ -124,11 +125,11 @@ fn stalled_silent_owner_times_out_waiting_call_and_marks_owner_gone() {
         .set_read_timeout(Some(Duration::from_millis(15)))
         .unwrap();
     let frames = FrameReceiver::new(socket.try_clone().unwrap());
-    let connection = super::OwnerConnection::start_with_call_timeout(
+    let connection = OwnerConnection::start_with_call_timeout(
         socket,
         frames,
         None,
-        super::ClientRetirements::new(16),
+        ClientRetirements::new(16),
         1,
         call_timeout,
     )
@@ -145,7 +146,7 @@ fn stalled_silent_owner_times_out_waiting_call_and_marks_owner_gone() {
 #[cfg(feature = "shuttle")]
 #[test]
 fn failed_listener_releases_the_file_lock() {
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         let dir = TestDirectory::new();
         let inner = Arc::new(InMemory::new());
         let first = shared(&inner, &dir).build().unwrap();
@@ -183,7 +184,7 @@ fn failed_listener_releases_the_file_lock() {
 fn takeover_after_listener_failure_succeeds_for_default_and_custom_placement() {
     use crate::cache::policy::ClockPolicy;
     for custom_placement in [false, true] {
-        crate::io::test_schedule::TestSchedule::check(move || {
+        TestSchedule::check(move || {
             let dir = TestDirectory::new();
             let inner = Arc::new(InMemory::new());
             let first = shared(&inner, &dir).build().unwrap();
@@ -229,14 +230,14 @@ fn takeover_after_listener_failure_succeeds_for_default_and_custom_placement() {
 fn cancelled_shutdown_during_active_handoff_keeps_the_client_open() {
     use std::task::Context;
     use std::task::Waker;
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         let dir = TestDirectory::new();
         let inner = Arc::new(InMemory::new());
         let owner = shared(&inner, &dir).build().unwrap();
         let client = shared(&inner, &dir).build().unwrap();
         drop(owner);
         wait_until(|| owner_gone(&client));
-        let holder = T4Caching::builder(inner.clone())
+        let holder = T4Caching::builder(Arc::<InMemory>::clone(&inner))
             .with_memory_capacity(MIB)
             .with_disk_file(dir.path().join("cache"), 8 * MIB)
             .with_test_file_system(dir.file_system.clone())
@@ -289,14 +290,14 @@ fn cancelled_shutdown_during_active_handoff_keeps_the_client_open() {
 fn shutdown_waits_for_active_handoff_then_closes() {
     use std::task::Context;
     use std::task::Waker;
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         let dir = TestDirectory::new();
         let inner = Arc::new(InMemory::new());
         let owner = shared(&inner, &dir).build().unwrap();
         let client = shared(&inner, &dir).build().unwrap();
         drop(owner);
         wait_until(|| owner_gone(&client));
-        let holder = T4Caching::builder(inner.clone())
+        let holder = T4Caching::builder(Arc::<InMemory>::clone(&inner))
             .with_memory_capacity(MIB)
             .with_disk_file(dir.path().join("cache"), 8 * MIB)
             .with_test_file_system(dir.file_system.clone())
@@ -349,14 +350,14 @@ fn shutdown_waits_for_active_handoff_then_closes() {
 fn a_stalled_handshake_does_not_block_a_read_or_a_barrier_poll() {
     use std::task::Context;
     use std::task::Waker;
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         let dir = TestDirectory::new();
         let inner = Arc::new(InMemory::new());
         let owner = shared(&inner, &dir).build().unwrap();
         let client = shared(&inner, &dir).build().unwrap();
         drop(owner);
         wait_until(|| owner_gone(&client));
-        let _holder = T4Caching::builder(inner.clone())
+        let _holder = T4Caching::builder(inner)
             .with_memory_capacity(MIB)
             .with_disk_file(dir.path().join("cache"), 8 * MIB)
             .with_test_file_system(dir.file_system.clone())
@@ -399,7 +400,7 @@ fn a_late_handoff_waiter_reuses_the_first_barrier_receipt() {
     use std::task::Waker;
 
     for closed in [false, true] {
-        crate::io::test_schedule::TestSchedule::once(move || {
+        TestSchedule::once(move || {
             let dir = TestDirectory::new();
             let inner = Arc::new(InMemory::new());
             let owner = shared(&inner, &dir).build().unwrap();
@@ -446,7 +447,7 @@ fn concurrent_barriers_share_one_retry_after_a_failed_handshake() {
     use std::task::Waker;
 
     for closed in [false, true] {
-        crate::io::test_schedule::TestSchedule::once(move || {
+        TestSchedule::once(move || {
             let dir = TestDirectory::new();
             let inner = Arc::new(InMemory::new());
             let owner = shared(&inner, &dir).build().unwrap();
@@ -458,7 +459,7 @@ fn concurrent_barriers_share_one_retry_after_a_failed_handshake() {
             if !closed {
                 wait_until(|| owner_gone(&client));
             }
-            let holder = T4Caching::builder(inner.clone())
+            let holder = T4Caching::builder(Arc::<InMemory>::clone(&inner))
                 .with_memory_capacity(MIB)
                 .with_disk_file(dir.path().join("cache"), 8 * MIB)
                 .with_test_file_system(dir.file_system.clone())

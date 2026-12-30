@@ -11,7 +11,6 @@ from typing import Any
 
 from inventory import ColdReadCase, make_record, require_finite_float, require_positive_float
 
-
 TIME_UNIT_TO_NS = {"ns": 1.0, "µs": 1_000.0, "us": 1_000.0, "ms": 1_000_000.0, "s": 1_000_000_000.0}
 
 
@@ -342,7 +341,7 @@ def parse_disk_restart_csv(
     return records
 
 
-def _require_non_negative_int(val: Any, label: str) -> int:
+def _require_non_negative_int(val: object, label: str) -> int:
     if isinstance(val, bool) or not isinstance(val, (int, float)):
         raise ValueError(f"{label} must be a finite non-negative integer, got {val!r}")
     if isinstance(val, float) and (not math.isfinite(val) or not val.is_integer()):

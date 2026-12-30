@@ -48,7 +48,7 @@ fn reads_answer_the_stores_attributes_for_the_requests_they_sent_already() {
         put_with(inner.as_ref(), &path, &data, csv("gzip"));
 
         let unlisted = read(&store, &path, GetOptions::default());
-        assert_eq!(unlisted, (csv("gzip"), data.clone()));
+        assert_eq!(unlisted, (csv("gzip"), data));
         assert_eq!(inner.take_asked(), [Asked::Head, bounded(0..100)]);
 
         let meta = block_on(store.head(&path)).unwrap();
@@ -311,6 +311,6 @@ fn an_answer_sent_before_a_listing_does_not_take_the_place_of_a_newer_version_it
         });
         assert_eq!(block_on(opened.read(0..100, None)).unwrap(), old);
         let listed = read(&store, &path, GetOptions::default());
-        assert_eq!(listed, (csv("zstd"), new.clone()));
+        assert_eq!(listed, (csv("zstd"), new));
     });
 }

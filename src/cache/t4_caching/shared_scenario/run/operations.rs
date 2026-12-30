@@ -24,16 +24,19 @@ use crate::cache::BLOCK_SIZE_U64;
 use crate::io::sync::thread;
 
 impl ScenarioRun<'_> {
+    #[expect(
+        clippy::cognitive_complexity,
+        reason = "The match covers every operation in the scenario."
+    )]
     pub(super) fn carry_out(&mut self, step: usize, operation: &SharedOperation) {
-        match *operation {
-            SharedOperation::CheckHeld => self.check_held(),
-            SharedOperation::CancelMetadata { process, file } => {
+        match operation {
+            &SharedOperation::CheckHeld => self.check_held(),
+            &SharedOperation::CancelMetadata { process, file } => {
                 self.cancel_metadata(self.slot(process), file % Model::FILES, step);
             }
-            SharedOperation::Read { process, ref read }
-            | SharedOperation::Hold { process, ref read } => {
+            SharedOperation::Read { process, read } | SharedOperation::Hold { process, read } => {
                 self.release_gets();
-                let slot = self.slot(process);
+                let slot = self.slot(*process);
                 let Some(flush) = self.begin_read(slot) else {
                     return;
                 };
@@ -72,7 +75,7 @@ impl ScenarioRun<'_> {
                 }
                 // A GET or HEAD can publish another retirement after StartRead.
                 if !self.spawned.is_empty()
-                    || !matches!(answer, Answer::Bytes {ref bytes, ..} if !bytes.is_empty())
+                    || !matches!(&answer, Answer::Bytes {bytes, ..} if !bytes.is_empty())
                 {
                     self.slots[slot].process.as_mut().unwrap().unsynced = true;
                 } else if observed {
@@ -81,9 +84,9 @@ impl ScenarioRun<'_> {
                     self.confirm(slot);
                 }
             }
-            SharedOperation::ReadAtOnce { process, ref reads } => {
+            SharedOperation::ReadAtOnce { process, reads } => {
                 self.release_gets();
-                let slot = self.slot(process);
+                let slot = self.slot(*process);
                 let Some(flush) = self.begin_read(slot) else {
                     return;
                 };
@@ -114,41 +117,40 @@ impl ScenarioRun<'_> {
                     self.slots[slot].process.as_mut().unwrap().unsynced = true;
                 }
             }
-            SharedOperation::Spawn {
-                process,
-                ref action,
-            } => self.action(step, process, action.clone(), true),
-            SharedOperation::KnownSize { process, file } => {
+            SharedOperation::Spawn { process, action } => {
+                self.action(step, *process, action.clone(), true)
+            }
+            &SharedOperation::KnownSize { process, file } => {
                 self.action(step, process, SpawnAction::KnownSize { file }, false)
             }
-            SharedOperation::List { process, delimiter } => {
+            &SharedOperation::List { process, delimiter } => {
                 self.action(step, process, SpawnAction::List { delimiter }, false)
             }
             SharedOperation::ReadListed {
                 process,
                 file,
                 stale,
-                ref range,
+                range,
             } => self.action(
                 step,
-                process,
+                *process,
                 SpawnAction::ReadListed {
-                    file,
-                    stale,
+                    file: *file,
+                    stale: *stale,
                     range: range.clone(),
                 },
                 false,
             ),
-            SharedOperation::ForgetUnsynced { process, file, all } => self.action(
+            &SharedOperation::ForgetUnsynced { process, file, all } => self.action(
                 step,
                 process,
                 SpawnAction::ForgetUnsynced { file, all },
                 false,
             ),
-            SharedOperation::Shutdown { process } => {
+            &SharedOperation::Shutdown { process } => {
                 self.action(step, process, SpawnAction::Shutdown, false)
             }
-            SharedOperation::ConditionalRead {
+            &SharedOperation::ConditionalRead {
                 process,
                 file,
                 kind,
@@ -199,7 +201,7 @@ impl ScenarioRun<'_> {
                 }
                 self.disruptions.push((step, None));
             }
-            SharedOperation::CancelShutdown { process, polls } => {
+            &SharedOperation::CancelShutdown { process, polls } => {
                 let slot = self.slot(process);
                 if polls == 0 || self.process(slot).is_none() {
                     return;
@@ -237,25 +239,25 @@ impl ScenarioRun<'_> {
                 }
                 self.disruptions.push((step, None));
             }
-            SharedOperation::FailNextListen => self.transport.fail_next_listen(),
-            SharedOperation::HoldHandshakes => {
+            &SharedOperation::FailNextListen => self.transport.fail_next_listen(),
+            &SharedOperation::HoldHandshakes => {
                 self.transport.hold_handshakes();
                 self.held = true;
             }
-            SharedOperation::Join => self.join_spawned(step),
+            &SharedOperation::Join => self.join_spawned(step),
             SharedOperation::GiveUp {
                 process,
-                ref read,
+                read,
                 polls,
             } => {
-                let slot = self.slot(process);
+                let slot = self.slot(*process);
                 let Some(flush) = self.begin_read(slot) else {
                     return;
                 };
-                self.note_canceled_read(slot, read, step, polls);
+                self.note_canceled_read(slot, read, step, *polls);
                 let proc = self.process(slot).unwrap();
                 let witnessed = proc.witnessed[read.file()];
-                let result = self.cancel(slot, read.answer(&proc.cache), polls);
+                let result = self.cancel(slot, read.answer(&proc.cache), *polls);
                 self.finish_flush(&flush);
                 if let Some(answer) = result {
                     self.check_and_record_answer(slot, read, flush.built, witnessed, step, &answer);
@@ -263,45 +265,45 @@ impl ScenarioRun<'_> {
                 self.slots[slot].process.as_mut().unwrap().unsynced = true;
                 self.note_given_up(read, step);
             }
-            SharedOperation::WriteBehind { file, size } => {
+            &SharedOperation::WriteBehind { file, size } => {
                 let file = file % Model::FILES;
                 let size = size.map(|size| size.min(Self::MOST_FILE_BYTES));
                 let version = self.model.write(file, step, size);
                 block_on(self.remote.write(file, version));
             }
-            SharedOperation::WriteBehindUntagged { file, size } => {
+            &SharedOperation::WriteBehindUntagged { file, size } => {
                 let file = file % Model::FILES;
                 let size = size.min(Self::MOST_FILE_BYTES);
                 let version = self.model.write_untagged(file, step, size);
                 self.remote.write_untagged(file, version);
             }
-            SharedOperation::Write {
+            &SharedOperation::Write {
                 process,
                 file,
                 size,
             } => self.action(step, process, SpawnAction::Write { file, size }, false),
-            SharedOperation::Copy {
+            &SharedOperation::Copy {
                 process,
                 from,
                 to,
                 if_not_exists,
             } => self.copy_or_rename(step, process, from, to, if_not_exists, false),
-            SharedOperation::Rename {
+            &SharedOperation::Rename {
                 process,
                 from,
                 to,
                 if_not_exists,
             } => self.copy_or_rename(step, process, from, to, if_not_exists, true),
-            SharedOperation::DeleteStream { process, ref files } => {
-                self.delete_stream(step, process, files)
+            SharedOperation::DeleteStream { process, files } => {
+                self.delete_stream(step, *process, files)
             }
-            SharedOperation::PutMultipart {
+            &SharedOperation::PutMultipart {
                 process,
                 file,
                 size,
                 abort,
             } => self.put_multipart(step, process, file, size, abort),
-            SharedOperation::Forget { process, file } => {
+            &SharedOperation::Forget { process, file } => {
                 self.action(
                     step,
                     process,
@@ -310,8 +312,8 @@ impl ScenarioRun<'_> {
                 );
                 self.sync(process);
             }
-            SharedOperation::Drop { process } => self.drop_process(process, step),
-            SharedOperation::Kill { process } => {
+            &SharedOperation::Drop { process } => self.drop_process(process, step),
+            &SharedOperation::Kill { process } => {
                 if let Some(process) = self.process(process)
                     && let Some(owner) = process.cache.cache_store().local_cache()
                 {
@@ -323,20 +325,20 @@ impl ScenarioRun<'_> {
             }
             SharedOperation::DropMidRead {
                 process,
-                ref read,
+                read,
                 polls,
             } => {
-                let slot = self.slot(process);
+                let slot = self.slot(*process);
                 let Some(flush) = self.begin_read(slot) else {
                     return;
                 };
-                self.note_canceled_read(slot, read, step, polls);
+                self.note_canceled_read(slot, read, step, *polls);
                 let process = self.take_process(slot, step).unwrap();
                 let witnessed = process.witnessed[read.file()];
                 let cache = process.cache.clone();
                 let mut process = Some(process);
                 let mut answer = Box::pin(async move { read.answer(&cache).await });
-                let mut remaining = polls;
+                let mut remaining = *polls;
                 let poll = std::future::poll_fn(move |cx| {
                     let result = answer.as_mut().poll(cx);
                     remaining -= 1;
@@ -346,18 +348,18 @@ impl ScenarioRun<'_> {
                     }
                     result
                 });
-                let result = self.cancel(slot, poll, polls);
+                let result = self.cancel(slot, poll, *polls);
                 self.finish_flush(&flush);
                 if let Some(answer) = result {
                     self.check_and_record_answer(slot, read, flush.built, witnessed, step, &answer);
                 }
                 self.note_given_up(read, step);
             }
-            SharedOperation::Restart { process } => {
+            &SharedOperation::Restart { process } => {
                 self.drop_process(process, step);
                 self.build(self.slot(process), step);
             }
-            SharedOperation::DiskFault(fault) => match fault {
+            &SharedOperation::DiskFault(fault) => match fault {
                 SharedDiskFault::Read => {
                     let armed = self.file_system.set_read_fault(true);
                     self.check_read_fault(armed);
@@ -374,7 +376,7 @@ impl ScenarioRun<'_> {
                 }
                 SharedDiskFault::RestoreSpace => self.file_system.set_free_bytes(None),
             },
-            SharedOperation::MoveFiles { .. } | SharedOperation::RebootHost => {
+            &SharedOperation::MoveFiles { .. } | &SharedOperation::RebootHost => {
                 // A read on a thread of its own holds its process, and that process's files,
                 // which the group on other files would find owned.
                 self.join_spawned(step);
@@ -413,10 +415,10 @@ impl ScenarioRun<'_> {
                     self.build(slot, step);
                 }
             }
-            SharedOperation::HoldGets { process } => self.slots[self.slot(process)].store.hold(),
-            SharedOperation::ReleaseGets => self.release_gets(),
-            SharedOperation::Tick => self.transport.advance_clock(Ticker::TICK),
-            SharedOperation::Settle => (0..Self::SETTLE_STEPS).for_each(|_| thread::yield_now()),
+            &SharedOperation::HoldGets { process } => self.slots[self.slot(process)].store.hold(),
+            &SharedOperation::ReleaseGets => self.release_gets(),
+            &SharedOperation::Tick => self.transport.advance_clock(Ticker::TICK),
+            &SharedOperation::Settle => (0..Self::SETTLE_STEPS).for_each(|_| thread::yield_now()),
         }
     }
 
@@ -519,7 +521,7 @@ impl ScenarioRun<'_> {
                 res.expect("InMemory delete_stream succeeds"),
                 Remote::path(file)
             );
-            let _ = self.model.write(file, step, None);
+            drop(self.model.write(file, step, None));
             floors.push((file, step));
         }
         self.record_mutation_outcome(slot, step, &floors);

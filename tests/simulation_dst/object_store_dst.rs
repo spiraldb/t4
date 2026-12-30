@@ -1,3 +1,7 @@
+#![expect(
+    clippy::cast_possible_truncation,
+    reason = "The test fixtures use bounded ranges and low bytes for data patterns."
+)]
 use futures_util::FutureExt;
 use futures_util::TryStreamExt;
 use futures_util::stream::BoxStream;
@@ -132,7 +136,7 @@ struct ObjectScenario {
 
 impl ObjectScenario {
     fn build(&self) -> T4Caching {
-        T4Caching::builder(self.network.clone())
+        T4Caching::builder(Arc::<NetworkStore>::clone(&self.network))
             .with_memory_capacity(2 * BLOCK)
             .with_disk_file("nvme0/data", 3 * BLOCK)
             .with_disk_file("nvme1/data", 3 * BLOCK)
@@ -209,6 +213,10 @@ impl ObjectScenario {
         cache.check_at_rest().unwrap();
     }
 
+    #[expect(
+        clippy::cognitive_complexity,
+        reason = "The assertions follow one scenario in execution order."
+    )]
     fn run(seed: u64, order: IoCompletionOrder) {
         let sim = Simulation::manual(seed);
         sim.set_completion_order(order);
@@ -216,7 +224,7 @@ impl ObjectScenario {
         let random = PatternBuilder::ops(seed, 13);
         let mut paths = std::array::from_fn(|i| Path::from(format!("table/part-{i}")));
         paths.rotate_left(random[0] as usize % 5);
-        let [a, b, c, d, e] = paths.clone();
+        let [path_a, path_b, path_c, path_d, path_e] = paths.clone();
         let network = Arc::new(NetworkStore {
             objects: InMemory::new(),
             sim: sim.clone(),
@@ -225,16 +233,17 @@ impl ObjectScenario {
         });
         let mut scenario = Self {
             exec: LocalExecutor::new(sim.clone()),
-            network: network.clone(),
+            network: Arc::clone(&network),
             paths,
             expected: BTreeMap::new(),
         };
         let exec = &scenario.exec;
         let mut cache = scenario.build();
         let first = PatternBuilder::bytes(random[2], 8192);
-        exec.drive(cache.put(&a, first.clone().into())).unwrap();
-        scenario.expected.insert(a.clone(), first.clone());
-        let handle = exec.drive(cache.open(&a)).unwrap();
+        exec.drive(cache.put(&path_a, first.clone().into()))
+            .unwrap();
+        scenario.expected.insert(path_a.clone(), first.clone());
+        let handle = exec.drive(cache.open(&path_a)).unwrap();
         let hit = handle.try_read_memory(31..513).unwrap();
         assert_eq!(hit, first.slice(31..513));
         PageAlignment::assert_offset(&hit, 31, "write-through");
@@ -246,21 +255,21 @@ impl ObjectScenario {
         let second = PatternBuilder::bytes(random[3], 32768);
         assert!(
             cache
-                .put(&a, second.clone().into())
+                .put(&path_a, second.clone().into())
                 .now_or_never()
                 .is_none()
         );
         scenario.check(&cache);
-        let mut upload = exec.drive(cache.put_multipart(&b)).unwrap();
+        let mut upload = exec.drive(cache.put_multipart(&path_b)).unwrap();
         for part in second.chunks(16384) {
             exec.drive(upload.put_part(Bytes::copy_from_slice(part).into()))
                 .unwrap();
         }
         exec.drive(upload.complete()).unwrap();
         drop(upload);
-        scenario.expected.insert(b.clone(), second.clone());
+        scenario.expected.insert(path_b.clone(), second.clone());
         *network.fault.lock().unwrap() = Some(ReadFault::BeforeBody);
-        assert!(exec.drive(cache.get_range(&b, 13..20000)).is_err());
+        assert!(exec.drive(cache.get_range(&path_b, 13..20000)).is_err());
         assert!(network.fault.lock().unwrap().is_none());
         sim.short_write_next_chunk(PAGE_SIZE);
         let before = sim.io_stats().chunk_writes();
@@ -268,7 +277,7 @@ impl ObjectScenario {
         assert!(sim.io_stats().chunk_writes() >= before + 2);
 
         // Cancel a disk read after submission and before completion.
-        assert!(cache.get_range(&b, 13..88).now_or_never().is_none());
+        assert!(cache.get_range(&path_b, 13..88).now_or_never().is_none());
         assert!(sim.pending_io_count() > 0);
         scenario.check(&cache);
 
@@ -277,10 +286,10 @@ impl ObjectScenario {
         scenario.check(&cache);
         assert!(sim.io_stats().chunk_reads() > before);
 
-        exec.drive(cache.copy(&b, &c)).unwrap();
-        scenario.expected.insert(c.clone(), second.clone());
+        exec.drive(cache.copy(&path_b, &path_c)).unwrap();
+        scenario.expected.insert(path_c.clone(), second.clone());
         *network.fault.lock().unwrap() = Some(ReadFault::AfterPrefix);
-        assert!(exec.drive(cache.get_range(&c, 13..20000)).is_err());
+        assert!(exec.drive(cache.get_range(&path_c, 13..20000)).is_err());
         assert!(network.fault.lock().unwrap().is_none());
         let failures = sim.io_stats().failed_chunk_writes();
         sim.fail_next_chunk_write(io::ErrorKind::Other);
@@ -289,27 +298,28 @@ impl ObjectScenario {
 
         sim.set_device_free_space(1, Some(BLOCK));
         let before = sim.io_stats().chunk_writes();
-        exec.drive(cache.rename(&c, &d)).unwrap();
-        scenario.expected.remove(&c);
-        scenario.expected.insert(d.clone(), second.clone());
+        exec.drive(cache.rename(&path_c, &path_d)).unwrap();
+        scenario.expected.remove(&path_c);
+        scenario.expected.insert(path_d.clone(), second.clone());
         scenario.check(&cache);
         assert_eq!(sim.io_stats().chunk_writes(), before + 1);
         assert_eq!(sim.device_free_space(1), Some(BLOCK));
         sim.set_device_free_space(1, None);
 
         let third = PatternBuilder::bytes(random[4], 24576);
-        exec.drive(cache.put(&e, third.clone().into())).unwrap();
-        scenario.expected.insert(e.clone(), third.clone());
+        exec.drive(cache.put(&path_e, third.clone().into()))
+            .unwrap();
+        scenario.expected.insert(path_e.clone(), third.clone());
         scenario.check(&cache);
         // Warm two distinct chunks, then submit both reads before the first completion.
-        for path in [&d, &e] {
+        for path in [&path_d, &path_e] {
             let bytes = exec.drive(cache.get_range(path, 37..8181)).unwrap();
             assert_eq!(bytes, scenario.expected[path].slice(37..8181));
             sim.run_until_idle();
         }
         let before = sim.io_stats().chunk_reads();
         let submitted = std::sync::Mutex::new(Vec::new());
-        let reads = [&d, &e]
+        let reads = [&path_d, &path_e]
             .into_iter()
             .enumerate()
             .map(|(id, path)| {
@@ -342,9 +352,9 @@ impl ObjectScenario {
         // Mix overwrites on both sides of the write-through limit with copies across FIFO eviction.
         for &op in &random[5..] {
             let path = &scenario.paths[usize::from(op) % scenario.paths.len()];
-            let data = if op & 1 == 0 && path != &e {
-                exec.drive(cache.copy(&e, path)).unwrap();
-                scenario.expected[&e].clone()
+            let data = if op & 1 == 0 && path != &path_e {
+                exec.drive(cache.copy(&path_e, path)).unwrap();
+                scenario.expected[&path_e].clone()
             } else {
                 let size = if op & 2 == 0 { 8192 } else { 32768 };
                 let bytes = PatternBuilder::bytes(op, size);
@@ -355,18 +365,18 @@ impl ObjectScenario {
             scenario.check(&cache);
         }
 
-        exec.drive(cache.delete(&a)).unwrap();
-        scenario.expected.remove(&a);
+        exec.drive(cache.delete(&path_a)).unwrap();
+        scenario.expected.remove(&path_a);
         scenario.check(&cache);
-        let deleted = vec![b.clone(), d.clone()];
+        let deleted = vec![path_b.clone(), path_d.clone()];
         let paths = stream::iter(deleted.clone().into_iter().map(Ok));
         assert_eq!(
             exec.drive(cache.delete_stream(Box::pin(paths)).try_collect::<Vec<_>>())
                 .unwrap(),
             deleted
         );
-        scenario.expected.remove(&b);
-        scenario.expected.remove(&d);
+        scenario.expected.remove(&path_b);
+        scenario.expected.remove(&path_d);
         scenario.check(&cache);
 
         sim.crash_process();
@@ -411,7 +421,7 @@ fn busy_writer_defers_retirement_compaction_until_batch_end() {
     let active = Path::from("active");
     let spill = Path::from("spill");
     let build = || {
-        T4Caching::builder(inner.clone())
+        T4Caching::builder(Arc::<InMemory>::clone(&inner))
             .with_memory_capacity(BLOCK)
             .with_disk_file("data", 4 * BLOCK)
             .with_log_file("objects.log")
@@ -480,7 +490,7 @@ fn parked_partial_victim_batch_flushes_and_compacts_on_retirement() {
         let exec = LocalExecutor::new(sim.clone());
         let inner = Arc::new(InMemory::new());
         let build = || {
-            T4Caching::builder(inner.clone())
+            T4Caching::builder(Arc::<InMemory>::clone(&inner))
                 .with_memory_capacity(16 * BLOCK)
                 .with_disk_file("data", 40 * BLOCK)
                 .with_log_file("objects.log")
@@ -569,7 +579,7 @@ fn idle_retirement_promotes_a_provisional_version_before_crash() {
         let exec = LocalExecutor::new(sim.clone());
         let source = StragglerSource::new(sim.clone(), new.clone(), &target);
         let build = || {
-            RemoteCache::builder(source.clone())
+            RemoteCache::builder(Arc::<StragglerSource>::clone(&source))
                 .with_memory_capacity(BLOCK)
                 .with_disk_file("data", 4 * BLOCK)
                 .with_log_file("objects.log")
@@ -642,7 +652,7 @@ fn idle_forget_wakes_writer_for_compaction_before_crash() {
         let target = Path::from("a".repeat(512));
         let survivor = Path::from("b".repeat(256));
         let build = || {
-            T4Caching::builder(inner.clone())
+            T4Caching::builder(Arc::<InMemory>::clone(&inner))
                 .with_memory_capacity(BLOCK)
                 .with_disk_file("data", 4 * BLOCK)
                 .with_log_file("objects.log")
@@ -694,7 +704,7 @@ fn kill_after_overwrite_and_delete() {
         let path = Path::from("target");
         let old = PatternBuilder::bytes(101, BLOCK as usize);
         let build = || {
-            T4Caching::builder(inner.clone())
+            T4Caching::builder(Arc::<InMemory>::clone(&inner))
                 .with_memory_capacity(BLOCK)
                 .with_disk_file("data", 4 * BLOCK)
                 .with_log_file("objects.log")
@@ -747,7 +757,7 @@ fn kill_after_promoted_disk_hit_or_unflushed_provisional_retirement() {
         let path = Path::from("target");
         let old = PatternBuilder::bytes(101, BLOCK as usize);
         let build = || {
-            T4Caching::builder(inner.clone())
+            T4Caching::builder(Arc::<InMemory>::clone(&inner))
                 .with_memory_capacity(BLOCK)
                 .with_disk_file("data", 8 * BLOCK)
                 .with_log_file("objects.log")
@@ -833,7 +843,7 @@ fn post_shutdown_retirement_invalidates_sealed_log_and_simulated_drop_preserves_
     let exec = LocalExecutor::new(sim.clone());
     let inner = Arc::new(InMemory::new());
     let build = || {
-        T4Caching::builder(inner.clone())
+        T4Caching::builder(Arc::<InMemory>::clone(&inner))
             .with_memory_capacity(BLOCK)
             .with_disk_file("data", 4 * BLOCK)
             .with_log_file("objects.log")
@@ -907,7 +917,7 @@ fn t4_caching_runs_single_threaded_with_zero_threads_and_persists_on_shutdown() 
     pollster::block_on(inner.put(&path, payload.clone().into())).unwrap();
 
     let build = || {
-        T4Caching::builder(inner.clone())
+        T4Caching::builder(Arc::<InMemory>::clone(&inner))
             .with_memory_capacity(BLOCK)
             .with_disk_file("nvme.cache", 4 * BLOCK)
             .with_log_file("t4.log")
@@ -964,7 +974,7 @@ fn t4_caching_bounded_paths_online_compaction_crash_and_warm_recovery() {
     }
 
     let build = || {
-        T4Caching::builder(inner.clone())
+        T4Caching::builder(Arc::<InMemory>::clone(&inner))
             .with_memory_capacity(BLOCK)
             .with_disk_file("compact_t4.cache", 4 * BLOCK)
             .with_log_file("compact_t4.log")

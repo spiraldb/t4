@@ -1,8 +1,9 @@
 use super::*;
+use crate::io::test_schedule::TestSchedule;
 
 #[test]
 fn an_evicted_block_reads_as_remote_and_its_chunk_goes_free() {
-    crate::io::test_schedule::TestSchedule::once(|| {
+    TestSchedule::once(|| {
         let (cache, _policy) = cache(1, 1);
         let data = file_bytes(MIB);
         let file = cache.resolve(b"a", Some("v1"), MIB).unwrap();
@@ -33,7 +34,7 @@ fn an_evicted_block_reads_as_remote_and_its_chunk_goes_free() {
 
 #[test]
 fn a_full_memory_moves_its_victims_to_disk() {
-    crate::io::test_schedule::TestSchedule::once(|| {
+    TestSchedule::once(|| {
         let (cache, policy) = cache(1, 2);
         let data = file_bytes(2 * MIB);
         let file = cache.resolve(b"a", Some("v1"), 2 * MIB).unwrap();
@@ -58,7 +59,7 @@ fn a_full_memory_moves_its_victims_to_disk() {
 
 #[test]
 fn a_dropped_victim_leaves_the_cache() {
-    crate::io::test_schedule::TestSchedule::once(|| {
+    TestSchedule::once(|| {
         let (cache, policy) = cache(1, 1);
         policy.set_victim_action(VictimAction::Drop);
         let data = file_bytes(2 * MIB);
@@ -76,8 +77,8 @@ fn a_dropped_victim_leaves_the_cache() {
 }
 
 #[test]
-fn a_full_disk_drops_its_victims_to_take_memorys() {
-    crate::io::test_schedule::TestSchedule::once(|| {
+fn a_full_disk_drops_its_victims_to_take_victims_from_memory() {
+    TestSchedule::once(|| {
         let (cache, _policy) = cache(1, 1);
         let data = file_bytes(3 * MIB);
         let file = cache.resolve(b"a", Some("v1"), 3 * MIB).unwrap();
@@ -100,7 +101,7 @@ fn a_full_disk_drops_its_victims_to_take_memorys() {
 
 #[test]
 fn pinned_disk_victims_survive_capacity_pressure_without_blocking_ram() {
-    crate::io::test_schedule::TestSchedule::once(|| {
+    TestSchedule::once(|| {
         let (cache, policy) = cache(1, 4);
         let files = &cache.tiers.disk().files;
         let data = file_bytes(4 * MIB);
@@ -157,7 +158,7 @@ fn pinned_disk_victims_survive_capacity_pressure_without_blocking_ram() {
 #[test]
 fn a_failed_batch_evicts_even_the_victim_that_found_no_disk_chunk() {
     for fail_log in [false, true] {
-        crate::io::test_schedule::TestSchedule::once(move || {
+        TestSchedule::once(move || {
             let fixture = TruncationFixture::new(1);
             let (cache, policy) = fixture
                 .try_open(&["cache"], 2, None, Admit::Memory)
@@ -203,7 +204,7 @@ fn a_failed_batch_evicts_even_the_victim_that_found_no_disk_chunk() {
 
 #[test]
 fn a_free_chunk_has_no_block_to_move_or_evict() {
-    crate::io::test_schedule::TestSchedule::once(|| {
+    TestSchedule::once(|| {
         let (cache, _policy) = cache(1, 1);
         let free = ChunkId::new(0);
         let file = cache.resolve(b"a", Some("v1"), MIB).unwrap();
@@ -217,7 +218,7 @@ fn a_free_chunk_has_no_block_to_move_or_evict() {
 
 #[test]
 fn a_block_evicted_from_disk_reads_as_remote_and_its_chunk_goes_free() {
-    crate::io::test_schedule::TestSchedule::once(|| {
+    TestSchedule::once(|| {
         let (cache, policy) = cache(1, 1);
         policy.set_admit(Admit::Disk);
         let data = file_bytes(MIB);
@@ -240,7 +241,7 @@ fn a_block_evicted_from_disk_reads_as_remote_and_its_chunk_goes_free() {
 
 #[test]
 fn a_memory_admitted_block_evicts_and_drops_victim_when_memory_is_full_and_drive_lacks_headroom() {
-    crate::io::test_schedule::TestSchedule::once(|| {
+    TestSchedule::once(|| {
         let file_system = FileSystem::default();
         let disk_file = DiskFile::new("cache".into(), 2 * MIB);
         let disk = CacheFiles::open(
@@ -281,7 +282,7 @@ fn a_memory_admitted_block_evicts_and_drops_victim_when_memory_is_full_and_drive
 
 #[test]
 fn a_memory_admitted_block_evicts_and_drops_victim_when_memory_is_full_and_disk_is_closed() {
-    crate::io::test_schedule::TestSchedule::once(|| {
+    TestSchedule::once(|| {
         let disk = CacheFiles::in_memory(NonZeroU32::new(8).unwrap(), NonZeroU32::MIN, 2).unwrap();
         let policy = Arc::new(ClockPolicy::new(
             NonZeroU32::MIN,
@@ -344,7 +345,7 @@ impl PlacementPolicy for NoVictimsPolicy {
 
 #[test]
 fn wait_until_at_rest_returns_the_first_invariant_error() {
-    crate::io::test_schedule::TestSchedule::once(|| {
+    TestSchedule::once(|| {
         // Only the first check sees the invalid bit. A retry hides the error.
         let policy = Arc::new(NoVictimsPolicy {
             occupied_once: Mutex::new(Some(vec![ChunkId::new(1)])),
@@ -362,7 +363,7 @@ fn wait_until_at_rest_returns_the_first_invariant_error() {
 
 #[test]
 fn a_policy_returning_no_victims_does_not_spill_to_disk() {
-    crate::io::test_schedule::TestSchedule::once(|| {
+    TestSchedule::once(|| {
         let disk = CacheFiles::in_memory(NonZeroU32::new(8).unwrap(), NonZeroU32::MIN, 2).unwrap();
         let policy = Arc::new(NoVictimsPolicy::default());
         assert!(!policy.spill_to_disk_when_memory_full());
@@ -389,7 +390,7 @@ fn a_policy_returning_no_victims_does_not_spill_to_disk() {
 
 #[test]
 fn a_policy_dropping_a_pinned_memory_victim_does_not_spill_to_disk() {
-    crate::io::test_schedule::TestSchedule::once(|| {
+    TestSchedule::once(|| {
         let (cache, policy) = cache(1, 2);
         policy.set_victim_action(VictimAction::Drop);
         assert!(!policy.spill_to_disk_when_memory_full());
@@ -418,7 +419,7 @@ fn a_policy_dropping_a_pinned_memory_victim_does_not_spill_to_disk() {
 
 #[test]
 fn fixed_placement_memory_policy_does_not_spill_to_disk() {
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         let disk_file = FileSystem::default()
             .open_cache_file(Path::new("cache"), false)
             .unwrap();
@@ -504,7 +505,7 @@ impl PlacementPolicy for SingleEligibleVictimPolicy {
 
 #[test]
 fn a_small_memory_tier_flushes_one_victim_even_when_queue_depth_matches_memory() {
-    crate::io::test_schedule::TestSchedule::once(|| {
+    TestSchedule::once(|| {
         // 2 memory chunks with queue_depth == 2 must still flush a single victim immediately
         // instead of waiting for a second victim when the other chunk is protected.
         let disk = CacheFiles::in_memory(NonZeroU32::new(2).unwrap(), NonZeroU32::MIN, 2).unwrap();
@@ -533,7 +534,7 @@ fn a_small_memory_tier_flushes_one_victim_even_when_queue_depth_matches_memory()
 #[cfg(feature = "object-store")]
 #[test]
 fn retired_reader_pinned_chunk_does_not_abort_memory_eviction_rounds() {
-    crate::io::test_schedule::TestSchedule::once(|| {
+    TestSchedule::once(|| {
         let two = NonZeroU32::new(2).unwrap();
         let policy = Arc::new(ClockPolicy::new(two, None));
         let cache = ObjectCache::new(two, None, policy).unwrap();
@@ -554,7 +555,7 @@ fn retired_reader_pinned_chunk_does_not_abort_memory_eviction_rounds() {
         let held_a = cache
             .try_read_memory(b"a", "v1", MIB, 0..4096, None)
             .expect("zero-copy memory hit on a");
-        cache.forget_path(b"a", index::PathRetirement::All);
+        cache.forget_path(b"a", PathRetirement::All);
 
         // Admitting `c` sweeps `chunk 0` on round 0 (`pin_for_eviction == None`) and must
         // continue to round 1 to evict unpinned `b` (`chunk 1`) so `c` is cached in memory.

@@ -136,6 +136,10 @@ impl Tiers {
 
     /// Evicts nothing if the tier takes no block: a freed chunk keeps its room in the file.
     #[cfg(all(test, feature = "shuttle"))]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "The fixed page and block sizes fit the destination type."
+    )]
     pub(in crate::cache::storage::cache_store) fn allocate_disk(
         &self,
     ) -> Option<DiskChunkWriter<'_>> {

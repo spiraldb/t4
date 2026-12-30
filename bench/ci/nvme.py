@@ -16,7 +16,6 @@ from pathlib import Path
 
 from inventory import SINGLE_MOUNT_STRIPE_COUNT
 
-
 MIN_KEEP_TEMP_FREE_GIB = 100
 MIN_PAIRED_KEEP_TEMP_FREE_GIB = 550
 EXTRA_RUN_KEEP_TEMP_GIB = 215
@@ -124,7 +123,8 @@ def precondition_nvme_dirs(
     elapsed = max(time.monotonic() - started, 1e-6)
     total_written_gib = (per_dir_bytes * len(dirs)) / (1 << 30)
     print(
-        f"Preconditioned {len(dirs)} NVMe dir(s) with {total_written_gib:.2f} GiB in {elapsed:.1f}s ({total_written_gib / elapsed:.2f} GiB/s)",
+        f"Preconditioned {len(dirs)} NVMe dir(s) with {total_written_gib:.2f} GiB"
+        f" in {elapsed:.1f}s ({total_written_gib / elapsed:.2f} GiB/s)",
         flush=True,
     )
     return created_files
@@ -171,7 +171,8 @@ def resolve_striped_dirs(phase_dirs: list[Path], stripe_count: int = SINGLE_MOUN
         return list(phase_dirs)
     if len(phase_dirs) != 1 or stripe_count < 2:
         raise ValueError(
-            f"resolve_striped_dirs requires >= 1 phase dir and stripe_count >= 2, got {len(phase_dirs)} dir(s), stripe_count={stripe_count}"
+            f"resolve_striped_dirs requires >= 1 phase dir and stripe_count >= 2,"
+            f" got {len(phase_dirs)} dir(s), stripe_count={stripe_count}"
         )
     subdirs = [phase_dirs[0] / f"stripe-{idx}" for idx in range(stripe_count)]
     for subdir in subdirs:

@@ -1,0 +1,11 @@
+[default]
+# ClickBench uses TraficSourceID. POSIX uses msg_controllen.
+extend-ignore-identifiers-re = ["Trafic", "controllen"]
+extend-ignore-re = [
+    "(#|//)\\s*spellchecker:ignore-next-line\\n.*",                      # Ignore the next line
+    "(?Rm)^.*(#|//)\\s*spellchecker:disable-line$",                      # Ignore line that ends with this hint
+    "(?s)(#|//)\\s*spellchecker:off.*?\\n\\s*(#|//)\\s*spellchecker:on", # Ignore block between hints
+]
+
+[files]
+extend-exclude = ["AGENTS.md", "doc/archive/**"]

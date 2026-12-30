@@ -1,4 +1,5 @@
 use super::*;
+use crate::io::test_schedule::TestSchedule;
 
 #[test]
 fn witnessed_version_watermark_forbids_stale_regression_on_subsequent_reads() {
@@ -33,7 +34,7 @@ fn witnessed_version_watermark_forbids_stale_regression_on_subsequent_reads() {
 
     // External delete at step 5 witnessed via NotFound at step 6 advances watermark to 5,
     // forbidding v2 (`step 3 < 5`) even after v3 is written at step 7.
-    let _ = model.write(0, 5, None);
+    drop(model.write(0, 5, None));
     assert_eq!(
         model.witnessed_step(0, 0, 3, 6, None, &Answer::NotFound, None),
         Some(5)
@@ -154,7 +155,7 @@ fn client_forget_path_retires_the_size_before_another_client_queries_it() {
 fn list_eviction_can_exclude_the_last_path_from_retirement() {
     // Minimized from 0x6734_71c4_0000_0080. File 2 evicts a new LIST entry.
     // The observation fence then rejects file 3 even without concurrent reads.
-    crate::io::test_schedule::TestSchedule::fuzzed(0xfec6_ff1a, || {
+    TestSchedule::fuzzed(0xfec6_ff1a, || {
         let settings = SharedSettings::new(2).with_max_tracked_paths(2);
         let mut run = ScenarioRun::start(&settings);
         let mut step = 1;
@@ -223,7 +224,7 @@ fn list_eviction_can_exclude_the_last_path_from_retirement() {
 
 #[test]
 fn list_retires_kept_entries_under_bounded_tracked_paths() {
-    crate::io::test_schedule::TestSchedule::once(|| {
+    TestSchedule::once(|| {
         let settings = SharedSettings::new(2).with_max_tracked_paths(3);
         let mut run = ScenarioRun::start(&settings);
         let mut step = 1;
@@ -459,7 +460,7 @@ fn known_size_rejects_an_answer_before_the_clients_queued_forget() {
 #[test]
 fn shutdown_confirms_the_original_clients_forget_even_after_slot_reuse() {
     for reuse in [false, true] {
-        crate::io::test_schedule::TestSchedule::once(move || {
+        TestSchedule::once(move || {
             let settings = SharedSettings::new(2);
             let mut run = ScenarioRun::with_old_version(&settings);
             run.apply(2, &CLIENT_FORGET);
@@ -490,7 +491,7 @@ fn shutdown_confirms_the_original_clients_forget_even_after_slot_reuse() {
 
 #[test]
 fn a_reopen_of_the_same_files_preserves_confirmed_retirements() {
-    crate::io::test_schedule::TestSchedule::once(|| {
+    TestSchedule::once(|| {
         let settings = SharedSettings::new(2).on_disk();
         let mut run = ScenarioRun::with_old_version(&settings);
         run.apply(
@@ -526,7 +527,7 @@ fn a_reopen_of_the_same_files_preserves_confirmed_retirements() {
 
 #[test]
 fn finish_checks_retained_bytes_after_the_last_action() {
-    crate::io::test_schedule::TestSchedule::once_panics("retained bytes changed", || {
+    TestSchedule::once_panics("retained bytes changed", || {
         let settings = SharedSettings::new(2);
         let mut run = ScenarioRun::with_held_span(&settings);
         run.last_slice().truncate(1);
@@ -536,7 +537,7 @@ fn finish_checks_retained_bytes_after_the_last_action() {
 
 #[test]
 fn a_detached_slice_cannot_excuse_an_unrelated_region_span() {
-    crate::io::test_schedule::TestSchedule::once(|| {
+    TestSchedule::once(|| {
         let settings = SharedSettings::new(2).with_region_bytes(16 * crate::PAGE_SIZE_U64);
         let mut run = ScenarioRun::with_held_span(&settings);
         assert_eq!(run.unsettled(), None);
@@ -553,7 +554,7 @@ fn a_detached_slice_cannot_excuse_an_unrelated_region_span() {
 
 #[test]
 fn shutdown_can_take_ownership_before_a_later_retirement_closes_the_log() {
-    crate::io::test_schedule::TestSchedule::once(|| {
+    TestSchedule::once(|| {
         let settings = SharedSettings::new(2).on_disk();
         let mut run = ScenarioRun::start(&settings);
         run.apply(
@@ -602,7 +603,7 @@ fn shutdown_can_take_ownership_before_a_later_retirement_closes_the_log() {
 #[test]
 fn closed_client_mutations_retire_old_bytes_on_the_live_owner() {
     for size in [Some(128), None] {
-        crate::io::test_schedule::TestSchedule::once(move || {
+        TestSchedule::once(move || {
             let settings = SharedSettings::new(2).on_disk();
             let mut run = ScenarioRun::start(&settings);
             run.apply(
@@ -646,7 +647,7 @@ fn closed_client_mutations_retire_old_bytes_on_the_live_owner() {
 
 #[test]
 fn a_peer_can_seal_the_log_between_the_outbox_snapshot_and_delivery() {
-    crate::io::test_schedule::TestSchedule::once(|| {
+    TestSchedule::once(|| {
         let settings = SharedSettings::new(3).on_disk();
         let mut run = ScenarioRun::start(&settings);
         let forget = |process, file| ForgetUnsynced {

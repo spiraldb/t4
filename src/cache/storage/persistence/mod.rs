@@ -104,6 +104,10 @@ impl LogBase {
         self.versions
     }
 
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "The log format limits counts and lengths to u32."
+    )]
     fn encode(&self, layout: &CacheLayout) -> Vec<u8> {
         let mut out = LogWriter::default();
         Self::encode_header(layout, &mut out);
@@ -123,6 +127,10 @@ impl LogBase {
         out.0
     }
 
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "The fixed page and block sizes fit the destination type."
+    )]
     fn encode_header(layout: &CacheLayout, out: &mut LogWriter) {
         out.raw(&Self::MAGIC);
         out.u32(Self::FORMAT);
@@ -131,6 +139,10 @@ impl LogBase {
     }
 
     /// Rejects anything doubtful: starting cold costs refills, never wrong bytes.
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "The fixed page and block sizes fit the destination type."
+    )]
     fn decode(bytes: &[u8], layout: &CacheLayout) -> Option<Self> {
         let mut input = LogReader { bytes };
         let header_matches = input.take(Self::MAGIC.len())? == Self::MAGIC
@@ -220,6 +232,10 @@ impl LogWriter {
         self.raw(&value.to_le_bytes());
     }
 
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "The log format limits counts and lengths to u32."
+    )]
     fn bytes(&mut self, bytes: &[u8]) {
         self.u32(bytes.len() as u32);
         self.raw(bytes);
@@ -251,5 +267,6 @@ impl<'b> LogReader<'b> {
     }
 }
 
-#[cfg(all(unix, test, not(feature = "shuttle")))]
+#[cfg(test)]
+#[cfg(all(unix, not(feature = "shuttle")))]
 mod tests;

@@ -120,6 +120,8 @@ pub(super) fn new_backend(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::io::error as io_error;
+    use crate::io::sync::mpsc;
 
     #[test]
     fn selects_uring_on_supported_host() {
@@ -129,7 +131,7 @@ mod tests {
 
     #[test]
     fn backend_clamps_queue_depth_to_reserved_uring_capacity() {
-        let (_tx, rx) = crate::io::sync::mpsc::channel();
+        let (_tx, rx) = mpsc::channel();
         let (mut backend, _wake) =
             new_backend(vec![tempfile::tempfile().unwrap().into()], u32::MAX, rx).unwrap();
         assert_eq!(backend.max_batch_ops(), 32_767);
@@ -144,7 +146,7 @@ mod tests {
         }
         for errno in [libc::ENOMEM, libc::EINVAL] {
             assert!(
-                matches!(setup(errno), Err(crate::io::error::Error::Io(err)) if err.raw_os_error() == Some(errno))
+                matches!(setup(errno), Err(io_error::Error::Io(err)) if err.raw_os_error() == Some(errno))
             );
         }
     }

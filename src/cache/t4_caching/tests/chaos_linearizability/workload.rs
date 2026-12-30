@@ -1,4 +1,8 @@
+use futures_util::future::join;
+
 use super::*;
+#[cfg(feature = "shuttle")]
+use crate::cache::cache_stores::TestTransport;
 use crate::cache::t4_caching::known_files::KnownFiles;
 
 impl VersionCatalog {
@@ -70,7 +74,7 @@ impl ObjectStore for WorkloadStore {
         opts: PutMultipartOptions,
     ) -> object_store::Result<Box<dyn MultipartUpload>> {
         Ok(Box::new(WorkloadUpload {
-            store: self.0.clone(),
+            store: Arc::clone(&self.0),
             path: path.clone(),
             options: opts.attributes.into(),
             parts: Vec::new(),
@@ -223,7 +227,7 @@ impl ChaosWorkload {
 
     fn base_builder(&self, dir: &CacheDirectory) -> T4CachingBuilder {
         dir.holding(
-            T4Caching::builder(Arc::new(WorkloadStore(self.chaos.clone())))
+            T4Caching::builder(Arc::new(WorkloadStore(Arc::clone(&self.chaos))))
                 .with_memory_capacity(2 * MIB)
                 .with_disk_file(dir.path().join("chaos.cache"), 4 * MIB)
                 .with_log_file(dir.path().join("chaos.log"))
@@ -270,7 +274,7 @@ impl ChaosWorkload {
         let dir = CacheDirectory::new();
         self.seed_initial_files();
         #[cfg(feature = "shuttle")]
-        let transport = crate::cache::cache_stores::TestTransport::default();
+        let transport = TestTransport::default();
 
         let build_shared = || {
             let builder = self.base_builder(&dir).with_multiprocess_sharing();
@@ -358,7 +362,7 @@ impl ChaosWorkload {
                 }
                 #[cfg(not(feature = "shuttle"))]
                 if client.cache_store().local_cache().is_none() {
-                    std::thread::sleep(Duration::from_millis(5));
+                    thread::sleep(Duration::from_millis(5));
                 }
                 let _ = block_on(client.cache_store().known_size(b""));
                 client.cache_store().local_cache().is_some()
@@ -433,7 +437,7 @@ impl ChaosWorkload {
                     if_none_match: Some("__chaos_revalidate__".to_owned()),
                     ..GetOptions::default()
                 };
-                let _ = verifier.drive(store.get_opts(path, revalidate));
+                drop(verifier.drive(store.get_opts(path, revalidate)));
             }
 
             match backing {
@@ -792,10 +796,9 @@ impl ChaosWorker {
         let before = self.oracle.highest_seq(idx);
         if self.rng.chance(1, 2) {
             let (_, other) = self.oracle.allocate_next_payload(idx);
-            let (multipart, put) = self.exec.drive(futures_util::future::join(
-                upload.complete(),
-                store.put(path, other.into()),
-            ));
+            let (multipart, put) = self
+                .exec
+                .drive(join(upload.complete(), store.put(path, other.into())));
             multipart.unwrap();
             put.unwrap();
         } else {
@@ -1082,7 +1085,7 @@ impl ChaosWorker {
             // Local `store.delete`
             ChaosOp::Delete => {
                 let seq_before = self.oracle.highest_seq(path_idx);
-                let _ = self.exec.drive(store.delete(&path));
+                drop(self.exec.drive(store.delete(&path)));
                 self.oracle
                     .note_completed_local_mutation(actor_id, path_idx, seq_before);
             }
@@ -1114,9 +1117,10 @@ impl ChaosWorker {
                         );
                     }
                 } else {
-                    let _ = self
-                        .exec
-                        .cancel_after_polls(store.list(None).try_collect::<Vec<_>>(), polls);
+                    drop(
+                        self.exec
+                            .cancel_after_polls(store.list(None).try_collect::<Vec<_>>(), polls),
+                    );
                 }
             }
             ChaosOp::Copy => {

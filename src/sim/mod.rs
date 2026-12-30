@@ -431,6 +431,10 @@ impl SimScheduler {
         }
     }
 
+    #[expect(
+        clippy::expect_used,
+        reason = "The scheduler selects from a nonempty set."
+    )]
     fn select_io(
         &mut self,
         ready: &[(Arc<SimIoWorkerSlot>, Vec<u64>)],
@@ -748,7 +752,7 @@ impl SimCore {
         &self,
         task: Box<dyn SimWriterTask>,
         expected_epoch: u64,
-    ) -> std::io::Result<u64> {
+    ) -> io::Result<u64> {
         self.check_open_epoch(expected_epoch)?;
         let slot = Arc::new(SimSlot::new(expected_epoch, task));
         let id = self.scheduler().writers.insert(slot);
@@ -963,6 +967,10 @@ mod tests {
         }
 
         impl MemoryRemote {
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "The test data fits in memory and uses the low byte of each sample."
+            )]
             fn new(len: usize) -> Arc<Self> {
                 let bytes: Vec<u8> = (0..len)
                     .map(|i| (i.wrapping_mul(31) ^ (i >> 7)) as u8)
@@ -980,6 +988,10 @@ mod tests {
 
         #[async_trait]
         impl RemoteStorage for MemoryRemote {
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "The test data fits in memory and uses the low byte of each sample."
+            )]
             async fn get(
                 &self,
                 _path: &str,
@@ -993,10 +1005,14 @@ mod tests {
         }
 
         #[test]
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "The test fixtures use bounded ranges and low bytes for data patterns."
+        )]
         fn manual_mode_defers_disk_io_until_stepped() {
             let sim = Simulation::manual(7);
             let store = MemoryRemote::new((2 * BLOCK) as usize);
-            let cache = RemoteCache::builder(store.clone())
+            let cache = RemoteCache::builder(Arc::<MemoryRemote>::clone(&store))
                 .with_memory_capacity(BLOCK)
                 .with_disk_file("nvme0.cache", 4 * BLOCK)
                 .with_simulation(&sim)

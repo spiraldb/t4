@@ -212,6 +212,13 @@ impl IoDriver for SimDriver {
 }
 
 #[cfg(test)]
+#[cfg_attr(
+    not(feature = "shuttle"),
+    expect(
+        clippy::cast_possible_truncation,
+        reason = "The test fixtures use bounded ranges and low bytes for data patterns."
+    )
+)]
 mod tests {
     use std::io;
     use std::num::NonZeroU32;
@@ -248,7 +255,7 @@ mod tests {
             crash(&sim);
             assert!(matches!(
                 IoWorker::new(depth, vec![stale]),
-                Err(crate::Error::Io(err)) if err.kind() == io::ErrorKind::Interrupted
+                Err(Error::Io(err)) if err.kind() == io::ErrorKind::Interrupted
             ));
             assert!(sim.core().snapshot_workers().is_empty());
             let current = fs.open_cache_file(path, false).unwrap();
@@ -305,7 +312,7 @@ mod tests {
         let worker = IoWorker::new(NonZeroU32::MIN, vec![file]).unwrap();
         let mut write = std::pin::pin!(worker.write(vec![page(0), page(PAGE_SIZE_U64)]).unwrap());
         let mut cx = Context::from_waker(Waker::noop());
-        let _ = format!("{sim:?}");
+        drop(format!("{sim:?}"));
         assert_eq!(sim.pending_io_count(), 2);
         assert!(sim.has_pending_work());
         assert!(write.as_mut().poll(&mut cx).is_pending());
@@ -505,7 +512,7 @@ mod tests {
         let exact_buf = AlignedBuf::new_zeroed(PAGE_SIZE_NZ_U32).unwrap();
         let err = block_on(worker.read_exact_at(exact_buf, FilePosition::new(0, 0))).unwrap_err();
         assert!(
-            matches!(err, Error::Io(ref io_err) if io_err.kind() == std::io::ErrorKind::UnexpectedEof),
+            matches!(&err, Error::Io(io_err) if io_err.kind() == io::ErrorKind::UnexpectedEof),
             "expected UnexpectedEof, got {err:?}"
         );
 
@@ -560,7 +567,7 @@ mod tests {
         )
         .unwrap_err();
         assert!(
-            matches!(err, Error::Io(ref io_err) if io_err.kind() == std::io::ErrorKind::WriteZero),
+            matches!(&err, Error::Io(io_err) if io_err.kind() == io::ErrorKind::WriteZero),
             "expected WriteZero on unaligned O_DIRECT short write, got {err:?}"
         );
     }

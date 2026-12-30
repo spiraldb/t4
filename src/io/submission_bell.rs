@@ -73,26 +73,30 @@ impl SubmissionBell {
     }
 }
 
-#[cfg(all(test, not(loom)))]
-#[test]
-fn disconnected_empty_channel_cannot_arm_a_wait() {
-    let bell = SubmissionBell::default();
-    let (tx, rx) = crate::io::sync::mpsc::channel::<()>();
-    assert!(matches!(
-        rx.try_recv(),
-        Err(crate::io::sync::mpsc::TryRecvError::Empty)
-    ));
-    drop(tx);
-    bell.close(|| panic!("idle worker"));
-    assert!(!bell.prepare_wait(|| rx.is_empty()));
-    bell.notify(|| panic!("closed worker"));
-    bell.cancel_wait();
-    assert!(bell.is_pending());
-    assert!(!bell.is_waiting());
-    assert!(!bell.prepare_wait(|| rx.is_empty()));
+#[cfg(not(loom))]
+#[cfg(test)]
+mod disconnect_tests {
+    use super::*;
+    use crate::io::sync::mpsc;
+
+    #[test]
+    fn disconnected_empty_channel_cannot_arm_a_wait() {
+        let bell = SubmissionBell::default();
+        let (tx, rx) = mpsc::channel::<()>();
+        assert!(matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        drop(tx);
+        bell.close(|| panic!("idle worker"));
+        assert!(!bell.prepare_wait(|| rx.is_empty()));
+        bell.notify(|| panic!("closed worker"));
+        bell.cancel_wait();
+        assert!(bell.is_pending());
+        assert!(!bell.is_waiting());
+        assert!(!bell.prepare_wait(|| rx.is_empty()));
+    }
 }
 
-#[cfg(all(loom, test, not(feature = "shuttle")))]
+#[cfg(test)]
+#[cfg(all(loom, not(feature = "shuttle")))]
 mod tests {
     use std::sync::Arc;
 
@@ -129,8 +133,8 @@ mod tests {
             bell.notify(|| panic!("idle worker"));
             let queued = Arc::new([AtomicBool::new(false), AtomicBool::new(false)]);
             let producers = [0, 1].map(|index| {
-                let bell = bell.clone();
-                let queued = queued.clone();
+                let bell = Arc::clone(&bell);
+                let queued = Arc::clone(&queued);
                 thread::spawn(move || {
                     queued[index].store(true, Ordering::Release);
                     let mut woke = false;

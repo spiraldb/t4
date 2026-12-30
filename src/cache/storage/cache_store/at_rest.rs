@@ -15,6 +15,9 @@ use crate::cache::storage::chunks::ChunkAtRestError;
 ))]
 use crate::cache::storage::disk::VersionBytes;
 use crate::cache::storage::index::Location;
+#[cfg(all(unix, feature = "__fuzz"))]
+use crate::cache::storage::persistence::LogBase;
+use crate::io::sync::thread;
 
 #[derive(Debug, PartialEq, Eq)]
 pub(in crate::cache) enum AtRestError {
@@ -49,6 +52,10 @@ impl AtRestError {
 impl std::error::Error for AtRestError {}
 
 impl std::fmt::Display for AtRestError {
+    #[expect(
+        clippy::use_debug,
+        reason = "The diagnostic includes the typed chunk identifier."
+    )]
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::BlockInFlight => f.write_str("a block is still in flight"),
@@ -67,7 +74,7 @@ impl ObjectCache {
     #[cfg(all(unix, feature = "__fuzz"))]
     pub(super) fn restore_and_check(
         &self,
-        base: &crate::cache::storage::persistence::LogBase,
+        base: &LogBase,
     ) -> Result<Vec<(Tier, ChunkId)>, AtRestError> {
         base.restore_paths(&self.tiers.paths);
         self.tiers.restore_blocks(base.versions());
@@ -110,7 +117,7 @@ impl ObjectCache {
         loop {
             match self.check_at_rest() {
                 Err(error) if error.is_transient() && start.elapsed() < timeout => {
-                    crate::io::sync::thread::yield_now();
+                    thread::yield_now();
                 }
                 result => return result,
             }
@@ -132,7 +139,7 @@ impl ObjectCache {
     ) -> Result<Vec<(Tier, ChunkId)>, AtRestError> {
         for _ in 0..max_yields {
             match self.check_at_rest() {
-                Err(error) if error.is_transient() => crate::io::sync::thread::yield_now(),
+                Err(error) if error.is_transient() => thread::yield_now(),
                 result => return result,
             }
         }
@@ -299,11 +306,12 @@ mod tests {
     use crate::cache::BlockKey;
     use crate::cache::policy::ClockPolicy;
     use crate::io::sync::Arc;
+    use crate::io::test_schedule::TestSchedule;
     use crate::io::time::Clock;
 
     #[test]
     fn check_at_rest_rejects_blocks_past_eof_and_under_initialized_memory_chunks() {
-        crate::io::test_schedule::TestSchedule::once(|| {
+        TestSchedule::once(|| {
             let make_cache = || {
                 let mem = NonZeroU32::new(4).unwrap();
                 ObjectCache::open(

@@ -102,7 +102,7 @@ cfg_if::cfg_if! {
 
         #[inline]
         pub(crate) fn cooperative_yield() {
-            shuttle::thread::yield_now();
+            thread::yield_now();
         }
     } else {
         // `loom::sync::Arc` cannot coerce to `Arc<dyn Trait>` or act as `self: &Arc<Self>` on

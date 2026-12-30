@@ -1,3 +1,7 @@
+#![expect(
+    clippy::cast_possible_truncation,
+    reason = "The test fixtures use bounded ranges and low bytes for data patterns."
+)]
 use std::path::Path;
 
 use shuttle::future::block_on;
@@ -25,13 +29,16 @@ use crate::cache::policy::ReadPlan;
 use crate::cache::policy::Tier;
 use crate::cache::policy::TierSizes;
 use crate::cache::policy::VictimAction;
+use crate::cache::read_output::ReadOutput;
 use crate::cache::storage::DiskFile;
+use crate::cache::storage::cache_file_owner::CacheFileOwner;
 use crate::cache::storage::index::Location;
 use crate::cache::storage::index::{self};
 use crate::io::file_system::FileSystem;
 use crate::io::io_worker::IoWorker;
 use crate::io::sync::Arc;
 use crate::io::sync::Mutex;
+use crate::io::time::Clock;
 
 mod fetches;
 mod persistence;
@@ -46,7 +53,7 @@ fn cache(memory_chunks: u32, disk_chunks: u32) -> (ObjectCache, Arc<TestPolicy>)
     let disk = CacheFiles::open(
         &FileSystem::default(),
         &[file],
-        Some(std::path::Path::new("cache.log")),
+        Some(Path::new("cache.log")),
         NonZeroU32::new(8).unwrap(),
         true,
     )
@@ -114,7 +121,7 @@ struct TruncationFixture {
 }
 
 impl TruncationFixture {
-    const OWNER_PAGE: u64 = crate::cache::storage::cache_file_owner::CacheFileOwner::PAGE;
+    const OWNER_PAGE: u64 = CacheFileOwner::PAGE;
     #[cfg(all(unix, feature = "object-store"))]
     const RESTART_MODES: &[bool] = &[false, true];
     #[cfg(not(all(unix, feature = "object-store")))]
@@ -134,7 +141,7 @@ impl TruncationFixture {
         memory_chunks: u32,
         max_log_bytes: Option<u64>,
         admit: Admit,
-    ) -> crate::io::error::Result<(ObjectCache, Arc<TestPolicy>)> {
+    ) -> Result<(ObjectCache, Arc<TestPolicy>)> {
         let files: Vec<_> = names
             .iter()
             .map(|name| DiskFile::new((*name).into(), u64::from(self.disk_chunks) * MIB))
@@ -157,7 +164,7 @@ impl TruncationFixture {
             Some(disk),
             Arc::clone(&policy) as Arc<dyn PlacementPolicy>,
             self.max_paths,
-            crate::io::time::Clock::default(),
+            Clock::default(),
             #[cfg(feature = "simulation")]
             None,
         )?;

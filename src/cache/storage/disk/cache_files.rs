@@ -27,12 +27,20 @@ use crate::cache::BlockKey;
 use crate::cache::ChunkId;
 use crate::cache::FileVersionId;
 use crate::cache::storage::cache_file_owner::CacheFileOwner;
+#[cfg(any(
+    all(test, feature = "shuttle"),
+    feature = "__fuzz",
+    feature = "simulation"
+))]
+use crate::cache::storage::chunks::ChunkAtRestError;
 use crate::cache::storage::index::PathTable;
 use crate::cache::storage::persistence::LogBase;
 use crate::cache::storage::persistence::LogChanges;
 use crate::cache::storage::persistence::PersistenceLog;
 use crate::cache::storage::persistence::VersionOnDisk;
 use crate::io::aligned_buf::AlignedBuf;
+#[cfg(all(unix, test, any(not(feature = "shuttle"), feature = "object-store")))]
+use crate::io::backend_loop::ReadPause;
 use crate::io::error::Error;
 use crate::io::error::Result;
 use crate::io::file_system::FileIdentity;
@@ -131,6 +139,10 @@ impl CacheFiles {
     /// No `O_DSYNC`: a kill loses no write already done, and a log of another boot is never
     /// taken back (`doc/13-persistence.md`). Each build claims the files after replay.
     /// Only the new base can name their chunks after reuse.
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "Each restored length fits one chunk."
+    )]
     pub(in crate::cache) fn open(
         file_system: &FileSystem,
         files: &[DiskFile],
@@ -442,8 +454,7 @@ impl CacheFiles {
     ))]
     pub(in crate::cache::storage) fn check_chunks_at_rest(
         &self,
-    ) -> std::result::Result<Vec<Option<BlockKey>>, crate::cache::storage::chunks::ChunkAtRestError>
-    {
+    ) -> std::result::Result<Vec<Option<BlockKey>>, ChunkAtRestError> {
         self.chunks.blocks_at_rest()
     }
 
@@ -455,21 +466,38 @@ impl CacheFiles {
     }
 
     #[cfg(all(test, feature = "shuttle"))]
+    #[expect(
+        clippy::unwrap_in_result,
+        clippy::unwrap_used,
+        reason = "The test fixture requires a live persistence log."
+    )]
     pub(in crate::cache::storage) fn replay_log(&self) -> Option<LogBase> {
         self.log.as_ref().unwrap().replay()
     }
 
     #[cfg(all(test, feature = "shuttle"))]
+    #[expect(
+        clippy::unwrap_used,
+        reason = "The test fixture requires a live persistence log."
+    )]
     pub(in crate::cache::storage) fn log_retains_version(&self, id: FileVersionId) -> bool {
         self.log_changes().unwrap().retains_version(id)
     }
 
     #[cfg(all(test, feature = "shuttle"))]
+    #[expect(
+        clippy::unwrap_used,
+        reason = "The test fixture requires a live persistence log."
+    )]
     pub(in crate::cache::storage) fn inject_log_failure(&self) {
         self.log.as_ref().unwrap().mark_failed();
     }
 
     #[cfg(all(test, any(feature = "shuttle", all(unix, feature = "object-store"))))]
+    #[expect(
+        clippy::unwrap_used,
+        reason = "The test fixture requires a live persistence log."
+    )]
     pub(in crate::cache::storage) fn flush_log(&self) {
         if let Some(mut changes) = self.log_changes() {
             changes.flush().unwrap();
@@ -492,7 +520,7 @@ impl CacheFiles {
     }
 
     #[cfg(all(unix, test, any(not(feature = "shuttle"), feature = "object-store")))]
-    pub(in crate::cache) fn pausing_next_read(&self) -> crate::io::backend_loop::ReadPause {
+    pub(in crate::cache) fn pausing_next_read(&self) -> ReadPause {
         self.io.pausing_next_read()
     }
 
@@ -740,6 +768,11 @@ impl CacheFiles {
     }
 
     /// The bytes `chunk` holds, whether or not the index names it.
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "The fixed page and block sizes fit the destination type."
+    )]
+    #[expect(clippy::expect_used, reason = "The block size is positive.")]
     pub(in crate::cache::storage) async fn read_whole_chunk(
         &self,
         chunk: ChunkId,
@@ -752,8 +785,11 @@ impl CacheFiles {
     }
 }
 
-#[cfg(all(unix, test, not(feature = "shuttle")))]
+#[cfg(test)]
+#[cfg(all(unix, not(feature = "shuttle")))]
 mod tests {
+    use std::os::unix::fs::symlink;
+
     use super::*;
 
     #[test]
@@ -768,7 +804,7 @@ mod tests {
         CacheFiles::verify_opened_identity(&fs, &path, &opened).unwrap();
 
         // Symlink-backed cache files follow the target inode while still rejecting replacement.
-        std::os::unix::fs::symlink(&path, &link).unwrap();
+        symlink(&path, &link).unwrap();
         CacheFiles::verify_opened_identity(&fs, &link, &opened).unwrap();
 
         // Replacing the pathname with a new inode fails startup verification.
@@ -777,8 +813,8 @@ mod tests {
         for candidate in [&path, &link] {
             let err = CacheFiles::verify_opened_identity(&fs, candidate, &opened).unwrap_err();
             assert!(matches!(
-                err,
-                Error::Io(ref io_err) if io_err.kind() == std::io::ErrorKind::InvalidInput
+                &err,
+                Error::Io(io_err) if io_err.kind() == std::io::ErrorKind::InvalidInput
             ));
         }
         drop(replacement);
@@ -787,8 +823,8 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         let err = CacheFiles::verify_opened_identity(&fs, &path, &opened).unwrap_err();
         assert!(matches!(
-            err,
-            Error::Io(ref io_err) if io_err.kind() == std::io::ErrorKind::NotFound
+            &err,
+            Error::Io(io_err) if io_err.kind() == std::io::ErrorKind::NotFound
         ));
     }
 
@@ -873,7 +909,7 @@ mod tests {
 
         // Dangling symlink pointing to not-yet-created `<log>` or `<log>.tmp`.
         let dangling_to_log = dir.path().join("dangling-log.cache");
-        std::os::unix::fs::symlink(&log_path, &dangling_to_log).unwrap();
+        symlink(&log_path, &dangling_to_log).unwrap();
         let err = CacheFiles::open(
             &fs,
             &[DiskFile::new(dangling_to_log, BLOCK_SIZE_U64)],
@@ -884,7 +920,7 @@ mod tests {
         .err()
         .expect("dangling symlink to log must fail");
         assert!(matches!(err, Error::InvalidArgument(_)), "got {err:?}");
-        let _ = std::fs::remove_file(&log_path);
+        drop(std::fs::remove_file(&log_path));
 
         // Existing `<log>` and `<log>.tmp` aliased via hardlink or symlink preserve contents.
         std::fs::write(&log_path, b"keep-log").unwrap();
@@ -892,7 +928,7 @@ mod tests {
         let hardlink_log = dir.path().join("hardlink-log.cache");
         let symlink_tmp = dir.path().join("symlink-tmp.cache");
         std::fs::hard_link(&log_path, &hardlink_log).unwrap();
-        std::os::unix::fs::symlink(&tmp_path, &symlink_tmp).unwrap();
+        symlink(&tmp_path, &symlink_tmp).unwrap();
 
         for alias in [hardlink_log, symlink_tmp] {
             let err = CacheFiles::open(

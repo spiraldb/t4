@@ -345,6 +345,10 @@ impl<'s> ScenarioRun<'s> {
     }
 
     #[cfg(test)]
+    #[expect(
+        clippy::unwrap_in_result,
+        reason = "The test requires a live process. Only the file size can be unknown."
+    )]
     pub(super) fn known_size(&self, process: usize, file: usize) -> Option<u64> {
         let cache = &self.process(process).unwrap().cache;
         block_on(cache.known_size(&Remote::path(file)))
@@ -435,7 +439,7 @@ impl<'s> ScenarioRun<'s> {
         // A fresh temporary log clears the failure flag from the old writer.
         self.check_log_fault();
         let cache = match self.try_build(slot) {
-            Err(crate::Error::Io(ref e)) if e.kind() == std::io::ErrorKind::AddrInUse => {
+            Err(crate::Error::Io(e)) if e.kind() == std::io::ErrorKind::AddrInUse => {
                 self.try_build(slot)
             }
             other => other,

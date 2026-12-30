@@ -27,6 +27,10 @@ impl DiskLog {
     const FORMAT: u32 = 2;
     pub(super) const RECORD_HEADER_LEN: usize = 12;
 
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "The log format limits counts and lengths to u32."
+    )]
     pub(super) fn base(log_base: &LogBase, layout: &CacheLayout, boot: BootId) -> Vec<u8> {
         let versions_len: usize = log_base
             .versions
@@ -69,6 +73,7 @@ impl DiskLog {
         Self::record_with_len(entries, entries.iter().map(LogEntry::encoded_len).sum())
     }
 
+    #[expect(clippy::expect_used, reason = "The record size limit fits u32.")]
     pub(super) fn record_with_len(entries: &[LogEntry], body_len: usize) -> Vec<u8> {
         assert!(
             !entries.is_empty(),
@@ -146,6 +151,10 @@ impl DiskLog {
         Some(replay.into_base())
     }
 
+    #[expect(
+        clippy::unwrap_used,
+        reason = "Each header field occupies exactly four bytes."
+    )]
     fn take_record<'b>(input: &mut LogReader<'b>) -> NextRecord<'b> {
         let Some(header) = input.take(Self::RECORD_HEADER_LEN) else {
             return NextRecord::TornTail;
@@ -609,6 +618,11 @@ impl LogReplay {
         Some(())
     }
 
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::unwrap_used,
+        reason = "The chunk table uses u32 indices and references live versions."
+    )]
     fn into_base(mut self) -> LogBase {
         let (next_id, chunks) = self.chunks.into_parts();
         for (chunk, key) in chunks.into_iter().enumerate() {
@@ -633,5 +647,6 @@ impl LogReplay {
     }
 }
 
-#[cfg(all(unix, test, not(feature = "shuttle")))]
+#[cfg(test)]
+#[cfg(all(unix, not(feature = "shuttle")))]
 mod tests;

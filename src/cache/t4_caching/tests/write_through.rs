@@ -8,6 +8,8 @@ use futures_util::future::try_join_all;
 use object_store::PutMode;
 
 use super::*;
+#[cfg(feature = "shuttle")]
+use crate::cache::cache_stores::TestTransport;
 use crate::cache::t4_caching::write_staging::WriteStagingBudget;
 use crate::io::test_schedule::TestSchedule;
 
@@ -210,6 +212,10 @@ fn write_through_is_disabled_by_default() {
 }
 
 #[test]
+#[expect(
+    clippy::cognitive_complexity,
+    reason = "The assertions follow one scenario in execution order."
+)]
 fn put_and_put_opts_write_through_serves_with_one_head_and_zero_body_gets() {
     TestSchedule::once(|| {
         let dir = CacheDirectory::new();
@@ -646,7 +652,7 @@ fn cancelling_put_opts_and_complete_mid_admit_written_invalidates_known_files() 
             .with_placement_policy(move |tiers: TierSizes| {
                 let gate = Arc::clone(&gate);
                 ScriptedPlacement::new(tiers, |_| Admit::Memory)
-                    .on_write(|w| {
+                    .with_write_policy(|w| {
                         if w.block().index() == 0 {
                             Admit::Disk
                         } else {
@@ -773,8 +779,8 @@ fn concurrent_puts_to_same_path_under_shuttle_never_serve_wrong_bytes() {
         let reader = {
             let store = store.clone();
             let path = path.clone();
-            let expected_a = data_a.clone();
-            let expected_b = data_b.clone();
+            let expected_a = data_a;
+            let expected_b = data_b;
             thread::spawn(move || {
                 for _ in 0..3 {
                     if let Ok(got) = block_on(store.get(&path)) {
@@ -810,7 +816,7 @@ fn shared_cache_owner_admits_write_through_and_client_falls_back() {
     TestSchedule::check(|| {
         let dir = CacheDirectory::new();
         let inner = Arc::new(CountingStore::default());
-        let transport = crate::cache::cache_stores::TestTransport::default();
+        let transport = TestTransport::default();
         let owner = dir
             .builder(&inner)
             .with_test_transport(transport.clone())
@@ -1056,7 +1062,7 @@ fn mc29_external_revert_to_matching_etag_during_write_admission_revokes_ticket()
 
         // Start write-through `put(v2)` paused right after remote commit (`ack_writes_late`).
         inner.ack_writes_late(true);
-        let mut put_fut = pin!(store.put_opts(&path, v2.clone().into(), PutOptions::default()));
+        let mut put_fut = pin!(store.put_opts(&path, v2.into(), PutOptions::default()));
         let mut cx = Context::from_waker(Waker::noop());
         assert!(put_fut.as_mut().poll(&mut cx).is_pending());
         let v2_meta = block_on(inner.head(&path)).unwrap();
@@ -1076,7 +1082,7 @@ fn mc29_external_revert_to_matching_etag_during_write_admission_revokes_ticket()
         assert_eq!(block_on(ans.bytes()).unwrap(), v1);
 
         inner.ack_writes_late(false);
-        let _ = block_on(put_fut).unwrap();
+        drop(block_on(put_fut).unwrap());
 
         let handle = store.open_listed(v2_meta);
         assert_eq!(
@@ -1104,7 +1110,7 @@ fn reconnect_before_barrier_replays_forgets_to_the_new_owner() {
         let dir = Arc::clone(&directory);
         let inner = Arc::new(CountingStore::default());
         #[cfg(feature = "shuttle")]
-        let transport = crate::cache::cache_stores::TestTransport::default();
+        let transport = TestTransport::default();
         let build = move || {
             let builder = dir.builder(&inner).with_multiprocess_sharing();
             #[cfg(feature = "shuttle")]
@@ -1114,10 +1120,7 @@ fn reconnect_before_barrier_replays_forgets_to_the_new_owner() {
         let first = build();
         let client = build();
         let connection = client.cache_store().owner_connection().unwrap();
-        let known = KnownFiles::new(
-            std::num::NonZeroUsize::MIN,
-            Arc::downgrade(&client.cache_store()),
-        );
+        let known = KnownFiles::new(NonZeroUsize::MIN, Arc::downgrade(&client.cache_store()));
         known.forget_path(&Path::from("path"));
         drop(first);
         wait_until(|| connection.owner_gone(), "old owner disconnects");

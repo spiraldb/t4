@@ -3,6 +3,7 @@ use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::PoisonError;
 use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicU64 as StdAtomicU64;
 
 use bbtree::BBTreeMap;
 
@@ -11,6 +12,8 @@ use crate::cache::FileVersionId;
 use crate::cache::InsertOrAbort;
 use crate::cache::bounded_path_map::BoundedPathMap;
 use crate::cache::bounded_path_map::Mutation;
+#[cfg(target_pointer_width = "64")]
+use crate::cache::bounded_path_map::Slot as PathSlot;
 use crate::cache::bounded_path_map::SlotIndex;
 #[cfg(feature = "object-store")]
 use crate::cache::storage::write_admission::AdmissionTickets;
@@ -18,6 +21,7 @@ use crate::io::sync::Mutex;
 use crate::io::sync::MutexGuard;
 use crate::io::sync::atomic::AtomicU64;
 use crate::io::sync::atomic::Ordering;
+use crate::io::sync::cooperative_yield;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::cache::storage) enum WriteNaming {
@@ -261,20 +265,22 @@ impl VersionHint {
 /// the path map publishes it.
 struct LiveVersionIds {
     entries: BBTreeMap<u64, Arc<FileEntry>>,
-    eviction_pass: std::sync::atomic::AtomicU64,
+    eviction_pass: StdAtomicU64,
 }
 
 #[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<Arc<FileEntry>>() == 8);
 #[cfg(target_pointer_width = "64")]
-const _: () = assert!(
-    size_of::<crate::cache::bounded_path_map::Slot<Arc<FileEntry>, LiveVersionIds>>() == 16
-);
+const _: () = assert!(size_of::<PathSlot<Arc<FileEntry>, LiveVersionIds>>() == 16);
 
 impl SlotIndex<Arc<FileEntry>> for LiveVersionIds {
     type Header = u64;
     const SECOND_CHANCE: bool = true;
 
+    #[expect(
+        clippy::expect_used,
+        reason = "The entry has a single owner until publication."
+    )]
     fn on_insert(&self, entry: &mut Arc<FileEntry>, fifo_gen: u64, _: u64) -> u64 {
         // The entry leaves the provisional table before either index shares it.
         Arc::get_mut(entry).expect("unpublished entry").fifo_gen = fifo_gen;
@@ -315,6 +321,10 @@ enum IdentityBytes {
 impl IdentityBytes {
     const CAPACITY: usize = 22;
 
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "The inline capacity fits u8 and cacheable paths fit u16."
+    )]
     fn new(path: &[u8], tag: &[u8]) -> Self {
         let len = path.len() + tag.len();
         if len > Self::CAPACITY {
@@ -354,6 +364,10 @@ pub(in crate::cache::storage) struct FileEntry {
 const _: () = assert!(size_of::<FileEntry>() == 56);
 
 impl FileEntry {
+    #[expect(
+        clippy::expect_used,
+        reason = "The inline capacity fits u8 and cacheable paths fit u16."
+    )]
     fn new(id: FileVersionId, path: &[u8], e_tag: &str, size: u64) -> Arc<Self> {
         Arc::new(Self {
             id,
@@ -380,6 +394,10 @@ impl FileEntry {
         &self.bytes.as_slice()[..self.path_len as usize]
     }
 
+    #[expect(
+        clippy::expect_used,
+        reason = "The entry stores the bytes of a UTF-8 tag."
+    )]
     fn e_tag(&self) -> &str {
         std::str::from_utf8(&self.bytes.as_slice()[self.path_len as usize..]).expect("tag from str")
     }
@@ -394,6 +412,10 @@ impl FileEntry {
         &self.bytes.as_slice()[self.path_len as usize..] == e_tag.as_bytes()
     }
 
+    #[expect(
+        clippy::expect_used,
+        reason = "The cache checked the size at insertion."
+    )]
     pub(in crate::cache::storage) fn metadata(&self) -> (&[u8], &str, FileVersion) {
         (
             self.path(),
@@ -697,7 +719,7 @@ impl PathTable {
         // Sample before the touch. A concurrent sweep can only make the stamp stale.
         let pass_tag = VersionHint::pass_tag(self.eviction_pass());
         if let Some((raw, id, seen_pass)) = unpacked {
-            crate::io::sync::cooperative_yield();
+            cooperative_yield();
             if seen_pass == pass_tag {
                 if self.contains_id(id) {
                     return FileVersion::named(id, size);
@@ -773,6 +795,10 @@ impl PathTable {
     /// in-flight provisional read while returning superseded committed and provisional
     /// `FileVersionId`s so their blocks and disk log entries can be retired immediately
     /// (including when `FileVersionId`s are exhausted).
+    #[expect(
+        clippy::expect_used,
+        reason = "The lock serializes version allocation for a cacheable path."
+    )]
     pub(in crate::cache::storage) fn name_for_write(
         &self,
         path: &[u8],
@@ -889,6 +915,10 @@ impl PathTable {
     /// size)` is not yet committed, stages a shared provisional `FileVersionId` (returning
     /// `Ok((version, true))`) so concurrent cold misses on the same version coalesce in `InFlight`
     /// while failed `Precondition` reads leave any live committed version untouched.
+    #[expect(
+        clippy::expect_used,
+        reason = "The caller checked the file size limit."
+    )]
     pub(in crate::cache::storage) fn stage_read(
         &self,
         path: &[u8],
@@ -1103,6 +1133,9 @@ mod tests {
     use crate::cache::BLOCK_SIZE_U64;
     #[cfg(feature = "shuttle")]
     use crate::io::sync::Barrier;
+    #[cfg(feature = "shuttle")]
+    use crate::io::sync::thread;
+    use crate::io::test_schedule::TestSchedule;
 
     #[test]
     fn identity_bytes_round_trip_at_the_inline_limit() {
@@ -1127,32 +1160,52 @@ mod tests {
 
     #[test]
     fn only_matching_reads_and_writes_earn_a_second_chance() {
-        crate::io::test_schedule::TestSchedule::once(|| {
+        TestSchedule::once(|| {
             let table = PathTable::with_capacity(NonZeroUsize::new(2).unwrap());
-            let [a, b] = [0, 1].map(|id| FileVersion::named(FileVersionId::new(id), 64).unwrap());
-            table.restore_versions(2, [(b"a".as_slice(), "v1", a), (b"b", "v1", b)].into_iter());
+            let [version_a, version_b] =
+                [0, 1].map(|id| FileVersion::named(FileVersionId::new(id), 64).unwrap());
+            table.restore_versions(
+                2,
+                [(b"a".as_slice(), "v1", version_a), (b"b", "v1", version_b)].into_iter(),
+            );
             #[cfg(any(unix, feature = "object-store"))]
             assert_eq!(table.known_size(b"a"), Some(64));
             assert_eq!(table.find(b"a", "v2", 64), None);
             assert_eq!(table.find(b"a", "v1", 65), None);
-            let (c, retired) = table.name_for_write(b"c", "v1", 64);
-            assert_eq!(retired.evicted(), Some(a.id()));
+            let (version_c, retired) = table.name_for_write(b"c", "v1", 64);
+            assert_eq!(retired.evicted(), Some(version_a.id()));
             assert_eq!(table.eviction_pass(), 0);
-            let c = c.unwrap().0;
-            let hint = table.write_hint(c);
-            let entry = table.version_meta(c.id()).unwrap();
+            let version_c = version_c.unwrap().0;
+            let hint = table.write_hint(version_c);
+            let entry = table.version_meta(version_c.id()).unwrap();
             assert!(entry.referenced.load(Ordering::Relaxed));
             assert_eq!(hint.load_unpacked().unwrap().2, 0);
-            assert_eq!(table.find_with_hint(b"c", "v1", 64, Some(&hint)), Some(c));
+            assert_eq!(
+                table.find_with_hint(b"c", "v1", 64, Some(&hint)),
+                Some(version_c)
+            );
             let generation = entry.fifo_gen;
-            assert_eq!(table.find(b"b", "v1", 64), Some(b));
-            let (d, retired) = table.name_for_write(b"d", "v1", 64);
-            assert_eq!(retired.evicted(), Some(b.id()));
-            assert_eq!(table.write_hint(d.unwrap().0).load_unpacked().unwrap().2, 1);
+            assert_eq!(table.find(b"b", "v1", 64), Some(version_b));
+            let (version_d, retired) = table.name_for_write(b"d", "v1", 64);
+            assert_eq!(retired.evicted(), Some(version_b.id()));
+            assert_eq!(
+                table
+                    .write_hint(version_d.unwrap().0)
+                    .load_unpacked()
+                    .unwrap()
+                    .2,
+                1
+            );
             assert_eq!(table.eviction_pass(), 1);
             assert!(!entry.referenced.load(Ordering::Relaxed));
-            assert_eq!(table.version_meta(c.id()).unwrap().fifo_gen, generation);
-            assert_eq!(table.find_with_hint(b"c", "v1", 64, Some(&hint)), Some(c));
+            assert_eq!(
+                table.version_meta(version_c.id()).unwrap().fifo_gen,
+                generation
+            );
+            assert_eq!(
+                table.find_with_hint(b"c", "v1", 64, Some(&hint)),
+                Some(version_c)
+            );
             assert!(entry.referenced.load(Ordering::Relaxed));
             assert_eq!(hint.load_unpacked().unwrap().2, 1);
         });
@@ -1160,7 +1213,7 @@ mod tests {
 
     #[test]
     fn adoption_gives_a_persisted_version_a_second_chance() {
-        crate::io::test_schedule::TestSchedule::once(|| {
+        TestSchedule::once(|| {
             let table = PathTable::with_capacity(NonZeroUsize::new(2).unwrap());
             let a = FileVersion::named(FileVersionId::new(0), 64).unwrap();
             table.resume_ids_at(1);
@@ -1175,7 +1228,7 @@ mod tests {
 
     #[test]
     fn hint_tracks_fifo_eviction_and_readmission() {
-        crate::io::test_schedule::TestSchedule::once(|| {
+        TestSchedule::once(|| {
             let table = PathTable::with_capacity(NonZeroUsize::MIN);
             let hint = VersionHint::new();
             let lookup = || table.find_with_hint(b"p", "a", 1, Some(&hint));
@@ -1203,12 +1256,12 @@ mod tests {
     #[cfg(all(feature = "shuttle", feature = "object-store"))]
     #[test]
     fn shared_hint_races_replacement_forget_and_fifo_eviction() {
-        crate::io::test_schedule::TestSchedule::check(|| {
+        TestSchedule::check(|| {
             let table = PathTable::with_capacity(NonZeroUsize::MIN);
             let first = id_of(&table, "p", "a", 1);
             let hint = VersionHint::touched(first, table.eviction_pass());
             let lookup = || table.find_with_hint(b"p", "a", 1, Some(&hint));
-            crate::io::sync::thread::scope(|scope| {
+            thread::scope(|scope| {
                 for _ in 0..2 {
                     scope.spawn(|| {
                         for _ in 0..3 {
@@ -1239,7 +1292,7 @@ mod tests {
 
     #[test]
     fn blocks_are_whole_but_the_last() {
-        crate::io::test_schedule::TestSchedule::once(|| {
+        TestSchedule::once(|| {
             let block = BLOCK_SIZE_U64;
             let version = PathTable::new()
                 .resolve(b"p", Some("v1"), 2 * block + 10)
@@ -1253,7 +1306,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "past the file's end")]
     fn no_block_lies_past_the_end() {
-        crate::io::test_schedule::TestSchedule::check(|| {
+        TestSchedule::check(|| {
             let version = PathTable::new()
                 .resolve(b"p", Some("v1"), BLOCK_SIZE_U64)
                 .unwrap();
@@ -1263,7 +1316,7 @@ mod tests {
 
     #[test]
     fn the_same_version_resolves_to_the_same_id() {
-        crate::io::test_schedule::TestSchedule::once(|| {
+        TestSchedule::once(|| {
             let table = PathTable::new();
             let file = table.resolve(b"a/b.parquet", Some("v1"), 100).unwrap();
             assert_eq!(file.size(), 100);
@@ -1274,7 +1327,7 @@ mod tests {
 
     #[test]
     fn a_new_version_takes_a_fresh_id_and_the_path() {
-        crate::io::test_schedule::TestSchedule::once(|| {
+        TestSchedule::once(|| {
             let table = PathTable::new();
             let v1 = id_of(&table, "p", "v1", 100);
             let v2 = id_of(&table, "p", "v2", 100);
@@ -1290,7 +1343,7 @@ mod tests {
 
     #[test]
     fn objects_the_cache_cannot_hold_are_refused() {
-        crate::io::test_schedule::TestSchedule::once(|| {
+        TestSchedule::once(|| {
             let table = PathTable::new();
             assert_eq!(
                 table.resolve(b"p", None, 100),
@@ -1324,7 +1377,7 @@ mod tests {
 
     #[test]
     fn fresh_ids_never_repeat() {
-        crate::io::test_schedule::TestSchedule::once(|| {
+        TestSchedule::once(|| {
             let table = PathTable::new();
             let mut seen = HashSet::new();
             for round in 0..50 {
@@ -1338,7 +1391,7 @@ mod tests {
 
     #[test]
     fn bounded_path_table_evicts_fifo_and_caps_restore() {
-        crate::io::test_schedule::TestSchedule::once(|| {
+        TestSchedule::once(|| {
             let table = PathTable::with_capacity(NonZeroUsize::new(2).unwrap());
             let id_a = id_of(&table, "a", "v1", 100);
             let id_b = id_of(&table, "b", "v1", 100);
@@ -1378,8 +1431,12 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::cognitive_complexity,
+        reason = "The assertions follow one scenario in execution order."
+    )]
     fn provisional_stage_preserves_committed_coalesces_misses_and_honors_forget() {
-        crate::io::test_schedule::TestSchedule::once(|| {
+        TestSchedule::once(|| {
             let table = PathTable::new();
             let v2 = table.resolve(b"a", Some("v2"), 200).unwrap();
 
@@ -1514,7 +1571,7 @@ mod tests {
 
     #[test]
     fn provisional_capacity_limits() {
-        crate::io::test_schedule::TestSchedule::once(|| {
+        TestSchedule::once(|| {
             // 1. ProvisionalVersions caps distinct paths at max(2 * max_tracked_paths, 4096) and
             // per-path distinct versions at 64.
             let table = PathTable::with_capacity(NonZeroUsize::new(8).unwrap());
@@ -1539,7 +1596,7 @@ mod tests {
     #[cfg(not(loom))]
     #[test]
     fn write_hits_retire_unused_provisionals_and_preserve_the_last_id() {
-        crate::io::test_schedule::TestSchedule::once(|| {
+        TestSchedule::once(|| {
             let table = PathTable::new();
             table.resume_ids_at(FileVersionId::LIMIT - 2);
             let (unused, _) = table.stage_read(b"a", "v1", 64).unwrap();
@@ -1561,7 +1618,7 @@ mod tests {
 
     #[test]
     fn mint_id_degrades_gracefully_at_max_file_version_id_without_panicking() {
-        crate::io::test_schedule::TestSchedule::once(|| {
+        TestSchedule::once(|| {
             let max_id = FileVersionId::LIMIT - 1;
             let table = PathTable::new();
             table.resume_ids_at(max_id);
@@ -1604,11 +1661,11 @@ mod tests {
     #[cfg(feature = "shuttle")]
     #[test]
     fn bounded_concurrent_path_resolutions_and_evictions_under_small_cap() {
-        crate::io::test_schedule::TestSchedule::check(|| {
+        TestSchedule::check(|| {
             const THREADS: usize = 4;
             let table = PathTable::with_capacity(NonZeroUsize::new(2).unwrap());
             let barrier = Barrier::new(THREADS);
-            let ids: Vec<Vec<FileVersionId>> = crate::io::sync::thread::scope(|scope| {
+            let ids: Vec<Vec<FileVersionId>> = thread::scope(|scope| {
                 let workers: Vec<_> = (0..THREADS)
                     .map(|worker| {
                         let (table, barrier) = (&table, &barrier);
@@ -1635,13 +1692,13 @@ mod tests {
     #[cfg(feature = "shuttle")]
     #[test]
     fn concurrent_resolutions_of_one_version_share_one_id() {
-        crate::io::test_schedule::TestSchedule::check(|| {
+        TestSchedule::check(|| {
             const THREADS: usize = 8;
             let table = PathTable::new();
             for round in 0..2 {
                 let path = format!("objects/{round}");
                 let barrier = Barrier::new(THREADS);
-                let ids: Vec<FileVersionId> = crate::io::sync::thread::scope(|scope| {
+                let ids: Vec<FileVersionId> = thread::scope(|scope| {
                     let resolvers: Vec<_> = (0..THREADS)
                         .map(|_| {
                             scope.spawn(|| {
@@ -1664,29 +1721,28 @@ mod tests {
     #[cfg(feature = "shuttle")]
     #[test]
     fn concurrent_resolutions_of_two_versions_never_share_an_id() {
-        crate::io::test_schedule::TestSchedule::check(|| {
+        TestSchedule::check(|| {
             const THREADS: usize = 8;
             let table = PathTable::new();
             for round in 0..2 {
                 let path = format!("objects/{round}");
                 let barrier = Barrier::new(THREADS);
-                let resolved: Vec<(&str, FileVersionId)> =
-                    crate::io::sync::thread::scope(|scope| {
-                        let resolvers: Vec<_> = (0..THREADS)
-                            .map(|thread| {
-                                let e_tag = if thread % 2 == 0 { "v1" } else { "v2" };
-                                let (table, path, barrier) = (&table, &path, &barrier);
-                                scope.spawn(move || {
-                                    barrier.wait();
-                                    (e_tag, id_of(table, path, e_tag, 10))
-                                })
+                let resolved: Vec<(&str, FileVersionId)> = thread::scope(|scope| {
+                    let resolvers: Vec<_> = (0..THREADS)
+                        .map(|thread| {
+                            let e_tag = if thread % 2 == 0 { "v1" } else { "v2" };
+                            let (table, path, barrier) = (&table, &path, &barrier);
+                            scope.spawn(move || {
+                                barrier.wait();
+                                (e_tag, id_of(table, path, e_tag, 10))
                             })
-                            .collect();
-                        resolvers
-                            .into_iter()
-                            .map(|resolver| resolver.join().unwrap())
-                            .collect()
-                    });
+                        })
+                        .collect();
+                    resolvers
+                        .into_iter()
+                        .map(|resolver| resolver.join().unwrap())
+                        .collect()
+                });
                 for (e_tag, id) in &resolved {
                     for (other_e_tag, other_id) in &resolved {
                         assert!(e_tag == other_e_tag || id != other_id, "{resolved:?}");
@@ -1698,7 +1754,7 @@ mod tests {
 
     #[test]
     fn retired_versions_deduplicates_across_inline_to_heap_spill() {
-        crate::io::test_schedule::TestSchedule::once(|| {
+        TestSchedule::once(|| {
             let mut retired = RetiredVersions::default();
             for raw in [10u64, 20, 10, 30, 20, 40, 30] {
                 retired.push_unique(FileVersionId::new(raw));

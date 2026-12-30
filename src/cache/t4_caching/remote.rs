@@ -13,10 +13,17 @@ use crate::cache::network::RemoteByteStream;
 use crate::cache::network::RemoteError;
 use crate::cache::network::RemoteResult;
 use crate::cache::policy::ReadIntent;
+#[cfg(any(
+    all(test, feature = "shuttle"),
+    feature = "__fuzz",
+    feature = "simulation"
+))]
+use crate::cache::policy::Tier;
 use crate::cache::storage::FileVersion;
 use crate::cache::storage::ObjectCache;
 use crate::cache::storage::PathTable;
 use crate::cache::storage::VersionHint;
+use crate::io::error as io_error;
 use crate::io::sync::Arc;
 
 /// A source of byte ranges. The caller supplies all metadata at open time.
@@ -114,9 +121,7 @@ impl RemoteCache {
         feature = "simulation"
     ))]
     #[doc(hidden)]
-    pub fn check_at_rest(
-        &self,
-    ) -> Result<Vec<(crate::cache::policy::Tier, crate::cache::ChunkId)>, String> {
+    pub fn check_at_rest(&self) -> Result<Vec<(Tier, crate::cache::ChunkId)>, String> {
         self.inner.check_at_rest()
     }
 
@@ -125,7 +130,7 @@ impl RemoteCache {
     pub fn wait_until_at_rest(
         &self,
         timeout: std::time::Duration,
-    ) -> Result<Vec<(crate::cache::policy::Tier, crate::cache::ChunkId)>, String> {
+    ) -> Result<Vec<(Tier, crate::cache::ChunkId)>, String> {
         self.inner.wait_until_at_rest(timeout)
     }
 
@@ -307,6 +312,10 @@ impl RemoteFile {
             .or_else(|| self.cache.inner.local_cache())
     }
 
+    #[expect(
+        clippy::same_name_method,
+        reason = "The public accessor also implements the internal reader contract."
+    )]
     pub fn path(&self) -> &str {
         &self.path
     }
@@ -410,7 +419,7 @@ impl RangeReader for RemoteFile {
             .await
     }
 
-    fn cache_error(error: crate::io::error::Error) -> RemoteError {
+    fn cache_error(error: io_error::Error) -> RemoteError {
         Box::new(error)
     }
 
@@ -423,6 +432,7 @@ impl RangeReader for RemoteFile {
 #[path = "remote_tests/mod.rs"]
 mod tests;
 
-#[cfg(all(test, unix, not(feature = "shuttle")))]
+#[cfg(test)]
+#[cfg(all(unix, not(feature = "shuttle")))]
 #[path = "shutdown_tests.rs"]
 mod shutdown_tests;

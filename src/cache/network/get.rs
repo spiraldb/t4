@@ -232,7 +232,7 @@ impl Network {
         &self,
         blocks: &mut impl CacheStoreFetch,
     ) -> Result<Option<(GetPlace, JoinedParts, Option<Duration>)>, R::Error> {
-        let late_race = self.sleep.as_ref().and(blocks.late_race());
+        let late_race = blocks.late_race().filter(|_| self.sleep.is_some());
         let wait = self.wait_timeout.zip(self.sleep.as_ref());
         let mut allow_merge = true;
         loop {

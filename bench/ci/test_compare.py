@@ -28,7 +28,6 @@ from test_support import (
     run_suite,
 )
 
-
 # A full checkout must fail if the baseline directory disappears.
 requires_baselines = unittest.skipUnless(
     (CI_DIR.parent / "baselines").is_dir() or (CI_DIR.parent.parent / "Cargo.toml").is_file(),

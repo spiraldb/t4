@@ -1,8 +1,9 @@
 use super::*;
+use crate::io::test_schedule::TestSchedule;
 
 #[test]
 fn a_block_admitted_to_disk_goes_straight_there() {
-    crate::io::test_schedule::TestSchedule::once(|| {
+    TestSchedule::once(|| {
         let (cache, policy) = cache(1, 1);
         policy.set_admit(Admit::Disk);
         let size = MIB / 2 + 7;
@@ -19,7 +20,7 @@ fn a_block_admitted_to_disk_goes_straight_there() {
 
 #[test]
 fn every_block_of_a_fetch_reaches_disk_beside_one_memory_chunk() {
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         let (cache, policy) = cache(1, 4);
         policy.set_admit(Admit::Disk);
         let size = 3 * MIB;
@@ -40,7 +41,7 @@ fn every_block_of_a_fetch_reaches_disk_beside_one_memory_chunk() {
 
 #[test]
 fn a_block_for_disk_with_no_room_there_goes_uncached() {
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         let (cache, policy) = cache(1, 1);
         policy.set_admit(Admit::Disk);
         let data = file_bytes(3 * MIB);
@@ -67,7 +68,7 @@ fn a_block_for_disk_with_no_room_there_goes_uncached() {
 
 #[test]
 fn a_discarded_block_is_fetched_every_time() {
-    crate::io::test_schedule::TestSchedule::once(|| {
+    TestSchedule::once(|| {
         let (cache, policy) = cache(1, 1);
         policy.set_admit(Admit::Discard);
         let data = file_bytes(MIB);
@@ -94,7 +95,7 @@ fn promotions_limit_ram_pins_and_submit_fallback_reads_before_the_first_completi
     struct DiskReads(Mutex<usize>);
 
     impl ReadPolicy for DiskReads {
-        fn plan(&self, _: &LocatedRead<'_>) -> crate::cache::policy::ReadPlan {
+        fn plan(&self, _: &LocatedRead<'_>) -> ReadPlan {
             panic!("the disk tier holds all blocks")
         }
 
@@ -106,7 +107,7 @@ fn promotions_limit_ram_pins_and_submit_fallback_reads_before_the_first_completi
     }
 
     for memory in [17, 1] {
-        crate::io::test_schedule::TestSchedule::once(move || {
+        TestSchedule::once(move || {
             let (cache, policy) = cache(memory, 18);
             policy.set_admit(Admit::Disk);
             policy.set_disk_hit(DiskHit::Promote);
@@ -149,7 +150,7 @@ fn promotions_limit_ram_pins_and_submit_fallback_reads_before_the_first_completi
 
 #[test]
 fn a_promoted_block_moves_to_memory() {
-    crate::io::test_schedule::TestSchedule::once(|| {
+    TestSchedule::once(|| {
         let (cache, policy) = cache(1, 1);
         policy.set_admit(Admit::Disk);
         let size = MIB - 100;
@@ -183,7 +184,7 @@ fn a_promoted_block_moves_to_memory() {
 
 #[test]
 fn a_destination_closed_before_index_insertion_leaves_no_entry() {
-    crate::io::test_schedule::TestSchedule::once(|| {
+    TestSchedule::once(|| {
         let (cache, policy) = cache(1, 1);
         let file = cache.resolve(b"a", Some("v1"), 64).unwrap();
         let reader = cache
@@ -203,7 +204,7 @@ fn a_destination_closed_before_index_insertion_leaves_no_entry() {
 
 #[test]
 fn a_lost_promotion_serves_its_private_copy_until_the_reader_drops() {
-    crate::io::test_schedule::TestSchedule::once(|| {
+    TestSchedule::once(|| {
         let (cache, policy) = cache(1, 1);
         let file = cache.resolve(b"a", Some("v1"), 64).unwrap();
         policy.set_admit(Admit::Disk);
@@ -240,7 +241,7 @@ fn a_lost_promotion_serves_its_private_copy_until_the_reader_drops() {
 
 #[test]
 fn a_promotion_with_no_room_reads_from_disk() {
-    crate::io::test_schedule::TestSchedule::once(|| {
+    TestSchedule::once(|| {
         let (cache, policy) = cache(1, 1);
         policy.set_admit(Admit::Disk);
         let data = file_bytes(2 * MIB);
@@ -269,7 +270,7 @@ fn disk_admitting_cache(
     keep_free: u64,
 ) -> (ObjectCache, Arc<TestPolicy>) {
     let file = DiskFile::new("cache".into(), u64::from(disk_chunks) * MIB);
-    let log = Some(std::path::Path::new("cache.log"));
+    let log = Some(Path::new("cache.log"));
     let disk = CacheFiles::open(file_system, &[file], log, NonZeroU32::new(8).unwrap(), true)
         .unwrap()
         .keeping_free(keep_free);
@@ -282,7 +283,7 @@ fn disk_admitting_cache(
 
 #[test]
 fn a_cache_file_takes_room_as_blocks_are_written() {
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         let file_system = FileSystem::default();
         let (cache, _policy) = disk_admitting_cache(&file_system, 8, 0);
         let path = Path::new("cache");
@@ -305,7 +306,7 @@ fn a_cache_file_takes_room_as_blocks_are_written() {
 
 #[test]
 fn low_space_rejects_sparse_chunks_but_reuses_warm_extents() {
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         let file_system = FileSystem::default();
         let b = file_bytes(MIB);
         {
@@ -346,7 +347,7 @@ fn low_space_rejects_sparse_chunks_but_reuses_warm_extents() {
 
 #[test]
 fn a_scan_larger_than_memory_lands_overflow_on_disk_for_zero_refetches() {
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         let file_system = FileSystem::default();
         let disk_file = DiskFile::new("cache".into(), 16 * MIB);
         let disk = CacheFiles::open(
@@ -358,7 +359,7 @@ fn a_scan_larger_than_memory_lands_overflow_on_disk_for_zero_refetches() {
         )
         .unwrap();
         let (memory, disk_chunks) = (NonZeroU32::new(4).unwrap(), NonZeroU32::new(16).unwrap());
-        let policy = Arc::new(crate::cache::policy::ClockPolicy::new(memory, disk_chunks));
+        let policy = Arc::new(ClockPolicy::new(memory, disk_chunks));
         let cache = ObjectCache::new(memory, disk, policy).unwrap();
 
         let size = 10 * MIB;
@@ -391,12 +392,12 @@ fn a_scan_larger_than_memory_lands_overflow_on_disk_for_zero_refetches() {
 
 #[test]
 fn a_batched_memory_tier_scan_lands_overflow_on_disk_without_dropping() {
-    crate::io::test_schedule::TestSchedule::check(|| {
+    TestSchedule::check(|| {
         // 16 memory chunks uses the full 16-block batch threshold in PendingDisk.
         let disk =
             CacheFiles::in_memory(NonZeroU32::new(16).unwrap(), NonZeroU32::MIN, 32).unwrap();
         let (memory, disk_chunks) = (NonZeroU32::new(16).unwrap(), NonZeroU32::new(32).unwrap());
-        let policy = Arc::new(crate::cache::policy::ClockPolicy::new(memory, disk_chunks));
+        let policy = Arc::new(ClockPolicy::new(memory, disk_chunks));
         let cache = ObjectCache::new(memory, disk, policy).unwrap();
 
         const BLOCK_LEN: u64 = 64;
@@ -447,7 +448,7 @@ fn seed_short_and_full_chunks(fs: &FileSystem) -> (ChunkId, ChunkId) {
 
 #[test]
 fn low_space_skips_short_free_chunks_and_preserves_short_victims() {
-    crate::io::test_schedule::TestSchedule::once(|| {
+    TestSchedule::once(|| {
         let fs = FileSystem::default();
         let page = crate::PAGE_SIZE_U64;
         let small = vec![5; page as usize];
@@ -490,7 +491,7 @@ fn low_space_skips_short_free_chunks_and_preserves_short_victims() {
 
 #[test]
 fn a_short_move_reuses_the_chunk_that_a_full_move_skipped_in_the_same_batch() {
-    crate::io::test_schedule::TestSchedule::once(|| {
+    TestSchedule::once(|| {
         let fs = FileSystem::default();
         let page = crate::PAGE_SIZE_U64;
         let (short, long) = seed_short_and_full_chunks(&fs);
@@ -510,9 +511,7 @@ fn a_short_move_reuses_the_chunk_that_a_full_move_skipped_in_the_same_batch() {
         let incoming = warm.resolve(b"c", Some("v1"), MIB + page).unwrap();
         let data = file_bytes(MIB + page);
         let landed = |index, bytes: &[u8]| {
-            let mut pages =
-                crate::cache::read_output::ReadOutput::new_zeroed_padding(0..bytes.len() as u64)
-                    .unwrap();
+            let mut pages = ReadOutput::new_zeroed_padding(0..bytes.len() as u64).unwrap();
             pages.copy_in(0, bytes);
             disk_writer::PendingWrite::Landed(
                 disk_writer::LandedBlock::new(key(&incoming, index), pages, None).unwrap(),
@@ -534,7 +533,7 @@ fn a_short_move_reuses_the_chunk_that_a_full_move_skipped_in_the_same_batch() {
 
 #[test]
 fn short_disk_extent_below_reserve_keeps_full_ram_admission_rate() {
-    crate::io::test_schedule::TestSchedule::once(|| {
+    TestSchedule::once(|| {
         let fs = FileSystem::default();
         let page = crate::PAGE_SIZE_U64;
         {
@@ -579,7 +578,7 @@ fn short_disk_extent_below_reserve_keeps_full_ram_admission_rate() {
 
 #[test]
 fn pinned_full_extent_below_reserve_discards_ram_victims_without_scanning_sparse_tier() {
-    crate::io::test_schedule::TestSchedule::once(|| {
+    TestSchedule::once(|| {
         let fs = FileSystem::default();
         let sparse_chunks = 512u32;
         {

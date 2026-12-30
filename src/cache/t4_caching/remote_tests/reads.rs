@@ -1,4 +1,9 @@
+#[cfg(feature = "simulation")]
+use std::sync::atomic::AtomicBool;
+use std::sync::mpsc;
+
 use super::*;
+use crate::cache::policy::IoPhase;
 
 #[test]
 fn immutable_and_versioned_reads_use_distinct_keys() {
@@ -174,7 +179,7 @@ fn shared_cache_preserves_immutable_keys_across_restart() {
 fn reads_preserve_page_offset_alignment_on_cached_and_fallback_paths() {
     let data = Bytes::from((0u32..8192).map(|i| (i % 251) as u8).collect::<Vec<_>>());
     let source = TestStorage::bytes(data.clone());
-    let cache = RemoteCache::builder(source.clone())
+    let cache = RemoteCache::builder(Arc::<TestStorage>::clone(&source))
         .with_memory_capacity(4 << 20)
         .build()
         .unwrap();
@@ -219,7 +224,7 @@ fn reads_preserve_page_offset_alignment_on_cached_and_fallback_paths() {
     assert_eq!(source.get_count(), 3);
 
     // Admit::Bypass path also preserves page-offset alignment.
-    let bypass_cache = RemoteCache::builder(source.clone())
+    let bypass_cache = RemoteCache::builder(Arc::<TestStorage>::clone(&source))
         .with_memory_capacity(4 << 20)
         .with_placement_policy(|sizes| FixedPlacementPolicy::new(sizes, Admit::Bypass))
         .build()
@@ -360,10 +365,10 @@ fn policies_observe_unprefixed_path_for_immutable_files() {
 fn discarded_multi_piece_waiter_receives_aligned_bytes_from_single_get() {
     let mib = crate::cache::BLOCK_SIZE_U64;
     let data = Bytes::from((0..mib).map(|i| (i % 251) as u8).collect::<Vec<_>>());
-    let (first_landed_tx, first_landed_rx) = std::sync::mpsc::channel();
-    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let (first_landed_tx, first_landed_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
     let source = TestStorage::multi_piece_gated(data.clone(), (first_landed_tx, release_rx));
-    let cache = RemoteCache::builder(source.clone())
+    let cache = RemoteCache::builder(Arc::<TestStorage>::clone(&source))
         .with_memory_capacity(4 << 20)
         .with_placement_policy(|sizes| FixedPlacementPolicy::new(sizes, Admit::Discard))
         .build()
@@ -421,7 +426,7 @@ fn bounded_remote_cache_validates_zero_and_caps_tracked_paths() {
     let data = Bytes::from_static(b"0123456789abcdef");
     let source = TestStorage::bytes(data.clone());
 
-    let zero_builder = RemoteCache::builder(source.clone())
+    let zero_builder = RemoteCache::builder(Arc::<TestStorage>::clone(&source))
         .with_memory_capacity(4 << 20)
         .with_max_tracked_paths(0);
     assert!(format!("{zero_builder:?}").contains("max_tracked_paths: Some(0)"));
@@ -432,7 +437,7 @@ fn bounded_remote_cache_validates_zero_and_caps_tracked_paths() {
         ))
     ));
 
-    let default_cache = RemoteCache::builder(source.clone())
+    let default_cache = RemoteCache::builder(Arc::<TestStorage>::clone(&source))
         .with_memory_capacity(4 << 20)
         .build()
         .unwrap();
@@ -473,7 +478,7 @@ fn shared_client_shutdown_disconnects_cleanly_while_owner_flushes_log() {
     let source = TestStorage::bytes(data.clone());
 
     let build = || {
-        RemoteCache::builder(source.clone())
+        RemoteCache::builder(Arc::<TestStorage>::clone(&source))
             .with_memory_capacity(mib)
             .with_disk_file(&cache_path, 4 * mib)
             .with_log_file(&log_path)
@@ -523,7 +528,7 @@ fn only_a_timer_enables_the_default_late_race() {
 }
 
 #[derive(Clone, Default)]
-struct GetEvents(Arc<Mutex<Vec<(u8, crate::cache::policy::IoPhase)>>>);
+struct GetEvents(Arc<Mutex<Vec<(u8, IoPhase)>>>);
 
 impl ReadPolicy for GetEvents {
     fn plan(&self, read: &LocatedRead<'_>) -> ReadPlan {
@@ -632,8 +637,8 @@ fn a_direct_get_needs_a_full_window_without_progress_to_free_its_budget() {
         .build()
         .unwrap();
     let file = cache.open("x".repeat(1025), None, 4);
-    let mut first = Box::pin(file.read(0..2, None));
-    let mut next = Box::pin(file.read(2..4, None));
+    let mut first = std::pin::pin!(file.read(0..2, None));
+    let mut next = std::pin::pin!(file.read(2..4, None));
     let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
     assert!(first.as_mut().poll(&mut cx).is_pending());
     assert!(next.as_mut().poll(&mut cx).is_pending());
@@ -749,7 +754,7 @@ fn healthy_large_gets_survive_a_footer_burst_and_both_sizes_race_on_stalls() {
     let small = 4096;
     let data = Bytes::from(vec![7; large]);
     let clock = sim.clone();
-    let stall = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stall = Arc::new(AtomicBool::new(false));
     let stall_next = Arc::clone(&stall);
     let source = TestStorage::new(move |_, _, range| {
         clock.advance_time(Duration::from_millis(30));
@@ -775,7 +780,7 @@ fn healthy_large_gets_survive_a_footer_burst_and_both_sizes_race_on_stalls() {
     let body = cache.open("body", None, large as u64);
     let mut cx = std::task::Context::from_waker(futures_util::task::noop_waker_ref());
     let healthy = |cx: &mut std::task::Context<'_>| {
-        let mut read = Box::pin(body.read(0..body.size(), None));
+        let mut read = std::pin::pin!(body.read(0..body.size(), None));
         assert!(read.as_mut().poll(cx).is_pending());
         sim.advance_time(Duration::from_millis(80));
         assert!(matches!(
@@ -796,7 +801,7 @@ fn healthy_large_gets_survive_a_footer_burst_and_both_sizes_race_on_stalls() {
         stall.store(true, Ordering::Relaxed);
         let before = source.get_count();
         let deadline = sim.now() + Duration::from_micros(delay_us);
-        let mut read = Box::pin(file.read(0..file.size(), None));
+        let mut read = std::pin::pin!(file.read(0..file.size(), None));
         assert!(read.as_mut().poll(&mut cx).is_pending());
         assert_eq!(sim.next_timer_deadline(), Some(deadline));
         assert_eq!(source.get_count(), before + 1);
@@ -839,7 +844,7 @@ fn streaming_late_racer_keeps_hung_primary_place_unfrozen() {
     let half = (mib / 2) as usize;
     let data = Bytes::from(vec![9; mib as usize]);
     let clock = sim.clone();
-    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let calls = Arc::new(AtomicUsize::new(0));
     let call_count = Arc::clone(&calls);
     let source_data = data.clone();
     let source = TestStorage::new(move |path, _, range| {
@@ -883,13 +888,13 @@ fn streaming_late_racer_keeps_hung_primary_place_unfrozen() {
     let mut cx = std::task::Context::from_waker(futures_util::task::noop_waker_ref());
 
     // t = 0 ms: `a` starts racer 0 (1 MiB in flight) and schedules its 10 ms late-race timer.
-    let mut read_a = Box::pin(file_a.read(0..mib, None));
+    let mut read_a = std::pin::pin!(file_a.read(0..mib, None));
     assert!(read_a.as_mut().poll(&mut cx).is_pending());
     assert_eq!(source.get_count(), 1);
 
     // t = 5 ms: `b` queues behind `a` and starts its 40 ms stall window [5 ms, 45 ms].
     sim.advance_time(Duration::from_millis(5));
-    let mut read_b = Box::pin(file_b.read(0..mib, None));
+    let mut read_b = std::pin::pin!(file_b.read(0..mib, None));
     assert!(read_b.as_mut().poll(&mut cx).is_pending());
 
     // t = 10 ms: `a`'s late racer fires (GET #2).
@@ -913,11 +918,11 @@ fn streaming_late_racer_keeps_hung_primary_place_unfrozen() {
     sim.advance_time(Duration::from_millis(10));
     assert!(matches!(
         read_a.as_mut().poll(&mut cx),
-        std::task::Poll::Ready(Ok(ref got)) if got == &data
+        std::task::Poll::Ready(Ok(got)) if got == data
     ));
     assert!(matches!(
         read_b.as_mut().poll(&mut cx),
-        std::task::Poll::Ready(Ok(ref got)) if got == &data
+        std::task::Poll::Ready(Ok(got)) if got == data
     ));
     assert_eq!(cache.inner.network.bytes_in_flight(), 0);
     assert_eq!(cache.inner.network.stalled_bytes_in_flight(), 0);

@@ -261,6 +261,10 @@ impl WakerRelay {
         self.wake_batch(&mut wakers);
     }
 
+    #[expect(
+        clippy::expect_used,
+        reason = "The branch checks for exactly one waker."
+    )]
     pub(super) fn wake_batch(&self, wakers: &mut Vec<Waker>) {
         wakers.retain(|waker| {
             if Self::is_inline_safe(waker) {
@@ -352,6 +356,7 @@ mod tests {
     use std::task::Wake;
 
     use super::*;
+    use crate::io::test_schedule::TestSchedule;
 
     struct ThreadRecorder {
         tx: mpsc::Sender<Option<String>>,
@@ -360,16 +365,17 @@ mod tests {
 
     impl Wake for ThreadRecorder {
         fn wake(self: StdArc<Self>) {
-            let _ = self.tx.send(thread::current().name().map(str::to_owned));
-            if self.panic_after_send {
-                panic!("foreign waker panicked on relay thread");
-            }
+            drop(self.tx.send(thread::current().name().map(str::to_owned)));
+            assert!(
+                !self.panic_after_send,
+                "foreign waker panicked on relay thread"
+            )
         }
     }
 
     #[test]
     fn relay_isolates_panics_and_drains_queued_wakes_on_close() {
-        crate::io::test_schedule::TestSchedule::check(|| {
+        TestSchedule::check(|| {
             let relay = WakerRelay::new("t4-test-relay");
             assert!(!relay.has_thread());
             assert!(relay.try_start().unwrap());
@@ -412,7 +418,7 @@ mod tests {
 
     #[test]
     fn spawn_failure_and_close_deliver_inline_even_after_a_panic() {
-        crate::io::test_schedule::TestSchedule::once(|| {
+        TestSchedule::once(|| {
             let relay = WakerRelay::new("unavailable");
             relay.set_fail_spawn(true);
             let (tx, rx) = mpsc::channel();
@@ -437,7 +443,7 @@ mod tests {
 
     #[test]
     fn miri_inline_safe_waker_clone_wake_by_ref_wake_and_drop() {
-        crate::io::test_schedule::TestSchedule::check(|| {
+        TestSchedule::check(|| {
             struct Counter(AtomicUsize);
 
             impl Wake for Counter {
@@ -472,7 +478,8 @@ mod tests {
     }
 }
 
-#[cfg(all(loom, test, not(feature = "shuttle")))]
+#[cfg(test)]
+#[cfg(all(loom, not(feature = "shuttle")))]
 pub(super) mod loom_tests {
     use std::sync::Arc as StdArc;
     use std::task::Wake;

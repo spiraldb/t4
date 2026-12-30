@@ -19,7 +19,6 @@ if __package__:
 import compare
 import inventory
 
-
 WORKFLOW = Path(__file__).resolve().parents[2] / ".github/workflows/benchmarks.yml"
 
 
@@ -83,7 +82,8 @@ class TestWorkflowPolicy(unittest.TestCase):
                 echo "$CURRENT_SHA"
                 return "$PR_EXIT"
             fi
-            [[ "$*" == "api repos/owner/repo/actions/workflows/benchmarks.yml/runs?event=pull_request&head_sha=tested&per_page=100" ]] || return 2
+            local runs="api repos/owner/repo/actions/workflows/benchmarks.yml/runs"
+            [[ "$*" == "$runs?event=pull_request&head_sha=tested&per_page=100" ]] || return 2
             echo "$RUNS"
             return "$RUNS_EXIT"
         }

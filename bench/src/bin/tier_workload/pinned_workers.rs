@@ -294,7 +294,7 @@ impl<'a> PinnedWorkers<'a> {
                         coord_guard.disarmed = true;
                         gate.abort_and_release();
                         for w in workers {
-                            let _ = w.join();
+                            drop(w.join());
                         }
                         return Err(format!("{}: spawn {worker_id}: {e}", self.case_name).into());
                     }

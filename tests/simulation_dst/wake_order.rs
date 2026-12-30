@@ -1,3 +1,7 @@
+#![expect(
+    clippy::cast_possible_truncation,
+    reason = "The test fixtures use bounded ranges and low bytes for data patterns."
+)]
 use std::sync::atomic::AtomicBool;
 use std::task::Wake;
 
@@ -137,7 +141,7 @@ fn crash_process_wakes_pending_reads_in_deterministic_order() {
                 .iter()
                 .map(|(p, b)| (p.clone(), Some("v1".into()), b.clone())),
         );
-        let cache = RemoteCache::builder(store.clone())
+        let cache = RemoteCache::builder(store)
             .with_memory_capacity(BLOCK)
             .with_disk_file("det_abort.cache", 8 * BLOCK)
             .with_placement_policy(|sizes| FixedPlacementPolicy::new(sizes, Admit::Disk))
@@ -153,7 +157,7 @@ fn crash_process_wakes_pending_reads_in_deterministic_order() {
                     as BoxFuture<'_, Bytes>
             })
             .collect();
-        let _ = exec.drive_all(warm_futs);
+        drop(exec.drive_all(warm_futs));
         sim.run_until_idle();
 
         let wakes = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -222,7 +226,7 @@ impl CrashReads {
                 .with_disk_file(format!("{path}.cache"), BLOCK)
                 .with_log_file(format!("{path}.log"))
                 .with_queue_depth(2)
-                .with_read_policy(DiskFailures(self.failures.clone()))
+                .with_read_policy(DiskFailures(Arc::clone(&self.failures)))
                 .with_placement_policy(|sizes| FixedPlacementPolicy::new(sizes, Admit::Disk))
                 .with_simulation(&self.sim)
                 .build()
@@ -248,7 +252,7 @@ impl CrashReads {
         file: &'a t4::RemoteFile,
         id: usize,
     ) -> BoxFuture<'a, RemoteResult<Bytes>> {
-        let (_, waker) = TestWaker::recording(id, self.wakes.clone());
+        let (_, waker) = TestWaker::recording(id, Arc::clone(&self.wakes));
         let mut read = Box::pin(file.read(0..2 * PAGE_SIZE as u64, None));
         assert!(
             read.as_mut()
@@ -326,7 +330,7 @@ fn reboot_host_rotates_boot_id_before_abort_wakers_reopen_cache() {
     let store = ReferenceStore::new([("boot_obj".into(), Some("v1".into()), data.clone())]);
 
     let build = || {
-        RemoteCache::builder(store.clone())
+        RemoteCache::builder(Arc::<ReferenceStore>::clone(&store))
             .with_memory_capacity(BLOCK)
             .with_disk_file("reboot_reopen.cache", 4 * BLOCK)
             .with_log_file("reboot_reopen.log")
@@ -366,7 +370,7 @@ fn reboot_host_rotates_boot_id_before_abort_wakers_reopen_cache() {
             return;
         }
         *observed_cb.lock().unwrap() = Some(sim_cb.boot_id());
-        let cache = RemoteCache::builder(store_cb.clone())
+        let cache = RemoteCache::builder(Arc::<ReferenceStore>::clone(&store_cb))
             .with_memory_capacity(BLOCK)
             .with_disk_file("reboot_reopen.cache", 4 * BLOCK)
             .with_log_file("reboot_reopen.log")
@@ -489,14 +493,14 @@ fn global_submission_sequence_orders_fifo_and_lifo_across_caches() {
         ]);
 
         // Construct cache A first (lower worker_id), then cache B (higher worker_id).
-        let cache_a = RemoteCache::builder(store.clone())
+        let cache_a = RemoteCache::builder(Arc::<ReferenceStore>::clone(&store))
             .with_memory_capacity(BLOCK)
             .with_disk_file("cache_a.dat", 4 * BLOCK)
             .with_placement_policy(|sizes| FixedPlacementPolicy::new(sizes, Admit::Disk))
             .with_simulation(&sim)
             .build()
             .unwrap();
-        let cache_b = RemoteCache::builder(store.clone())
+        let cache_b = RemoteCache::builder(Arc::<ReferenceStore>::clone(&store))
             .with_memory_capacity(BLOCK)
             .with_disk_file("cache_b.dat", 4 * BLOCK)
             .with_placement_policy(|sizes| FixedPlacementPolicy::new(sizes, Admit::Disk))
@@ -575,7 +579,7 @@ fn reentrant_shutdown_from_read_waker_in_auto_mode_does_not_spin() {
     ]);
 
     let cache = Arc::new(
-        RemoteCache::builder(store.clone())
+        RemoteCache::builder(Arc::<ReferenceStore>::clone(&store))
             .with_memory_capacity(BLOCK)
             .with_disk_file("reentrant_shutdown_auto.cache", 4 * BLOCK)
             .with_log_file("reentrant_shutdown_auto.log")
@@ -659,13 +663,13 @@ fn reentrant_full_queue_enqueue_landed_from_read_waker_in_auto_mode_does_not_spi
     let store = ReferenceStore::new([
         ("a".into(), Some("v1".into()), data_a.clone()),
         ("b".into(), Some("v1".into()), data_b.clone()),
-        ("c0".into(), Some("v1".into()), data_c0.clone()),
-        ("c1".into(), Some("v1".into()), data_c1.clone()),
+        ("c0".into(), Some("v1".into()), data_c0),
+        ("c1".into(), Some("v1".into()), data_c1),
         ("c2".into(), Some("v1".into()), data_c2.clone()),
     ]);
 
     let cache = Arc::new(
-        RemoteCache::builder(store.clone())
+        RemoteCache::builder(store)
             .with_memory_capacity(BLOCK)
             .with_disk_file("reentrant_full_queue.cache", 8 * BLOCK)
             .with_queue_depth(2)
