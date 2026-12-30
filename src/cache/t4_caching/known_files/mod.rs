@@ -697,23 +697,25 @@ impl KnownFiles {
             return KnownFile::snapshot(location, meta, attributes, None, 0);
         }
         let compatible = current
-            .map(|(_, entry)| entry)
-            .filter(|entry| entry.file.has_bytes_of(meta));
-        let barrier_gen = if compatible.as_ref().is_none_or(|entry| !entry.file.verified) {
+            .as_ref()
+            .map(|(_, entry)| entry.file.as_ref())
+            .filter(|file| file.has_bytes_of(meta));
+        let barrier_gen = if compatible.is_none_or(|file| !file.verified) {
             self.retire_cache_paths(Some((key, Self::other_versions(meta))))
         } else {
             0
         };
-        let file = KnownFile::snapshot(
-            location,
-            meta,
-            attributes,
-            compatible.as_ref().map(|entry| entry.file.as_ref()),
-            barrier_gen,
-        );
+        let file = KnownFile::snapshot(location, meta, attributes, compatible, barrier_gen);
+        if let Some((_, previous)) = &current
+            && !previous.file.has_strong_etag
+            && !file.has_strong_etag
+            && previous.file.matches_untagged(meta)
+        {
+            file.slot.inherit_lineage(&previous.file.slot);
+        }
         // Transfer ownership before insertion. Another stripe can evict either entry.
         let entry = KnownEntry::new(&file);
-        drop(compatible);
+        drop(current);
         self.metas.insert_observed(key, |obs| {
             entry.publish(obs);
             entry
@@ -850,15 +852,28 @@ impl KnownFiles {
         self.forget_write(location, Some(PathRetirement::All));
     }
 
-    /// An untagged snapshot owns no blocks. A late error cannot invalidate its successor.
+    /// HEAD can replace a LIST snapshot of the same version. An untagged snapshot owns no blocks.
+    /// Fence earlier probes even if FIFO eviction left the slot empty or a distinct version won.
     pub(super) fn forget_if_current(&self, file: &Arc<KnownFile>) -> bool {
         let key = Self::key(&file.meta.location);
         let mut writes = self.stripe_for(key).writes.lock();
-        let current = self.metas.read(key, |entry| Arc::ptr_eq(&entry.file, file)) == Some(true);
-        if current {
-            self.apply_path_invalidation(&mut writes, key, MetasMutation::Remove, None);
-        }
-        current
+        let Some(lineage) = file.slot.lineage() else {
+            return false;
+        };
+        let action = match self.metas.read(key, |entry| {
+            // Only an explicit version can connect snapshots across a removal.
+            let same = entry.file.matches_untagged(&file.meta)
+                && (entry.file.slot.lineage() == Some(lineage)
+                    || (file.meta.version.is_some()
+                        && entry.file.meta.version == file.meta.version));
+            (same, entry.file.verified)
+        }) {
+            Some((false, verified)) => MetasMutation::BumpCompatibleObservation { verified },
+            Some((true, _)) | None => MetasMutation::Remove,
+        };
+        let remove = matches!(action, MetasMutation::Remove);
+        self.apply_path_invalidation(&mut writes, key, action, None);
+        remove
     }
 
     pub(super) fn single_etag(raw: Option<&str>) -> Option<&str> {

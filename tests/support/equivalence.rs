@@ -5,6 +5,7 @@
 //! Shared `T4Caching` vs `t4_models::ReferenceStore` equivalence runner used by both
 //! `tests/properties.rs` and `fuzz/fuzz_targets/cache_equivalence.rs`.
 
+use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::marker::PhantomData;
 use std::num::NonZeroU8;
@@ -146,21 +147,54 @@ impl PathReadResult {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) enum WriteIdentity {
+    #[default]
+    ETag,
+    Version,
+    Untagged,
+}
+
+impl WriteIdentity {
+    fn apply(self, tag: &mut Option<String>, version: &mut Option<String>) {
+        match self {
+            Self::ETag => {}
+            Self::Version => *version = tag.take(),
+            Self::Untagged => *tag = None,
+        }
+    }
+}
+
 /// A marked PUT and each multipart step suspend once before the store can commit.
 /// The fuzz crate lacks async-trait, so these methods use the trait's boxed signatures.
 #[derive(Debug, Default)]
-struct RaceStore(InMemory);
+struct RaceStore {
+    inner: InMemory,
+    // InMemory assigns a fresh ETag to every commit, including copies.
+    identities: Mutex<BTreeMap<String, WriteIdentity>>,
+    missing_version: Mutex<Option<String>>,
+}
 
 #[derive(Clone)]
 struct YieldAfterCommit(bool);
 
 impl std::fmt::Display for RaceStore {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        self.0.fmt(f)
+        self.inner.fmt(f)
     }
 }
 
 impl RaceStore {
+    fn fork(&self) -> InMemory {
+        self.inner.fork()
+    }
+
+    fn expose(identities: &BTreeMap<String, WriteIdentity>, meta: &mut ObjectMeta) {
+        if let Some(identity) = identities.get(meta.e_tag.as_ref().unwrap()) {
+            identity.apply(&mut meta.e_tag, &mut meta.version);
+        }
+    }
+
     async fn pause() {
         let mut pending = true;
         std::future::poll_fn(move |cx| {
@@ -208,7 +242,8 @@ impl ObjectStore for RaceStore {
     ) -> BoxFuture<'f, object_store::Result<PutResult>> {
         Box::pin(async move {
             let after = opts.extensions.get::<YieldAfterCommit>().map(|flag| flag.0);
-            let put = self.0.put_opts(path, payload, opts);
+            let identity = opts.extensions.get::<WriteIdentity>().copied();
+            let put = self.inner.put_opts(path, payload, opts);
             match after {
                 Some(false) => {
                     Self::pause().await;
@@ -219,7 +254,15 @@ impl ObjectStore for RaceStore {
                     Self::pause().await;
                     result
                 }
-                None => put.await,
+                None => {
+                    let mut result = put.await?;
+                    if let Some(identity) = identity {
+                        let tag = result.e_tag.clone().unwrap();
+                        self.identities.lock().unwrap().insert(tag, identity);
+                        identity.apply(&mut result.e_tag, &mut result.version);
+                    }
+                    Ok(result)
+                }
             }
         })
     }
@@ -230,7 +273,7 @@ impl ObjectStore for RaceStore {
         opts: PutMultipartOptions,
     ) -> BoxFuture<'f, object_store::Result<Box<dyn MultipartUpload>>> {
         Box::pin(async move {
-            let upload = self.0.put_multipart_opts(path, opts).await?;
+            let upload = self.inner.put_multipart_opts(path, opts).await?;
             Ok(Box::new(RaceUpload(upload)) as Box<dyn MultipartUpload>)
         })
     }
@@ -240,25 +283,66 @@ impl ObjectStore for RaceStore {
         path: &'p Path,
         opts: GetOptions,
     ) -> BoxFuture<'f, object_store::Result<GetResult>> {
-        self.0.get_opts(path, opts)
+        Box::pin(async move {
+            if opts.head
+                && let Some(version) = self.missing_version.lock().unwrap().take()
+            {
+                return Err(object_store::Error::Generic {
+                    store: "retry HEAD",
+                    source: version.into(),
+                });
+            }
+            if let Some(version) = &opts.version {
+                Self::pause().await;
+                // InMemory ignores version selectors. Reject a vanished pin before range checks.
+                let current = self.inner.head(path).await;
+                if !current.is_ok_and(|meta| meta.e_tag.as_ref() == Some(version)) {
+                    *self.missing_version.lock().unwrap() = Some(version.clone());
+                    return Err(object_store::Error::NotFound {
+                        path: path.to_string(),
+                        source: "version no longer available".into(),
+                    });
+                }
+            }
+            if opts.if_match.is_some() || opts.if_none_match.is_some() {
+                let mut meta = self.inner.head(path).await?;
+                Self::expose(&self.identities.lock().unwrap(), &mut meta);
+                opts.check_preconditions(&meta)?;
+            }
+            let mut answer = self.inner.get_opts(path, opts).await?;
+            Self::expose(&self.identities.lock().unwrap(), &mut answer.meta);
+            Ok(answer)
+        })
     }
 
     fn delete_stream(
         &self,
         paths: BoxStream<'static, object_store::Result<Path>>,
     ) -> BoxStream<'static, object_store::Result<Path>> {
-        self.0.delete_stream(paths)
+        self.inner.delete_stream(paths)
     }
 
     fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
-        self.0.list(prefix)
+        let objects = self.inner.list(prefix);
+        let identities = self.identities.lock().unwrap().clone();
+        Box::pin(objects.map_ok(move |mut meta| {
+            Self::expose(&identities, &mut meta);
+            meta
+        }))
     }
 
     fn list_with_delimiter<'s: 'f, 'p: 'f, 'f>(
         &'s self,
         prefix: Option<&'p Path>,
     ) -> BoxFuture<'f, object_store::Result<ListResult>> {
-        self.0.list_with_delimiter(prefix)
+        Box::pin(async move {
+            let mut list = self.inner.list_with_delimiter(prefix).await?;
+            let identities = self.identities.lock().unwrap();
+            for meta in &mut list.objects {
+                Self::expose(&identities, meta);
+            }
+            Ok(list)
+        })
     }
 
     fn copy_opts<'s: 'f, 'a: 'f, 'b: 'f, 'f>(
@@ -267,7 +351,7 @@ impl ObjectStore for RaceStore {
         to: &'b Path,
         opts: CopyOptions,
     ) -> BoxFuture<'f, object_store::Result<()>> {
-        self.0.copy_opts(from, to, opts)
+        self.inner.copy_opts(from, to, opts)
     }
 }
 
@@ -375,12 +459,27 @@ pub(super) struct EquivalenceHarness<I: CacheInspector> {
     model: ReferenceStore,
     pickable: Option<Arc<PickableChunks>>,
     pinned: Vec<PinnedHandle>,
+    writes: std::vec::IntoIter<WriteIdentity>,
     _inspector: PhantomData<I>,
 }
 
 impl<I: CacheInspector> EquivalenceHarness<I> {
     pub(super) fn new(scenario: &Scenario) -> Self {
+        // Fuzz inputs already encode the size. Reuse its low bits to preserve the corpus format.
+        let writes = scenario.operations().iter().filter_map(|op| match op {
+            Op::Put { size, .. } | Op::PutBehind { size, .. } => Some(match size.bytes() % 4 {
+                1 => WriteIdentity::Version,
+                2 => WriteIdentity::Untagged,
+                _ => WriteIdentity::ETag,
+            }),
+            _ => None,
+        });
+        Self::with_writes(scenario, writes.collect())
+    }
+
+    pub(super) fn with_writes(scenario: &Scenario, writes: Vec<WriteIdentity>) -> Self {
         let mut harness = Self::unbuilt(scenario);
+        harness.writes = writes.into_iter();
         harness.build().expect("T4Caching builds");
         harness
     }
@@ -396,6 +495,7 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
             model: ReferenceStore::with_log_slot(scenario.config().disk_files().primary()),
             pickable: None,
             pinned: Vec::new(),
+            writes: Default::default(),
             _inspector: PhantomData,
         }
     }
@@ -630,11 +730,55 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
         }
     }
 
+    /// A pinned span pauses while HEAD adds attributes and the origin deletes the object.
+    #[cfg(test)]
+    #[allow(dead_code, reason = "The fuzz crate also includes this module.")]
+    pub(super) async fn check_untagged_delete(
+        scenario: &Scenario,
+        file: FileName,
+        size: t4_models::FileSize,
+        spans: &[Range<u64>],
+    ) {
+        let mut harness = Self::with_writes(scenario, vec![WriteIdentity::Version]);
+        harness.apply(0, &Op::PutBehind { file, size }).await;
+        let path = StoreAdapter::path(file);
+        let cache = harness.cache().clone();
+        let listed: Vec<_> = cache.list(None).try_collect().await.unwrap();
+        assert_eq!(listed.len(), 1);
+        assert!(listed[0].e_tag.is_none() && listed[0].version.is_some());
+        harness.observe_list_entry(0, &listed[0]);
+
+        let mut read = pin!(cache.get_ranges(&path, spans));
+        assert!(Self::poll_budget(read.as_mut(), 1).is_none());
+        assert_eq!(cache.head(&path).await.unwrap(), listed[0]);
+        harness.apply(1, &Op::DeleteBehind { file }).await;
+        let Err(object_store::Error::Generic {
+            store: "retry HEAD",
+            source,
+        }) = read.await
+        else {
+            panic!("expected a transient HEAD error");
+        };
+        harness
+            .model
+            .observe_missing_version(file, &source.to_string(), spans);
+        harness.apply(2, &Op::Head { file }).await;
+    }
+
     async fn check_ranges(&mut self, file: FileName, spans: &[Range<u64>]) {
         let answer = self
             .cache()
             .get_ranges(&StoreAdapter::path(file), spans)
             .await;
+        if let Err(object_store::Error::Generic {
+            store: "retry HEAD",
+            source,
+        }) = &answer
+        {
+            self.model
+                .observe_missing_version(file, &source.to_string(), spans);
+            return;
+        }
         let matches = |candidate: Option<ObjectContent>| {
             let Some(version) = candidate else {
                 return matches!(answer, Err(object_store::Error::NotFound { .. }));
@@ -667,11 +811,12 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
         if first.is_none() {
             self.model.observe_not_found(file);
         } else if first == state.current() {
-            if unique {
-                let tag = state.current_etag().unwrap().to_owned();
-                self.model.observe_refresh(file, &tag);
-            } else {
+            if !unique {
                 self.model.mark_observed(file);
+            } else if answer.is_ok() {
+                self.model.observe_current_ranges(file, spans);
+            } else {
+                self.model.observe_current(file, true);
             }
         }
     }
@@ -706,20 +851,24 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
         match answer {
             Ok(got) => {
                 opts.check_preconditions(&got.meta).unwrap();
-                let observed = got.meta.e_tag.clone().unwrap();
-                if pinned {
-                    assert_eq!(observed, tag);
+                let version = if pinned {
+                    assert_eq!(got.meta.e_tag.as_ref(), Some(&tag));
+                    self.model.version(path.as_ref(), &tag).unwrap()
                 } else {
                     assert_eq!(got.meta, expected.unwrap().meta);
-                }
-                let version = self.model.version(path.as_ref(), &observed).unwrap();
+                    state.current().unwrap()
+                };
                 assert_eq!(got.meta.size, version.size());
                 let resolved = range.resolve(version.size()).unwrap();
                 assert_eq!(got.range, resolved);
                 if !head {
                     assert_same_bytes(&got.bytes().await.unwrap(), &version.bytes(resolved));
                 }
-                self.model.observe_refresh(file, &observed);
+                if pinned {
+                    self.model.observe_refresh(file, &tag);
+                } else {
+                    self.model.observe_current(file, true);
+                }
             }
             Err(error) => {
                 let kind = store_error_kind!(&error);
@@ -819,12 +968,13 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
         }
         match observed {
             Ok((meta, bytes)) => {
-                let tag = meta.e_tag.unwrap();
-                let version = if tag == new_tag {
+                let version = if meta.e_tag.as_ref() == Some(&new_tag) {
                     content
                 } else {
-                    assert_eq!(Some(tag.as_str()), self.model.file(file).current_etag());
-                    self.model.version(path.as_ref(), &tag).unwrap()
+                    let state = self.model.file(file);
+                    assert_eq!(meta.e_tag.as_deref(), state.current_etag());
+                    assert_eq!(meta.version.as_deref(), state.current_version());
+                    state.current().unwrap()
                 };
                 assert_eq!(meta.size, version.size());
                 if let Some(bytes) = bytes {
@@ -865,8 +1015,8 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
             let start = (version.size() - 1).min(37);
             let range = start..version.size().min(start + PAGE_SIZE);
             let bytes = handle.read(range.clone(), None).await.unwrap();
-            self.model
-                .observe_refresh(file, handle.meta().e_tag.as_deref().unwrap());
+            assert_eq!(handle.meta().version.as_deref(), state.current_version());
+            self.model.observe_current(file, true);
             pins.push((bytes, version.bytes(range), start));
             if pins.len() == 4 {
                 break;
@@ -1033,13 +1183,43 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
     )]
     async fn apply(&mut self, step: usize, operation: &Op) {
         match operation {
-            &Op::Put { file, size } => {
+            &Op::Put { file, size } | &Op::PutBehind { file, size } => {
                 let content = self.model.next_content(size);
-                self.cache()
-                    .put(&StoreAdapter::path(file), StoreAdapter::payload(content))
+                let identity = self.writes.next().unwrap_or_default();
+                let behind = matches!(operation, Op::PutBehind { .. });
+                let store: &dyn ObjectStore = if behind {
+                    self.store.as_ref()
+                } else {
+                    self.cache()
+                };
+                let mut opts = PutOptions::default();
+                opts.extensions.insert(identity);
+                let result = store
+                    .put_opts(
+                        &StoreAdapter::path(file),
+                        StoreAdapter::payload(content),
+                        opts,
+                    )
                     .await
                     .unwrap();
-                self.model.write_through(file, Some(content));
+                if behind {
+                    self.model.write_behind(file, Some(content));
+                } else {
+                    self.model.write_through(file, Some(content));
+                }
+                assert_eq!(
+                    result.e_tag.is_some(),
+                    matches!(identity, WriteIdentity::ETag)
+                );
+                assert_eq!(
+                    result.version.is_some(),
+                    matches!(identity, WriteIdentity::Version)
+                );
+                if let Some(tag) = result.e_tag {
+                    self.model.bind_current_etag(file, tag);
+                } else {
+                    self.model.bind_current_version(file, result.version);
+                }
             }
             &Op::PutMultipart { file, size } => {
                 let content = self.model.next_content(size);
@@ -1057,14 +1237,6 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
                 let content = self.model.next_content(size);
                 self.cancel_write(file, content, multipart, polls).await;
             }
-            &Op::PutBehind { file, size } => {
-                let content = self.model.next_content(size);
-                self.store
-                    .put(&StoreAdapter::path(file), StoreAdapter::payload(content))
-                    .await
-                    .unwrap();
-                self.model.write_behind(file, Some(content));
-            }
             &Op::Delete { file } => {
                 self.cache()
                     .delete(&StoreAdapter::path(file))
@@ -1080,7 +1252,7 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
                 let rename = matches!(operation, Op::Rename { .. });
                 let (source, dest) = (StoreAdapter::path(from), StoreAdapter::path(to));
                 // A fork preserves the pre-operation state even for a rename to the same path.
-                let reference = RaceStore(self.store.0.fork());
+                let reference = self.store.fork();
                 let mutate =
                     async |store: &dyn ObjectStore, create_only| match (rename, create_only) {
                         (false, false) => store.copy(&source, &dest).await,
@@ -1168,6 +1340,7 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
                     return;
                 };
                 if kind.stale() {
+                    meta.version = None;
                     if let Some((tag, size)) = self.model.file(file).stale_hint() {
                         meta.e_tag = Some(tag.to_owned());
                         meta.size = size;
@@ -1203,7 +1376,11 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
                     }
                     Err(err) => store_error_kind!(&err).into(),
                 };
-                if kind.wrong_size() || meta.e_tag.as_deref() == Some("never-written") {
+                let extent = span.start..span.end.min(meta.size);
+                if (kind.wrong_size()
+                    && (meta.e_tag.is_some() || extent.end > state.current().unwrap().size()))
+                    || meta.e_tag.as_deref() == Some("never-written")
+                {
                     assert!(hit.is_none());
                     assert!(
                         matches!(outcome, ReadOutcome::Precondition),
@@ -1225,7 +1402,7 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
                     self.model.observe_pinned_error(file, &tag, &outcome);
                 } else {
                     assert!(hit.is_none());
-                    assert!(outcome.matches(state.current(), &ByteRange::Bounded(span)));
+                    assert!(outcome.matches(state.current(), &ByteRange::Bounded(extent)));
                 }
                 if !kind.stale() && matches!(outcome, ReadOutcome::Bytes { .. }) {
                     self.model.mark_observed(file);
@@ -1235,24 +1412,7 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
                 let head = self.cache().head(&StoreAdapter::path(file)).await;
                 match head {
                     Ok(meta) => {
-                        let e_tag = meta.e_tag.expect("the store gives each version an e-tag");
-                        assert!(
-                            self.model.allows_opened_etag(file, &e_tag),
-                            "{file:?}: head returned disallowed ETag {e_tag}, the model {:?}",
-                            self.model.file(file)
-                        );
-                        let version = self
-                            .model
-                            .version(&file.path_str(), &e_tag)
-                            .expect("allowed ETag must have a recorded version");
-                        assert_eq!(
-                            meta.size,
-                            version.size(),
-                            "{file:?}: head size {} disagrees with ETag {e_tag} size {}",
-                            meta.size,
-                            version.size(),
-                        );
-                        self.model.observe_refresh(file, &e_tag);
+                        self.observe_open(file, &meta);
                     }
                     Err(error) => {
                         assert!(
@@ -1303,13 +1463,24 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
         }
     }
 
+    fn observe_open(&mut self, file: FileName, meta: &ObjectMeta) {
+        assert_eq!(meta.location, StoreAdapter::path(file));
+        self.model.observe_open(
+            file,
+            meta.size,
+            meta.e_tag.as_deref(),
+            meta.version.as_deref(),
+        );
+    }
+
     fn observe_list_entry(&mut self, index: usize, meta: &ObjectMeta) {
         let file = FileName::from_path_str(meta.location.as_ref()).unwrap();
-        self.model.observe_listed_refresh(
-            file,
-            meta.e_tag.as_deref().unwrap(),
-            self.list_retires_blocks(index),
-        );
+        let state = self.model.file(file);
+        assert_eq!(meta.size, state.current().unwrap().size());
+        assert_eq!(meta.e_tag.as_deref(), state.current_etag());
+        assert_eq!(meta.version.as_deref(), state.current_version());
+        self.model
+            .observe_current_listed(file, self.list_retires_blocks(index));
     }
 
     // A LIST can update the FIFO head, then evict it. Only a later entry can hit the fence.
@@ -1359,6 +1530,7 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
                 self.model.file(read.file())
             );
             if let Some(e_tag) = meta.e_tag.as_deref() {
+                assert!(meta.version.is_none());
                 assert!(
                     self.model
                         .allows_path_read_etag(read.file(), read.range(), e_tag),
@@ -1381,15 +1553,18 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
                     "{read:?} bytes disagree with returned ETag {e_tag}"
                 );
             } else if require_etag {
-                panic!(
-                    "{read:?} stripped ETag from GetResult meta {meta:?}; model: {:?}",
-                    self.model.file(read.file())
+                let state = self.model.file(read.file());
+                assert!(
+                    state.current_etag().is_none(),
+                    "{read:?} stripped ETag from {meta:?}"
                 );
+                assert_eq!(meta.version.as_deref(), state.current_version());
+                assert!(result.outcome.matches(state.current(), read.range()));
             }
         }
-        // When no external write left a stale ETag in KnownFiles, `T4Caching::get*` never
-        // falls back to `InMemory::get_opts`, so returned bytes must be 4 KiB offset-aligned.
-        if self.model.file(read.file()).stale().is_empty()
+        // Untagged reads and stale misses can forward the store buffer without a cache copy.
+        if self.model.file(read.file()).current_etag().is_some()
+            && self.model.file(read.file()).stale().is_empty()
             && let ReadOutcome::Bytes { range, bytes } = &result.outcome
         {
             match result.stream_aligned {
@@ -1402,6 +1577,8 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
     fn retire_after_read(&mut self, read: &ReadRequest, result: &PathReadResult) {
         if let Some(e_tag) = result.observed_etag() {
             self.model.observe_refresh(read.file(), e_tag);
+        } else if result.observed_meta.is_some() {
+            self.model.observe_current(read.file(), true);
         } else if matches!(result.outcome, ReadOutcome::NotFound) {
             self.model.observe_not_found(read.file());
         } else {
@@ -1419,7 +1596,12 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
             match self.store.head(&path).await {
                 Ok(meta) => {
                     assert_eq!(Some(meta.size), expected, "{path}");
-                    self.model.bind_current_etag(file, meta.e_tag.unwrap());
+                    if let Some(tag) = &meta.e_tag {
+                        self.model.bind_current_etag(file, tag);
+                    }
+                    let state = self.model.file(file);
+                    assert_eq!(state.current_etag(), meta.e_tag.as_deref());
+                    assert_eq!(state.current_version(), meta.version.as_deref());
                 }
                 Err(object_store::Error::NotFound { .. }) => assert_eq!(expected, None, "{path}"),
                 Err(error) => panic!("head of {path} failed: {error}"),
@@ -1440,13 +1622,7 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
                 let file = FileName::new(index);
                 match self.cache().open(&StoreAdapter::path(file)).await {
                     Ok(handle) => {
-                        let e_tag = handle.meta().e_tag.clone().expect("object has ETag");
-                        assert!(
-                            self.model.allows_opened_etag(file, &e_tag),
-                            "open returned disallowed ETag {e_tag} for {file:?}; model={:?}",
-                            self.model.file(file)
-                        );
-                        self.model.observe_refresh(file, &e_tag);
+                        self.observe_open(file, handle.meta());
                     }
                     Err(error) => {
                         assert!(
@@ -1472,32 +1648,14 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
                         listed_files.insert(file),
                         "duplicate listed entry for {file:?}"
                     );
-                    let expected = self
-                        .model
-                        .file(file)
-                        .current()
-                        .expect("listed file must exist in model");
-                    assert_eq!(
-                        meta.size,
-                        expected.size(),
-                        "listed size mismatch for {file:?}"
-                    );
-                    assert_eq!(
-                        meta.e_tag.as_deref(),
-                        self.model.file(file).current_etag(),
-                        "listed ETag mismatch for {file:?}"
-                    );
-                    let handle = self.cache().open_listed(meta);
-                    let e_tag = handle.meta().e_tag.clone().expect("listed object has ETag");
-                    assert!(
-                        self.model.allows_opened_etag(file, &e_tag),
-                        "open_listed returned unexpected ETag {e_tag} for {file:?}"
-                    );
-                    self.model.observe_listed_refresh(
-                        file,
-                        &e_tag,
-                        self.list_retires_blocks(index),
-                    );
+                    self.observe_list_entry(index, &meta);
+                    let handle = self.cache().open_listed(meta.clone());
+                    assert_eq!(handle.meta().e_tag, meta.e_tag);
+                    assert_eq!(handle.meta().version, meta.version);
+                    let Some(e_tag) = meta.e_tag else {
+                        assert!(handle.try_read_memory(0..PAGE_SIZE).is_none());
+                        continue;
+                    };
                     // Keep a handle for each file across a full FIFO sweep.
                     if self.pinned.len() >= self.config.active_file_count().max(4) {
                         self.pinned.remove(0);

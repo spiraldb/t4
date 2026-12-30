@@ -9,6 +9,7 @@ use object_store::Attribute;
 use object_store::Attributes;
 
 use super::*;
+use crate::cache::t4_caching::known_files::KnownFiles;
 use crate::io::test_schedule::TestSchedule;
 
 #[derive(Clone, Debug)]
@@ -36,6 +37,8 @@ impl Version {
 
 type AnswerHook = Box<dyn FnOnce() + Send>;
 
+type ReadHook = Box<dyn FnOnce() -> object_store::Result<()> + Send>;
+
 type DeleteInputs = BoxStream<'static, object_store::Result<Path>>;
 
 /// Holds one version of one file, `a`.
@@ -48,8 +51,8 @@ struct OneFileStore {
     asked: Mutex<Vec<Asked>>,
     /// Runs once the next get or HEAD is answered, before the cache has the answer.
     answered: Mutex<Option<AnswerHook>>,
-    /// Runs before the next get or HEAD reads `current`.
-    before_answer: Mutex<Option<AnswerHook>>,
+    /// Each get or HEAD takes one hook before it reads `current`.
+    before_answer: Mutex<VecDeque<ReadHook>>,
 }
 
 impl OneFileStore {
@@ -81,8 +84,8 @@ impl OneFileStore {
         *self.answered.lock().unwrap() = Some(Box::new(hook));
     }
 
-    fn before_answer(&self, hook: impl FnOnce() + Send + 'static) {
-        *self.before_answer.lock().unwrap() = Some(Box::new(hook));
+    fn before_answer(&self, hook: impl FnOnce() -> object_store::Result<()> + Send + 'static) {
+        self.before_answer.lock().unwrap().push_back(Box::new(hook));
     }
 
     fn answer(&self, options: &GetOptions) -> object_store::Result<GetResult> {
@@ -161,9 +164,9 @@ impl ObjectStore for OneFileStore {
         } else {
             Asked::Get(options.range.clone())
         });
-        let before = self.before_answer.lock().unwrap().take();
+        let before = self.before_answer.lock().unwrap().pop_front();
         if let Some(hook) = before {
-            hook();
+            hook()?;
         }
         let answer = self.answer(&options);
         let hook = self.answered.lock().unwrap().take();
@@ -657,6 +660,378 @@ fn delete_stream_output_error_and_cancellation_forget_repopulated_entries() {
     });
 }
 
+fn assert_deleted(cache: &T4Caching, store: &OneFileStore) {
+    assert!(matches!(
+        block_on(cache.head(&OneFileStore::path())),
+        Err(object_store::Error::NotFound { .. })
+    ));
+    assert_eq!(store.take_asked(), [Asked::Head]);
+}
+
+fn transient() -> object_store::Error {
+    object_store::Error::Generic {
+        store: "one file",
+        source: "transient read failure".into(),
+    }
+}
+
+fn reject_condition(cache: &T4Caching) {
+    let options = GetOptions::new().with_if_match(Some("missing"));
+    assert!(matches!(
+        block_on(cache.get_opts(&OneFileStore::path(), options)),
+        Err(object_store::Error::Precondition { .. })
+    ));
+    assert_eq!(cache.known_files_len(), 0);
+}
+
+fn write_colliding_path(cache: &T4Caching) {
+    let stripe = KnownFiles::stripe_of(&OneFileStore::path());
+    let other = (0..)
+        .map(|n| Path::from(format!("collision-{n}")))
+        .find(|path| KnownFiles::stripe_of(path) == stripe)
+        .unwrap();
+    block_on(cache.put(&other, PutPayload::new())).unwrap();
+}
+
+fn fail_extent(handle: &FileHandle, store: &OneFileStore) {
+    let mut short = Version::new("short", None, "gzip", 2);
+    short.meta.size = 50;
+    store.hold(Some(&short));
+    assert!(matches!(
+        block_on(handle.read(0..100, None)),
+        Err(object_store::Error::Precondition { .. })
+    ));
+}
+
+#[test]
+fn detached_handles_cannot_forget_a_later_admission_of_the_same_version() {
+    TestSchedule::once(|| {
+        let (_dir, cache, store) = cached();
+        let old = Version::new("v1", None, "gzip", 1);
+        let path = &old.meta.location;
+        store.hold(Some(&old));
+        let meanwhile = cache.clone();
+        store.once_answered(move || reject_condition(&meanwhile));
+        let rejected = block_on(cache.open(path)).unwrap();
+        assert_eq!(cache.known_files_len(), 0);
+        assert_eq!(block_on(cache.head(path)).unwrap(), old.meta);
+        let hint = cache.open_listed(old.meta.clone());
+        for detached in [rejected, hint] {
+            fail_extent(&detached, &store);
+            assert_eq!(block_on(cache.head(path)).unwrap(), old.meta);
+
+            // A detached failure must also leave a cold HEAD free to publish.
+            forget(&cache);
+            store.hold(Some(&old));
+            let behind = Arc::clone(&store);
+            store.once_answered(move || fail_extent(&detached, &behind));
+            assert_eq!(block_on(cache.head(path)).unwrap(), old.meta);
+            store.take_asked();
+            assert_eq!(block_on(cache.head(path)).unwrap(), old.meta);
+            assert!(store.take_asked().is_empty());
+        }
+    });
+}
+
+#[test]
+fn only_a_version_id_connects_untagged_handles_across_an_invalidation() {
+    TestSchedule::once(|| {
+        for (before, after) in [
+            (None, None),
+            (Some("v1"), None),
+            (None, Some("v1")),
+            (Some("v1"), Some("v2")),
+            (Some("v1"), Some("v1")),
+        ] {
+            let (_dir, cache, store) = cached();
+            let mut old = Version::new("v1", None, "gzip", 1);
+            old.meta.version = before.map(str::to_owned);
+            let path = &old.meta.location;
+            store.hold(Some(&old));
+            let handle = block_on(cache.open(path)).unwrap();
+            reject_condition(&cache);
+            let mut current = old.clone();
+            current.meta.version = after.map(str::to_owned);
+            store.hold(Some(&current));
+            assert_eq!(block_on(cache.head(path)).unwrap(), current.meta);
+            fail_extent(&handle, &store);
+            let keep = before.is_none() || before != after;
+            assert_eq!(
+                cache.known_files_len(),
+                usize::from(keep),
+                "{before:?} -> {after:?}"
+            );
+            store.take_asked();
+            assert_eq!(block_on(cache.head(path)).unwrap() == current.meta, keep);
+            assert_eq!(store.take_asked().is_empty(), keep);
+        }
+    });
+}
+
+#[test]
+fn an_unversioned_refresh_does_not_let_a_failed_handle_forget_a_distinct_version() {
+    TestSchedule::once(|| {
+        let (_dir, cache, store) = cached();
+        let old = Version::new("v1", None, "gzip", 1);
+        let mut unversioned = old.clone();
+        unversioned.meta.version = None;
+        let new = Version::new("v2", None, "zstd", 2);
+        let path = &old.meta.location;
+        store.hold(Some(&old));
+        let handle = block_on(cache.open(path)).unwrap();
+
+        let refresh = |version: &Version| {
+            store.hold(Some(version));
+            let options = GetOptions::new()
+                .with_head(true)
+                .with_if_none_match(Some("other"));
+            assert_eq!(
+                block_on(cache.get_opts(path, options)).unwrap().meta,
+                version.meta
+            );
+        };
+        refresh(&unversioned);
+        let intermediate = block_on(cache.open(path)).unwrap();
+        assert_eq!(intermediate.meta(), &unversioned.meta);
+        refresh(&new);
+        assert_eq!(store.take_asked(), [Asked::Head, Asked::Head, Asked::Head]);
+
+        fail_extent(&handle, &store);
+        assert_eq!(block_on(cache.head(path)).unwrap(), new.meta);
+        assert_eq!(store.take_asked(), [bounded(0..100)]);
+
+        // The unversioned handle still shares the current entry's lineage.
+        fail_extent(&intermediate, &store);
+        assert_eq!(cache.known_files_len(), 0);
+    });
+}
+
+#[test]
+fn a_stripe_collision_does_not_detach_an_unversioned_handle() {
+    TestSchedule::once(|| {
+        for upgrade in [false, true] {
+            let (_dir, cache, store) = cached();
+            let mut old = Version::new("old", None, "gzip", 1);
+            old.meta.version = None;
+            let path = &old.meta.location;
+            store.hold(Some(&old));
+            if upgrade {
+                list(&cache);
+            }
+            let handle = block_on(cache.open(path)).unwrap();
+            write_colliding_path(&cache);
+            if upgrade {
+                assert_eq!(block_on(cache.head(path)).unwrap(), old.meta);
+            }
+            assert_eq!(store.take_asked(), [Asked::Head]);
+            fail_extent(&handle, &store);
+            assert_eq!(cache.known_files_len(), 0, "upgrade={upgrade}");
+        }
+    });
+}
+
+#[test]
+fn a_failed_old_handle_does_not_detach_a_new_listed_handle() {
+    TestSchedule::once(|| {
+        let (_dir, cache, store) = cached();
+        let mut old = Version::new("v1", None, "gzip", 1);
+        store.hold(Some(&old));
+        let handle = block_on(cache.open(&old.meta.location)).unwrap();
+        forget(&cache);
+        old.meta.version = None;
+        let replacement = cache.open_listed(old.meta);
+        fail_extent(&handle, &store);
+        assert_eq!(cache.known_files_len(), 1);
+        fail_extent(&replacement, &store);
+        assert_eq!(cache.known_files_len(), 0);
+    });
+}
+
+#[test]
+fn terminal_span_error_forgets_the_same_version_after_head() {
+    TestSchedule::once(|| {
+        for retry_head in [false, true] {
+            for evict in [false, true] {
+                for tag in [None, Some(r#"W/"old""#)] {
+                    let (_dir, cache, store) = cached();
+                    let path = OneFileStore::path();
+                    let old = Version::new("v1", tag, "gzip", 1);
+                    store.hold(Some(&old));
+                    list(&cache);
+                    let meanwhile = cache.clone();
+                    let behind = Arc::clone(&store);
+                    store.before_answer(move || {
+                        if evict {
+                            forget(&meanwhile);
+                        }
+                        assert_eq!(read(&meanwhile, true), answer_of(&old, true));
+                        behind.hold(None);
+                        if retry_head {
+                            // The span sees NotFound. Only the retry HEAD fails transiently.
+                            behind.before_answer(|| Err(transient()));
+                            Ok(())
+                        } else {
+                            Err(transient())
+                        }
+                    });
+                    let result = block_on(cache.get_ranges(&path, &[0..50, 50..100]));
+                    assert!(matches!(result, Err(object_store::Error::Generic { .. })));
+                    let mut expected = vec![bounded(0..100), Asked::Head];
+                    if retry_head {
+                        expected.push(Asked::Head);
+                    }
+                    assert_eq!(store.take_asked(), expected);
+                    assert_deleted(&cache, &store);
+                }
+            }
+        }
+    });
+}
+
+#[test]
+fn final_span_not_found_forgets_the_same_version_after_fifo_eviction() {
+    TestSchedule::once(|| {
+        let (_dir, cache, store) = cached();
+        let path = OneFileStore::path();
+        let old = Version::new("v1", None, "gzip", 1);
+        store.hold(Some(&old));
+        list(&cache);
+        for _ in 0..2 {
+            store.before_answer(|| {
+                Err(object_store::Error::NotFound {
+                    path: OneFileStore::path().to_string(),
+                    source: "missing span".into(),
+                })
+            });
+            store.before_answer(|| Ok(())); // The retry HEAD succeeds.
+        }
+        let meanwhile = cache.clone();
+        let behind = Arc::clone(&store);
+        store.before_answer(move || {
+            forget(&meanwhile);
+            assert_eq!(read(&meanwhile, true), answer_of(&old, true));
+            behind.hold(None);
+            Ok(())
+        });
+        let result = block_on(cache.get_ranges(&path, &[0..50, 50..100]));
+        assert!(matches!(result, Err(object_store::Error::NotFound { .. })));
+        assert_eq!(
+            store.take_asked(),
+            [
+                bounded(0..100),
+                Asked::Head,
+                bounded(0..100),
+                Asked::Head,
+                bounded(0..100),
+                Asked::Head
+            ]
+        );
+        assert_deleted(&cache, &store);
+    });
+}
+
+#[test]
+fn untagged_extent_mismatch_requires_a_version_match_only_after_fifo_eviction() {
+    TestSchedule::once(|| {
+        for evict in [false, true] {
+            for omit_version in [false, true] {
+                let (_dir, cache, store) = cached();
+                let path = OneFileStore::path();
+                let old = Version::new("v1", None, "gzip", 1);
+                let mut listed = old.clone();
+                if omit_version {
+                    listed.meta.version = None;
+                }
+                if evict {
+                    store.hold(Some(&old));
+                } else {
+                    store.hold(Some(&listed));
+                    list(&cache);
+                }
+                let handle = block_on(cache.open(&path)).unwrap();
+                if evict {
+                    forget(&cache);
+                }
+                if evict && omit_version {
+                    store.hold(Some(&listed));
+                    list(&cache);
+                } else {
+                    store.hold(Some(&old));
+                    assert_eq!(read(&cache, true), answer_of(&old, true));
+                }
+                store.take_asked();
+                fail_extent(&handle, &store);
+                assert_eq!(store.take_asked(), [bounded(0..100)]);
+                store.hold(None);
+                // Without a version, only an in-place upgrade connects the two snapshots.
+                assert_eq!(cache.known_files_len(), usize::from(evict && omit_version));
+                assert_deleted(&cache, &store);
+            }
+        }
+    });
+}
+
+#[test]
+fn untagged_extent_mismatch_fences_a_cold_head_after_fifo_eviction() {
+    TestSchedule::once(|| {
+        for insert_hint in [false, true] {
+            let (_dir, cache, store) = cached();
+            let path = OneFileStore::path();
+            let old = Version::new("v1", None, "gzip", 1);
+            store.hold(Some(&old));
+            list(&cache);
+            let handle = block_on(cache.open(&path)).unwrap();
+            forget(&cache);
+
+            write_colliding_path(&cache);
+            // The cold HEAD starts after the collision. Its answer must not refill the slot.
+            let meanwhile = cache.clone();
+            let behind = Arc::clone(&store);
+            store.once_answered(move || {
+                let mut short = Version::new("v2", None, "gzip", 2);
+                short.meta.size = 50;
+                if insert_hint {
+                    meanwhile.open_listed(short.meta.clone());
+                }
+                behind.hold(Some(&short));
+                assert!(matches!(
+                    block_on(handle.read(0..100, None)),
+                    Err(object_store::Error::Precondition { .. })
+                ));
+                behind.hold(None);
+            });
+            assert_eq!(block_on(cache.head(&path)).unwrap(), old.meta);
+            assert_eq!(store.take_asked(), [Asked::Head, bounded(0..100)]);
+            assert_deleted(&cache, &store);
+        }
+    });
+}
+
+#[test]
+fn late_span_error_preserves_a_distinct_untagged_version_with_the_same_size_and_time() {
+    TestSchedule::once(|| {
+        let (_dir, cache, store) = cached();
+        let path = OneFileStore::path();
+        let old = Version::new("v1", None, "gzip", 1);
+        let new = Version::new("v2", None, "zstd", 2);
+        store.hold(Some(&old));
+        list(&cache);
+        let meanwhile = cache.clone();
+        let behind = Arc::clone(&store);
+        let replacement = new.clone();
+        store.before_answer(move || {
+            behind.hold(Some(&replacement));
+            assert_eq!(read(&meanwhile, true), answer_of(&replacement, true));
+            Err(transient())
+        });
+        let result = block_on(cache.get_ranges(&path, &[0..50, 50..100]));
+        assert!(matches!(result, Err(object_store::Error::Generic { .. })));
+        assert_eq!(store.take_asked(), [bounded(0..100), Asked::Head]);
+        assert_eq!(block_on(cache.head(&path)).unwrap(), new.meta);
+        assert!(store.take_asked().is_empty());
+    });
+}
+
 #[test]
 fn unversioned_span_not_found_retires_a_list_entry_upgraded_by_head() {
     TestSchedule::once(|| {
@@ -675,6 +1050,7 @@ fn unversioned_span_not_found_retires_a_list_entry_upgraded_by_head() {
                     old.meta
                 );
                 behind.hold(None);
+                Ok(())
             });
             let late = block_on(cache.get_ranges(&path, &[0..50, 50..100]));
             assert!(matches!(late, Err(object_store::Error::NotFound { .. })));
@@ -710,6 +1086,7 @@ fn a_late_not_found_evicts_a_verified_entry_without_an_intervening_local_write()
                 }
                 assert_eq!(read(&meanwhile, false), answer_of(&old, false));
                 behind.hold(None);
+                Ok(())
             });
             let late = block_on(cache.head(&OneFileStore::path())).unwrap_err();
             assert!(matches!(late, object_store::Error::NotFound { .. }));
@@ -728,7 +1105,6 @@ fn a_late_not_found_evicts_a_verified_entry_without_an_intervening_local_write()
 #[test]
 fn one_delete_result_respects_the_inner_buffer_limit() {
     use super::super::known_files::InFlightDeletes;
-    use super::super::known_files::KnownFiles;
     TestSchedule::once(|| {
         let (_dir, cache, _) = t4_caching();
         let known = Arc::new(KnownFiles::new(

@@ -44,6 +44,21 @@ pub(in crate::cache) struct Observations {
     // The leaf latch orders access. Shared snapshots rule out plain mutable fields.
     fifo_gen: StdAtomicU64,
     observed_gen: StdAtomicU64,
+    lineage_gen: StdAtomicU64,
+}
+
+#[cfg(feature = "object-store")]
+impl Observations {
+    pub(in crate::cache) fn inherit_lineage(&self, previous: &Self) {
+        if let Some(lineage) = previous.lineage() {
+            self.lineage_gen.store(lineage, Ordering::Relaxed);
+        }
+    }
+
+    pub(in crate::cache) fn lineage(&self) -> Option<u64> {
+        (self.observed_gen.load(Ordering::Relaxed) != 0)
+            .then(|| self.lineage_gen.load(Ordering::Relaxed))
+    }
 }
 
 #[cfg(any(test, feature = "object-store"))]
@@ -54,6 +69,10 @@ impl<V: AsRef<Observations>> SlotIndex<V> for ObservationCounters {
 
     fn on_insert(&self, value: &mut V, fifo_gen: u64, observed_gen: u64) {
         let slot = value.as_ref();
+        // An in-place metadata upgrade keeps the first observation in its lineage.
+        if slot.lineage_gen.load(Ordering::Relaxed) == 0 {
+            slot.lineage_gen.store(observed_gen, Ordering::Relaxed);
+        }
         slot.fifo_gen.store(fifo_gen, Ordering::Relaxed);
         slot.observed_gen.store(observed_gen, Ordering::Relaxed);
     }
