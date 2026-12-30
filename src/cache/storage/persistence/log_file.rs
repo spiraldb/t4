@@ -5,6 +5,8 @@ use std::io;
 use std::num::NonZeroU64;
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 
 use super::LogBase;
 use super::VersionOnDisk;
@@ -33,6 +35,7 @@ pub(in crate::cache::storage) struct PersistenceLog {
     boot: BootId,
     max_log_bytes: NonZeroU64,
     append: Mutex<Option<LogAppend>>,
+    throttled: AtomicBool,
 }
 
 impl PersistenceLog {
@@ -125,6 +128,7 @@ impl PersistenceLog {
             max_log_bytes: NonZeroU64::new(Self::DEFAULT_MAX_LOG_BYTES)
                 .expect("default max log bytes is non-zero"),
             append: Mutex::new(None),
+            throttled: AtomicBool::new(true),
         }))
     }
 
@@ -179,11 +183,6 @@ impl PersistenceLog {
         io::Error::new(io::ErrorKind::InvalidData, message)
     }
 
-    #[expect(
-        clippy::unwrap_in_result,
-        clippy::unwrap_used,
-        reason = "The log requires an intact append state."
-    )]
     fn replace_base(&self, base: &LogBase) -> io::Result<()> {
         let temporary = self.temporary_path();
         let result = self.prepare_base(base, &temporary).and_then(|append| {
@@ -193,7 +192,7 @@ impl PersistenceLog {
         if result.is_err() {
             drop(self.file_system.remove(&temporary));
         }
-        *self.append.lock().unwrap() = Some(result?);
+        self.changes().set_base(result?);
         Ok(())
     }
 
@@ -205,6 +204,16 @@ impl PersistenceLog {
         LogChanges {
             log: self,
             append: self.append.lock().unwrap(),
+        }
+    }
+
+    pub(in crate::cache::storage) fn is_throttled(&self) -> bool {
+        self.throttled.load(Ordering::Acquire)
+    }
+
+    fn publish_throttle(&self, throttled: bool) {
+        if self.is_throttled() != throttled {
+            self.throttled.store(throttled, Ordering::Release);
         }
     }
 
@@ -249,7 +258,6 @@ impl PersistenceLog {
     }
 
     #[expect(
-        clippy::unwrap_in_result,
         clippy::unwrap_used,
         reason = "The log requires an intact append state."
     )]
@@ -271,8 +279,8 @@ impl PersistenceLog {
         let prepared = self.prepare_base(&compacted, &attempt.temporary);
         drop(compacted);
 
-        let mut guard = self.append.lock().unwrap();
-        let append = guard.as_mut().unwrap();
+        let mut guard = self.changes();
+        let append = guard.current_mut().unwrap();
         let result = self.publish_compaction(append, &attempt, prepared, paths.capacity().get());
         append.compaction = None;
         attempt.settled = true;
@@ -349,14 +357,9 @@ impl PersistenceLog {
         None
     }
 
-    #[expect(
-        clippy::unwrap_in_result,
-        clippy::unwrap_used,
-        reason = "The log requires an intact append state."
-    )]
     fn begin_compaction(&self, paths: &PathTable) -> io::Result<Option<Compaction<'_>>> {
-        let mut guard = self.append.lock().unwrap();
-        let Some(append) = guard.as_mut() else {
+        let mut guard = self.changes();
+        let Some(append) = guard.current_mut() else {
             return Ok(None);
         };
         if append.state.is_closed_cleanly() {
@@ -406,9 +409,8 @@ impl PersistenceLog {
     }
 
     #[expect(
-        clippy::unwrap_in_result,
         clippy::unwrap_used,
-        reason = "The log requires an intact append state."
+        reason = "Compaction requires a live append state."
     )]
     fn replay_prefix(&self, attempt: &mut Compaction<'_>) -> io::Result<LogBase> {
         // Foreground retirement can append beyond the immutable prefix.
@@ -418,8 +420,8 @@ impl PersistenceLog {
         match replay {
             Ok(Some(base)) => Ok(base),
             result => {
-                let mut guard = self.append.lock().unwrap();
-                let append = guard.as_mut().unwrap();
+                let mut guard = self.changes();
+                let append = guard.current_mut().unwrap();
                 append.compaction = None;
                 attempt.settled = true;
                 if let Err(error) = result {
@@ -449,7 +451,7 @@ impl PersistenceLog {
 
     #[cfg(all(unix, test, not(feature = "shuttle")))]
     pub(super) fn flush_pending_chunked(&self, max_body_bytes: usize) -> io::Result<()> {
-        match self.changes().append.as_mut() {
+        match self.changes().current_mut() {
             Some(append) if !append.state.is_closed_cleanly() => {
                 append.write_pending_chunked(max_body_bytes, &self.cache_files)
             }
@@ -459,14 +461,9 @@ impl PersistenceLog {
 
     /// Appends the last batch and rejects later entries. The caller closes the chunk table
     /// first so the writer cannot reuse a chunk after the log seals.
-    #[expect(
-        clippy::unwrap_in_result,
-        clippy::unwrap_used,
-        reason = "The log requires an intact append state."
-    )]
     pub(in crate::cache::storage) fn finish_and_seal(&self) -> io::Result<()> {
-        let mut guard = self.append.lock().unwrap();
-        let Some(append) = guard.as_mut() else {
+        let mut guard = self.changes();
+        let Some(append) = guard.current_mut() else {
             return Ok(());
         };
         if append.state.is_closed_cleanly() {
@@ -479,12 +476,8 @@ impl PersistenceLog {
 
     /// Latches the log into `AppendState::Failed` and drops in-memory metadata without writing
     /// pending entries to `<log>` when the disk writer fails or stops uncleanly.
-    #[expect(
-        clippy::unwrap_used,
-        reason = "The log requires an intact append state."
-    )]
     pub(in crate::cache::storage) fn mark_failed(&self) {
-        if let Some(append) = self.append.lock().unwrap().as_mut()
+        if let Some(append) = self.changes().current_mut()
             && !matches!(append.state, AppendState::Sealed | AppendState::Failed)
         {
             append.mark_failed(&self.cache_files);
@@ -495,12 +488,8 @@ impl PersistenceLog {
     /// (used when dropping a simulated cache without `shutdown().await`, modeling abrupt process
     /// exit per `doc/13-persistence.md` decision 6).
     #[cfg(feature = "simulation")]
-    #[expect(
-        clippy::unwrap_used,
-        reason = "The log requires an intact append state."
-    )]
     pub(in crate::cache::storage) fn abandon_unflushed(&self) {
-        if let Some(append) = self.append.lock().unwrap().as_mut()
+        if let Some(append) = self.changes().current_mut()
             && !matches!(append.state, AppendState::Sealed | AppendState::Failed)
         {
             append.seal();
@@ -508,12 +497,8 @@ impl PersistenceLog {
     }
 
     #[cfg(all(feature = "object-store", any(all(unix, test), feature = "__fuzz")))]
-    #[expect(
-        clippy::unwrap_used,
-        reason = "The log requires an intact append state."
-    )]
     pub(in crate::cache::storage) fn abandon(&self) {
-        if let Some(append) = self.append.lock().unwrap().as_mut()
+        if let Some(append) = self.changes().current_mut()
             && append.state == AppendState::Active
         {
             append.state = AppendState::Abandoned;
@@ -539,6 +524,13 @@ impl PersistenceLog {
 pub(in crate::cache::storage) struct LogChanges<'a> {
     log: &'a PersistenceLog,
     append: MutexGuard<'a, Option<LogAppend>>,
+}
+
+impl Drop for LogChanges<'_> {
+    fn drop(&mut self) {
+        // Publish every state transition before the mutex unlocks, even on error.
+        self.log.publish_throttle(self.is_throttled());
+    }
 }
 
 /// Only the disk writer can add paths or blocks. Other threads can only remove them.
@@ -590,6 +582,18 @@ impl Drop for Compaction<'_> {
 }
 
 impl LogChanges<'_> {
+    fn set_base(&mut self, base: LogAppend) {
+        *self.append = Some(base);
+    }
+
+    fn current_mut(&mut self) -> Option<&mut LogAppend> {
+        self.append.as_mut()
+    }
+
+    pub(in crate::cache::storage) fn is_throttled(&self) -> bool {
+        self.append.as_ref().is_none_or(LogAppend::is_throttled)
+    }
+
     /// Before any chunk the pending frees name is written again.
     #[expect(
         clippy::expect_used,
@@ -613,15 +617,51 @@ impl LogChanges<'_> {
         if self.accepts_version(id) {
             return self.block_write_capacity() != 0;
         }
-        if !self.try_new_paths(paths) {
-            return false;
-        }
-        let Some(entry) = paths.version_meta(id) else {
+        self.reserve_block(paths, id, 0, false)
+    }
+
+    /// The sole writer queues each new Path once. Pending entries include every
+    /// earlier Free. Only the Adds for selected moves still lack log entries.
+    pub(in crate::cache::storage) fn reserve_block(
+        &mut self,
+        paths: &PathTable,
+        id: FileVersionId,
+        selected: usize,
+        evict: bool,
+    ) -> bool {
+        let registered = self.accepts_version(id);
+        let Some(append) = self.append.as_mut().filter(|a| a.accepts_entries()) else {
             return false;
         };
-        let (path, tag, version) = entry.metadata();
-        self.path(path, tag, version);
-        self.accepts_version(id)
+        let path = if registered {
+            None
+        } else {
+            if !append.accepts_new_paths(paths.capacity().get()) {
+                append.count_attempt();
+                return false;
+            }
+            let Some(entry) = paths.version_meta(id) else {
+                return false;
+            };
+            let (path, tag, version) = entry.metadata();
+            Some(LogEntry::Path(VersionOnDisk::new(
+                path.into(),
+                tag.into(),
+                version,
+                Vec::new(),
+            )))
+        };
+        let free = evict.then_some(LogEntry::Free(0));
+        let capacity =
+            append.block_write_capacity(self.log.max_log_bytes.get(), path.iter().chain(&free));
+        if selected >= capacity {
+            append.count_attempt();
+            return false;
+        }
+        if let Some(LogEntry::Path(named)) = path {
+            append.register_path(named);
+        }
+        true
     }
 
     /// A foreground refusal must still wake the sole writer when the retry falls due.
@@ -638,20 +678,8 @@ impl LogChanges<'_> {
 
     pub(in crate::cache::storage) fn block_write_capacity(&self) -> usize {
         self.append.as_ref().map_or(0, |append| {
-            append.block_write_capacity(self.log.max_log_bytes.get())
+            append.block_write_capacity(self.log.max_log_bytes.get(), std::iter::empty())
         })
-    }
-
-    /// A refused batch still advances the retry after registrations stop.
-    pub(in crate::cache::storage) fn try_new_paths(&mut self, paths: &PathTable) -> bool {
-        let Some(append) = self.append.as_mut() else {
-            return false;
-        };
-        if !append.accepts_new_paths(self.log.max_log_bytes.get(), paths.capacity().get()) {
-            append.count_attempt();
-            return false;
-        }
-        append.accepts_entries()
     }
 
     #[cfg(all(test, feature = "shuttle"))]
@@ -701,6 +729,10 @@ impl LogChanges<'_> {
         })
     }
 
+    #[cfg(any(
+        all(test, any(unix, feature = "shuttle")),
+        all(unix, feature = "__fuzz")
+    ))]
     pub(in crate::cache::storage) fn path(
         &mut self,
         path: &[u8],
@@ -1041,6 +1073,10 @@ impl LogAppend {
         self.state.accepts_entries()
     }
 
+    fn is_throttled(&self) -> bool {
+        !self.accepts_entries() || self.retry.is_some()
+    }
+
     fn queue_free(&mut self, chunk: ChunkId) {
         self.pending.push(LogEntry::Free(chunk.index()));
         self.has_pending_frees = true;
@@ -1064,16 +1100,29 @@ impl LogAppend {
         versions.insert(version.id().get(), ());
     }
 
+    #[cfg(any(
+        all(test, any(unix, feature = "shuttle")),
+        all(unix, feature = "__fuzz")
+    ))]
     fn queue_path(&mut self, path: &[u8], e_tag: &str, version: FileVersion) {
+        self.register_path(VersionOnDisk::new(
+            path.into(),
+            e_tag.into(),
+            version,
+            Vec::new(),
+        ));
+    }
+
+    fn register_path(&mut self, named: VersionOnDisk) {
+        let version = named.version();
         self.count_attempt();
         self.registered_versions = self.registered_versions.saturating_add(1);
         Self::insert_known(&mut self.known_versions, version);
         let latest = PathStamp {
             version,
-            e_tag: e_tag.into(),
+            e_tag: named.e_tag().into(),
         };
-        self.logged_paths.insert(path.into(), latest);
-        let named = VersionOnDisk::new(path.into(), e_tag.into(), version, Vec::new());
+        self.logged_paths.insert(named.path().into(), latest);
         self.pending.push(LogEntry::Path(named));
     }
 
@@ -1101,8 +1150,12 @@ impl LogAppend {
         }
     }
 
-    /// Reserve one record header for the batch. Free records can always exceed this limit.
-    fn block_write_capacity(&self, max_log_bytes: u64) -> usize {
+    /// The writer flushes metadata before data I/O, then appends Adds in a separate record.
+    fn block_write_capacity<'a>(
+        &'a self,
+        max_log_bytes: u64,
+        extra: impl Iterator<Item = &'a LogEntry>,
+    ) -> usize {
         if !self.accepts_entries() {
             return 0;
         }
@@ -1111,7 +1164,17 @@ impl LogAppend {
         }
         let bytes = max_log_bytes.max(self.base_bytes);
         let limit = bytes.saturating_add(bytes.max(1 << 20));
-        let remaining = limit.saturating_sub(self.appended_bytes);
+        let mut remaining = limit.saturating_sub(self.appended_bytes);
+        let mut record = 0;
+        for entry in self.pending.iter().chain(extra) {
+            let len = entry.encoded_len();
+            if record == 0 || record + len > Self::MAX_RECORD_BODY_BYTES {
+                remaining = remaining.saturating_sub(DiskLog::RECORD_HEADER_LEN as u64);
+                record = 0;
+            }
+            remaining = remaining.saturating_sub(len as u64);
+            record += len;
+        }
         let body = remaining.saturating_sub(DiskLog::RECORD_HEADER_LEN as u64);
         let add = LogEntry::Add {
             version: 0,
@@ -1121,14 +1184,13 @@ impl LogAppend {
         usize::try_from(body / add.encoded_len() as u64).unwrap_or(usize::MAX)
     }
 
-    fn accepts_new_paths(&self, max_log_bytes: u64, paths_capacity: usize) -> bool {
+    fn accepts_new_paths(&self, paths_capacity: usize) -> bool {
         if self.retry.is_none() {
             return true;
         }
         let versions = self.registered_version_threshold(paths_capacity);
         let paths = self.logged_paths_limit(paths_capacity);
-        self.block_write_capacity(max_log_bytes) != 0
-            && self.registered_versions < versions.saturating_mul(2)
+        self.registered_versions < versions.saturating_mul(2)
             && self.logged_paths.len() < paths.saturating_mul(2)
     }
 

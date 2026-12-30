@@ -577,6 +577,98 @@ fn persistent_temporary_log_failure_bounds_churn_and_preserves_warm_blocks() {
 }
 
 #[test]
+fn failed_compaction_reserves_the_batch_before_disk_eviction() {
+    TestSchedule::check(|| {
+        for remaining in [45, 46, 67] {
+            let fixture = TruncationFixture::new(3);
+            let (cache, policy) = fixture.open_with_max_log_bytes(1, 512, Admit::Disk);
+            policy.set_disk_hit(DiskHit::Stay);
+            fixture.fail_compaction();
+            cache.check_replacement_budget(&fixture, remaining);
+        }
+    });
+}
+
+impl TruncationFixture {
+    fn fail_compaction(&self) {
+        self.file_system.fail_writes_to(Path::new("cache.log.tmp"));
+    }
+}
+
+impl ObjectCache {
+    fn check_replacement_budget(&self, fixture: &TruncationFixture, remaining: u64) {
+        let limit = fixture.size("cache.log") + 512 + MIB;
+        let tag = "w".repeat(512);
+        let warm = [b"a", b"b", b"c"].map(|path| {
+            let file = self.resolve(path, Some(&tag), 8).unwrap();
+            read_through(self, &file, &[path[0]; 8], 0..8);
+            disk_chunk(self, &file, 0);
+            file
+        });
+        let next = [b"d", b"e", b"f"].map(|path| {
+            let file = self.resolve(path, Some("v1"), 8).unwrap();
+            self.tiers
+                .log_changes()
+                .unwrap()
+                .path(path, "v1", file.version());
+            file
+        });
+        self.tiers.log_changes().unwrap().flush().unwrap();
+
+        // Two headers and one Free + Add cost 46 bytes. Each extra move costs 22.
+        self.tiers
+            .pad_log(limit - fixture.size("cache.log") - remaining);
+        assert_eq!(fixture.size("cache.log"), limit - remaining);
+
+        let large = self.resolve(b"new", Some(&tag), 8).unwrap();
+        let batch = std::iter::once(&large)
+            .chain(&next)
+            .map(|file| {
+                let mut pages = ReadOutput::new_zeroed_padding(0..8).unwrap();
+                pages.copy_in(0, &[42; 8]);
+                let block = disk_writer::LandedBlock::new(key(file, 0), pages, None).unwrap();
+                disk_writer::PendingWrite::Landed(block)
+            })
+            .collect();
+        block_on(self.tiers.write_disk_batch(batch));
+        self.tiers.log_changes().unwrap().flush().unwrap();
+        assert_eq!(location(self, &large, 0), None);
+        let replaced = usize::from(remaining >= 46);
+        for (i, file) in warm.iter().enumerate().skip(replaced) {
+            let data = [b'a' + i as u8; 8];
+            assert_eq!(
+                read_through(self, file, &data, 0..8),
+                (data.to_vec(), vec![])
+            );
+        }
+        for (i, file) in next.iter().enumerate() {
+            assert_eq!(location(self, file, 0).is_some(), i < replaced);
+        }
+        assert_eq!(
+            fixture.size("cache.log"),
+            limit - remaining + 46 * replaced as u64
+        );
+        self.check_at_rest().unwrap();
+    }
+}
+
+impl Tiers {
+    fn pad_log(&self, bytes: u64) {
+        let mut changes = self.log_changes().unwrap();
+        let mut body = bytes - 12;
+        for i in 0..506 {
+            let len = body / (506 - i);
+            let path = format!("{i:01024}");
+            let tag = "x".repeat(len as usize - 1024 - 25);
+            let (version, _) = self.paths.name(path.as_bytes(), &tag, 8);
+            changes.path(path.as_bytes(), &tag, version);
+            body -= len;
+        }
+        changes.flush().unwrap();
+    }
+}
+
+#[test]
 fn registered_block_churn_stops_at_the_byte_limit_and_recovers_without_a_new_path() {
     TestSchedule::check(|| {
         let mut fixture = TruncationFixture::new(3);

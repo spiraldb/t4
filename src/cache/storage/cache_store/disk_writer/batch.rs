@@ -29,11 +29,8 @@ impl Tiers {
             self.compact_log();
             return;
         }
-        // Refuse new paths before eviction. The writer alone can register a path,
-        // and ensure_path checks the limit again for each member of this batch.
-        let registered_only = files
-            .log_changes()
-            .is_some_and(|mut log| !log.try_new_paths(&self.paths));
+        // Only this writer can start or finish a compaction retry.
+        let throttled = files.log_changes().is_some_and(|log| log.is_throttled());
         let mut headroom = files.begin_disk_batch();
         let mut moves = Vec::new();
         for write in batch {
@@ -52,19 +49,25 @@ impl Tiers {
                 PendingWrite::Landed(landed) => DiskMove::Landed(landed),
             };
             let version = moving.block().file_version();
-            let eligible = if registered_only {
-                files.log_changes().is_some_and(|log| {
-                    log.block_write_capacity() != 0 && log.accepts_version(version)
-                })
-            } else {
-                files.can_persist_version(&self.paths, version)
-            };
-            if !eligible || files.is_closed() {
+            if (!throttled && !files.can_persist_version(&self.paths, version)) || files.is_closed()
+            {
                 self.discard_unwritten(moving);
                 continue;
             }
             let len = moving.write_len();
-            let Some(writer) = self.allocate_disk_chunk_for_write(files, &mut headroom, len) else {
+            let free = headroom.allocate_free(len);
+            if throttled
+                && !files.log_changes().is_some_and(|mut log| {
+                    log.reserve_block(&self.paths, version, moves.len(), free.is_none())
+                })
+            {
+                drop(free);
+                self.discard_unwritten(moving);
+                continue;
+            }
+            let Some(writer) =
+                free.or_else(|| self.evict_for_write(files, &mut headroom, len, throttled))
+            else {
                 // A pinned disk tier must not send the same RAM victim back to the queue.
                 self.discard_unwritten(moving);
                 continue;
@@ -153,18 +156,18 @@ impl Tiers {
             return None;
         }
         let mut headroom = files.begin_disk_batch();
-        self.allocate_disk_chunk_for_write(files, &mut headroom, len)
+        headroom
+            .allocate_free(len)
+            .or_else(|| self.evict_for_write(files, &mut headroom, len, false))
     }
 
-    fn allocate_disk_chunk_for_write<'a>(
+    fn evict_for_write<'a>(
         &'a self,
         files: &'a CacheFiles,
         headroom: &mut DiskBatchHeadroom<'a>,
         len: u32,
+        throttled: bool,
     ) -> Option<DiskChunkWriter<'a>> {
-        if let Some(writer) = headroom.allocate_free(len) {
-            return Some(writer);
-        }
         if !headroom.can_place(len) {
             return None;
         }
@@ -176,8 +179,13 @@ impl Tiers {
             pending: VecDeque::new(),
         };
         let mut selected = None;
+        // During a retry the log budget covers one Free for this move.
+        let batch = if throttled {
+            1
+        } else {
+            Self::eviction_batch(files.chunk_count())
+        };
         for _ in 0..Self::EVICTION_ROUNDS {
-            let batch = Self::eviction_batch(files.chunk_count());
             let mut victims = self.placement.pick_disk_victims(batch);
             if victims.is_empty() {
                 break;
@@ -187,18 +195,22 @@ impl Tiers {
                     skipped.pending.push_back(reader);
                 }
             }
+            let mut spent_free = false;
             if !victims.is_empty() {
                 let mut changes = self.changes_guard();
                 for chunk in victims {
-                    if let Some(victim) = files.pin_chunk_for_eviction(chunk)
-                        && !self.replace_disk_victim(&victim, &mut changes)
-                    {
+                    let Some(victim) = files.pin_chunk_for_eviction(chunk) else {
+                        continue;
+                    };
+                    if spent_free || !self.replace_disk_victim(&victim, &mut changes) {
                         skipped.pending.push_back(victim);
+                    } else {
+                        spent_free = throttled;
                     }
                 }
             }
-            if let Some(writer) = headroom.allocate_free(len) {
-                selected = Some(writer);
+            selected = headroom.allocate_free(len);
+            if selected.is_some() || spent_free {
                 break;
             }
         }

@@ -534,8 +534,9 @@ impl CacheFiles {
                 .as_ref()
                 .is_none_or(|headroom| headroom.can_take(len))
             && self
-                .log_changes()
-                .is_none_or(|mut log| log.can_queue_block())
+                .log
+                .as_ref()
+                .is_none_or(|log| !log.is_throttled() || log.changes().can_queue_block())
     }
 
     pub(in crate::cache::storage) fn begin_disk_batch(&self) -> DiskBatchHeadroom<'_> {
