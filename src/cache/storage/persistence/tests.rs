@@ -424,6 +424,7 @@ fn deferred_compaction_limits_new_versions_and_resumes_after_repair() {
             .unwrap()
             .with_max_log_bytes(std::num::NonZeroU64::MIN);
         log.rebase(None).unwrap();
+        let base = std::fs::metadata(log.path()).unwrap().len();
         let tmp = dir.path().join("log.tmp");
         std::fs::create_dir(&tmp).unwrap();
 
@@ -466,17 +467,19 @@ fn deferred_compaction_limits_new_versions_and_resumes_after_repair() {
         assert_eq!(std::fs::metadata(log.path()).unwrap().len(), size);
         assert_eq!(log.pending_metadata_counts(), (0, admitted));
         if tag_len == 1024 {
-            assert!((MIB..MIB + 2048).contains(&size));
+            let limit = base + base + MIB;
+            assert!((limit - 1100..=limit).contains(&size));
         } else if distinct {
             assert_eq!(admitted, 128);
         } else {
             assert!((129..160).contains(&admitted));
         }
 
-        // The live log still accepts blocks for a registered version and records frees.
+        // A rejected long Path still leaves room for an Add to a registered version.
         let id = FileVersionId::new(admitted as u64 - 1);
         let chunk = ChunkId::new(0);
         let mut changes = log.changes();
+        assert!(changes.accepts_version(id));
         assert!(changes.ensure_path(&paths, id));
         changes.add(crate::cache::BlockKey::new(id, 0), chunk);
         changes.flush().unwrap();
@@ -486,7 +489,7 @@ fn deferred_compaction_limits_new_versions_and_resumes_after_repair() {
         assert!(log.replay().unwrap().versions().is_empty());
 
         std::fs::remove_dir(tmp).unwrap();
-        let (fresh, _) = paths.name(b"after", "repair", MIB);
+        let (fresh, _) = paths.name(b"after-repair", &"x".repeat(tag_len), MIB);
         assert!((0..retry_interval).any(|_| {
             assert!(!log.changes().ensure_path(&paths, fresh.id()));
             log.compact_if_needed(&paths).unwrap()
@@ -494,6 +497,71 @@ fn deferred_compaction_limits_new_versions_and_resumes_after_repair() {
         assert!(log.changes().ensure_path(&paths, fresh.id()));
         log.finish_and_seal().unwrap();
     }
+}
+
+#[test]
+fn deferred_compaction_reserves_the_last_add_and_allows_frees_past_the_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let files = opened(dir.path(), &["cache"]);
+    let log = PersistenceLog::at(&FileSystem::default(), &dir.path().join("log"), &files, 4)
+        .unwrap()
+        .unwrap()
+        .with_max_log_bytes(std::num::NonZeroU64::new(512).unwrap());
+    assert!(log.is_throttled());
+    log.rebase(None).unwrap();
+    assert!(!log.is_throttled());
+    let size = || std::fs::metadata(log.path()).unwrap().len();
+    let limit = size() + MIB + 512;
+    let tmp = dir.path().join("log.tmp");
+    std::fs::create_dir(&tmp).unwrap();
+    let paths = PathTable::with_capacity(std::num::NonZeroUsize::MIN);
+    let (version, _) = paths.name(b"hot", &"x".repeat(514), 2 * MIB);
+    let id = version.id();
+    let chunk = ChunkId::new(1);
+    let mut changes = log.changes();
+    assert!(changes.ensure_path(&paths, id));
+    changes.add(crate::cache::BlockKey::new(id, 0), ChunkId::new(0));
+    changes.flush().unwrap();
+    drop(changes);
+    assert!(!log.compact_if_needed(&paths).unwrap());
+
+    assert!(log.is_throttled());
+    // Each Add/Free pair costs 22 bytes. Leave exactly one record for a single Add.
+    let mut changes = log.changes();
+    let tail = crate::cache::BlockKey::new(id, 1);
+    for _ in 0..(limit - size() - 12 - 29) / 22 {
+        changes.add(tail, chunk);
+        changes.free(id, chunk);
+    }
+    assert_eq!(changes.block_write_capacity(), 1);
+    changes.flush().unwrap();
+    assert_eq!(changes.block_write_capacity(), 1);
+    changes.add(tail, chunk);
+    assert_eq!(changes.block_write_capacity(), 0);
+    changes.flush().unwrap();
+    assert_eq!(size(), limit);
+    assert_eq!(changes.block_write_capacity(), 0);
+    assert!(changes.accepts_version(id));
+    assert!(!changes.ensure_path(&paths, id));
+    changes.free(id, chunk);
+    changes.flush().unwrap();
+    assert!(size() > limit);
+    drop(changes);
+    assert_eq!(
+        log.replay().unwrap().versions()[0].blocks(),
+        [(0, ChunkId::new(0))]
+    );
+
+    // Foreground refusals alone must trigger a retry at the usual interval.
+    std::fs::remove_dir(tmp).unwrap();
+    for _ in 0..63 {
+        assert!(!log.changes().can_queue_block());
+    }
+    assert!(log.changes().can_queue_block());
+    assert!(log.compact_if_needed(&paths).unwrap());
+    assert!(!log.is_throttled());
+    assert!(size() < MIB);
+    assert!(log.changes().ensure_path(&paths, id));
 }
 
 #[test]

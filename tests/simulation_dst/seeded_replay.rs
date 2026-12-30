@@ -795,3 +795,197 @@ fn clock_replaces_ram_blocks_when_only_a_disk_tail_fits_below_reserve() {
     assert_eq!(sim.free_space(), Some(65 * BLOCK));
     pollster::block_on(cache.shutdown()).unwrap();
 }
+
+struct CompactionOutage {
+    exec: LocalExecutor,
+    store: Arc<ReferenceStore>,
+}
+
+impl CompactionOutage {
+    const LOG: &str = "outage.log";
+    const TEMP: &str = "outage.log.tmp";
+    const CAP: u64 = 1024;
+    const RETRY: usize = 128;
+
+    fn build(&self) -> RemoteCache {
+        RemoteCache::builder(Arc::<ReferenceStore>::clone(&self.store))
+            .with_memory_capacity(BLOCK)
+            .with_disk_file("outage.cache", 2 * BLOCK)
+            .with_log_file(Self::LOG)
+            .with_max_log_bytes(Self::CAP)
+            .with_max_tracked_paths(1024)
+            .with_placement_policy(|sizes| FixedPlacementPolicy::new(sizes, Admit::Disk))
+            .with_simulation(self.exec.simulation())
+            .build()
+            .unwrap()
+    }
+
+    fn size(&self) -> u64 {
+        self.exec.simulation().file_size(Self::LOG).unwrap()
+    }
+
+    fn read(&self, cache: &RemoteCache, index: usize, version: usize) -> bool {
+        let path = format!("file-{index}");
+        let tag = format!("v{version}");
+        let expected = self.store.expected(&path, Some(&tag), 0..8);
+        let gets = self.store.gets();
+        let file = cache.open(path, Some(tag), 8);
+        assert_eq!(self.exec.drive(file.read(0..8, None)).unwrap(), expected);
+        self.exec.simulation().run_until_idle();
+        self.store.gets() == gets
+    }
+
+    fn admit(&self, cache: &RemoteCache, index: usize, path_len: usize, tag_len: usize) {
+        let path = format!("{index:0path_len$}");
+        let tag = "x".repeat(tag_len);
+        let bytes = Bytes::copy_from_slice(&index.to_le_bytes());
+        self.exec
+            .drive(cache.admit_committed(path, Some(tag), [bytes]));
+        self.exec.simulation().run_until_idle();
+    }
+
+    fn fill(&self, cache: &RemoteCache, rng: &mut SimRng, epoch: usize, limit: u64) {
+        let sim = self.exec.simulation();
+        let mut versions = [0; 6];
+        let mut index = epoch * 1000;
+        // Long paths exhaust the byte budget before the registration limit.
+        for _ in 0..48 {
+            for _ in 0..1 + rng.next_usize(8) {
+                self.admit(cache, index, 1024, 1024);
+                index += 1;
+                assert!(self.size() <= limit);
+            }
+            let file = rng.next_usize(versions.len());
+            self.read(cache, file, versions[file]);
+            assert!(self.size() <= limit);
+            if rng.next_usize(3) == 0 {
+                versions[file] ^= 1;
+                assert!(!self.read(cache, file, versions[file]));
+                assert!(self.size() <= limit);
+            }
+        }
+        // Register the two probes and a spare. Subsequent churn evicts all three.
+        for file in 6..9 {
+            self.read(cache, file, epoch);
+        }
+        let pending = loop {
+            let before = sim.io_stats().log_appends();
+            self.admit(cache, index, 1024, 1024);
+            index += 1;
+            assert!(self.size() <= limit && index < (epoch + 1) * 1000);
+            if limit - self.size() <= 6300 {
+                // A retry flushes the last Add in its own record.
+                break sim.io_stats().log_appends() == before + 1;
+            }
+        };
+
+        // Each replacement flushes a header, the previous Add and a Free.
+        // Reserve the last Add record and one extra header for a possible retry.
+        let replacement = 12 + 17 + 5;
+        let mut bytes =
+            limit - self.size() + if pending { 0 } else { 17 } - 2 * replacement - (12 + 17) - 12;
+        for left in (1..=3).rev() {
+            let cost = bytes / left;
+            self.admit(
+                cache,
+                index,
+                1024,
+                (cost - replacement - 25 - 1024) as usize,
+            );
+            index += 1;
+            bytes -= cost;
+            assert!(self.size() <= limit);
+        }
+        for file in 6..8 {
+            assert!(!self.read(cache, file, epoch));
+        }
+        let writes = sim.io_stats().chunk_writes();
+        for _ in 0..Self::RETRY {
+            let file = 8 + rng.next_usize(2);
+            assert!(!self.read(cache, file, epoch));
+            assert!(self.size() <= limit);
+        }
+        assert!((limit - 12..=limit).contains(&self.size()));
+        assert_eq!(sim.io_stats().chunk_writes(), writes);
+        for file in 6..8 {
+            assert!(self.read(cache, file, epoch));
+        }
+    }
+
+    fn run(&self, rng: &mut SimRng) {
+        let sim = self.exec.simulation();
+        let mut cache = self.build();
+        for epoch in 0..2 {
+            let base = self.size();
+            let limit = base + base.max(Self::CAP) + BLOCK;
+            // Only the temporary file uses the full device. Startup also needs this file.
+            sim.set_path_device(Self::TEMP, 1);
+            sim.set_device_free_space(1, Some(0));
+            if epoch == 1 {
+                assert!(self.read(&cache, 6, 0), "replay lost the warm block");
+                assert!(!self.read(&cache, 7, 0), "replay restored a retired block");
+            }
+            self.fill(&cache, rng, epoch, limit);
+            let full = self.size();
+            assert!(!self.read(&cache, 7, epoch ^ 1));
+            assert_eq!(self.size(), full + 17);
+            let log = sim.read_file(Self::LOG).unwrap();
+            assert_eq!(&log[full as usize..][..4], &5u32.to_le_bytes());
+            assert_eq!(log[full as usize + 12], 2, "only Free can exceed the cap");
+            assert!(self.read(&cache, 6, epoch));
+            cache.check_at_rest().unwrap();
+            if epoch == 0 {
+                sim.crash_process();
+                drop(cache);
+                sim.set_path_device(Self::TEMP, 0);
+                cache = self.build();
+            }
+        }
+
+        sim.set_path_device(Self::TEMP, 0);
+        sim.set_device_free_space(1, None);
+        for _ in 0..Self::RETRY {
+            self.read(&cache, 8, 1);
+            if self.size() < BLOCK {
+                break;
+            }
+        }
+        assert!(
+            self.size() < BLOCK,
+            "foreground misses must retry compaction"
+        );
+        let writes = sim.io_stats().chunk_writes();
+        assert!(!self.read(&cache, 9, 1));
+        assert_eq!(sim.io_stats().chunk_writes(), writes + 1);
+        self.exec.drive(cache.shutdown()).unwrap();
+        drop(cache);
+        let warm = self.build();
+        assert!(self.read(&warm, 9, 1), "persistence did not resume");
+        warm.check_at_rest().unwrap();
+        self.exec.drive(warm.shutdown()).unwrap();
+    }
+}
+
+#[test]
+fn seeded_replay_sustained_compaction_outage_bounds_growth_and_recovers() {
+    let store = ReferenceStore::new((0..10).flat_map(|file| {
+        (0..2).map(move |version| {
+            (
+                format!("file-{file}"),
+                Some(format!("v{version}")),
+                PatternBuilder::bytes(2 * file + version, 8),
+            )
+        })
+    }));
+    for seed in DstSeedRange::resolve(&[1, 7, 42, 2025]) {
+        DstSeedRange::announce(seed);
+        let mut rng = SimRng::new(seed);
+        let sim = Simulation::manual(seed);
+        sim.set_completion_order(DstSeedRange::order(&mut rng));
+        CompactionOutage {
+            exec: LocalExecutor::new(sim),
+            store: Arc::clone(&store),
+        }
+        .run(&mut rng);
+    }
+}
