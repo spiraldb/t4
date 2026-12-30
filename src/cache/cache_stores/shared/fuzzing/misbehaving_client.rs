@@ -265,6 +265,11 @@ impl MisbehavingClient {
                 self.settle(read, fetch);
                 self.send_frame(&ClientFrame::Abandon { read, fetch });
             }
+            &FuzzedStep::Oversized { call, read } => {
+                let (call, read) = (u64::from(call), u64::from(read));
+                self.note_call(call, read);
+                self.send_frame(&ClientFrame::Oversized { call, read });
+            }
             &FuzzedStep::Finish { call, read } => {
                 let (call, read) = (u64::from(call), u64::from(read));
                 self.note_call(call, read);

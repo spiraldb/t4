@@ -296,6 +296,11 @@ pub(super) trait CacheStoreFetch: Send {
 
     fn land(&mut self, piece: Bytes) -> impl Future<Output = Result<()>> + Send;
 
+    /// Invalidate the prefix if any part of this response could already be visible.
+    fn abort_oversized(&mut self, _merged: bool) -> impl Future<Output = ()> + Send {
+        std::future::ready(())
+    }
+
     fn finish(self) -> impl Future<Output = Result<()>> + Send;
 }
 
@@ -337,6 +342,14 @@ impl CacheStoreFetch for StoreFetch<'_> {
             Self::InProcess(fetch) => fetch.land(piece).await,
             #[cfg(unix)]
             Self::Client(fetch) => fetch.land(piece).await,
+        }
+    }
+
+    async fn abort_oversized(&mut self, merged: bool) {
+        match self {
+            Self::InProcess(fetch) => fetch.abort_oversized(merged),
+            #[cfg(unix)]
+            Self::Client(fetch) => fetch.abort_oversized(merged).await,
         }
     }
 

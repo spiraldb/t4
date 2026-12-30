@@ -938,18 +938,69 @@ impl KnownFiles {
         self: &Arc<Self>,
         location: &Path,
         conditions: GetOptions,
-        mut answer: GetResult,
+        answer: GetResult,
     ) -> GetResult {
-        if conditions.version.is_none()
-            && let GetResultPayload::Stream(stream) = answer.payload
-        {
-            let observed = ObservedFileStream {
-                stream,
-                source: StreamSource::Forwarded(Arc::clone(self), location.clone(), conditions),
-                syncing: None,
-            };
-            answer.payload = GetResultPayload::Stream(observed.boxed());
+        if conditions.head {
+            return answer;
         }
+        let source = if conditions.version.is_some() {
+            StreamSource::Untracked
+        } else {
+            StreamSource::Forwarded(Arc::clone(self), location.clone(), conditions)
+        };
+        Self::checked_answer(answer, source)
+    }
+
+    pub(super) fn checked_span(answer: GetResult) -> GetResult {
+        Self::checked_answer(answer, StreamSource::Untracked)
+    }
+
+    fn checked_answer(mut answer: GetResult, source: StreamSource<'static>) -> GetResult {
+        use crate::cache::network::BodyProgress;
+
+        // The caller already checked the range against the request.
+        let remaining = answer.range.end - answer.range.start;
+        // Convert file payloads too when object_store enables its fs feature.
+        let stream = GetResult {
+            payload: answer.payload,
+            meta: answer.meta.clone(),
+            range: answer.range.clone(),
+            attributes: Default::default(),
+            extensions: Default::default(),
+        }
+        .into_stream();
+        let observed = ObservedFileStream {
+            stream,
+            source,
+            syncing: None,
+        };
+        let state = (observed, remaining, BodyProgress::default());
+        let checked = stream::try_unfold(state, |(mut body, remaining, mut progress)| async move {
+            let mismatch = |message: String| object_store::Error::Generic {
+                store: "t4",
+                source: message.into(),
+            };
+            let Some(piece) = body.next().await.transpose()? else {
+                return if remaining == 0 {
+                    Ok(None)
+                } else {
+                    Err(mismatch(format!(
+                        "the response ended {remaining} bytes short"
+                    )))
+                };
+            };
+            progress
+                .check(&piece)
+                .map_err(|message| mismatch(message.into()))?;
+            let left = remaining.checked_sub(piece.len() as u64).ok_or_else(|| {
+                mismatch(format!(
+                    "the response supplied {} bytes with only {remaining} left",
+                    piece.len()
+                ))
+            })?;
+            Ok(Some((piece, (body, left, progress))))
+        });
+        answer.payload = GetResultPayload::Stream(checked.boxed());
         answer
     }
 
@@ -1036,6 +1087,7 @@ impl fmt::Debug for KnownFiles {
 
 /// A pinned read borrows its handle. A forwarded response owns its request.
 enum StreamSource<'a> {
+    Untracked,
     Pinned(&'a KnownFiles, &'a KnownFile),
     Forwarded(Arc<KnownFiles>, Path, GetOptions),
 }
@@ -1069,6 +1121,7 @@ impl Stream for ObservedFileStream<'_> {
                     StreamSource::Forwarded(known, path, options) => {
                         (known.as_ref(), path, options)
                     }
+                    StreamSource::Untracked => return Poll::Ready(Some(Err(error))),
                 };
                 if !known.forget_on_error(location, conditions, &error) {
                     return Poll::Ready(Some(Err(error)));

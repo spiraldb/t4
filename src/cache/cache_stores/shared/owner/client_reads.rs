@@ -22,6 +22,7 @@ use futures_util::stream::FuturesUnordered;
 use futures_util::stream::StreamExt;
 
 use super::session_waker::SessionWaker;
+use crate::cache::FileVersionId;
 use crate::cache::cache_stores::InProcessRound;
 use crate::cache::cache_stores::RoundEnd;
 use crate::cache::cache_stores::shared::protocol::ClientFrame;
@@ -195,6 +196,17 @@ impl<'c> ClientReads<'c> {
             ClientFrame::ForgetAllPaths => {
                 self.retire_starts(None, PathRetirement::All);
                 self.cache.forget_all_paths();
+                Ok(())
+            }
+            ClientFrame::Oversized { call, read } => {
+                let inbox = self.reads.get(&read).ok_or_else(Self::no_read)?;
+                // Drop the suspended landing and all queued spans before retirement.
+                // EndRead still owns the final release of the read number and spans.
+                inbox.abort();
+                if let Some((id, path)) = inbox.frames.borrow_mut().version.take() {
+                    self.cache.retire_oversized_fetch(id, &path);
+                }
+                self.outbox.send(OwnerFrame::Failed { call });
                 Ok(())
             }
             ClientFrame::EndRead { read } => {
@@ -466,6 +478,7 @@ impl ReadInbox<'_> {
 #[derive(Default)]
 struct ReadFrames {
     start: Option<ReadStart>,
+    version: Option<(FileVersionId, Bytes)>,
     queued: VecDeque<QueuedClientFrame>,
     waker: Option<Waker>,
 }
@@ -631,6 +644,7 @@ impl<'c> ServedRead<'c> {
             self.outbox.send(OwnerFrame::Uncacheable { call });
             return;
         };
+        self.frames.borrow_mut().version = Some((file.version().id(), path.clone()));
         // Of a version of any size the client names: planned, its blocks alone would take the
         // owner's memory, then its output more.
         let in_span = output.is_some();
@@ -950,6 +964,7 @@ impl LandingFetch<'_> {
             Self::Settled => return Err("land: after its fetch was settled"),
         };
         if staged.len() > blocks.remaining_bytes() {
+            blocks.abort_oversized(false);
             *self = Self::Overflowed;
             return Ok(());
         }

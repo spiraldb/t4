@@ -1700,3 +1700,85 @@ fn client_reads_executes_protocol_v7_forgets_without_object_store_feature() {
         );
     });
 }
+
+#[test]
+fn oversized_abort_discards_queued_spans_before_the_reply_and_preserves_replacements() {
+    use std::task::Context;
+    use std::task::Waker;
+
+    use super::ClientReads;
+    use super::OwnerFrame;
+    use crate::cache::cache_stores::shared::protocol::SpanName;
+    use crate::cache::policy::PlannedGet;
+    use crate::cache::policy::ReadPlan;
+
+    TestSchedule::once(|| {
+        for replace in [false, true] {
+            let cache = cache_with_two_paths();
+            let mut reads = ClientReads::new(
+                &cache,
+                Some(OwnerRegion::test_page()),
+                Arc::new(SessionWaker::new().unwrap()),
+            );
+            let mut cx = Context::from_waker(Waker::noop());
+            reads
+                .take(ClientFrame::StartRead {
+                    call: 1,
+                    read: 1,
+                    path: bytes::Bytes::from_static(b"p1"),
+                    e_tag: "v1".into(),
+                    size: 4096,
+                    range: 0..4096,
+                    intent: None,
+                    output: None,
+                })
+                .unwrap();
+            reads.run(&mut cx);
+            reads
+                .take(ClientFrame::TakeGets {
+                    call: 2,
+                    read: 1,
+                    plan: ReadPlan::new(vec![PlannedGet::once(0..1)]),
+                })
+                .unwrap();
+            reads.run(&mut cx);
+            drop(reads.take_outgoing().unwrap());
+            reads
+                .take(ClientFrame::LandStaged {
+                    read: 1,
+                    fetch: 0,
+                    staged: SpanName::new(0, 4095),
+                })
+                .unwrap();
+            reads
+                .take(ClientFrame::Land {
+                    read: 1,
+                    fetch: 0,
+                    bytes: bytes::Bytes::from_static(b"x"),
+                })
+                .unwrap();
+            reads
+                .take(ClientFrame::Commit {
+                    call: 3,
+                    read: 1,
+                    fetch: 0,
+                })
+                .unwrap();
+            assert_eq!(reads.queued_inbox_bytes(), 1);
+            if replace {
+                let _ = cache.resolve(b"p1", Some("v1"), 8192).unwrap();
+            }
+            reads
+                .take(ClientFrame::Oversized { call: 4, read: 1 })
+                .unwrap();
+            assert_eq!(reads.queued_inbox_bytes(), 0);
+            assert_eq!(cache.known_size(b"p1"), replace.then_some(8192));
+            reads.run(&mut cx);
+            assert_eq!(
+                reads.take_outgoing().unwrap(),
+                [OwnerFrame::Failed { call: 4 }]
+            );
+            reads.take(ClientFrame::EndRead { read: 1 }).unwrap();
+        }
+    });
+}

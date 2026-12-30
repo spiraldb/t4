@@ -79,6 +79,10 @@ pub enum FuzzedStep {
         read: u8,
         fetch: u8,
     },
+    Oversized {
+        call: u8,
+        read: u8,
+    },
     Finish {
         call: u8,
         read: u8,
@@ -119,6 +123,32 @@ pub enum FuzzedStep {
         file: u8,
         staged: bool,
     },
+}
+
+impl FuzzedStep {
+    /// On a fresh read, wait for the fetch plan before the three frames share a write.
+    pub(in crate::cache) fn oversized_during_fetch(call: u8, read: u8) -> [Self; 4] {
+        let proceed = Self::Proceed {
+            read,
+            file: 0,
+            staged: true,
+        };
+        let batch = Self::Batch(vec![
+            Self::Land {
+                read,
+                fetch: 0,
+                len: Some(1),
+            },
+            Self::LandStaged {
+                read,
+                fetch: 0,
+                len: Some(1),
+                staged: FuzzedSpan::Fresh,
+            },
+            Self::Oversized { call, read },
+        ]);
+        [proceed.clone(), proceed, Self::Fence, batch]
+    }
 }
 
 #[derive(Clone, Debug)]

@@ -202,8 +202,17 @@ impl FetchedBlocks<'_> {
         (self.range.end - self.range.start).saturating_sub(self.received)
     }
 
+    pub(in crate::cache) fn abort_oversized(&self, merged: bool) {
+        let first_end = (u64::from(self.first) + 1) * BLOCK_SIZE_U64;
+        if merged || (first_end < self.range.end && self.range.start + self.received >= first_end) {
+            let path = self.provisional.as_ref().map(|lease| lease.path());
+            self.tiers.retire_oversized_fetch(self.version.id(), path);
+        }
+    }
+
     pub(in crate::cache) async fn land(&mut self, mut piece: impl Buf) -> Result<()> {
         if piece.remaining() as u64 > self.remaining_bytes() {
+            self.abort_oversized(false);
             return Err(Self::wrong_length(&self.range, "more"));
         }
         while piece.has_remaining() {
@@ -222,18 +231,22 @@ impl FetchedBlocks<'_> {
             }
             block.landing.take(within, &mut piece, taken);
             self.received += taken as u64;
-            if at + taken as u64 == block_end {
+            if at + taken as u64 == block_end && block_end < self.range.end {
                 self.settle(index).await;
             }
         }
         Ok(())
     }
 
-    /// Every block is cached as its last byte lands; a fetch that brought fewer bytes than it
-    /// holds leaves its unfinished blocks uncached.
-    pub(in crate::cache) async fn finish(self) -> Result<()> {
+    /// A short response preserves complete prefix blocks. Only EOF validates the final block.
+    pub(in crate::cache) async fn finish(mut self) -> Result<()> {
         if self.remaining_bytes() != 0 {
             return Err(Self::wrong_length(&self.range, "fewer"));
+        }
+        if !self.range.is_empty() {
+            let last = (self.range.end - 1) / BLOCK_SIZE_U64;
+            self.settle(Self::offset(last - u64::from(self.first)))
+                .await;
         }
         Ok(())
     }

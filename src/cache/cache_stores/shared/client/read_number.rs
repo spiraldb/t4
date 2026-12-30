@@ -117,6 +117,17 @@ impl ReadNumber {
             .await
     }
 
+    /// The owner acknowledges retirement before the caller can retry this read.
+    pub(super) async fn abort_oversized(&self) {
+        let _reply = self
+            .owner
+            .call(|call| ClientFrame::Oversized {
+                call,
+                read: self.number,
+            })
+            .await;
+    }
+
     pub(super) fn abandon(&self, fetch: u32) {
         self.owner.tell(ClientFrame::Abandon {
             read: self.number,

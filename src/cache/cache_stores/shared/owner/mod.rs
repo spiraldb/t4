@@ -458,7 +458,9 @@ impl ClientSession {
             let frame = ClientFrame::decode(body)?;
             if matches!(
                 frame,
-                ClientFrame::ForgetPath { .. } | ClientFrame::ForgetAllPaths
+                ClientFrame::ForgetPath { .. }
+                    | ClientFrame::ForgetAllPaths
+                    | ClientFrame::Oversized { .. }
             ) {
                 reads.take(frame)?;
             }

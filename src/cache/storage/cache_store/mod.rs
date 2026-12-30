@@ -398,6 +398,11 @@ impl ObjectCache {
         self.tiers.paths.write_admission_tracks()
     }
 
+    #[cfg(unix)]
+    pub(in crate::cache) fn retire_oversized_fetch(&self, id: FileVersionId, path: &[u8]) {
+        self.tiers.retire_oversized_fetch(id, Some(path));
+    }
+
     #[cfg(any(unix, feature = "object-store"))]
     pub(in crate::cache) fn forget_path(&self, path: &[u8], scope: PathRetirement<'_>) {
         self.tiers.forget_path(path, scope);
@@ -746,6 +751,13 @@ impl Tiers {
         }
     }
 
+    /// A queued disk write must lose both names for the ID before it can publish.
+    fn retire_oversized_fetch(&self, id: FileVersionId, provisional_path: Option<&[u8]>) {
+        let changes = self.changes_lock();
+        self.paths.forget_version(id, provisional_path);
+        self.retire_versions_locked(&[id], changes);
+    }
+
     /// A log reset can remove the last name of an earlier capacity victim.
     /// Check both indexes under the same lock as adoption and publication.
     fn retire_unreachable(&self) {
@@ -847,6 +859,10 @@ impl std::fmt::Debug for ProvisionalRead {
 }
 
 impl ProvisionalRead {
+    pub(super) fn path(&self) -> &[u8] {
+        &self.path
+    }
+
     pub(super) fn commit(&self) {
         if self.committed.load(Ordering::Acquire) {
             return;
