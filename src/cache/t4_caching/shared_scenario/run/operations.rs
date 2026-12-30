@@ -209,10 +209,8 @@ impl ScenarioRun<'_> {
                     }
                     _ => self.confirm_mutation(slot, step, &[(file, witnessed_step)]),
                 }
-                if !(flush.was_client && forget)
-                    && let Some(content) = self.model.current(file)
-                {
-                    self.disruptions.push((step, Some(content)));
+                if !(flush.was_client && forget) && self.model.current(file).is_some() {
+                    self.disrupt_file(step, file);
                 }
             }
             &SharedOperation::CancelShutdown { process, polls } => {
@@ -251,7 +249,7 @@ impl ScenarioRun<'_> {
                     let proc = self.slots[slot].process.as_mut().unwrap();
                     proc.shutdown |= cache.cache_store().shared_role().unwrap().client_closed();
                 }
-                self.disruptions.push((step, None));
+                self.disruptions.push((step, Self::ALL_FILES));
             }
             &SharedOperation::FailNextListen => self.transport.fail_next_listen(),
             &SharedOperation::HoldHandshakes => {
@@ -354,6 +352,7 @@ impl ScenarioRun<'_> {
                 } else {
                     let proc = self.process(slot).unwrap();
                     let result = self.cancel(slot, read.answer(&proc.cache), polls);
+                    self.disrupt_file(step, read.file());
                     self.slots[slot].process.as_mut().unwrap().unsynced = true;
                     result
                 };
@@ -364,7 +363,6 @@ impl ScenarioRun<'_> {
                     let forget = self.model.tagged_step(read.file()).is_none();
                     self.note_client_paths(&flush, step, step, concurrent, [read.file()], forget);
                 }
-                self.note_given_up(read, step);
             }
             &SharedOperation::Restart { process } => {
                 self.drop_process(process, step);
@@ -383,7 +381,7 @@ impl ScenarioRun<'_> {
                     // sample still needs room for its chunks beside the log and owner pages.
                     self.file_system.set_free_bytes(Some(48 * BLOCK_SIZE_U64));
                     self.allow_uncached(step, |_| true);
-                    self.disruptions.push((step, None));
+                    self.disruptions.push((step, Self::ALL_FILES));
                 }
                 SharedDiskFault::RestoreSpace => self.file_system.set_free_bytes(None),
             },
@@ -401,7 +399,7 @@ impl ScenarioRun<'_> {
                 for slot in &mut self.slots {
                     slot.process = None;
                 }
-                self.disruptions.push((step, None));
+                self.disruptions.push((step, Self::ALL_FILES));
                 if let SharedOperation::MoveFiles { files } = operation {
                     let next = Self::cache_files(files);
                     self.model.move_files(&self.files, &next);
@@ -447,10 +445,9 @@ impl ScenarioRun<'_> {
                 true,
             );
         } else if concurrent {
-            self.disruptions.push((step + 1, None));
-            self.allow_uncached(step, |read| {
-                floors.iter().any(|&(file, _)| read.file == file)
-            });
+            let affected = std::array::from_fn(|i| floors.iter().any(|&(file, _)| i == file));
+            self.disruptions.push((step + 1, affected));
+            self.allow_uncached(step, |read| affected[read.file]);
         }
         self.confirm_mutation(flush.slot, step, floors);
     }
@@ -525,9 +522,9 @@ impl ScenarioRun<'_> {
                         [from, to],
                         true,
                     );
-                } else if let Some(content) = self.model.current(to) {
+                } else if self.model.current(to).is_some() {
                     self.allow_uncached(step, |read| read.file == to);
-                    self.disruptions.push((step, Some(content)));
+                    self.disrupt_file(step, to);
                 }
                 self.confirm_mutation(slot, step, &[(from, current[from]), (to, current[to])]);
             }

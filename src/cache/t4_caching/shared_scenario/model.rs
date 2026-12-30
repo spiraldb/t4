@@ -441,21 +441,15 @@ impl Model {
             .map(|(_, written)| written.step)
     }
 
-    /// When `content` was written, if its file was written that once (and never copied to another
-    /// file): the owner holds a path's one version, which a read of another version replaces.
-    pub(super) fn written_once(&self, content: Content) -> Option<usize> {
-        let mut matching = self.files.iter().filter(|file| {
-            file.iter()
-                .any(|written| written.content() == Some(content))
-        });
-        let file = matching.next()?;
-        if matching.next().is_some() {
-            return None;
-        }
-        match file.as_slice() {
-            [written] => Some(written.step),
-            _ => None,
-        }
+    /// Return the file only if it has one write and no other file shares its content.
+    pub(super) fn single_write_file(&self, content: Content) -> Option<usize> {
+        let mut matching = self
+            .files
+            .iter()
+            .enumerate()
+            .filter(|(_, writes)| writes.iter().any(|write| write.content() == Some(content)));
+        let (file, writes) = matching.next()?;
+        (writes.len() == 1 && matching.next().is_none()).then_some(file)
     }
 }
 

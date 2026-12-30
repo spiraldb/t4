@@ -27,6 +27,13 @@ pub(super) struct LogFault {
 }
 
 impl ScenarioRun<'_> {
+    pub(super) const ALL_FILES: [bool; Model::FILES] = [true; Model::FILES];
+
+    pub(super) fn disrupt_file(&mut self, step: usize, file: usize) {
+        self.disruptions
+            .push((step, std::array::from_fn(|i| i == file)));
+    }
+
     #[cfg(test)]
     pub(in super::super) fn extra_gets(&self) -> usize {
         self.fetch_history.values().map(|count| count.extra).sum()
@@ -103,7 +110,7 @@ impl ScenarioRun<'_> {
             if client.is_none_or(|proc| outbox.paths.contains(&true) && proc.unconfirmed() == 0) {
                 // Delivery can follow a WriteBehind that created the file.
                 if outbox.forget.contains(&true) {
-                    self.disruptions.push((step, None));
+                    self.disruptions.push((step, outbox.forget));
                 }
                 *outbox = Outbox::default();
             }
@@ -142,7 +149,7 @@ impl ScenarioRun<'_> {
         if affected.contains(&true) {
             self.allow_uncached(started, |read| affected[read.file]);
             self.disruptions
-                .push((step + usize::from(concurrent), None));
+                .push((step + usize::from(concurrent), affected));
         }
     }
 
@@ -171,6 +178,8 @@ impl ScenarioRun<'_> {
     ) {
         // Owner work can retain the heap output after the client cancels.
         if polls > 0 {
+            // A canceled read can leave writes in flight.
+            self.other_chunks += self.model.most_blocks(read.file());
             self.note_fetch(
                 slot,
                 read.file(),
@@ -264,14 +273,14 @@ impl ScenarioRun<'_> {
             return;
         }
         let windows = self.read_windows(&reads);
-        for (&(content, _, block), &count) in &fetched {
-            let Some(written) = self.model.written_once(content) else {
+        for (&(content, written, block), &count) in &fetched {
+            let Some(file) = self.model.single_write_file(content) else {
                 continue;
             };
             let disruptions = self
                 .disruptions
                 .iter()
-                .filter(|&&(at, affected)| at > written && affected.is_none_or(|c| c == content))
+                .filter(|&&(at, affected)| at > written && affected[file])
                 .count();
             // Unused allowances cannot excuse later GETs after the readers finish.
             let previous = self.fetch_history.entry((content, block)).or_default();

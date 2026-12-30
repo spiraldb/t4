@@ -245,7 +245,7 @@ impl ScenarioRun<'_> {
                 self.allow_uncached(started, |_| true);
             }
             self.finish_shutdown(slot, barrier.unwrap(), result, client);
-            self.disruptions.push((started, None));
+            self.disruptions.push((started, Self::ALL_FILES));
             return;
         }
         // A dropped sender can still retire the owner's blocks before Join.
@@ -257,9 +257,10 @@ impl ScenarioRun<'_> {
                     let files = (0..Model::FILES).filter(|index| *all || index == file);
                     self.note_client_paths(flush, started, completed, concurrent, files, true);
                 } else {
-                    self.allow_uncached(started, |read| *all || *file == read.file);
+                    let affected = std::array::from_fn(|i| *all || i == *file);
+                    self.allow_uncached(started, |read| affected[read.file]);
                     self.disruptions
-                        .push((completed + usize::from(concurrent), None));
+                        .push((completed + usize::from(concurrent), affected));
                 }
             }
             Outcome::Write(file) => {
@@ -267,7 +268,7 @@ impl ScenarioRun<'_> {
                     self.note_client_paths(flush, started, completed, concurrent, [*file], true);
                 } else if concurrent {
                     // A reader can cache the new version between put_opts and forget_write.
-                    self.disruptions.push((completed + 1, None));
+                    self.disrupt_file(completed + 1, *file);
                     self.allow_uncached(started, |read| read.file == *file);
                 }
             }

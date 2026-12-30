@@ -70,8 +70,8 @@ pub(super) struct ScenarioRun<'s> {
     read_fault: Option<usize>,
     log_fault: Option<LogFault>,
     outboxes: BTreeMap<(usize, usize), Outbox>,
-    /// Each step permits a refetch of one content or, for a global disruption, all contents.
-    disruptions: Vec<(usize, Option<Content>)>,
+    /// Each disruption permits one refetch per block of each affected file.
+    disruptions: Vec<(usize, [bool; Model::FILES])>,
     /// Reads since the last quiet step. A spawned read can run until Join.
     reads: Vec<PendingRead>,
     /// Extra GETs for individual blocks outside a stable cache lifetime.
@@ -536,15 +536,13 @@ impl<'s> ScenarioRun<'s> {
     }
 
     fn drop_process(&mut self, process: usize, step: usize) {
-        let slot = self.slot(process);
-        if self.take_process(slot, step).is_some() {
-            self.disruptions.push((step, None));
-        }
+        drop(self.take_process(self.slot(process), step));
     }
 
     fn take_process(&mut self, slot: usize, step: usize) -> Option<Process> {
         self.check_log_fault();
         let dropped = self.slots[slot].process.take()?;
+        self.disruptions.push((step, Self::ALL_FILES));
         if dropped.cache.cache_store().local_cache().is_some() {
             self.allow_direct(step, None);
         }
@@ -563,12 +561,6 @@ impl<'s> ScenarioRun<'s> {
             }
         }
         None
-    }
-
-    /// A read given up abandons its claims, and leaves its writes in flight.
-    fn note_given_up(&mut self, read: &ScenarioRead, step: usize) {
-        self.disruptions.push((step, None));
-        self.other_chunks += self.model.most_blocks(read.file());
     }
 
     /// A read the script waits on must not wait on a GET it holds.
@@ -681,7 +673,7 @@ impl<'s> ScenarioRun<'s> {
         self.check_log_fault();
         let failures = self.file_system.failed_chunks();
         self.disruptions
-            .extend((self.counted_chunk_failures..failures).map(|_| (step, None)));
+            .extend((self.counted_chunk_failures..failures).map(|_| (step, Self::ALL_FILES)));
         self.counted_chunk_failures = failures;
         let armed = self.file_system.set_read_fault(false);
         self.check_read_fault(armed);

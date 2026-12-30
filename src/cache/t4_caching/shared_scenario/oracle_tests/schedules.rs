@@ -234,6 +234,11 @@ fn client_retirement_can_flush_after_file_creation() {
             run.apply(3, &operation);
             run.apply(4, &Join);
             let client = run.process_cache(1).cache_store();
+            if matches!(operation, GiveUp { .. }) {
+                // The canceled read can leave a barrier probe in flight.
+                // Wait for it while no owner can accept the forget.
+                block_on(client.sync_forgets());
+            }
             assert_eq!(client.unconfirmed_retirements(), 1);
             if !matches!(operation, PutMultipart { .. }) {
                 run.apply(5, &write_behind(0, 64));
@@ -250,5 +255,19 @@ fn client_retirement_can_flush_after_file_creation() {
             assert_eq!(run.extra_gets(), 1);
             run.finish(10);
         }
+    });
+}
+
+#[test]
+fn client_not_found_cannot_explain_another_files_refetch() {
+    TestSchedule::once_panics("fetched 2 times, 0 extra GETs and 0 disruptions", || {
+        let settings = SharedSettings::new(2).with_tiers(4, 4);
+        let mut run = ScenarioRun::start(&settings);
+        run.apply(1, &write_behind(0, 64));
+        run.apply(2, &whole(0, 0));
+        run.apply(3, &whole(1, 1));
+        // Evict file 0 outside the script to force an unexplained GET.
+        run.process_cache(0).cache_store().forget_all_paths();
+        run.apply(4, &whole(0, 0));
     });
 }
