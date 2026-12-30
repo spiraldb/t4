@@ -742,12 +742,181 @@ fn client_shutdown_between_windows_keeps_the_tail_pinned() {
 }
 
 #[test]
-fn connected_cache_rejects_an_unexplained_second_get() {
+fn connected_cache_rejects_unexplained_gets() {
+    use SharedOperation::*;
+    let settings = SharedSettings::new(2)
+        .with_tiers(64, 64)
+        .with_region_bytes(BLOCK_SIZE_U64);
+    let timed = settings
+        .clone()
+        .with_in_flight_wait_timeout(Duration::from_secs(2));
+    for (settings, allowed) in [
+        (settings.clone(), 1),
+        (timed.clone(), 1),
+        (settings.with_custom_reads(), 2),
+        (timed.with_custom_reads(), 2),
+    ] {
+        let expected = format!(
+            "fetched {} times, {} extra GETs and 0 disruptions",
+            allowed + 1,
+            allowed - 1
+        );
+        TestSchedule::once_panics(&expected, move || {
+            let mut run = ScenarioRun::start(&settings);
+            run.apply(
+                1,
+                &WriteBehind {
+                    file: 0,
+                    size: Some(64),
+                },
+            );
+            let read = ReadListed {
+                process: 1,
+                file: 0,
+                stale: false,
+                range: 0..64,
+            };
+            run.apply(2, &read);
+            run.apply(3, &read);
+            assert_eq!(run.fetch_counts(), [1]);
+            for step in 4..4 + allowed {
+                // Force a miss outside the script. Only a custom plan can race this GET.
+                run.process_cache(0).cache_store().forget_all_paths();
+                run.apply(step, &read);
+            }
+        });
+    }
+}
+
+#[test]
+fn overlap_without_an_expired_wait_does_not_permit_a_retry() {
     use SharedOperation::*;
     TestSchedule::once_panics("fetched 2 times, 0 extra GETs and 0 disruptions", || {
         let settings = SharedSettings::new(2)
-            .with_tiers(64, 64)
-            .with_region_bytes(BLOCK_SIZE_U64);
+            .with_tiers(4, 4)
+            .with_network_blocks(2)
+            .with_in_flight_wait_timeout(Duration::from_secs(3600));
+        let mut run = ScenarioRun::start(&settings);
+        run.apply(
+            1,
+            &WriteBehind {
+                file: 0,
+                size: Some(2 * BLOCK_SIZE_U64),
+            },
+        );
+        let read = ScenarioRead::new(0, Some(GetRange::Bounded(0..64)));
+        let next = ScenarioRead::new(0, Some(GetRange::Offset(BLOCK_SIZE_U64)));
+        run.apply(
+            2,
+            &Read {
+                process: 0,
+                read: read.clone(),
+            },
+        );
+        run.process_cache(0).cache_store().forget_all_paths();
+        // Neither a claim nor a merged GET can expire before the deadline.
+        run.apply(
+            3,
+            &ReadAtOnce {
+                process: 0,
+                reads: vec![read.clone(), read, next],
+            },
+        );
+    });
+}
+
+#[test]
+fn a_timeout_cannot_explain_a_duplicate_outside_a_merge() {
+    use SharedOperation::*;
+    let message = "fetched 2 times, 0 extra GETs and 0 disruptions";
+    // One block of capacity, separate queues, or a duplicate on the sender.
+    for (capacity, peer, duplicate) in [(1, 0, 0), (2, 1, 0), (2, 0, 1)] {
+        TestSchedule::once_panics(message, move || {
+            let settings = SharedSettings::new(2)
+                .with_tiers(4, 4)
+                .with_network_blocks(capacity)
+                .with_in_flight_wait_timeout(Duration::from_secs(2));
+            let mut run = ScenarioRun::start(&settings);
+            let read = |block: u64| {
+                let start = block * BLOCK_SIZE_U64;
+                ScenarioRead::new(0, Some(GetRange::Bounded(start..start + 64)))
+            };
+            run.apply(
+                1,
+                &WriteBehind {
+                    file: 0,
+                    size: Some(2 * BLOCK_SIZE_U64),
+                },
+            );
+            run.apply(
+                2,
+                &Read {
+                    process: 0,
+                    read: read(duplicate),
+                },
+            );
+            run.process_cache(0).cache_store().forget_all_paths();
+            for (block, process) in [0, peer].into_iter().enumerate() {
+                run.apply(
+                    3 + block,
+                    &Spawn {
+                        process,
+                        action: SpawnAction::Read(read(block as u64)),
+                    },
+                );
+            }
+            run.apply(5, &Tick);
+            run.apply(6, &Tick);
+            run.apply(7, &Join);
+        });
+    }
+}
+
+#[test]
+fn a_wide_plan_can_fetch_a_cached_neighbor() {
+    use SharedOperation::*;
+    TestSchedule::once(|| {
+        let settings = SharedSettings::new(2).with_tiers(4, 4).with_custom_reads();
+        let mut run = ScenarioRun::start(&settings);
+        let listed = |process, file, range| ReadListed {
+            process,
+            file,
+            stale: false,
+            range,
+        };
+        run.apply(
+            1,
+            &WriteBehind {
+                file: 0,
+                size: Some(64),
+            },
+        );
+        run.apply(
+            2,
+            &WriteBehind {
+                file: 1,
+                size: Some(BLOCK_SIZE_U64 + 64),
+            },
+        );
+        // The owner's second plan races only the first block.
+        run.apply(3, &listed(0, 0, 0..64));
+        run.apply(4, &listed(0, 1, 0..64));
+        assert_eq!(run.fetch_counts(), [1, 1]);
+        // The client's first plan widens the tail to include the cached block.
+        run.apply(5, &listed(1, 1, BLOCK_SIZE_U64..BLOCK_SIZE_U64 + 64));
+        assert_eq!(run.fetch_counts(), [1, 2, 1]);
+        assert_eq!(run.extra_gets(), 1);
+        run.finish(6);
+    });
+}
+
+#[test]
+fn timeout_allows_one_replacement_for_a_stalled_get() {
+    use SharedOperation::*;
+    TestSchedule::check(|| {
+        let settings = SharedSettings::new(2)
+            .with_tiers(4, 4)
+            .with_in_flight_wait_timeout(Duration::from_secs(2));
         let mut run = ScenarioRun::start(&settings);
         run.apply(
             1,
@@ -756,16 +925,68 @@ fn connected_cache_rejects_an_unexplained_second_get() {
                 size: Some(64),
             },
         );
-        let read = ReadListed {
-            process: 1,
-            file: 0,
-            stale: false,
-            range: 0..64,
+        for process in 0..2 {
+            run.apply(2 + process * 2, &HoldGets { process });
+            run.apply(
+                3 + process * 2,
+                &Spawn {
+                    process,
+                    action: SpawnAction::ReadListed {
+                        file: 0,
+                        stale: false,
+                        range: 0..64,
+                    },
+                },
+            );
+            // The client can reach its GET gate only after the owner's claim expires.
+            run.wait_for_held_gets(process, 1);
+        }
+        run.apply(6, &Join);
+        assert_eq!(run.fetch_counts(), [2]);
+        assert_eq!(run.extra_gets(), 1);
+        run.finish(7);
+    });
+}
+
+#[test]
+fn a_joined_get_can_time_out_and_retry_its_lower_block() {
+    use SharedOperation::*;
+    TestSchedule::check(|| {
+        let size = 2 * BLOCK_SIZE_U64;
+        let settings = SharedSettings::new(2)
+            .with_tiers(64, 64)
+            .with_network_blocks(2)
+            .with_in_flight_wait_timeout(Duration::from_secs(2));
+        let mut run = ScenarioRun::start(&settings);
+        let spawn = |file, range| Spawn {
+            process: 0,
+            action: SpawnAction::ReadListed {
+                file,
+                stale: false,
+                range,
+            },
         };
-        run.apply(2, &read);
-        // Evict the block outside the script to simulate an unexplained cache miss.
-        run.process_cache(0).cache_store().forget_all_paths();
-        run.apply(3, &read);
+        for file in 0..2 {
+            run.apply(
+                file + 1,
+                &WriteBehind {
+                    file,
+                    size: Some(size),
+                },
+            );
+        }
+        // File 1 fills the network byte limit while the adjacent GETs queue.
+        run.apply(3, &HoldGets { process: 0 });
+        run.apply(4, &spawn(1, 0..size));
+        run.wait_for_held_gets(0, 1);
+        run.apply(5, &spawn(0, 0..64));
+        run.apply(6, &spawn(0, BLOCK_SIZE_U64..BLOCK_SIZE_U64 + 64));
+        // The ticker admits the merged GET, then the lower reader's separate retry.
+        run.wait_for_held_gets(0, 3);
+        run.apply(7, &Join);
+        assert_eq!(run.fetch_counts(), [2, 1, 1, 1]);
+        assert_eq!(run.extra_gets(), 1);
+        run.finish(8);
     });
 }
 

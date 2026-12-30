@@ -415,8 +415,8 @@ impl ProcessStore {
     }
 
     #[cfg(test)]
-    pub(super) fn has_held_get(&self) -> bool {
-        !self.gate.lock().unwrap().waiting.is_empty()
+    pub(super) fn held_gets(&self) -> usize {
+        self.gate.lock().unwrap().waiting.len()
     }
 
     pub(super) fn release(&self) {

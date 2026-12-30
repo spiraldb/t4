@@ -265,10 +265,6 @@ impl Model {
         }
     }
 
-    pub(super) fn abandon(&mut self) {
-        self.retired_before.fill(0);
-    }
-
     pub(super) fn move_files(&mut self, old: &[usize], next: &[usize]) {
         if old == next {
             return;

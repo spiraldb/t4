@@ -15,6 +15,7 @@ use crate::io::sync::thread::{self};
 use crate::io::time::Clock;
 
 pub(super) struct Ticker {
+    clock: Clock,
     state: Arc<TickerState>,
     thread: Option<JoinHandle<()>>,
 }
@@ -36,11 +37,18 @@ impl Ticker {
     pub(super) fn start(clock: Clock) -> Self {
         let state = Arc::new(TickerState::default());
         let ticking = Arc::clone(&state);
-        let thread = thread::spawn(move || ticking.run(&clock));
+        let timer = clock.clone();
+        let thread = thread::spawn(move || ticking.run(&timer));
         Self {
+            clock,
             state,
             thread: Some(thread),
         }
+    }
+
+    // Explicit Tick operations advance the same clock as the ticker thread.
+    pub(super) fn now(&self) -> Duration {
+        self.clock.now()
     }
 
     pub(super) fn progressed(&self) {

@@ -1,8 +1,3 @@
-use std::pin::pin;
-use std::task::Context;
-use std::task::Poll;
-use std::task::Waker;
-
 use bytes::Bytes;
 use futures_util::StreamExt;
 use futures_util::future::join_all;
@@ -240,20 +235,10 @@ impl ScenarioRun<'_> {
                 }
                 let barrier = self.barrier(slot);
                 let flush = self.begin_flush(slot).unwrap();
-                let proc = self.slots[slot].process.as_mut().unwrap();
-                let cache = proc.cache.clone();
-                let mut shutdown = pin!(cache.shutdown());
-                let mut cx = Context::from_waker(Waker::noop());
-                let mut ready = None;
-                for _ in 0..polls {
-                    if let Poll::Ready(result) = shutdown.as_mut().poll(&mut cx) {
-                        ready = Some(result);
-                        break;
-                    }
-                    thread::yield_now();
-                }
+                let cache = self.process(slot).unwrap().cache.clone();
+                let ready = self.cancel(slot, cache.shutdown(), polls);
                 let is_owner = cache.cache_store().local_cache().is_some();
-                proc.shutdown_started |= is_owner;
+                self.slots[slot].live_process().shutdown_started |= is_owner;
                 if !is_owner {
                     self.allow_direct(step, Some(slot));
                 } else if self.settings.on_disk {
@@ -331,7 +316,7 @@ impl ScenarioRun<'_> {
                     && let Some(owner) = process.cache.cache_store().local_cache()
                 {
                     owner.abandon_persistence();
-                    self.model.abandon();
+                    // Confirmed retirements flushed their frees or invalidated the log.
                     self.last_kill = step;
                 }
                 self.drop_process(process, step);

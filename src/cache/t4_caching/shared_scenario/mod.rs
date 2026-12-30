@@ -26,7 +26,10 @@ mod run;
 mod tests;
 mod ticker;
 
+use std::collections::BTreeMap;
 use std::ops::Range;
+use std::sync::Arc;
+use std::sync::Mutex;
 use std::time::Duration;
 
 use futures_util::TryStreamExt;
@@ -41,6 +44,7 @@ use run::ScenarioRun;
 
 use crate::cache::FileHandle;
 use crate::cache::T4Caching;
+use crate::cache::policy::BlockSource;
 use crate::cache::policy::FetchRuns;
 use crate::cache::policy::IoEvent;
 use crate::cache::policy::LocatedRead;
@@ -424,6 +428,12 @@ impl SharedSettings {
         self.in_flight_wait_timeout
     }
 
+    fn max_merge_blocks(&self) -> u64 {
+        let limit = crate::cache::T4CachingBuilder::DEFAULT_MERGED_UP_TO;
+        self.network_blocks
+            .min(limit / crate::cache::BLOCK_SIZE_U64)
+    }
+
     /// Blocks the placement policy keeps in one tier: fetched no more than that, none was evicted
     /// or found no room. A block bound for disk waits in memory till written, and goes uncached
     /// if memory has no free chunk (`doc/13-persistence.md`, decision 9).
@@ -673,22 +683,56 @@ impl SpawnAction {
     }
 }
 
+// A whole-file GET can cross a cached block or reach past the requested range.
+// Count only those extra blocks, once per accepted wide plan.
+#[derive(Clone, Default)]
+struct WideGets(Arc<Mutex<BTreeMap<(usize, u64), usize>>>);
+
+impl WideGets {
+    fn record(&self, read: &LocatedRead<'_>) {
+        let file = (0..Model::FILES)
+            .find(|&file| Remote::path(file).as_ref().as_bytes() == read.path())
+            .unwrap();
+        let mut counts = self.0.lock().unwrap();
+        for block in 0..read.file_blocks() {
+            if read.source(block) != Some(BlockSource::Remote) {
+                *counts.entry((file, u64::from(block))).or_default() += 1;
+            }
+        }
+    }
+
+    fn take(&self) -> BTreeMap<(usize, u64), usize> {
+        std::mem::take(&mut self.0.lock().unwrap())
+    }
+}
+
 struct ScriptedReads {
-    custom: bool,
+    wide: Option<WideGets>,
     next: AtomicUsize,
+}
+
+impl ScriptedReads {
+    const MAX_RACERS: u8 = 2;
+
+    fn new(wide: Option<WideGets>) -> Self {
+        Self {
+            wide,
+            next: AtomicUsize::default(),
+        }
+    }
 }
 
 impl ReadPolicy for ScriptedReads {
     fn plan(&self, read: &LocatedRead<'_>) -> ReadPlan {
         use crate::io::sync::atomic::Ordering;
-        if !self.custom {
+        let Some(counts) = &self.wide else {
             return FetchRuns::default().plan(read);
-        }
+        };
         match self.next.fetch_add(1, Ordering::Relaxed) % 3 {
             0 => {
-                let blocks = read.file_size().div_ceil(crate::cache::BLOCK_SIZE_U64) as u32;
-                let wide = ReadPlan::new(vec![PlannedGet::once(0..blocks)]);
+                let wide = ReadPlan::new(vec![PlannedGet::once(0..read.file_blocks())]);
                 if read.accepts(&wide) {
+                    counts.record(read);
                     wide
                 } else {
                     FetchRuns::default().plan(read)
@@ -696,7 +740,7 @@ impl ReadPolicy for ScriptedReads {
             }
             1 => ReadPlan::new(
                 read.remote_runs()
-                    .map(|run| PlannedGet::new(run, 2.try_into().unwrap()))
+                    .map(|run| PlannedGet::new(run, Self::MAX_RACERS.try_into().unwrap()))
                     .collect(),
             ),
             _ => ReadPlan::new(vec![PlannedGet::once(0..0)]),

@@ -17,6 +17,37 @@ fn write_behind(file: usize, size: u64) -> SharedOperation {
 }
 
 #[test]
+fn confirmed_retirement_survives_owner_kill_and_client_takeover() {
+    TestSchedule::once(|| {
+        for fail_append in [false, true] {
+            let settings = SharedSettings::new(2).with_tiers(4, 4).on_disk();
+            let mut run = ScenarioRun::start(&settings);
+            run.apply(1, &write_behind(0, 64));
+            run.apply(2, &whole(0, 0));
+            run.apply(3, &write_behind(0, 128));
+            if fail_append {
+                run.apply(4, &DiskFault(SharedDiskFault::Log));
+            }
+            run.apply(
+                5,
+                &Forget {
+                    process: 0,
+                    file: 0,
+                },
+            );
+            assert_eq!(run.append_failed(), fail_append);
+            assert_eq!(run.floor(0), 3);
+            run.apply(6, &Kill { process: 0 });
+            assert_eq!(run.known_size(1, 0), None);
+            assert!(run.process_cache(1).cache_store().local_cache().is_some());
+            assert_eq!(run.floor(0), 3);
+            run.apply(7, &whole(1, 0));
+            run.finish(8);
+        }
+    });
+}
+
+#[test]
 fn a_read_can_publish_between_the_list_fence_and_the_remote_snapshot() {
     TestSchedule::check(|| {
         let settings = SharedSettings::new(2).with_tiers(4, 4);
@@ -574,7 +605,7 @@ fn retained_pin_survives_owner_restart_and_a_late_rejection() {
                 },
             },
         );
-        run.wait_for_held_get(1);
+        run.wait_for_held_gets(1, 1);
         run.apply(
             10,
             &Retain {
