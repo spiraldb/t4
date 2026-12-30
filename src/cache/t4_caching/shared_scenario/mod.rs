@@ -2,6 +2,7 @@
 //! clock; shuttle's PCT picks the interleaving. The multi-process counterpart of the
 //! `cache_equivalence` fuzz target (`fuzz/README.md`).
 
+mod fetches;
 mod generate;
 mod model;
 #[cfg(test)]

@@ -1,0 +1,803 @@
+use super::*;
+
+#[test]
+fn only_a_store_observation_can_retire_a_sealed_version_on_read() {
+    for process in [0, 1] {
+        crate::io::test_schedule::TestSchedule::once(move || {
+            let settings = SharedSettings::new(2).on_disk();
+            let mut run = ScenarioRun::start(&settings);
+            let write = |size| WriteBehind {
+                file: 0,
+                size: Some(size),
+            };
+            let read = |process| Read {
+                process,
+                read: whole(0),
+            };
+            run.apply(1, &write(64));
+            run.apply(2, &read(0));
+            run.apply(3, &Shutdown { process: 0 });
+            run.apply(4, &write(128));
+            // The owner can still serve its warm copy. The client must consult the store.
+            run.apply(5, &read(process));
+            assert_eq!(run.retirement_after_shutdown(0), process == 1);
+            assert_eq!(run.witnessed(process, 0), if process == 1 { 4 } else { 1 });
+            run.finish(6);
+        });
+    }
+}
+
+#[test]
+fn spawned_read_can_retire_a_version_across_owner_shutdown() {
+    for shutdown in [
+        Shutdown { process: 0 },
+        CancelShutdown {
+            process: 0,
+            polls: 1,
+        },
+        Spawn {
+            process: 0,
+            action: SpawnAction::Shutdown,
+        },
+    ] {
+        crate::io::test_schedule::TestSchedule::once(move || {
+            let settings = SharedSettings::new(2).on_disk();
+            let mut run = ScenarioRun::start(&settings);
+            let write = |size| WriteBehind {
+                file: 0,
+                size: Some(size),
+            };
+            run.apply(1, &write(64));
+            run.apply(
+                2,
+                &Read {
+                    process: 0,
+                    read: whole(0),
+                },
+            );
+            run.apply(3, &write(128));
+            run.apply(
+                4,
+                &Spawn {
+                    process: 1,
+                    action: SpawnAction::Read(whole(0)),
+                },
+            );
+            run.apply(5, &shutdown);
+            run.apply(6, &Join);
+            assert!(run.retirement_after_shutdown(0));
+            assert_eq!(run.witnessed(1, 0), 3);
+            run.finish(7);
+        });
+    }
+}
+
+#[test]
+fn reconnect_flush_and_dropped_spawn_retire_sealed_versions_after_owner_shutdown() {
+    crate::io::test_schedule::TestSchedule::once(|| {
+        // Reconnecting `Spawn` whose client drops before `Join`.
+        let settings = SharedSettings::new(2).on_disk();
+        let mut run = ScenarioRun::start(&settings);
+        run.apply(1, &Drop { process: 0 });
+        run.apply(2, &Restart { process: 0 });
+        run.apply(
+            3,
+            &WriteBehind {
+                file: 0,
+                size: Some(64),
+            },
+        );
+        run.apply(
+            4,
+            &Read {
+                process: 0,
+                read: whole(0),
+            },
+        );
+        run.apply(5, &Shutdown { process: 0 });
+        run.apply(
+            6,
+            &Spawn {
+                process: 1,
+                action: SpawnAction::Write {
+                    file: 0,
+                    size: Some(128),
+                },
+            },
+        );
+        run.apply(7, &Drop { process: 1 });
+        run.apply(8, &Join);
+        assert!(run.retirement_after_shutdown(0));
+        run.finish(9);
+
+        // Warm `GiveUp` replaying a pre-existing client outbox retirement on reconnect.
+        let settings = SharedSettings::new(2).with_tiers(4, 4).on_disk();
+        let mut run = ScenarioRun::start(&settings);
+        run.apply(
+            1,
+            &WriteBehind {
+                file: 0,
+                size: Some(64),
+            },
+        );
+        run.apply(
+            2,
+            &WriteBehind {
+                file: 1,
+                size: Some(64),
+            },
+        );
+        run.apply(
+            3,
+            &Read {
+                process: 1,
+                read: whole(0),
+            },
+        );
+        run.apply(4, &Drop { process: 0 });
+        run.apply(5, &Restart { process: 0 });
+        run.apply(
+            6,
+            &Read {
+                process: 0,
+                read: whole(1),
+            },
+        );
+        run.apply(
+            7,
+            &ForgetUnsynced {
+                process: 1,
+                file: 1,
+                all: false,
+            },
+        );
+        run.apply(8, &Shutdown { process: 0 });
+        run.apply(
+            9,
+            &GiveUp {
+                process: 1,
+                read: whole(0),
+                polls: 1,
+            },
+        );
+        assert!(run.retirement_after_shutdown(0));
+        run.finish(10);
+    });
+}
+
+#[test]
+fn client_refetches_a_failed_owner_disk_read() {
+    crate::io::test_schedule::TestSchedule::check(|| {
+        let settings = SharedSettings::new(2).with_tiers(4, 4).on_disk();
+        let mut run = ScenarioRun::start(&settings);
+        let read = Read {
+            process: 1,
+            read: whole(0),
+        };
+        let write = WriteBehind {
+            file: 0,
+            size: Some(4096),
+        };
+        run.apply(1, &write);
+        run.apply(2, &read);
+        // Only a GET can reveal the new bytes. The disk still holds the first version.
+        run.apply(3, &write);
+        run.apply(4, &read);
+        assert_eq!(run.witnessed(1, 0), 1);
+        run.apply(5, &DiskFault(SharedDiskFault::Read));
+        run.apply(6, &read);
+        assert_eq!(run.witnessed(1, 0), 3);
+        run.finish(7);
+    });
+}
+
+#[test]
+fn disk_admission_recovers_after_low_space_and_a_failed_write() {
+    crate::io::test_schedule::TestSchedule::once(|| {
+        let settings = SharedSettings::new(2).with_tiers(4, 4).on_disk();
+        let mut run = ScenarioRun::start(&settings);
+        let read = Read {
+            process: 1,
+            read: whole(0),
+        };
+        run.apply(
+            1,
+            &WriteBehind {
+                file: 0,
+                size: Some(4096),
+            },
+        );
+        run.apply(2, &DiskFault(SharedDiskFault::LowSpace));
+        run.apply(3, &read);
+        run.apply(4, &read);
+        assert_eq!(run.fetched_blocks(), 2);
+        run.apply(5, &DiskFault(SharedDiskFault::RestoreSpace));
+        run.apply(6, &DiskFault(SharedDiskFault::Write));
+        run.apply(7, &read);
+        run.apply(8, &read);
+        run.apply(9, &read);
+        assert_eq!(run.fetched_blocks(), 4);
+        run.apply(10, &Shutdown { process: 0 });
+        run.apply(11, &RebootHost);
+        run.apply(12, &read);
+        assert_eq!(run.fetched_blocks(), 5);
+        // A second file can reuse the first extent below the reserve.
+        run.apply(13, &DiskFault(SharedDiskFault::LowSpace));
+        run.apply(
+            14,
+            &WriteBehind {
+                file: 1,
+                size: Some(4096),
+            },
+        );
+        let other = Read {
+            process: 1,
+            read: whole(1),
+        };
+        run.apply(15, &other);
+        run.apply(16, &other);
+        assert_eq!(run.fetched_blocks(), 6);
+        run.finish(17);
+    });
+}
+
+#[test]
+fn reboot_discards_a_block_that_survives_a_same_boot_restart() {
+    crate::io::test_schedule::TestSchedule::once(|| {
+        let settings = SharedSettings::new(2).with_tiers(4, 4).on_disk();
+        let mut run = ScenarioRun::start(&settings);
+        let read = Read {
+            process: 1,
+            read: whole(0),
+        };
+        run.apply(
+            1,
+            &WriteBehind {
+                file: 0,
+                size: Some(4096),
+            },
+        );
+        run.apply(2, &read);
+        run.apply(3, &Shutdown { process: 0 });
+        run.apply(4, &MoveFiles { files: vec![0] });
+        run.apply(5, &read);
+        assert_eq!(run.fetched_blocks(), 1);
+        run.apply(6, &RebootHost);
+        run.apply(7, &read);
+        assert_eq!(run.fetched_blocks(), 2);
+        run.finish(8);
+    });
+}
+
+#[test]
+fn failed_log_rebase_preserves_warm_log_on_the_same_boot() {
+    crate::io::test_schedule::TestSchedule::once(|| {
+        let settings = SharedSettings::new(2).with_tiers(4, 4).on_disk();
+        let mut run = ScenarioRun::start(&settings);
+        let write = WriteBehind {
+            file: 0,
+            size: Some(4096),
+        };
+        let read = Read {
+            process: 1,
+            read: whole(0),
+        };
+        let restart = MoveFiles { files: vec![0] };
+        run.apply(1, &write);
+        run.apply(2, &read);
+        run.apply(3, &restart);
+        run.apply(4, &read);
+        assert_eq!(run.fetched_blocks(), 1);
+        // The temporary log write fails before the rename or owner stamp changes.
+        run.apply(5, &Drop { process: 1 });
+        run.apply(6, &Drop { process: 0 });
+        run.fail_rebase();
+        run.apply(7, &restart);
+        run.apply(8, &read);
+        assert_eq!(run.fetched_blocks(), 1);
+        run.finish(9);
+    });
+}
+
+#[test]
+fn failed_append_then_handoff_and_reboot() {
+    use crate::io::test_schedule::TestSchedule;
+
+    for count in 1..=101_u32 {
+        arbtest::arbtest(|u| {
+            let schedule = u.arbitrary()?;
+            let file = u.choose_index(Model::FILES)?;
+            let size = u.int_in_range(1..=8192)?;
+            let settings = SharedSettings::new(2).with_tiers(4, 4).on_disk();
+            let client_read = || Read {
+                process: 1,
+                read: whole(file),
+            };
+            let operations = [
+                WriteBehind {
+                    file,
+                    size: Some(size),
+                },
+                client_read(),
+                DiskFault(SharedDiskFault::Log),
+                Shutdown { process: 0 },
+                Drop { process: 0 },
+                Tick,
+                client_read(),
+                Write {
+                    process: 1,
+                    file,
+                    size: Some(size + 1),
+                },
+                client_read(),
+                RebootHost,
+                ReadListed {
+                    process: 1,
+                    file,
+                    stale: true,
+                    range: 0..size,
+                },
+                client_read(),
+            ];
+            let exercise = move || {
+                let mut run = ScenarioRun::start(&settings);
+                for (i, op) in operations.iter().enumerate() {
+                    run.apply(i + 1, op);
+                    if matches!(op, Shutdown { .. }) {
+                        assert!(run.append_failed());
+                        run.assert_log_closed(0);
+                    }
+                    if matches!(op, Write { .. }) {
+                        // The remaining client took ownership and installed a fresh log.
+                        assert!(!run.append_failed());
+                    }
+                }
+                run.finish(operations.len() + 1);
+            };
+            TestSchedule::check_with_default_seeds(&[schedule], 1, exercise.clone());
+            TestSchedule::iterations(1, exercise);
+            Ok(())
+        })
+        .seed(u64::from(count.wrapping_mul(0x517c_c1b7)) << 32 | 128)
+        .run();
+    }
+}
+
+#[test]
+fn on_disk_working_set_above_disk_tier_evicts_below_combined_capacity() {
+    // Disk-only admission stores zero blocks in RAM, so 3 blocks on a (4 RAM, 2 disk) cache must
+    // evict and refetch even though 3 <= 4 + 2.
+    SharedScenario::new(
+        SharedSettings::new(2).with_tiers(4, 2).on_disk(),
+        vec![
+            WriteBehind {
+                file: 0,
+                size: Some(3 * MIB),
+            },
+            Read {
+                process: 0,
+                read: whole(0),
+            },
+            Read {
+                process: 1,
+                read: whole(0),
+            },
+        ],
+    )
+    .check();
+}
+
+/// The owner going hands one client's claim to another's waiting read, which must not fetch
+/// for an owner that can't take it, then fetch again from its store (57bf283).
+#[test]
+fn a_claim_waited_on_as_the_owner_goes_is_fetched_once_more_at_most() {
+    SharedScenario::new(
+        roomy(3, 4),
+        vec![
+            WriteBehind {
+                file: 0,
+                size: Some(MIB),
+            },
+            HoldGets { process: 1 },
+            Spawn {
+                process: 1,
+                action: SpawnAction::Read(whole(0)),
+            },
+            Settle,
+            Spawn {
+                process: 2,
+                action: SpawnAction::Read(whole(0)),
+            },
+            Settle,
+            Drop { process: 0 },
+            Join,
+            Tick,
+            Read {
+                process: 1,
+                read: whole(0),
+            },
+            Read {
+                process: 2,
+                read: whole(0),
+            },
+        ],
+    )
+    .check();
+}
+
+/// A client's GETs under its killed owner still wait as it comes to own the cache, which gives
+/// another file the id the owner gave theirs (a1c1f69).
+#[test]
+fn a_get_waiting_as_its_owner_goes_takes_no_bytes_of_the_next_caches_files() {
+    SharedScenario::new(
+        roomy(2, 2),
+        vec![
+            WriteBehind {
+                file: 1,
+                size: Some(3 * MIB),
+            },
+            WriteBehind {
+                file: 2,
+                size: Some(3 * MIB),
+            },
+            HoldGets { process: 1 },
+            Spawn {
+                process: 1,
+                action: SpawnAction::Read(bounded(1, 0..2 * MIB)),
+            },
+            Settle,
+            Spawn {
+                process: 1,
+                action: SpawnAction::Read(bounded(1, 2 * MIB..3 * MIB)),
+            },
+            Settle,
+            Kill { process: 0 },
+            Settle,
+            Spawn {
+                process: 1,
+                action: SpawnAction::Read(bounded(2, MIB..2 * MIB)),
+            },
+            Settle,
+            Join,
+        ],
+    )
+    .check();
+}
+
+#[test]
+fn a_client_dropped_mid_read_leaves_its_claims_to_others() {
+    SharedScenario::new(
+        roomy(3, 4),
+        vec![
+            WriteBehind {
+                file: 0,
+                size: Some(2 * MIB + 5),
+            },
+            HoldGets { process: 1 },
+            DropMidRead {
+                process: 1,
+                read: whole(0),
+                polls: 3,
+            },
+            Spawn {
+                process: 2,
+                action: SpawnAction::Read(bounded(0, 4096..MIB + 1)),
+            },
+            Read {
+                process: 0,
+                read: whole(0),
+            },
+            HoldGets { process: 2 },
+            Spawn {
+                process: 2,
+                action: SpawnAction::Read(bounded(0, 2 * MIB..2 * MIB + 5)),
+            },
+            Settle,
+            ReleaseGets,
+            Join,
+            Restart { process: 1 },
+            ReadAtOnce {
+                process: 1,
+                reads: vec![whole(0), bounded(0, MIB..2 * MIB)],
+            },
+        ],
+    )
+    .check();
+}
+
+/// Small tiers, every block to disk: the owner serves its clients from disk, and its disk tier
+/// goes to the next owner.
+#[test]
+fn owners_come_and_go_over_a_disk_tier_while_files_change() {
+    SharedScenario::new(
+        SharedSettings::new(3)
+            .with_tiers(2, 3)
+            .with_network_blocks(2)
+            .on_disk(),
+        vec![
+            WriteBehind {
+                file: 0,
+                size: Some(2 * MIB),
+            },
+            WriteBehind {
+                file: 1,
+                size: Some(MIB + 7),
+            },
+            Read {
+                process: 0,
+                read: whole(0),
+            },
+            Spawn {
+                process: 1,
+                action: SpawnAction::Read(whole(0)),
+            },
+            Spawn {
+                process: 2,
+                action: SpawnAction::Read(whole(1)),
+            },
+            WriteBehind {
+                file: 0,
+                size: Some(MIB),
+            },
+            Restart { process: 0 },
+            Join,
+            Tick,
+            ReadAtOnce {
+                process: 2,
+                reads: vec![whole(0), whole(1), bounded(0, 10..MIB)],
+            },
+            GiveUp {
+                process: 1,
+                read: ScenarioRead::new(1, Some(GetRange::Suffix(5))),
+                polls: 2,
+            },
+            WriteBehind {
+                file: 1,
+                size: None,
+            },
+            Read {
+                process: 1,
+                read: whole(1),
+            },
+        ],
+    )
+    .check();
+}
+
+/// A shutdown wakes no thread reading its own end, as on macOS: a client's drop waits on its
+/// reader, which the end of its session wakes, and an owner's on its sessions, which look again
+/// a second later (059f38c).
+#[test]
+fn a_shutdown_whose_wakeup_is_lost_hangs_no_process() {
+    SharedScenario::new(
+        roomy(3, 4).losing_wakeups(),
+        vec![
+            WriteBehind {
+                file: 0,
+                size: Some(MIB),
+            },
+            Read {
+                process: 1,
+                read: whole(0),
+            },
+            Settle,
+            Drop { process: 1 },
+            Spawn {
+                process: 2,
+                action: SpawnAction::Read(whole(0)),
+            },
+            Drop { process: 0 },
+            Join,
+            Restart { process: 1 },
+            Read {
+                process: 1,
+                read: whole(0),
+            },
+            Drop { process: 2 },
+        ],
+    )
+    .check();
+}
+
+/// A block bound for disk waits in memory till written. With one memory chunk, a GET's first
+/// block takes it and its second finds no room, so goes uncached and is fetched again; with two,
+/// both go to disk and the second read fetches nothing (fuzz run 44102816849, 17 Nov 2026).
+#[test]
+fn a_gets_blocks_bound_for_disk_wait_in_memory() {
+    for memory_blocks in [1, 2] {
+        SharedScenario::new(
+            SharedSettings::new(2)
+                .with_tiers(memory_blocks, 2)
+                .on_disk(),
+            vec![
+                WriteBehind {
+                    file: 0,
+                    size: Some(2 * MIB),
+                },
+                Read {
+                    process: 0,
+                    read: whole(0),
+                },
+                Read {
+                    process: 0,
+                    read: whole(0),
+                },
+            ],
+        )
+        .check();
+    }
+}
+
+/// A read given up leaves its write to disk in flight, holding its chunk till done. With one
+/// chunk, the reads at once find no room, so each runs to its end without waiting and fetches
+/// the block; with two, they share one GET (fuzz run 43946954212, 16 Nov 2026).
+#[test]
+fn a_read_given_up_holds_a_disk_chunk_while_its_write_goes_on() {
+    for disk_blocks in [1, 2] {
+        SharedScenario::new(
+            SharedSettings::new(2).with_tiers(1, disk_blocks).on_disk(),
+            vec![
+                WriteBehind {
+                    file: 1,
+                    size: Some(256),
+                },
+                // A read in flight till the end, so that no step waits for the processes to
+                // settle, and the given-up write may outlast the reads.
+                Spawn {
+                    process: 1,
+                    action: SpawnAction::Read(whole(0)),
+                },
+                GiveUp {
+                    process: 0,
+                    read: whole(1),
+                    polls: 1,
+                },
+                ReadAtOnce {
+                    process: 0,
+                    reads: vec![whole(1), whole(1), whole(1)],
+                },
+            ],
+        )
+        .check();
+    }
+}
+
+/// Moved off a cache file and back in one boot, the group finds its first file's log naming
+/// chunks another build wrote since: the check after each step reads them (the stale log of #56).
+#[test]
+fn a_group_moved_off_a_cache_file_and_back_keeps_none_of_its_chunks() {
+    SharedScenario::new(
+        SharedSettings::new(2).with_tiers(4, 2).on_disk(),
+        vec![
+            WriteBehind {
+                file: 0,
+                size: Some(4 * MIB),
+            },
+            WriteBehind {
+                file: 1,
+                size: Some(4 * MIB),
+            },
+            MoveFiles { files: vec![0, 1] },
+            Read {
+                process: 0,
+                read: whole(0),
+            },
+            MoveFiles { files: vec![1] },
+            Read {
+                process: 0,
+                read: whole(1),
+            },
+            MoveFiles { files: vec![0, 1] },
+            Read {
+                process: 1,
+                read: whole(0),
+            },
+        ],
+    )
+    .check();
+}
+
+/// Two whole files fill a disk batch of 16 blocks; its owner killed, the client that takes over
+/// replays a log that names each chunk only once its block is written.
+#[test]
+fn a_full_disk_batch_under_a_killed_owner_names_only_its_written_chunks() {
+    SharedScenario::new(
+        SharedSettings::new(2).with_tiers(16, 64).on_disk(),
+        vec![
+            WriteBehind {
+                file: 0,
+                size: Some(8 * MIB),
+            },
+            WriteBehind {
+                file: 1,
+                size: Some(8 * MIB),
+            },
+            Spawn {
+                process: 1,
+                action: SpawnAction::Read(whole(0)),
+            },
+            Read {
+                process: 1,
+                read: whole(1),
+            },
+            Kill { process: 0 },
+            Join,
+            Read {
+                process: 1,
+                read: whole(0),
+            },
+        ],
+    )
+    .check();
+}
+
+/// A read on a thread of its own, its GETs held, keeps its owner and the owner's files: the group
+/// moved to files that share one waits for it rather than finding that file owned.
+#[test]
+fn a_group_moves_files_once_its_reads_on_threads_are_answered() {
+    SharedScenario::new(
+        roomy(2, 2),
+        vec![
+            WriteBehind {
+                file: 0,
+                size: Some(MIB),
+            },
+            HoldGets { process: 0 },
+            Spawn {
+                process: 0,
+                action: SpawnAction::Read(whole(0)),
+            },
+            Settle,
+            MoveFiles { files: vec![1, 0] },
+            Read {
+                process: 1,
+                read: whole(0),
+            },
+        ],
+    )
+    .check();
+}
+
+#[test]
+fn a_closed_client_can_retry_after_an_owner_restart_during_backoff() {
+    crate::io::test_schedule::TestSchedule::once(|| {
+        let settings = SharedSettings::new(2);
+        let mut run = ScenarioRun::start(&settings);
+        run.apply(1, &Shutdown { process: 1 });
+        run.apply(2, &Drop { process: 0 });
+        run.apply(
+            3,
+            &Write {
+                process: 1,
+                file: 0,
+                size: Some(64),
+            },
+        );
+        run.apply(4, &Restart { process: 0 });
+        run.apply(5, &Shutdown { process: 1 });
+        run.finish(6);
+    });
+}
+
+#[test]
+fn disk_only_shutdown_keeps_old_hits_but_refetches_new_blocks() {
+    crate::io::test_schedule::TestSchedule::once(|| {
+        let settings = SharedSettings::new(2).with_tiers(16, 16).on_disk();
+        let mut run = ScenarioRun::start(&settings);
+        let read = |read| Read { process: 1, read };
+        run.apply(
+            1,
+            &WriteBehind {
+                file: 0,
+                size: Some(7 * MIB),
+            },
+        );
+        run.apply(2, &read(bounded(0, 3 * MIB..7 * MIB)));
+        run.apply(3, &Shutdown { process: 0 });
+        run.apply(4, &read(bounded(0, 0..3 * MIB)));
+        run.apply(5, &read(bounded(0, 0..3 * MIB)));
+        run.apply(6, &read(whole(0)));
+        assert_eq!(run.fetch_counts(), [3, 3, 3, 1, 1, 1, 1]);
+        run.finish(7);
+    });
+}
