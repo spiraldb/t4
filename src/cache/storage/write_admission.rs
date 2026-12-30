@@ -3,32 +3,21 @@ use crate::io::sync::{Mutex, MutexGuard};
 use std::collections::HashMap;
 use std::sync::PoisonError;
 
+#[derive(Default)]
 struct AdmissionTrack {
     active: usize,
     latest_ticket: u64,
 }
 
 impl AdmissionTrack {
-    #[cfg(feature = "object-store")]
-    fn cancel(&mut self) -> bool {
-        self.active -= 1;
-        self.active == 0
-    }
-
-    fn complete(
-        &mut self,
-        ticket: u64,
-        last_clear_all: u64,
-        next_ticket: &mut u64,
-    ) -> (bool, bool) {
+    fn complete(&mut self, ticket: u64, last_clear_all: u64, next_ticket: &mut u64) -> bool {
         let current = last_clear_all < ticket && self.latest_ticket == ticket;
         self.active -= 1;
-        let empty = self.active == 0;
-        if !empty && !current {
+        if self.active != 0 && !current {
             *next_ticket += 1;
             self.latest_ticket = *next_ticket;
         }
-        (current, empty)
+        current
     }
 
     #[cfg(feature = "object-store")]
@@ -44,62 +33,98 @@ impl AdmissionTrack {
 pub(in crate::cache) struct AdmissionTickets {
     next_ticket: u64,
     last_clear_all: u64,
+    // Use the map only after distinct paths overlap, until all of them drain.
+    inline_path: Vec<u8>,
+    inline_track: Option<AdmissionTrack>,
     tracks: HashMap<Box<[u8]>, AdmissionTrack>,
 }
 
 impl AdmissionTickets {
     #[cfg(all(test, feature = "object-store"))]
     pub(in crate::cache) fn track_count(&self) -> usize {
-        self.tracks.len()
+        usize::from(self.inline_track.is_some()) + self.tracks.len()
     }
 
+    const MAX_RETAINED_PATH: usize = 128;
+
     pub(in crate::cache) fn begin(&mut self, path: &[u8]) -> u64 {
+        debug_assert!(self.inline_track.is_none() || self.tracks.is_empty());
         self.next_ticket += 1;
-        let ticket = self.next_ticket;
-        if let Some(track) = self.tracks.get_mut(path) {
-            track.active += 1;
-            track.latest_ticket = ticket;
-        } else {
-            self.tracks.insert(
-                path.into(),
-                AdmissionTrack {
-                    active: 1,
-                    latest_ticket: ticket,
-                },
-            );
+        if let Some(previous) = self.inline_track.take_if(|_| self.inline_path != path) {
+            let key = if self.inline_path.capacity() > Self::MAX_RETAINED_PATH {
+                std::mem::take(&mut self.inline_path).into_boxed_slice()
+            } else {
+                self.inline_path.as_slice().into()
+            };
+            self.tracks.insert(key, previous);
         }
-        ticket
+        let track = if self.tracks.is_empty() {
+            self.inline_track.get_or_insert_with(|| {
+                self.inline_path.clear();
+                self.inline_path.extend_from_slice(path);
+                AdmissionTrack::default()
+            })
+        } else if let Some(track) = self.tracks.get_mut(path) {
+            track
+        } else {
+            self.tracks.entry(path.into()).or_default()
+        };
+        track.active += 1;
+        track.latest_ticket = self.next_ticket;
+        self.next_ticket
+    }
+
+    fn update<R>(
+        &mut self,
+        path: &[u8],
+        change: impl FnOnce(&mut AdmissionTrack, &mut u64) -> R,
+    ) -> Option<R> {
+        debug_assert!(self.inline_track.is_none() || self.tracks.is_empty());
+        if let Some(track) = self.inline_track.as_mut() {
+            if self.inline_path != path {
+                return None;
+            }
+            let result = change(track, &mut self.next_ticket);
+            if track.active == 0 {
+                self.inline_track = None;
+                if self.inline_path.capacity() > Self::MAX_RETAINED_PATH {
+                    self.inline_path = Vec::new();
+                }
+            }
+            return Some(result);
+        }
+        if self.tracks.is_empty() {
+            return None;
+        }
+        let track = self.tracks.get_mut(path)?;
+        let result = change(track, &mut self.next_ticket);
+        if track.active == 0 {
+            self.tracks.remove(path);
+        }
+        Some(result)
     }
 
     #[cfg(feature = "object-store")]
     pub(in crate::cache) fn cancel(&mut self, path: &[u8]) {
-        if let Some(track) = self.tracks.get_mut(path)
-            && track.cancel()
-        {
-            self.tracks.remove(path);
-        }
+        self.update(path, |track, _| track.active -= 1);
     }
 
     pub(in crate::cache) fn complete(&mut self, path: &[u8], ticket: u64) -> bool {
-        let Some(track) = self.tracks.get_mut(path) else {
-            return false;
-        };
-        let (current, empty) = track.complete(ticket, self.last_clear_all, &mut self.next_ticket);
-        if empty {
-            self.tracks.remove(path);
-        }
-        current
+        let last_clear_all = self.last_clear_all;
+        self.update(path, |track, next_ticket| {
+            track.complete(ticket, last_clear_all, next_ticket)
+        })
+        .unwrap_or(false)
     }
 
     #[cfg(feature = "object-store")]
     pub(in crate::cache) fn note_mutation(&mut self, path: &[u8]) {
-        if let Some(track) = self.tracks.get_mut(path) {
-            track.note_mutation(&mut self.next_ticket);
-        }
+        self.update(path, AdmissionTrack::note_mutation);
     }
 
     #[cfg(feature = "object-store")]
     pub(in crate::cache) fn note_clear_all(&mut self) {
+        debug_assert!(self.inline_track.is_none() || self.tracks.is_empty());
         self.next_ticket += 1;
         self.last_clear_all = self.next_ticket;
     }
@@ -134,6 +159,60 @@ impl AdmissionGate {
 #[cfg(all(test, feature = "object-store"))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inline_tickets_reuse_short_paths_and_release_long_buffers() {
+        let mut tickets = AdmissionTickets::default();
+        let short = &[1; 128];
+        let long = &[2; 129];
+        let first = tickets.begin(short);
+        let buffer = tickets.inline_path.as_ptr();
+        tickets.cancel(b"other");
+        tickets.note_mutation(b"other");
+        assert!(!tickets.complete(b"other", first));
+        assert!(tickets.complete(short, first));
+
+        let next = tickets.begin(b"next");
+        assert_eq!(tickets.inline_path.as_ptr(), buffer);
+        tickets.note_mutation(b"next");
+        assert!(!tickets.complete(b"next", next));
+        assert_eq!(tickets.tracks.capacity(), 0);
+
+        let last = tickets.begin(long);
+        tickets.note_clear_all();
+        assert!(!tickets.complete(long, last));
+        assert_eq!(tickets.inline_path.capacity(), 0);
+        tickets.begin(long);
+        tickets.cancel(long);
+        assert_eq!(tickets.inline_path.capacity(), 0);
+        assert_eq!(tickets.track_count(), 0);
+    }
+
+    #[test]
+    fn overlapping_paths_use_the_map_until_the_last_ticket_retires() {
+        let mut tickets = AdmissionTickets::default();
+        let long = &[0; 129];
+        tickets.begin(long);
+        let latest = tickets.begin(long);
+        let other = tickets.begin(b"b");
+        assert!(tickets.inline_track.is_none());
+        assert_eq!(tickets.inline_path.capacity(), 0);
+        assert_eq!(tickets.tracks.len(), 2);
+        tickets.cancel(long);
+        assert!(tickets.complete(long, latest));
+        assert_eq!(tickets.tracks.len(), 1);
+        tickets.begin(b"b");
+        tickets.cancel(b"b");
+        assert!(!tickets.complete(b"b", other));
+        assert_eq!(tickets.track_count(), 0);
+
+        tickets.note_mutation(b"idle");
+        tickets.cancel(b"idle");
+        let next = tickets.begin(b"next");
+        assert!(tickets.inline_track.is_some());
+        assert!(tickets.tracks.is_empty());
+        assert!(tickets.complete(b"next", next));
+    }
 
     #[test]
     fn admission_tickets_fence_overlapping_writes_mutations_and_clear_all() {
@@ -175,13 +254,64 @@ mod tests {
     }
 }
 
+#[cfg(all(test, any(loom, feature = "shuttle")))]
+fn last_waiter_drops_during_write_admission() {
+    use super::in_flight::InFlight;
+    use crate::cache::{BlockKey, FileVersionId, policy::Admit};
+    use crate::io::sync::Arc;
+    use futures_util::FutureExt;
+    #[cfg(all(loom, not(feature = "shuttle")))]
+    use loom::thread;
+    #[cfg(feature = "shuttle")]
+    use shuttle::thread;
+
+    let in_flight = Arc::new(InFlight::default());
+    let key = BlockKey::new(FileVersionId::new(1), 0);
+    let mut claim = in_flight.claim(key, Admit::Memory).unwrap();
+    let waiter = in_flight.get(key).unwrap();
+    assert!(!claim.finish_if_unshared());
+    let other = Arc::clone(&in_flight);
+    let cancel = thread::spawn(move || {
+        let clock = crate::io::time::Clock::default();
+        let mut wait = other.wait_batch(vec![((), waiter)], None, None, &clock);
+        if let Some(result) = (&mut wait).now_or_never() {
+            let passed = super::in_flight::FetchEnd::Passed(bytes::Bytes::from_static(b"data"));
+            assert_eq!(result, vec![((), passed)]);
+        }
+    });
+    if !claim.finish_if_unshared() {
+        assert!(in_flight.get(key).is_some());
+        claim.pass_if_shared(b"data");
+    }
+    cancel.join().unwrap();
+    assert!(in_flight.is_empty());
+    let mut replacement = in_flight.claim(key, Admit::Memory).unwrap();
+    assert!(replacement.finish_if_unshared());
+    assert!(in_flight.is_empty());
+}
+
+#[cfg(all(test, feature = "shuttle"))]
+#[test]
+fn write_admission_races_with_waiter_drop() {
+    crate::io::test_schedule::TestSchedule::check(last_waiter_drops_during_write_admission);
+}
+
 #[cfg(all(loom, test, not(feature = "shuttle")))]
 mod loom_tests {
     use super::*;
     use crate::io::sync::{Arc, atomic::AtomicBool};
 
     #[test]
-    fn loom_admission_zero_publishes_slot_retirement() {
+    fn loom_write_admission_releases_claims_and_publishes_slot_retirement() {
+        loom::model(|| {
+            // The 64 fetch shards exceed the default Loom stack in debug builds.
+            loom::thread::Builder::new()
+                .stack_size(512 * 1024)
+                .spawn(last_waiter_drops_during_write_admission)
+                .unwrap()
+                .join()
+                .unwrap();
+        });
         loom::model(|| {
             let gate = Arc::new(AdmissionGate::default());
             let live_v1 = Arc::new(AtomicBool::new(true));
