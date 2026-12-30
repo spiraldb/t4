@@ -437,6 +437,35 @@ fn admit_committed_caps_retained_pieces_and_falls_back_cleanly() {
     assert_eq!(source.get_count(), 1);
 }
 
+#[cfg(all(unix, not(feature = "shuttle")))]
+#[test]
+fn shared_client_releases_each_committed_piece_before_the_next() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = TestStorage::bytes(Bytes::new());
+    let build = || {
+        RemoteCache::builder(source.clone())
+            .with_memory_capacity(1 << 20)
+            .with_disk_file(dir.path().join("cache"), 4 << 20)
+            .with_direct_io(false)
+            .with_multiprocess_sharing()
+            .build()
+            .unwrap()
+    };
+    let _owner = build();
+    let client = build();
+    assert!(client.inner.local_cache().is_none());
+
+    let piece = Bytes::from(vec![1; 4096]);
+    let pieces = (0..3).map(|_| {
+        assert!(piece.is_unique());
+        piece.clone()
+    });
+    let file = block_on(client.admit_committed("file", Some("v1".into()), pieces));
+    assert_eq!(file.size(), 3 * 4096);
+    assert!(piece.is_unique());
+    assert_eq!(source.get_count(), 0);
+}
+
 #[cfg(not(feature = "shuttle"))]
 #[test]
 fn admit_committed_respects_bypass_and_discard_policies() {

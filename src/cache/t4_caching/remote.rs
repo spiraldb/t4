@@ -157,14 +157,16 @@ impl RemoteCache {
         pieces: impl IntoIterator<Item = Bytes>,
     ) -> RemoteFile {
         let mut file = self.open(path, version, 0);
+        let Some(cache) = self.inner.local_cache() else {
+            file.size = AdmittedPieces::sum_remaining(0, pieces.into_iter());
+            return file;
+        };
         let (total_bytes, admitted) = {
             let (key_path, tag) = file.key();
             AdmittedPieces::collect(key_path, tag, pieces)
         };
         file.size = total_bytes;
-        if let Some(admitted) = admitted
-            && let Some(cache) = self.inner.local_cache()
-        {
+        if let Some(admitted) = admitted {
             let (key_path, tag) = file.key();
             let hint = match admitted {
                 AdmittedPieces::MetadataOnly => {
