@@ -417,6 +417,9 @@ impl PinnedMemorySlice {
         let (stripe, donate) = match &reader.hold {
             ReaderHold::Striped { stripe, .. } => (*stripe, true),
             ReaderHold::Table { pin, stripe } => {
+                if range.len() <= PAGE_SIZE && reader.inner.caller_pins.defer_small_read(chunk) {
+                    return Err(reader);
+                }
                 match Self::promote(reader.inner, pin, usize::from(*stripe)) {
                     PromoteOutcome::AdoptedUnstriped => (CallerPins::UNSTRIPED_SLICE, true),
                     PromoteOutcome::AdoptedAndStriped { stripe } => (stripe, true),
@@ -717,6 +720,39 @@ mod tests {
                 .ok()
                 .expect("stripe setup must succeed"),
         );
+    }
+
+    #[cfg(not(loom))]
+    #[test]
+    fn small_reads_share_a_bounded_delay_after_a_multi_stripe_drain() {
+        crate::io::test_schedule::TestSchedule::check(|| {
+            let pool = Arc::new(pool(2));
+            let key = BlockKey::new(FileVersionId::new(1), 0);
+            let chunk = publish(&pool, key);
+            let read = |len| pool.read(chunk, key).unwrap().try_into_bytes(0..len);
+            drop(read(1).ok().unwrap());
+            for stripe in 0..3 {
+                enable_stripe(&pool, chunk, key, stripe);
+            }
+
+            // The other chunk takes the sole token and keeps it idle.
+            let other_key = BlockKey::new(FileVersionId::new(2), 0);
+            let other = pool.allocate().unwrap().publish(other_key);
+            let other_chunk = other.chunk();
+            drop(other.try_into_bytes(0..1).ok().unwrap());
+            enable_stripe(&pool, other_chunk, other_key, 0);
+
+            // Three displaced stripes defer exactly two page reads across threads.
+            let peer = Arc::clone(&pool);
+            let small = crate::io::sync::thread::spawn(move || {
+                let reader = peer.read(chunk, key).unwrap();
+                assert!(reader.try_into_bytes(0..PAGE_SIZE).is_err());
+            });
+            assert!(read(1).is_err());
+            small.join().unwrap();
+            let bytes = read(PAGE_SIZE).ok().unwrap();
+            assert_eq!(bytes.as_ptr() as usize, pool.chunk_addr(chunk));
+        });
     }
 
     #[cfg(not(loom))]

@@ -591,3 +591,64 @@ fn stripe_counter_saturation_falls_back_cleanly_without_wrapping_control_bits() 
         assert_eq!(holds[0].load(Ordering::Acquire), 0);
     });
 }
+
+#[test]
+fn full_pool_sweeps_reuse_stripes_without_spending_the_reserve() {
+    crate::io::test_schedule::TestSchedule::once(|| {
+        let pins = CallerPins::new(64);
+        let holds: Vec<_> = (0..64).map(|_| AtomicU32::new(0)).collect();
+        let chunks = (0..64).map(ChunkId::new);
+        // All workers can hit each of the first 56 chunks. A full pass over
+        // the remaining eight displaces eight of these shared donors.
+        for chunk in chunks.clone().take(56) {
+            let first = acquire_for_test(&pins, chunk, &holds).unwrap();
+            for stripe in 0..16 {
+                let outcome = pins.try_promote_or_join(
+                    chunk,
+                    block(1),
+                    stripe,
+                    |_, _| true,
+                    |c| {
+                        holds[c.index() as usize].fetch_add(1, Ordering::Relaxed);
+                    },
+                    |_| unreachable!(),
+                );
+                assert!(matches!(
+                    outcome,
+                    PromoteOutcome::AdoptedAndStriped { .. }
+                        | PromoteOutcome::JoinedExisting { .. }
+                ));
+                release_for_test(&pins, stripe as u8, chunk, &holds);
+            }
+            release_for_test(&pins, first, chunk, &holds);
+        }
+        for chunk in chunks.clone().skip(56) {
+            let first = acquire_for_test(&pins, chunk, &holds).unwrap();
+            let second = acquire_for_test(&pins, chunk, &holds).unwrap();
+            release_for_test(&pins, first, chunk, &holds);
+            release_for_test(&pins, second, chunk, &holds);
+        }
+        let donors: Vec<_> = chunks
+            .clone()
+            .filter(|c| holds[c.index() as usize].load(Ordering::Relaxed) == 0)
+            .collect();
+        assert_eq!(donors.len(), 8);
+        for chunk in donors {
+            for _ in 1..16 {
+                assert!(pins.defer_small_read(chunk));
+            }
+            assert!(!pins.defer_small_read(chunk));
+        }
+        let mut retained = Vec::new();
+        for chunk in chunks {
+            if let Some(stripe) = acquire_for_test(&pins, chunk, &holds) {
+                retained.push((stripe, chunk));
+            }
+        }
+        assert_eq!(retained.len(), 56);
+        assert_eq!(pins.pinned_chunks(), 56);
+        for (stripe, chunk) in retained {
+            release_for_test(&pins, stripe, chunk, &holds);
+        }
+    });
+}

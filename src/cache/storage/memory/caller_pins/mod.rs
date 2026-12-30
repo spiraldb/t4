@@ -2,7 +2,7 @@
 use vstd::prelude::*;
 
 use crate::cache::{BlockKey, ChunkId};
-use crate::io::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use crate::io::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 #[cfg_attr(verus_only, verus_verify)]
 const STRIPE_ENABLED: u32 = 1 << 31;
@@ -184,7 +184,8 @@ struct ChunkCtrl {
     pending_drains: AtomicU32,
     enabled_mask: AtomicU64,
     token_owners: AtomicU32,
-    warmed: AtomicBool,
+    // Zero marks a cold lease. One permits promotion. Larger values delay readmission.
+    promotion_delay: AtomicU32,
 }
 
 #[cfg(not(any(all(loom, test), all(feature = "shuttle", any(test, t4_simulated)))))]
@@ -202,7 +203,7 @@ impl ChunkCtrl {
             pending_drains: AtomicU32::new(0),
             enabled_mask: AtomicU64::new(0),
             token_owners: AtomicU32::new(0),
-            warmed: AtomicBool::new(false),
+            promotion_delay: AtomicU32::new(0),
         }
     }
 }
@@ -343,8 +344,8 @@ impl CallerPins {
     #[inline]
     pub(super) fn on_allocate(&self, chunk: ChunkId) {
         self.ctrls[chunk.index() as usize]
-            .warmed
-            .store(false, Ordering::Relaxed);
+            .promotion_delay
+            .store(0, Ordering::Relaxed);
     }
 
     /// Releases the budget-token ownership bit of an `AdoptedUnstriped` slice after its
@@ -606,7 +607,7 @@ impl CallerPins {
                     {
                         continue;
                     }
-                    if !ctrl.warmed.load(Ordering::Relaxed)
+                    if ctrl.promotion_delay.load(Ordering::Relaxed) == 0
                         && ctrl.token_owners.load(Ordering::Acquire) == 0
                     {
                         if !self.try_reserve_token(&on_unpin) {
@@ -614,7 +615,7 @@ impl CallerPins {
                             return PromoteOutcome::Exhausted;
                         }
                         on_adopted(chunk);
-                        ctrl.warmed.store(true, Ordering::Relaxed);
+                        ctrl.promotion_delay.store(1, Ordering::Relaxed);
                         ctrl.token_owners.store(UNSTRIPED_OWNER, Ordering::Release);
                         ctrl.phase.store(ChunkCtrl::UNSTRIPED, Ordering::Release);
                         return PromoteOutcome::AdoptedUnstriped;
@@ -722,6 +723,21 @@ impl CallerPins {
         ctrl.pending_drains.fetch_sub(unused, Ordering::AcqRel) == unused
     }
 
+    // A multi-stripe drain writes to each donor stripe. Under pressure,
+    // defer one small read per extra stripe before the next promotion.
+    pub(super) fn defer_small_read(&self, chunk: ChunkId) -> bool {
+        let ctrl = &self.ctrls[chunk.index() as usize];
+        ctrl.promotion_delay.load(Ordering::Relaxed) > 1
+            && ctrl.token_owners.load(Ordering::Acquire) == 0
+            && self.free_tokens.load(Ordering::Relaxed) == 0
+            && ctrl
+                .promotion_delay
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                    (n > 1).then(|| n - 1)
+                })
+                .is_ok()
+    }
+
     fn try_reserve_token(&self, on_unpin: &impl Fn(ChunkId)) -> bool {
         self.try_take_free_token() || self.try_reclaim_idle_chunk(on_unpin)
     }
@@ -781,6 +797,8 @@ impl CallerPins {
             {
                 continue;
             }
+            let stripes = ctrl.enabled_mask.load(Ordering::Relaxed).count_ones();
+            ctrl.promotion_delay.store(stripes, Ordering::Relaxed);
             if self.disable_all_stripes(candidate, ctrl) {
                 // Donor had 0 striped readers: release its physical ChunkTable hold first, then
                 // reuse its token directly unless a live unstriped slice still shares it.
@@ -849,8 +867,8 @@ impl CallerPins {
     #[cfg(all(loom, test, not(feature = "shuttle")))]
     fn warm_for_test(&self, chunk: ChunkId) {
         self.ctrls[chunk.index() as usize]
-            .warmed
-            .store(true, Ordering::Relaxed);
+            .promotion_delay
+            .store(1, Ordering::Relaxed);
     }
 
     #[cfg(test)]
