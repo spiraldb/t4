@@ -2,7 +2,7 @@
 //! PR-gated `arbtest` property tests and deterministic regression tests backed by `t4-models`.
 
 #[cfg(feature = "object-store")]
-#[path = "support/equivalence.rs"]
+#[path = "support/equivalence/mod.rs"]
 mod equivalence;
 
 struct PropertyBudget;
@@ -28,11 +28,17 @@ impl PropertyBudget {
 #[path = "properties/read_plan_properties.rs"]
 mod read_plan_properties;
 
+#[path = "properties/io_lifecycle_properties.rs"]
+mod io_lifecycle_properties;
+
 /// Property 2: `RemoteCache` (runs even under `--no-default-features`) matches `t4-models` across
 /// versioned (`Some(etag)`) and immutable (`None`) handles, memory-only and disk-backed tiers,
 /// small memory pools forcing `CallerPins` copy fallback and disk spillover, and 4 KiB alignment.
 #[path = "properties/remote_cache_properties.rs"]
 mod remote_cache_properties;
+
+#[path = "properties/stalled_peer_properties.rs"]
+mod stalled_peer_properties;
 
 /// Property 1: `T4Caching` (disk-backed AND memory-only) matches `t4_models::ReferenceStore`
 /// across `put`, `put_multipart`, `delete`, external writes, `get`, `get_range`, `get_opts`,

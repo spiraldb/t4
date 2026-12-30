@@ -1,6 +1,6 @@
 //! The fuzz binaries and corpus tests use the same checks.
 
-#[path = "../../tests/support/equivalence.rs"]
+#[path = "../../tests/support/equivalence/mod.rs"]
 #[expect(
     clippy::expect_used,
     clippy::panic,

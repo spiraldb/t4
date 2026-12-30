@@ -5,64 +5,44 @@
 //! Shared `T4Caching` vs `t4_models::ReferenceStore` equivalence runner used by both
 //! `tests/properties.rs` and `fuzz/fuzz_targets/cache_equivalence.rs`.
 
-use std::collections::BTreeMap;
+mod race_store;
+mod scripted_policies;
+
 use std::collections::BTreeSet;
 use std::marker::PhantomData;
-use std::num::NonZeroU8;
 use std::ops::Range;
 use std::pin::pin;
 use std::sync::Arc;
-use std::sync::Mutex;
-use std::sync::MutexGuard;
 use std::task::Context;
 use std::task::Poll;
 use std::task::Waker;
 use std::time::Duration;
 
 use bytes::Bytes;
-use futures_util::future::BoxFuture;
 use futures_util::future::join;
 use futures_util::future::join_all;
-use futures_util::stream::BoxStream;
 use futures_util::stream::TryStreamExt;
-use object_store::CopyOptions;
 use object_store::GetOptions;
-use object_store::GetRange;
-use object_store::GetResult;
-use object_store::ListResult;
-use object_store::MultipartUpload;
 use object_store::ObjectMeta;
 use object_store::ObjectStore;
 use object_store::ObjectStoreExt;
-use object_store::PutMultipartOptions;
 use object_store::PutOptions;
-use object_store::PutPayload;
 use object_store::PutResult;
-use object_store::memory::InMemory;
 use object_store::path::Path;
+pub(super) use race_store::PathReadResult;
+use race_store::RaceStore;
+use race_store::StoreAdapter;
+pub(super) use race_store::WriteIdentity;
+use scripted_policies::PickableChunks;
+use scripted_policies::ScriptedPolicy;
+use scripted_policies::ScriptedReads;
 use t4::FileHandle;
 use t4::T4Caching;
 use t4::T4CachingBuilder;
-use t4::policy::Admit;
-use t4::policy::BlockKey;
-use t4::policy::BlockRead;
-use t4::policy::BlockSource;
-use t4::policy::BlockWrite;
 use t4::policy::ChunkId;
-use t4::policy::DiskHit;
-use t4::policy::IoEvent;
-use t4::policy::LocatedRead;
-use t4::policy::MemoryVictim;
-use t4::policy::PlacementPolicy;
-use t4::policy::PlannedGet;
-use t4::policy::ReadPlan;
-use t4::policy::ReadPolicy;
 use t4::policy::Tier;
-use t4::policy::TierSizes;
-use t4::policy::VictimAction;
 use t4_models::BLOCK_SIZE;
 use t4_models::ByteRange;
-use t4_models::ByteScript;
 use t4_models::FileName;
 use t4_models::ObjectContent;
 use t4_models::Op;
@@ -121,324 +101,6 @@ impl CacheInspector for NoopCacheInspector {
         _expected: &ExpectedVersionBytes<'_>,
     ) -> Result<(), String> {
         Ok(())
-    }
-}
-
-pub(super) struct PathReadResult {
-    outcome: ReadOutcome<Bytes>,
-    observed_meta: Option<ObjectMeta>,
-    // A joined buffer loses the addresses of the original stream chunks.
-    stream_aligned: Option<bool>,
-}
-
-impl PathReadResult {
-    pub(super) fn with_meta(outcome: ReadOutcome<Bytes>, meta: ObjectMeta) -> Self {
-        Self {
-            outcome,
-            observed_meta: Some(meta),
-            stream_aligned: None,
-        }
-    }
-
-    fn observed_etag(&self) -> Option<&str> {
-        self.observed_meta
-            .as_ref()
-            .and_then(|meta| meta.e_tag.as_deref())
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default)]
-pub(super) enum WriteIdentity {
-    #[default]
-    ETag,
-    Version,
-    Untagged,
-}
-
-impl WriteIdentity {
-    fn apply(self, tag: &mut Option<String>, version: &mut Option<String>) {
-        match self {
-            Self::ETag => {}
-            Self::Version => *version = tag.take(),
-            Self::Untagged => *tag = None,
-        }
-    }
-}
-
-/// A marked PUT and each multipart step suspend once before the store can commit.
-/// The fuzz crate lacks async-trait, so these methods use the trait's boxed signatures.
-#[derive(Debug, Default)]
-struct RaceStore {
-    inner: InMemory,
-    // InMemory assigns a fresh ETag to every commit, including copies.
-    identities: Mutex<BTreeMap<String, WriteIdentity>>,
-    missing_version: Mutex<Option<String>>,
-}
-
-#[derive(Clone)]
-struct YieldAfterCommit(bool);
-
-impl std::fmt::Display for RaceStore {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        self.inner.fmt(f)
-    }
-}
-
-impl RaceStore {
-    fn fork(&self) -> InMemory {
-        self.inner.fork()
-    }
-
-    fn expose(identities: &BTreeMap<String, WriteIdentity>, meta: &mut ObjectMeta) {
-        if let Some(identity) = identities.get(meta.e_tag.as_ref().unwrap()) {
-            identity.apply(&mut meta.e_tag, &mut meta.version);
-        }
-    }
-
-    async fn pause() {
-        let mut pending = true;
-        std::future::poll_fn(move |cx| {
-            if std::mem::take(&mut pending) {
-                cx.waker().wake_by_ref();
-                Poll::Pending
-            } else {
-                Poll::Ready(())
-            }
-        })
-        .await;
-    }
-}
-
-#[derive(Debug)]
-struct RaceUpload(Box<dyn MultipartUpload>);
-
-impl MultipartUpload for RaceUpload {
-    fn put_part(&mut self, payload: PutPayload) -> object_store::UploadPart {
-        let part = self.0.put_part(payload);
-        Box::pin(async move {
-            RaceStore::pause().await;
-            part.await
-        })
-    }
-
-    fn complete<'s: 'f, 'f>(&'s mut self) -> BoxFuture<'f, object_store::Result<PutResult>> {
-        Box::pin(async move {
-            RaceStore::pause().await;
-            self.0.complete().await
-        })
-    }
-
-    fn abort<'s: 'f, 'f>(&'s mut self) -> BoxFuture<'f, object_store::Result<()>> {
-        self.0.abort()
-    }
-}
-
-impl ObjectStore for RaceStore {
-    fn put_opts<'s: 'f, 'p: 'f, 'f>(
-        &'s self,
-        path: &'p Path,
-        payload: PutPayload,
-        opts: PutOptions,
-    ) -> BoxFuture<'f, object_store::Result<PutResult>> {
-        Box::pin(async move {
-            let after = opts.extensions.get::<YieldAfterCommit>().map(|flag| flag.0);
-            let identity = opts.extensions.get::<WriteIdentity>().copied();
-            let put = self.inner.put_opts(path, payload, opts);
-            match after {
-                Some(false) => {
-                    Self::pause().await;
-                    put.await
-                }
-                Some(true) => {
-                    let result = put.await;
-                    Self::pause().await;
-                    result
-                }
-                None => {
-                    let mut result = put.await?;
-                    if let Some(identity) = identity {
-                        let tag = result.e_tag.clone().unwrap();
-                        self.identities.lock().unwrap().insert(tag, identity);
-                        identity.apply(&mut result.e_tag, &mut result.version);
-                    }
-                    Ok(result)
-                }
-            }
-        })
-    }
-
-    fn put_multipart_opts<'s: 'f, 'p: 'f, 'f>(
-        &'s self,
-        path: &'p Path,
-        opts: PutMultipartOptions,
-    ) -> BoxFuture<'f, object_store::Result<Box<dyn MultipartUpload>>> {
-        Box::pin(async move {
-            let upload = self.inner.put_multipart_opts(path, opts).await?;
-            Ok(Box::new(RaceUpload(upload)) as Box<dyn MultipartUpload>)
-        })
-    }
-
-    fn get_opts<'s: 'f, 'p: 'f, 'f>(
-        &'s self,
-        path: &'p Path,
-        opts: GetOptions,
-    ) -> BoxFuture<'f, object_store::Result<GetResult>> {
-        Box::pin(async move {
-            if opts.head
-                && let Some(version) = self.missing_version.lock().unwrap().take()
-            {
-                return Err(object_store::Error::Generic {
-                    store: "retry HEAD",
-                    source: version.into(),
-                });
-            }
-            if let Some(version) = &opts.version {
-                Self::pause().await;
-                // InMemory ignores version selectors. Reject a vanished pin before range checks.
-                let current = self.inner.head(path).await;
-                if !current.is_ok_and(|meta| meta.e_tag.as_ref() == Some(version)) {
-                    *self.missing_version.lock().unwrap() = Some(version.clone());
-                    return Err(object_store::Error::NotFound {
-                        path: path.to_string(),
-                        source: "version no longer available".into(),
-                    });
-                }
-            }
-            if opts.if_match.is_some() || opts.if_none_match.is_some() {
-                let mut meta = self.inner.head(path).await?;
-                Self::expose(&self.identities.lock().unwrap(), &mut meta);
-                opts.check_preconditions(&meta)?;
-            }
-            let mut answer = self.inner.get_opts(path, opts).await?;
-            Self::expose(&self.identities.lock().unwrap(), &mut answer.meta);
-            Ok(answer)
-        })
-    }
-
-    fn delete_stream(
-        &self,
-        paths: BoxStream<'static, object_store::Result<Path>>,
-    ) -> BoxStream<'static, object_store::Result<Path>> {
-        self.inner.delete_stream(paths)
-    }
-
-    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
-        let objects = self.inner.list(prefix);
-        let identities = self.identities.lock().unwrap().clone();
-        Box::pin(objects.map_ok(move |mut meta| {
-            Self::expose(&identities, &mut meta);
-            meta
-        }))
-    }
-
-    fn list_with_delimiter<'s: 'f, 'p: 'f, 'f>(
-        &'s self,
-        prefix: Option<&'p Path>,
-    ) -> BoxFuture<'f, object_store::Result<ListResult>> {
-        Box::pin(async move {
-            let mut list = self.inner.list_with_delimiter(prefix).await?;
-            let identities = self.identities.lock().unwrap();
-            for meta in &mut list.objects {
-                Self::expose(&identities, meta);
-            }
-            Ok(list)
-        })
-    }
-
-    fn copy_opts<'s: 'f, 'a: 'f, 'b: 'f, 'f>(
-        &'s self,
-        from: &'a Path,
-        to: &'b Path,
-        opts: CopyOptions,
-    ) -> BoxFuture<'f, object_store::Result<()>> {
-        self.inner.copy_opts(from, to, opts)
-    }
-}
-
-struct StoreAdapter;
-
-impl StoreAdapter {
-    fn path(file: FileName) -> Path {
-        Path::from(file.path_str())
-    }
-
-    fn payload(content: ObjectContent) -> PutPayload {
-        PutPayload::from(Bytes::from(content.whole_bytes()))
-    }
-
-    fn get_range(range: &ByteRange) -> Option<GetRange> {
-        match range {
-            ByteRange::Full => None,
-            ByteRange::Bounded(bounds) => Some(GetRange::Bounded(bounds.clone())),
-            ByteRange::Offset(offset) => Some(GetRange::Offset(*offset)),
-            ByteRange::Suffix(suffix) => Some(GetRange::Suffix(*suffix)),
-        }
-    }
-
-    fn failed_read(error: &object_store::Error) -> PathReadResult {
-        PathReadResult {
-            outcome: store_error_kind!(error).into(),
-            observed_meta: None,
-            stream_aligned: None,
-        }
-    }
-
-    async fn collect_get_result(result: object_store::Result<GetResult>) -> PathReadResult {
-        let got = match result {
-            Ok(got) => got,
-            Err(error) => return Self::failed_read(&error),
-        };
-        let meta = got.meta.clone();
-        let range = got.range.clone();
-        let mut chunks = match got.into_stream().try_collect::<Vec<Bytes>>().await {
-            Ok(chunks) => chunks,
-            Err(error) => return Self::failed_read(&error),
-        };
-        let mut offset = range.start;
-        let mut aligned = true;
-        for chunk in &chunks {
-            aligned &= chunk.is_empty() || chunk.as_ptr() as u64 % PAGE_SIZE == offset % PAGE_SIZE;
-            offset += chunk.len() as u64;
-        }
-        assert_eq!(offset, range.end, "stream length disagrees with {range:?}");
-        let bytes = if chunks.len() <= 1 {
-            chunks.pop().unwrap_or_default()
-        } else {
-            Bytes::from(chunks.concat())
-        };
-        let mut result = PathReadResult::with_meta(ReadOutcome::Bytes { range, bytes }, meta);
-        result.stream_aligned = Some(aligned);
-        result
-    }
-
-    /// Executes `request` through `get`, `get_range`, or `get_opts`, retaining zero-copy
-    /// `Bytes` directly inside [`ReadOutcome`] so caller pins stay live across verification.
-    async fn read(request: &ReadRequest, store: &T4Caching) -> PathReadResult {
-        let path = Self::path(request.file());
-        match request.range() {
-            ByteRange::Full => Self::collect_get_result(store.get(&path).await).await,
-            ByteRange::Bounded(bounds) => match store.get_range(&path, bounds.clone()).await {
-                Ok(bytes) => {
-                    let resolved = bounds.start..bounds.start + bytes.len() as u64;
-                    PathReadResult {
-                        outcome: ReadOutcome::Bytes {
-                            range: resolved,
-                            bytes,
-                        },
-                        observed_meta: None,
-                        stream_aligned: None,
-                    }
-                }
-                Err(error) => Self::failed_read(&error),
-            },
-            other => {
-                let options = GetOptions {
-                    range: Self::get_range(other),
-                    ..GetOptions::default()
-                };
-                Self::collect_get_result(store.get_opts(&path, options).await).await
-            }
-        }
     }
 }
 
@@ -911,8 +573,7 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
         }
         let path = StoreAdapter::path(file);
         let cache = self.cache();
-        let mut opts = PutOptions::default();
-        opts.extensions.insert(YieldAfterCommit(after_commit));
+        let opts = RaceStore::put_options(after_commit);
         let write = cache.put_opts(&path, StoreAdapter::payload(content), opts);
         let mut siblings = Vec::new();
         let observation = async {
@@ -992,7 +653,7 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
         assert_eq!(head.e_tag.as_ref(), Some(&new_tag));
         assert_eq!(head.size, content.size());
         let read = ReadRequest::new(file, ByteRange::Full);
-        let answer = StoreAdapter::read(&read, self.cache()).await;
+        let answer = PathReadResult::read(&read, self.cache()).await;
         assert_eq!(answer.observed_etag(), Some(new_tag.as_str()));
         self.check_answer(&read, &answer);
         self.retire_after_read(&read, &answer);
@@ -1154,8 +815,7 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
         let completed = if multipart {
             Self::poll_budget(self.multipart(&path, content), polls)
         } else {
-            let mut opts = PutOptions::default();
-            opts.extensions.insert(YieldAfterCommit(false));
+            let opts = RaceStore::put_options(false);
             Self::poll_budget(
                 self.cache()
                     .put_opts(&path, StoreAdapter::payload(content), opts),
@@ -1172,7 +832,7 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
             pair => panic!("canceled write changed the store: {pair:?}"),
         }
         let read = ReadRequest::new(file, ByteRange::Full);
-        let answer = StoreAdapter::read(&read, self.cache()).await;
+        let answer = PathReadResult::read(&read, self.cache()).await;
         self.check_answer(&read, &answer);
         self.retire_after_read(&read, &answer);
     }
@@ -1430,12 +1090,12 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
                 }
             }
             Op::Get(read) => {
-                let result = StoreAdapter::read(read, self.cache()).await;
+                let result = PathReadResult::read(read, self.cache()).await;
                 self.check_answer(read, &result);
                 self.retire_after_read(read, &result);
             }
             Op::GiveUp { read, polls } => {
-                let completed = Self::poll_budget(StoreAdapter::read(read, self.cache()), *polls);
+                let completed = Self::poll_budget(PathReadResult::read(read, self.cache()), *polls);
                 if let Some(result) = completed {
                     self.check_answer(read, &result);
                     self.retire_after_read(read, &result);
@@ -1450,7 +1110,7 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
                 let results = join_all(
                     reads
                         .iter()
-                        .map(|read| StoreAdapter::read(read, self.cache())),
+                        .map(|read| PathReadResult::read(read, self.cache())),
                 )
                 .await;
                 for (read, result) in reads.iter().zip(&results) {
@@ -1500,91 +1160,11 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
         result: &PathReadResult,
         require_etag: bool,
     ) {
-        assert!(
-            self.model.allows_path_read(read, &result.outcome),
-            "{read:?} answered {:?}; the model: {:?}",
-            result.outcome,
-            self.model.file(read.file())
-        );
-        if let Some(meta) = &result.observed_meta {
-            assert_eq!(
-                meta.location,
-                StoreAdapter::path(read.file()),
-                "{read:?} returned wrong meta.location {:?}",
-                meta.location
-            );
-            // Assert metadata size, resolved range, and payload parity against a single readable
-            // version even if `meta.e_tag` was stripped.
-            assert!(
-                self.model
-                    .file(read.file())
-                    .readable_for(read.range())
-                    .flatten()
-                    .any(|version| {
-                        version.size() == meta.size
-                            && result.outcome.matches(Some(version), read.range())
-                    }),
-                "{read:?} meta.size {} / outcome {:?} matches no readable version; model: {:?}",
-                meta.size,
-                result.outcome,
-                self.model.file(read.file())
-            );
-            if let Some(e_tag) = meta.e_tag.as_deref() {
-                assert!(meta.version.is_none());
-                assert!(
-                    self.model
-                        .allows_path_read_etag(read.file(), read.range(), e_tag),
-                    "{read:?} returned disallowed ETag {e_tag}; the model: {:?}",
-                    self.model.file(read.file())
-                );
-                let version = self
-                    .model
-                    .version(&read.file().path_str(), e_tag)
-                    .expect("allowed ETag must have a recorded version");
-                assert_eq!(
-                    meta.size,
-                    version.size(),
-                    "{read:?} meta.size {} disagrees with returned ETag {e_tag} size {}",
-                    meta.size,
-                    version.size()
-                );
-                assert!(
-                    result.outcome.matches(Some(version), read.range()),
-                    "{read:?} bytes disagree with returned ETag {e_tag}"
-                );
-            } else if require_etag {
-                let state = self.model.file(read.file());
-                assert!(
-                    state.current_etag().is_none(),
-                    "{read:?} stripped ETag from {meta:?}"
-                );
-                assert_eq!(meta.version.as_deref(), state.current_version());
-                assert!(result.outcome.matches(state.current(), read.range()));
-            }
-        }
-        // Untagged reads and stale misses can forward the store buffer without a cache copy.
-        if self.model.file(read.file()).current_etag().is_some()
-            && self.model.file(read.file()).stale().is_empty()
-            && let ReadOutcome::Bytes { range, bytes } = &result.outcome
-        {
-            match result.stream_aligned {
-                Some(aligned) => assert!(aligned, "{read:?} returned a misaligned stream chunk"),
-                None => PageAlignment::assert_offset(bytes, range.start, "T4Caching path read"),
-            }
-        }
+        result.check(&self.model, read, require_etag);
     }
 
     fn retire_after_read(&mut self, read: &ReadRequest, result: &PathReadResult) {
-        if let Some(e_tag) = result.observed_etag() {
-            self.model.observe_refresh(read.file(), e_tag);
-        } else if result.observed_meta.is_some() {
-            self.model.observe_current(read.file(), true);
-        } else if matches!(result.outcome, ReadOutcome::NotFound) {
-            self.model.observe_not_found(read.file());
-        } else {
-            self.model
-                .observe_unambiguous_path_read(read, &result.outcome);
-        }
+        result.retire_after_read(&mut self.model, read);
     }
 
     /// The harness's own check, so any other failure is the cache's.
@@ -1739,205 +1319,4 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
             }
         }
     }
-}
-
-struct ScriptedPolicy {
-    sizes: TierSizes,
-    script: ByteScript,
-    pickable: Arc<PickableChunks>,
-}
-
-#[derive(Default)]
-struct PickableChunks {
-    memory: Mutex<BTreeSet<u32>>,
-    disk: Mutex<BTreeSet<u32>>,
-}
-
-impl PickableChunks {
-    fn of(&self, tier: Tier) -> MutexGuard<'_, BTreeSet<u32>> {
-        match tier {
-            Tier::Memory => self.memory.lock().unwrap(),
-            Tier::Disk => self.disk.lock().unwrap(),
-        }
-    }
-}
-
-impl ScriptedPolicy {
-    fn new(sizes: TierSizes, script: Vec<u8>, pickable: Arc<PickableChunks>) -> Self {
-        Self {
-            sizes,
-            script: ByteScript::new(script),
-            pickable,
-        }
-    }
-
-    fn next_byte(&self) -> u8 {
-        self.script.next_byte()
-    }
-
-    fn chunk_count(&self, tier: Tier) -> u32 {
-        match tier {
-            Tier::Memory => self.sizes.memory_chunks().get(),
-            Tier::Disk => self.sizes.disk_chunks().map_or(0, |n| n.get()),
-        }
-    }
-
-    fn heard(&self, tier: Tier, chunk: ChunkId) {
-        assert!(
-            chunk.index() < self.chunk_count(tier),
-            "the cache named {chunk:?}, past the {tier:?} tier's {} chunks",
-            self.chunk_count(tier)
-        );
-    }
-
-    fn pick(&self, tier: Tier, count: usize) -> Vec<ChunkId> {
-        let tier_chunks = self.chunk_count(tier);
-        if tier_chunks == 0 || count == 0 {
-            return Vec::new();
-        }
-        let mut admitted = self.pickable.of(tier);
-        let wanted = match self.next_byte() {
-            0..32 => 0,
-            byte => usize::from(byte)
-                .checked_rem(count)
-                .map_or(0, |extra| 1 + extra),
-        };
-        (0..wanted)
-            .map(|_| {
-                let byte = self.next_byte();
-                if byte < 0xC0 && !admitted.is_empty() {
-                    let picked = *admitted
-                        .iter()
-                        .nth(usize::from(byte) % admitted.len())
-                        .unwrap();
-                    admitted.remove(&picked);
-                    ChunkId::new(picked)
-                } else {
-                    ChunkId::new(u32::from(byte) % tier_chunks)
-                }
-            })
-            .collect()
-    }
-
-    fn next_admit(&self) -> Admit {
-        match self.next_byte() % 4 {
-            0 => Admit::Memory,
-            1 => Admit::Disk,
-            2 => Admit::Discard,
-            _ => Admit::Bypass,
-        }
-    }
-}
-
-impl PlacementPolicy for ScriptedPolicy {
-    fn on_memory_hit(&self, chunk: ChunkId, _read: &BlockRead<'_>) {
-        self.heard(Tier::Memory, chunk);
-    }
-
-    fn on_disk_hit(&self, chunk: ChunkId, _read: &BlockRead<'_>) -> DiskHit {
-        self.heard(Tier::Disk, chunk);
-        if self.next_byte().is_multiple_of(2) {
-            DiskHit::Stay
-        } else {
-            DiskHit::Promote
-        }
-    }
-
-    fn on_remote_read(&self, _read: &BlockRead<'_>) -> Admit {
-        self.next_admit()
-    }
-
-    fn on_write(&self, _write: &BlockWrite<'_>) -> Admit {
-        self.next_admit()
-    }
-
-    fn on_admit(&self, tier: Tier, chunk: ChunkId, _block: BlockKey) {
-        self.heard(tier, chunk);
-        self.pickable.of(tier).insert(chunk.index());
-    }
-
-    fn pick_memory_victims(&self, count: usize) -> Vec<MemoryVictim> {
-        self.pick(Tier::Memory, count)
-            .into_iter()
-            .map(|chunk| {
-                let action = if self.next_byte().is_multiple_of(2) {
-                    VictimAction::ToDisk
-                } else {
-                    VictimAction::Drop
-                };
-                MemoryVictim::new(chunk, action)
-            })
-            .collect()
-    }
-
-    fn pick_disk_victims(&self, count: usize) -> Vec<ChunkId> {
-        self.pick(Tier::Disk, count)
-    }
-
-    fn spill_to_disk_when_memory_full(&self) -> bool {
-        self.sizes.disk_chunks().is_some() && self.next_byte().is_multiple_of(2)
-    }
-}
-
-/// Many of its plans are ones the cache must refuse: `LocatedRead::accepts` is under test.
-struct ScriptedReads {
-    script: ByteScript,
-}
-
-impl ScriptedReads {
-    fn new(script: Vec<u8>) -> Self {
-        Self {
-            script: ByteScript::new(script),
-        }
-    }
-}
-
-impl ReadPolicy for ScriptedReads {
-    fn plan(&self, read: &LocatedRead<'_>) -> ReadPlan {
-        let blocks = read.blocks();
-        let choice = self.script.next_byte();
-        if choice.is_multiple_of(2) {
-            let race = NonZeroU8::new(1 + self.script.next_byte() % 3).unwrap();
-            let mut runs: Vec<_> = read.remote_runs().collect();
-            if choice & 2 == 0 && !runs.is_empty() {
-                // Bridge hits and bypasses only when the race beats every in-flight request.
-                let wide = blocks.start.saturating_sub(1)..(blocks.end + 1).min(read.file_blocks());
-                if wide.clone().all(|block| {
-                    !matches!(read.source(block),
-                    Some(BlockSource::InFlight { requests }) if requests >= u32::from(race.get()))
-                }) {
-                    runs = vec![wide];
-                }
-            }
-            if choice & 8 != 0
-                && let Some(last) = runs.last_mut()
-                && last.len() > 1
-            {
-                let end = last.end;
-                last.end -= 1;
-                runs.push(end - 1..end);
-            }
-            if choice & 4 != 0 {
-                runs.reverse();
-            }
-            return ReadPlan::new(
-                runs.into_iter()
-                    .map(|run| PlannedGet::new(run, race))
-                    .collect(),
-            );
-        }
-        let starts = blocks.len() as u32 + 2;
-        let gets = (0..self.script.next_byte() % 4)
-            .map(|_| {
-                let start =
-                    blocks.start.saturating_sub(1) + u32::from(self.script.next_byte()) % starts;
-                let end = start + u32::from(self.script.next_byte()) % 4;
-                let race = NonZeroU8::new(self.script.next_byte() % 3 + 1).expect("1 to 3");
-                PlannedGet::new(start..end, race)
-            })
-            .collect();
-        ReadPlan::new(gets)
-    }
-
-    fn on_io(&self, _event: &IoEvent<'_>) {}
 }
