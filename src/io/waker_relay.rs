@@ -9,6 +9,23 @@ use crate::io::sync::atomic::{AtomicU8, Ordering};
 use crate::io::sync::thread;
 use crate::io::sync::{Mutex, catch_foreign_unwind, mpsc};
 
+/// Crossbeam 0.5.17 spins and yields before `recv` parks on an empty channel.
+/// At QD=1 the worker and the relay can both pay this cost after a read.
+/// A single-arm `select!` expands to `recv`. The reusable `Select::select`
+/// tries once before it registers the waiter.
+pub(super) fn parked_messages<T>(rx: &mpsc::Receiver<T>) -> impl Iterator<Item = T> + '_ {
+    #[cfg(all(feature = "shuttle", any(test, t4_simulated)))]
+    {
+        rx.iter()
+    }
+    #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
+    {
+        let mut select = crossbeam_channel::Select::new();
+        select.recv(rx);
+        std::iter::from_fn(move || select.select().recv(rx).ok())
+    }
+}
+
 /// Wraps an internal `t4`-owned [`Waker`] (such as `ClientReads`'s `FuturesUnordered` session task
 /// waker, which only enqueues onto an internal lock-free MPSC list and rings `SessionWaker`'s
 /// nonblocking socketpair) so [`WakerRelay`] delivers it inline on the completing worker thread
@@ -164,7 +181,7 @@ impl WakerRelay {
         thread::Builder::new()
             .name(self.thread_name.into())
             .spawn(move || {
-                while let Ok(first) = rx.recv() {
+                for first in parked_messages(&rx) {
                     first.deliver();
                     while let Ok(more) = rx.try_recv() {
                         more.deliver();

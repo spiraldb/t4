@@ -470,6 +470,13 @@ impl<D: IoDriver> BackendLoop<D> {
 
     #[cfg(any(unix, test, all(feature = "shuttle", t4_simulated)))]
     pub(crate) fn run(mut self) {
+        // The selector borrows a handle across mutable calls on the backend.
+        // Both handles consume the same queue on this thread.
+        #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
+        let idle_rx = self.receiver.clone();
+        #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
+        let mut idle_requests = super::waker_relay::parked_messages(&idle_rx);
+
         loop {
             self.poll_completions(true);
             self.flush_completions();
@@ -484,12 +491,12 @@ impl<D: IoDriver> BackendLoop<D> {
                 if self.receiver_disconnected {
                     return;
                 }
-                match self.receiver.recv() {
-                    Ok(request) => self.pending_request = Some(request),
-                    Err(_) => {
-                        self.receiver_disconnected = true;
-                        return;
-                    }
+                #[cfg(all(feature = "shuttle", any(test, t4_simulated)))]
+                let mut idle_requests = self.receiver.iter();
+                self.pending_request = idle_requests.next();
+                if self.pending_request.is_none() {
+                    self.receiver_disconnected = true;
+                    return;
                 }
             } else {
                 let request_rx = (!self.receiver_disconnected
@@ -935,6 +942,68 @@ impl<D: IoDriver> Drop for BackendLoop<D> {
             drop(queued);
         }
     }
+}
+
+#[cfg(all(unix, test))]
+#[test]
+fn successive_single_reads_wake_only_marked_tasks_on_the_worker() {
+    use crate::io::io_worker::IoWorker;
+    use crate::io::sync::thread;
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::Arc as StdArc;
+    use std::task::{Context, Wake};
+
+    struct RecordThread(mpsc::Sender<String>);
+
+    impl Wake for RecordThread {
+        fn wake(self: StdArc<Self>) {
+            self.0
+                .send(thread::current().name().unwrap().to_owned())
+                .unwrap();
+        }
+    }
+
+    crate::io::test_schedule::TestSchedule::check(|| {
+        #[cfg(feature = "shuttle")]
+        let file = crate::io::file_system::FileSystem::default()
+            .open_cache_file(std::path::Path::new("qd1"), false)
+            .unwrap();
+        #[cfg(not(feature = "shuttle"))]
+        let file = crate::io::file_system::OpenFile::from(tempfile::tempfile().unwrap());
+        file.set_size(crate::PAGE_SIZE_U64).unwrap();
+        let worker = IoWorker::new(std::num::NonZeroU32::MIN, vec![file]).unwrap();
+        let mut relayed = 0;
+        for inline in [false, true, false, true] {
+            let pause = worker.pausing_next_read();
+            let page = AlignedBuf::new_zeroed(crate::PAGE_SIZE_NZ_U32).unwrap();
+            let mut read = worker.read_at(page, FilePosition::new(0, 0)).unwrap();
+            pause.wait_until_started();
+            let (tx, rx) = mpsc::channel();
+            let mut waker = Waker::from(StdArc::new(RecordThread(tx)));
+            let expected = if inline {
+                waker = WakerRelay::inline_safe_waker(waker);
+                "t4-io-worker"
+            } else {
+                relayed += 1;
+                "t4-io-waker"
+            };
+            assert!(
+                Pin::new(&mut read)
+                    .poll(&mut Context::from_waker(&waker))
+                    .is_pending()
+            );
+            drop(waker);
+            pause.resume();
+            assert_eq!(rx.recv().unwrap(), expected);
+            assert_eq!(worker.relayed_read_wakes(), relayed);
+            let result = Pin::new(&mut read).poll(&mut Context::from_waker(Waker::noop()));
+            assert!(matches!(
+                result,
+                std::task::Poll::Ready(Ok((_, crate::PAGE_SIZE)))
+            ));
+        }
+    });
 }
 
 #[cfg(all(test, any(feature = "shuttle", feature = "simulation")))]
