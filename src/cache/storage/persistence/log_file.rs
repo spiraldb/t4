@@ -611,7 +611,7 @@ impl LogChanges<'_> {
         id: FileVersionId,
     ) -> bool {
         if self.accepts_version(id) {
-            return true;
+            return self.block_write_capacity() != 0;
         }
         if !self.try_new_paths(paths) {
             return false;
@@ -624,13 +624,31 @@ impl LogChanges<'_> {
         self.accepts_version(id)
     }
 
+    /// A foreground refusal must still wake the sole writer when the retry falls due.
+    /// The writer checks the byte limit again before it selects disk victims.
+    pub(in crate::cache::storage) fn can_queue_block(&mut self) -> bool {
+        if self.block_write_capacity() != 0 {
+            return true;
+        }
+        self.append.as_mut().is_some_and(|append| {
+            append.count_attempt();
+            append.retry_due()
+        })
+    }
+
+    pub(in crate::cache::storage) fn block_write_capacity(&self) -> usize {
+        self.append.as_ref().map_or(0, |append| {
+            append.block_write_capacity(self.log.max_log_bytes.get())
+        })
+    }
+
     /// A refused batch still advances the retry after registrations stop.
     pub(in crate::cache::storage) fn try_new_paths(&mut self, paths: &PathTable) -> bool {
         let Some(append) = self.append.as_mut() else {
             return false;
         };
         if !append.accepts_new_paths(self.log.max_log_bytes.get(), paths.capacity().get()) {
-            append.count_path_attempt();
+            append.count_attempt();
             return false;
         }
         append.accepts_entries()
@@ -676,7 +694,7 @@ impl LogChanges<'_> {
         append.known_versions.get(&version.get()).copied()
     }
 
-    /// The writer can publish a block only while the log accepts entries for its version.
+    /// Registration survives a pause in block writes.
     pub(in crate::cache::storage) fn accepts_version(&self, version: FileVersionId) -> bool {
         self.append.as_ref().is_some_and(|append| {
             append.accepts_entries() && append.known_versions.contains_key(&version.get())
@@ -1047,7 +1065,7 @@ impl LogAppend {
     }
 
     fn queue_path(&mut self, path: &[u8], e_tag: &str, version: FileVersion) {
-        self.count_path_attempt();
+        self.count_attempt();
         self.registered_versions = self.registered_versions.saturating_add(1);
         Self::insert_known(&mut self.known_versions, version);
         let latest = PathStamp {
@@ -1077,31 +1095,58 @@ impl LogAppend {
         base_versions.saturating_add(new_path_budget)
     }
 
-    fn count_path_attempt(&mut self) {
+    fn count_attempt(&mut self) {
         if let Some(retry) = &mut self.retry {
             retry.paths_left = retry.paths_left.saturating_sub(1);
         }
     }
 
-    /// Keep space for one retry interval even with a small byte threshold.
+    /// Reserve one record header for the batch. Free records can always exceed this limit.
+    fn block_write_capacity(&self, max_log_bytes: u64) -> usize {
+        if !self.accepts_entries() {
+            return 0;
+        }
+        if self.retry.is_none() {
+            return usize::MAX;
+        }
+        let bytes = max_log_bytes.max(self.base_bytes);
+        let limit = bytes.saturating_add(bytes.max(1 << 20));
+        let remaining = limit.saturating_sub(self.appended_bytes);
+        let body = remaining.saturating_sub(DiskLog::RECORD_HEADER_LEN as u64);
+        let add = LogEntry::Add {
+            version: 0,
+            index: 0,
+            chunk: 0,
+        };
+        usize::try_from(body / add.encoded_len() as u64).unwrap_or(usize::MAX)
+    }
+
     fn accepts_new_paths(&self, max_log_bytes: u64, paths_capacity: usize) -> bool {
         if self.retry.is_none() {
             return true;
         }
-        let bytes = max_log_bytes.max(self.base_bytes);
         let versions = self.registered_version_threshold(paths_capacity);
         let paths = self.logged_paths_limit(paths_capacity);
-        self.appended_bytes < bytes.saturating_add(bytes.max(1 << 20))
+        self.block_write_capacity(max_log_bytes) != 0
             && self.registered_versions < versions.saturating_mul(2)
             && self.logged_paths.len() < paths.saturating_mul(2)
     }
 
+    fn retry_due(&self) -> bool {
+        self.state == AppendState::Active
+            && self.compaction.is_none()
+            && self
+                .retry
+                .as_ref()
+                .is_some_and(|retry| self.appended_bytes >= retry.bytes || retry.paths_left == 0)
+    }
+
     fn needs_compaction(&self, max_log_bytes: u64, paths_capacity: usize) -> bool {
+        if self.retry.is_some() {
+            return self.retry_due();
+        }
         if self.state != AppendState::Active || self.compaction.is_some() {
             return false;
-        }
-        if let Some(retry) = &self.retry {
-            return self.appended_bytes >= retry.bytes || retry.paths_left == 0;
         }
         self.appended_bytes >= max_log_bytes.max(self.base_bytes)
             || self.registered_versions >= self.registered_version_threshold(paths_capacity)

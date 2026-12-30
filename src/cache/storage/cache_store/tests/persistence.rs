@@ -577,6 +577,89 @@ fn persistent_temporary_log_failure_bounds_churn_and_preserves_warm_blocks() {
 }
 
 #[test]
+fn registered_block_churn_stops_at_the_byte_limit_and_recovers_without_a_new_path() {
+    TestSchedule::check(|| {
+        let mut fixture = TruncationFixture::new(3);
+        fixture.max_paths = NonZeroUsize::new(512);
+        let (cache, policy) = fixture.open_with_max_log_bytes(1, 512, Admit::Disk);
+        let files = &cache.tiers.disk().files;
+        let tmp = Path::new("cache.log.tmp");
+        fixture.file_system.fail_writes_to(tmp);
+        let limit = fixture.size("cache.log") + 512 + MIB;
+
+        // Seed just under one MiB in one flush. Only registered blocks churn after that.
+        let tag = "x".repeat(1024);
+        {
+            let mut changes = files.log_changes().unwrap();
+            for i in 0..505 {
+                let path = format!("{i:01024}");
+                let (version, _) = cache.tiers.paths.name(path.as_bytes(), &tag, 8);
+                changes.path(path.as_bytes(), &tag, version);
+            }
+            changes.flush().unwrap();
+        }
+        let hot = cache.resolve(b"hot", Some(&tag), MIB + 8).unwrap();
+        let data = vec![7; MIB as usize + 8];
+        read_through(&cache, &hot, &data, 0..MIB);
+        let first = disk_chunk(&cache, &hot, 0);
+        let other = cache.resolve(b"other", Some("v1"), 8).unwrap();
+        read_through(&cache, &other, &[9; 8], 0..8);
+        disk_chunk(&cache, &other, 0);
+
+        let read_tail = || {
+            assert_eq!(read_through(&cache, &hot, &data, MIB..MIB + 8).0, [7; 8]);
+            location(&cache, &hot, 1)
+        };
+        let mut evictions = 0;
+        while let Some(Location::Disk(chunk)) = read_tail() {
+            assert!(cache.tiers.evict_from_disk(chunk));
+            evictions += 1;
+            assert!(evictions < 64, "the writer kept reusing the same chunk");
+        }
+        assert!(evictions > 1);
+        files.flush_log();
+        let stopped = fixture.size("cache.log");
+        assert!((limit - 64..=limit + 17).contains(&stopped));
+        for _ in 0..128 {
+            assert_eq!(read_tail(), None);
+        }
+        files.flush_log();
+        assert_eq!(fixture.size("cache.log"), stopped);
+        assert_eq!(disk_chunk(&cache, &hot, 0), first);
+        assert!(files.log_retains_version(hot.version().id()));
+
+        // Retirement flushes both frees even after the writer refused another Add.
+        assert!(cache.tiers.evict_from_disk(first));
+        cache.forget_path(b"other", PathRetirement::All);
+        cache.wait_for_disk_writes();
+        assert!(fixture.size("cache.log") > stopped);
+        assert!(files.replay_log().unwrap().versions().is_empty());
+        cache.check_at_rest().unwrap();
+
+        // Only RAM victims drive the retry. The writer must wake even without new paths.
+        let alternate = cache.resolve(b"alternate", Some("v1"), 8).unwrap();
+        policy.set_admit(Admit::Memory);
+        fixture.file_system.allow_writes_to(tmp);
+        for _ in 0..34 {
+            read_tail();
+            read_through(&cache, &alternate, &[1; 8], 0..8);
+            if fixture.size("cache.log") < MIB {
+                break;
+            }
+        }
+        assert!(fixture.size("cache.log") < MIB);
+        policy.set_admit(Admit::Disk);
+        assert!(matches!(read_tail(), Some(Location::Disk(_))));
+        files.flush_log();
+        let replay = files.replay_log().unwrap();
+        assert!(replay.versions().iter().any(|entry| {
+            entry.version() == hot.version() && entry.blocks() == [(1, disk_chunk(&cache, &hot, 1))]
+        }));
+        cache.check_at_rest().unwrap();
+    });
+}
+
+#[test]
 fn consecutive_failed_data_writes_still_trigger_online_compaction() {
     let block_data = vec![0x64u8; MIB as usize];
     TestSchedule::once(move || {

@@ -53,9 +53,9 @@ impl Tiers {
             };
             let version = moving.block().file_version();
             let eligible = if registered_only {
-                files
-                    .log_changes()
-                    .is_some_and(|log| log.accepts_version(version))
+                files.log_changes().is_some_and(|log| {
+                    log.block_write_capacity() != 0 && log.accepts_version(version)
+                })
             } else {
                 files.can_persist_version(&self.paths, version)
             };
@@ -94,11 +94,15 @@ impl Tiers {
             }));
         });
         discard_all(retired);
-        if flushed.is_err() {
+        let Ok(capacity) = flushed else {
             drop(headroom);
             discard_all(moves);
             self.retire_unreachable();
             return;
+        };
+        // The flush includes previous Adds and any frees from victim selection.
+        if moves.len() > capacity {
+            discard_all(moves.split_off(capacity));
         }
         let (moves, writes): (Vec<_>, Vec<_>) = moves
             .into_iter()
@@ -213,7 +217,11 @@ impl Tiers {
         let mut pending = moves.into_iter();
         let mut moving;
         let mut changes = self.changes_guard();
-        for (next, writer, _) in &mut pending {
+        // A foreground retirement can flush frees while the data writes run.
+        let capacity = changes
+            .log()
+            .map_or(usize::MAX, |log| log.block_write_capacity());
+        for (next, writer, _) in pending.by_ref().take(capacity) {
             moving = next;
             let block = moving.block();
             let on_disk = writer.publish(block);
@@ -236,6 +244,10 @@ impl Tiers {
             }
         }
         drop(changes);
+        for (moving, writer, _) in pending {
+            drop(writer);
+            self.discard_unwritten(moving);
+        }
         for landed in landed_to_finish {
             self.finish_landed(landed);
         }

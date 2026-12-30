@@ -390,20 +390,18 @@ impl CacheFiles {
         })
     }
 
+    /// Return the number of blocks that the log can accept after the flush.
     pub(in crate::cache::storage) fn flush_batch_paths(
         &self,
         paths: &PathTable,
         retain: impl FnOnce(&mut dyn FnMut(FileVersionId) -> bool),
-    ) -> Result<()> {
+    ) -> Result<usize> {
         let Some(mut changes) = self.log_changes() else {
-            return Ok(());
+            return Ok(usize::MAX);
         };
         retain(&mut |version| changes.ensure_path(paths, version));
-        let flushed = changes.flush();
-        if flushed.is_err() {
-            self.chunks.close();
-        }
-        flushed.map_err(Into::into)
+        changes.flush().inspect_err(|_| self.chunks.close())?;
+        Ok(changes.block_write_capacity())
     }
 
     pub(in crate::cache::storage) fn retire_logged_versions(
@@ -535,6 +533,9 @@ impl CacheFiles {
                 .headroom
                 .as_ref()
                 .is_none_or(|headroom| headroom.can_take(len))
+            && self
+                .log_changes()
+                .is_none_or(|mut log| log.can_queue_block())
     }
 
     pub(in crate::cache::storage) fn begin_disk_batch(&self) -> DiskBatchHeadroom<'_> {
