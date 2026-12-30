@@ -49,7 +49,15 @@ impl FuzzedSession {
             .collect::<arbitrary::Result<_>>()?;
         let mut steps = Vec::new();
         while !u.is_empty() && steps.len() < most_steps {
-            steps.push(Self::step(u)?);
+            let kind = u.int_in_range(0..=24)?;
+            if kind == 20 && most_steps - steps.len() >= 4 {
+                steps.extend(FuzzedStep::oversized_during_fetch(
+                    Self::call(u)?,
+                    Self::read(u)?,
+                ));
+            } else {
+                steps.push(Self::step(u, kind)?);
+            }
         }
         Ok(Self::new(seed, hello, steps, reads).with_transport(coalescing, fence))
     }
@@ -72,8 +80,8 @@ impl FuzzedSession {
         })
     }
 
-    fn step(u: &mut Unstructured<'_>) -> arbitrary::Result<FuzzedStep> {
-        Ok(match u.int_in_range(0..=24)? {
+    fn step(u: &mut Unstructured<'_>, kind: u8) -> arbitrary::Result<FuzzedStep> {
+        Ok(match kind {
             14..=16 => Self::retire(u)?,
             17 | 18 => {
                 let read = Self::read(u)?;
@@ -194,6 +202,10 @@ impl FuzzedSession {
                 byte: u.arbitrary()?,
             },
             12 | 13 => FuzzedStep::Fence,
+            19 | 20 => FuzzedStep::Oversized {
+                call: Self::call(u)?,
+                read: Self::read(u)?,
+            },
             _ => FuzzedStep::Proceed {
                 read: Self::read(u)?,
                 file: u.int_in_range(0..=3)?,

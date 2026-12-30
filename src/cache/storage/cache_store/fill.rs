@@ -205,7 +205,7 @@ impl FetchedBlocks<'_> {
     pub(in crate::cache) fn abort_oversized(&self, merged: bool) {
         let first_end = (u64::from(self.first) + 1) * BLOCK_SIZE_U64;
         if merged || (first_end < self.range.end && self.range.start + self.received >= first_end) {
-            let path = self.provisional.as_ref().map(|lease| lease.path.as_ref());
+            let path = self.provisional.as_ref().map(|lease| lease.path());
             self.tiers.retire_oversized_fetch(self.version.id(), path);
         }
     }

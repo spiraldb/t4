@@ -56,6 +56,7 @@ mod hostile_executor;
 mod proxy_faults;
 mod workload;
 
+use proxy_faults::RequestFault;
 use workload::ChaosWorkload;
 
 /// Deterministic SplitMix64 generator with zero entropy so every failure replays identically.
@@ -279,6 +280,23 @@ struct VersionRecord {
     payload: PayloadId,
     meta: ObjectMeta,
     attributes: Attributes,
+}
+
+impl PayloadId {
+    fn bytes(self, catalog: &VersionCatalog) -> Bytes {
+        catalog.payload(self.path_idx, self.version).clone()
+    }
+}
+
+impl VersionRecord {
+    fn bytes(&self, catalog: &VersionCatalog) -> Bytes {
+        self.payload.bytes(catalog)
+    }
+
+    fn into_object(self, catalog: &VersionCatalog) -> (ObjectMeta, Bytes) {
+        let bytes = self.bytes(catalog);
+        (self.meta, bytes)
+    }
 }
 
 #[derive(Default)]
@@ -529,9 +547,7 @@ impl LinearizabilityOracle {
         let was_local = hist.last_origin == Some(MutationOrigin::LocalCache);
         let bytes = hist.current_seq.map(|seq| {
             let rec = hist.by_seq.get(&seq).expect("current seq recorded");
-            self.catalog()
-                .payload(rec.payload.path_idx, rec.payload.version)
-                .clone()
+            rec.bytes(self.catalog())
         });
         (bytes, was_local)
     }
@@ -573,6 +589,7 @@ impl MidStreamErrorKind {
     }
 }
 
+#[derive(Clone)]
 enum ProxyFault {
     MidStreamError {
         first_chunk_bytes: usize,
@@ -584,6 +601,9 @@ enum ProxyFault {
     OversizedBody {
         extra_bytes: usize,
     },
+    /// Keep the requested headers but send bytes from offset zero.
+    ShiftedBody(Bytes),
+    EmptyChunks(usize),
     /// The proxy returns the wrong range and a body that matches that range.
     WrongRange(Range<u64>),
     /// Simulates an upstream proxy returning a mismatched ETag on a range GET while ignoring
@@ -952,6 +972,24 @@ impl ChaosObjectStore {
                 tail.resize(tail.len() + extra_bytes.max(1), 0xEE);
                 stream::iter([Ok(first), Ok(Bytes::from(tail))]).boxed()
             }
+            ProxyFault::ShiftedBody(full) => {
+                assert!(range.start > 0);
+                let split = body.len();
+                let shifted = full.slice(..range.end as usize);
+                stream::iter([Ok(shifted.slice(..split)), Ok(shifted.slice(split..))]).boxed()
+            }
+            ProxyFault::EmptyChunks(count) => {
+                let empty = || std::iter::repeat_n(Bytes::new(), count);
+                let split = body.len() / 2;
+                stream::iter(
+                    empty()
+                        .chain([body.slice(..split)])
+                        .chain(empty())
+                        .chain([body.slice(split..)])
+                        .map(Ok),
+                )
+                .boxed()
+            }
             ProxyFault::WrongRange(wrong) => {
                 let full = self
                     .read_backing_direct(location)
@@ -1040,7 +1078,8 @@ impl ObjectStore for ChaosObjectStore {
             }
         }
 
-        let mut fault = if head {
+        let request = options.extensions.get::<Arc<RequestFault>>().cloned();
+        let mut fault = if head || request.is_some() {
             None
         } else {
             self.next_fault(location, &options)
@@ -1107,16 +1146,22 @@ impl ObjectStore for ChaosObjectStore {
         let extensions = answer.extensions.clone();
         let body = answer.bytes().await?;
 
-        let fault = fault.or_else(|| {
-            (chaos
-                && self.inject_chaos_stream_errors.load(Ordering::Acquire)
-                && body.len() >= 1024
-                && self.rng.chance(1, 14))
-            .then(|| ProxyFault::MidStreamError {
-                first_chunk_bytes: 512,
-                kind: MidStreamErrorKind::Generic,
+        // Only a successful origin GET consumes this request's fault. A warm hit,
+        // a competing worker and a rejected precondition cannot consume it.
+        let fault = if let Some(request) = request {
+            request.inject()
+        } else {
+            fault.or_else(|| {
+                (chaos
+                    && self.inject_chaos_stream_errors.load(Ordering::Acquire)
+                    && body.len() >= 1024
+                    && self.rng.chance(1, 14))
+                .then(|| ProxyFault::MidStreamError {
+                    first_chunk_bytes: 512,
+                    kind: MidStreamErrorKind::Generic,
+                })
             })
-        });
+        };
 
         if let Some(fault) = fault {
             let rebuilt = GetResult {

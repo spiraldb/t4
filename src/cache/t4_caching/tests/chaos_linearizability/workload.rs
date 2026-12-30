@@ -234,6 +234,8 @@ impl ChaosWorkload {
                 .with_max_log_bytes(512)
                 .with_max_tracked_paths(2)
                 .with_write_through_limit(2 * MIB)
+                // A merged GET would join a FaultyRead's block with a neighbor's.
+                .with_waiting_gets_merged(0)
                 .with_direct_io(false),
         )
     }
@@ -488,6 +490,7 @@ struct RetainedRead {
 enum ChaosOp {
     Get,
     ConditionalRead,
+    FaultyRead,
     GetRange,
     GetRanges,
     Head,
@@ -512,9 +515,10 @@ enum ChaosOp {
 }
 
 impl ChaosOp {
-    const RANDOM: [Self; 21] = [
+    const RANDOM: [Self; 22] = [
         Self::Get,
         Self::ConditionalRead,
+        Self::FaultyRead,
         Self::GetRange,
         Self::GetRanges,
         Self::Head,
@@ -558,6 +562,67 @@ struct ChaosWorker {
 }
 
 impl ChaosWorker {
+    fn faulty_read(&self, store: &T4Caching, actor: usize, idx: usize) {
+        let token = self.oracle.uncontended_token(idx);
+        let (bytes_floor, meta_floor) = self.oracle.floors(actor, idx);
+        let Some(version) = self.oracle.current(idx) else {
+            return;
+        };
+        let (meta, full) = version.into_object(self.oracle.catalog());
+        let fault = match self.rng.below(6) {
+            0 => ProxyFault::ShiftedBody(full),
+            1 => ProxyFault::TruncatedBody { trim_bytes: 1 },
+            2 => ProxyFault::OversizedBody { extra_bytes: 1 },
+            3 => ProxyFault::MismatchedEtagResponse {
+                bogus_etag: "different".into(),
+            },
+            4 => ProxyFault::EmptyChunks(64),
+            _ => ProxyFault::EmptyChunks(65),
+        };
+        let start = if meta.size > MIB { MIB } else { 1024 };
+        let range = start..start + 2048;
+        let path = &meta.location;
+        let mut opts = GetOptions::new()
+            .with_if_match(meta.e_tag.clone())
+            .with_range(Some(range.clone()));
+        // A cold second block exercises cache admission. Forward shorter ranges
+        // so the cache cannot round the origin request down to offset zero.
+        let cached = start == MIB && matches!(fault, ProxyFault::ShiftedBody(_));
+        for attempt in [Some(fault), None] {
+            let forward = attempt.is_some() && !cached;
+            if !forward {
+                // Replace any unverified wrong-size hint from ReadListedWrongSize.
+                store.open_listed(meta.clone());
+            }
+            opts.if_none_match = forward.then(|| "other".into());
+            let request = RequestFault::new(attempt);
+            opts.extensions.insert(Arc::clone(&request));
+            let result = self.exec.drive(async {
+                let answer = store.get_opts(path, opts.clone()).await?;
+                assert_eq!(answer.meta.e_tag, meta.e_tag);
+                assert_eq!(answer.range, range);
+                self.oracle
+                    .verify_answer(idx, &answer, meta_floor, !forward);
+                answer.bytes().await
+            });
+            request.verify(
+                &result,
+                forward,
+                token.is_some_and(|t| self.oracle.remained_uncontended(idx, t)),
+            );
+            if let Ok(bytes) = result {
+                self.oracle.verify_read_bytes(
+                    idx,
+                    Some(range.clone()),
+                    meta.e_tag.as_deref(),
+                    &bytes,
+                    bytes_floor,
+                    "fault or clean retry",
+                );
+            }
+        }
+    }
+
     fn conditional_read(
         &self,
         store: &T4Caching,
@@ -861,6 +926,7 @@ impl ChaosWorker {
             (1, 1) => (0, ChaosOp::ReadListedWrongSize),
             (1, 2) => (0, ChaosOp::ReadListedUntagged),
             (2, 1) => (0, ChaosOp::DeleteStream),
+            (2, 0 | 2) => (1 + self.worker_id, ChaosOp::FaultyRead),
             _ if self.retained.is_some() && self.rng.chance(3, 4) => {
                 (self.retained.as_ref().unwrap().idx, ChaosOp::ResumeRetained)
             }
@@ -905,6 +971,7 @@ impl ChaosWorker {
                     Self::assert_allowed_transient_error(res.unwrap_err());
                 }
             }
+            ChaosOp::FaultyRead => self.faulty_read(store, actor_id, path_idx),
             ChaosOp::ConditionalRead => {
                 self.conditional_read(
                     store,

@@ -8,3 +8,6 @@ pub use script::FuzzedPath;
 pub use script::FuzzedSpan;
 pub use script::FuzzedStep;
 pub(in crate::cache) use shared_files::SharedFiles;
+
+#[cfg(test)]
+mod tests;

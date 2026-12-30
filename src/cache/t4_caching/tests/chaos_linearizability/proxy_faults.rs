@@ -1,5 +1,63 @@
 use super::*;
 
+/// The request and its origin share this receipt through GetOptions::extensions.
+pub(super) struct RequestFault {
+    fault: Option<ProxyFault>,
+    served: AtomicBool,
+}
+
+impl RequestFault {
+    pub(super) fn new(fault: Option<ProxyFault>) -> Arc<Self> {
+        Arc::new(Self {
+            fault,
+            served: AtomicBool::new(false),
+        })
+    }
+
+    pub(super) fn inject(&self) -> Option<ProxyFault> {
+        self.served.store(true, Ordering::Release);
+        self.fault.clone()
+    }
+
+    pub(super) fn verify(
+        &self,
+        result: &object_store::Result<Bytes>,
+        forwarded: bool,
+        uncontended: bool,
+    ) {
+        use object_store::Error;
+        let rejected = matches!(
+            result,
+            Err(Error::NotFound { .. } | Error::Precondition { .. })
+        );
+        if !self.served.load(Ordering::Acquire) {
+            // A cached answer needs no origin request. A concurrent mutation can
+            // reject the pinned version before the proxy can supply a body.
+            if result.is_ok() {
+                assert!(!forwarded, "a forwarded read must reach the proxy");
+            } else {
+                assert!(!uncontended);
+                assert!(rejected);
+            }
+            return;
+        }
+        // A concurrent wrong-size listing, or a mutation before a takeover forwards the
+        // read, can reject a cached read after the proxy served it.
+        if rejected && !forwarded && !uncontended {
+            return;
+        }
+        match &self.fault {
+            None | Some(ProxyFault::EmptyChunks(0..=64)) => {
+                result.as_ref().expect("a valid response must succeed");
+            }
+            Some(ProxyFault::MismatchedEtagResponse { .. }) => {
+                assert!(matches!(result, Err(Error::Precondition { .. })));
+            }
+            Some(_) => assert!(matches!(result, Err(Error::Generic { store: "t4", .. }))),
+        }
+    }
+}
+
 #[test]
 #[expect(
     clippy::cognitive_complexity,

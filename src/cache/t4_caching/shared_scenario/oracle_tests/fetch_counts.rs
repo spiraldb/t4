@@ -4,7 +4,7 @@ use crate::io::sync::mpsc;
 #[test]
 fn a_read_can_lose_the_rest_of_its_disk_hits_during_retirement() {
     use SharedOperation::*;
-    TestSchedule::fuzzed(11_168_927_075_878_846_527, || {
+    TestSchedule::check(|| {
         let settings = SharedSettings::new(3).with_tiers(64, 64).on_disk();
         let mut run = ScenarioRun::start(&settings);
         let read = ScenarioRead::new(0, None);
@@ -27,24 +27,108 @@ fn a_read_can_lose_the_rest_of_its_disk_hits_during_retirement() {
         for step in 3..10 {
             run.apply(step, &reader);
         }
+        // The last reader must start after retirement, even if every old read won the race.
         run.apply(
             10,
-            &Spawn {
+            &ForgetUnsynced {
                 process: 0,
-                action: SpawnAction::ForgetUnsynced {
-                    file: 0,
-                    all: false,
-                },
+                file: 0,
+                all: false,
             },
         );
         run.apply(11, &reader);
         run.apply(12, &Join);
-        // One old reader saw block zero on disk. It lost the other three
-        // blocks to retirement. A fresh version ID needs all four blocks.
-        assert_eq!(run.fetch_counts(), [2, 3, 3, 3]);
+        let after_join = run.fetch_counts();
+        assert_eq!(after_join.len(), 4);
+        // The warm read, each of the 7 old readers that lost its disk hits, and the last reader.
+        assert!(
+            after_join.iter().all(|count| (2..=9).contains(count)),
+            "{after_join:?}"
+        );
         run.apply(13, &warm);
-        assert_eq!(run.fetch_counts(), [2, 3, 3, 3]);
+        assert_eq!(run.fetch_counts(), after_join);
         run.finish(14);
+    });
+}
+
+#[test]
+fn a_read_can_lose_the_rest_of_its_disk_hits_during_retirement_after_block_zero() {
+    use crate::cache::cache_stores::TestTransport;
+    use crate::cache::policy::Admit;
+    use crate::cache::policy::FixedPlacementPolicy;
+    use crate::cache::policy::Io;
+    use crate::cache::policy::IoPhase;
+    use crate::io::sync::Arc;
+    use crate::io::sync::Mutex;
+
+    struct PauseFirstHit(Mutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>>);
+
+    impl ReadPolicy for PauseFirstHit {
+        fn plan(&self, read: &LocatedRead<'_>) -> ReadPlan {
+            FetchRuns::default().plan(read)
+        }
+
+        fn on_io(&self, event: &IoEvent<'_>) {
+            // The tier holds this disk block but did not look up the next one yet.
+            if matches!(
+                (event.io(), event.phase()),
+                (Io::DiskRead { .. }, IoPhase::Started)
+            ) && let Some((hit, resume)) = self.0.lock().unwrap().take()
+            {
+                hit.send(()).unwrap();
+                resume.recv().unwrap();
+            }
+        }
+    }
+
+    TestSchedule::once(|| {
+        let remote = Remote::default();
+        let size = 3 * BLOCK_SIZE_U64 + 1;
+        let version = Model::default().write(0, 1, Some(size)).unwrap();
+        block_on(remote.write(0, Some(version.clone())));
+        let counts = || {
+            remote
+                .fetched([false; Model::FILES])
+                .1
+                .into_values()
+                .collect::<Vec<_>>()
+        };
+        let (hit, wait) = mpsc::channel();
+        let (release, resume) = mpsc::channel();
+        let cache = T4Caching::builder(Arc::new(remote.process_store()))
+            .with_memory_capacity(8 * BLOCK_SIZE_U64)
+            .with_disk_file("cache", 8 * BLOCK_SIZE_U64)
+            .with_log_file("cache.log")
+            .with_multiprocess_sharing()
+            .with_test_transport(TestTransport::default())
+            .with_placement_policy(|sizes| FixedPlacementPolicy::new(sizes, Admit::Disk))
+            .with_read_policy(PauseFirstHit(Mutex::new(Some((hit, resume)))))
+            .build()
+            .unwrap();
+        let warm =
+            move |cache: &T4Caching| block_on(cache.get_range(&Remote::path(0), 0..size)).unwrap();
+        assert_eq!(&warm(&cache), version.bytes());
+        let store = cache.cache_store();
+        let settle = || {
+            store
+                .local_cache()
+                .unwrap()
+                .yield_until_at_rest(10_000)
+                .unwrap()
+        };
+        assert_eq!(settle().len(), 4);
+        let reader = cache.clone();
+        let old = thread::spawn(move || warm(&reader));
+        wait.recv().unwrap();
+        store.forget_all_paths();
+        release.send(()).unwrap();
+        assert_eq!(&old.join().unwrap(), version.bytes());
+        assert_eq!(counts(), [1, 2, 2, 2]);
+        assert_eq!(&warm(&cache), version.bytes());
+        assert_eq!(counts(), [2, 3, 3, 3]);
+        assert_eq!(settle().len(), 4);
+        assert_eq!(&warm(&cache), version.bytes());
+        assert_eq!(counts(), [2, 3, 3, 3]);
     });
 }
 

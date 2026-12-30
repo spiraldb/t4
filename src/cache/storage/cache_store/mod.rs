@@ -859,6 +859,10 @@ impl std::fmt::Debug for ProvisionalRead {
 }
 
 impl ProvisionalRead {
+    pub(super) fn path(&self) -> &[u8] {
+        &self.path
+    }
+
     pub(super) fn commit(&self) {
         if self.committed.load(Ordering::Acquire) {
             return;
