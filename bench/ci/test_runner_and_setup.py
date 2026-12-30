@@ -13,6 +13,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from unittest import mock
 
@@ -36,6 +37,99 @@ from test_support import (
 
 
 SETUP_METAL_PATH = CI_DIR / "setup-metal.sh"
+
+
+class TestBenchmarkEnvironment(unittest.TestCase):
+    def test_run_cmd_excludes_runner_state_with_and_without_overrides(self) -> None:
+        runner_env = {
+            "HOME": "/home/runner",
+            "PAIRED": "true",
+            "BASE_SHA": "base",
+            "HEAD_SHA": "head",
+            "ANCHOR_SHA": "anchor",
+            "SUDO_COMMAND": "python3 run-suite.py run",
+            "GITHUB_ACTION": "run",
+            "ACTIONS_CACHE_URL": "http://10.123.123.123/cache",
+            "ACTIONS_RESULTS_URL": "http://10.123.123.123/results",
+            "RUNS_ON_MAGIC_CACHE_URL": "http://10.123.123.123/magic",
+            "T4_BENCH_BASE_DIRS": "/mnt/base",
+            "T4_BENCH_HEAD_DIRS": "/mnt/head",
+        }
+        passthrough = {
+            "GCS_ACCESS_TOKEN": "test-token",
+            "RUST_BACKTRACE": "1",
+            "LD_LIBRARY_PATH": "/opt/lib",
+        }
+        baseline = {
+            "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+            "HOME": "/root",
+            "LANG": "C.UTF-8",
+            "LC_ALL": "C.UTF-8",
+            "TMPDIR": "/tmp",
+            **passthrough,
+        }
+        overrides = {
+            "MIMALLOC_PURGE_DELAY": "-1",
+            "TOKIO_WORKER_THREADS": "16",
+            "T4_BENCH_DISK_DIR": "/mnt/disk",
+            "TMPDIR": "/scratch",
+        }
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.dict(os.environ, {**runner_env, **passthrough}, clear=True),
+            mock.patch.object(platform, "system", return_value="Linux"),
+            mock.patch.object(os, "geteuid", return_value=0, create=True),
+            mock.patch.object(host, "prlimit_flags", return_value=()),
+            mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0, stdout="")) as run,
+        ):
+            for extra_env in (None, overrides):
+                with self.subTest(extra_env=extra_env):
+                    expected = {**baseline, **(extra_env or {})}
+                    host.run_cmd(
+                        ["bench"], bench_cpus=None, timeout_s=5, log_path=Path(tmp) / "bench.log", extra_env=extra_env
+                    )
+                    self.assertEqual(run.call_args.kwargs["env"], expected)
+                    self.assertEqual(host.build_benchmark_env(extra_env), expected)
+
+    def test_home_and_path_outside_linux_root(self) -> None:
+        for system, uid in (("Linux", 1000), ("Darwin", 0), ("Linux", None)):
+            host_os = SimpleNamespace(environ={"PATH": "/custom/bin", "HOME": "/home/runner"})
+            if uid is not None:
+                host_os.geteuid = mock.Mock(return_value=uid)
+            with (
+                self.subTest(system=system, uid=uid),
+                mock.patch.object(platform, "system", return_value=system),
+                mock.patch.object(host, "os", host_os),
+            ):
+                env = host.build_benchmark_env()
+                self.assertEqual(env["HOME"], "/home/runner")
+                self.assertEqual(env["PATH"], "/custom/bin")
+                del host_os.environ["HOME"]
+                env = host.build_benchmark_env()
+                self.assertEqual(env["HOME"], "/tmp")
+                self.assertEqual(env["PATH"], "/custom/bin")
+
+    def test_base_and_head_have_identical_environment_bytes(self) -> None:
+        def serialized_env(step: dict[str, str]) -> bytes:
+            with mock.patch.dict(os.environ, step, clear=True):
+                env = host.build_benchmark_env(host.BENCH_EXTRA_ENV)
+            return b"".join(os.fsencode(f"{key}={value}\0") for key, value in env.items())
+
+        base = serialized_env({
+            "BASE_SHA": "a" * 40,
+            "SUDO_COMMAND": "python3 run-suite.py run --allow-missing",
+            "LD_LIBRARY_PATH": "/opt/lib",
+            "RUST_BACKTRACE": "1",
+        })
+        head = serialized_env({
+            "HEAD_SHA": "b" * 40,
+            "PAIRED": "true",
+            "SUDO_COMMAND": "python3 run-suite.py run",
+            "RUST_BACKTRACE": "1",
+            "LD_LIBRARY_PATH": "/opt/lib",
+        })
+        self.assertEqual(base, head)
+        self.assertLess(len(base), 512)
 
 
 class TestSuiteRunnerAndHostPrep(unittest.TestCase):
@@ -174,6 +268,9 @@ print("╰─ lookup  100 ns │ 100 ns │ 100 ns │ 100 ns │ 2 │ 4")
 
             with (
                 mock.patch.dict(os.environ, {"RECORD_COLD_DIRS": str(rec_file)}),
+                mock.patch.object(
+                    host, "BENCH_PASSTHROUGH_ENV_KEYS", (*host.BENCH_PASSTHROUGH_ENV_KEYS, "RECORD_COLD_DIRS")
+                ),
                 mock.patch.object(host, "wrap_command", side_effect=record_wrap),
                 mock.patch.object(runner, "prepare_host_memory", return_value=[]) as prep_mock,
             ):

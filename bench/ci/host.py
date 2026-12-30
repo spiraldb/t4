@@ -39,6 +39,13 @@ NVME_SUITE_MAX_CPUS = 16
 WORKLOAD_MAX_CPUS = 32
 WORKLOAD_MAX_TOKIO_WORKERS = 16
 BENCH_EXTRA_ENV = {"MIMALLOC_PURGE_DELAY": "-1"}
+BENCH_PASSTHROUGH_ENV_KEYS = (
+    "LD_LIBRARY_PATH",
+    "DYLD_LIBRARY_PATH",
+    "DYLD_FALLBACK_LIBRARY_PATH",
+    "RUST_BACKTRACE",
+    "GCS_ACCESS_TOKEN",
+)
 
 
 def _parse_cpu_list_prefix(cpu_spec: str, limit: int) -> list[int] | None:
@@ -175,6 +182,25 @@ def warm_executable(exe: Path) -> None:
             pass
 
 
+def build_benchmark_env(extra_env: dict[str, str] | None = None) -> dict[str, str]:
+    """Keep CI step variables out of the initial stack of each benchmark process."""
+    geteuid = getattr(os, "geteuid", None)
+    linux_root = platform.system() == "Linux" and geteuid is not None and geteuid() == 0
+    env = {
+        "PATH": os.environ.get("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"),
+        "HOME": "/root" if linux_root else os.environ.get("HOME", "/tmp"),
+        "LANG": "C.UTF-8",
+        "LC_ALL": "C.UTF-8",
+        "TMPDIR": os.environ.get("TMPDIR", "/tmp"),
+    }
+    for key in BENCH_PASSTHROUGH_ENV_KEYS:
+        if key in os.environ:
+            env[key] = os.environ[key]
+    if extra_env is not None:
+        env.update(extra_env)
+    return env
+
+
 def run_cmd(
     cmd: list[str],
     *,
@@ -186,7 +212,7 @@ def run_cmd(
     if cmd:
         warm_executable(Path(cmd[0]))
     full_cmd = wrap_command(cmd, bench_cpus)
-    env = {**os.environ, **extra_env} if extra_env else None
+    env = build_benchmark_env(extra_env)
     started = time.monotonic()
     print(f"+ {' '.join(full_cmd)}", flush=True)
     proc = subprocess.run(
