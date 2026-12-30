@@ -49,6 +49,15 @@ impl FreeChunks {
             (taken[chunk / 64] >> (chunk % 64) as u64) & 1 == 1
         }
 
+        pub(super) open spec fn mask_contains<M: Fn(usize) -> u64>(
+            mask: (usize, M), chunk: ChunkId,
+        ) -> bool {
+            let word = (chunk@ / 64) as usize;
+            &&& word < mask.0
+            &&& exists|m: u64| #[trigger] call_ensures(mask.1, (word,), m)
+                && (m >> (chunk@ % 64) as u64) & 1 == 1
+        }
+
         /// The words hold the tier's chunks, and their bits past it are set.
         spec fn padded(chunk_count: u32, taken: Seq<u64>) -> bool {
             &&& chunk_count <= taken.len() * 64 < chunk_count + 64
@@ -129,6 +138,7 @@ impl FreeChunks {
         Some(ChunkId::new((word_index * Self::WORD_BITS) as u32 + bit))
     }
 
+    /// The `check_masked` property model verifies rotational scan order and miss completeness.
     #[cfg_attr(verus_only, verus_spec(result =>
         requires
             old(self).wf(),
@@ -144,6 +154,9 @@ impl FreeChunks {
                 Ok(chunk) => !old(self).is_closed()
                     && old(self)@.len() > skip_if_free_at_most.unwrap_or(0)
                     && old(self)@.contains(chunk@ as int)
+                    && (Self::mask_contains(preferred, chunk)
+                        || (Self::mask_contains(fallback, chunk)
+                            && exists|f: A| #[trigger] call_ensures(f, (chunk,), true)))
                     && final(self)@ == old(self)@.remove(chunk@ as int)
                     && final(self).next_word() == chunk@ / 64,
                 Err(count) => final(self)@ == old(self)@
@@ -182,7 +195,13 @@ impl FreeChunks {
             forall|f: A, chunk: ChunkId| self@.contains(chunk@ as int) ==>
                 #[trigger] f.requires((chunk,)),
         ensures
-            found.is_some() ==> self@.contains(found.unwrap()@ as int),
+            found.is_some() ==> {
+                let chunk = found.unwrap();
+                &&& self@.contains(chunk@ as int)
+                &&& Self::mask_contains(mask, chunk)
+                // Earlier probes can change the state of the FnMut callback.
+                &&& accept.is_none() || exists|f: A| #[trigger] call_ensures(f, (chunk,), true)
+            },
     ))]
     fn find_masked<A: FnMut(ChunkId) -> bool>(
         &self,
@@ -195,15 +214,20 @@ impl FreeChunks {
             return None;
         }
         let start = self.cursor % limit;
+        #[cfg(verus_only)]
+        let needs_check = verus_exec_expr!(Ghost(accept.is_some()));
+        #[cfg_attr(verus_only, verus_spec(invariant accept.is_some() == needs_check@))]
         for offset in 0..limit {
             let word_index = (start + offset) % limit;
             let taken = self.taken[word_index];
             let allowed = mask_word(word_index);
             let mut candidates = !taken & allowed;
             #[cfg(verus_only)]
-            proof! { assert((!taken & allowed) & taken == 0) by (bit_vector); }
+            proof! { assert((!taken & allowed) & (taken | !allowed) == 0) by (bit_vector); }
             #[cfg_attr(verus_only, verus_spec(
-                invariant candidates & taken == 0,
+                invariant
+                    candidates & (taken | !allowed) == 0,
+                    accept.is_some() == needs_check@,
                 decreases candidates,
             ))]
             while candidates != 0 {
@@ -211,13 +235,14 @@ impl FreeChunks {
                 #[cfg(verus_only)]
                 proof! {
                     broadcast use vstd::std_specs::bits::axiom_u64_trailing_zeros;
-                    assert((taken >> (bit as u64)) & 1 == 0) by (bit_vector)
-                        requires candidates & taken == 0, bit < 64,
+                    assert((taken >> (bit as u64)) & 1 == 0
+                        && (allowed >> (bit as u64)) & 1 == 1) by (bit_vector)
+                        requires candidates & (taken | !allowed) == 0, bit < 64,
                             (candidates >> (bit as u64)) & 1 == 1;
                     assert(!Self::is_taken(self.taken@, word_index * 64 + bit));
                     let next = candidates & sub(candidates, 1u64);
-                    assert(next < candidates && next & taken == 0) by (bit_vector)
-                        requires candidates != 0, candidates & taken == 0,
+                    assert(next < candidates && next & (taken | !allowed) == 0) by (bit_vector)
+                        requires candidates != 0, candidates & (taken | !allowed) == 0,
                             next == candidates & sub(candidates, 1u64);
                 }
                 let chunk = ChunkId::new((word_index * Self::WORD_BITS) as u32 + bit);

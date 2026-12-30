@@ -28,16 +28,16 @@ impl StripeWord {
             Self::owes_drain(w) ==> !Self::enabled(w) && Self::count(w) > 0
         }
 
-        // Promotion preserves speculative holds from the previous generation.
-        proof fn enable(w: u32, adopted: bool)
+        // The caller enables the stripe and takes one hold in the same update.
+        proof fn enable(w: u32)
             by (bit_vector)
             requires
                 !Self::enabled(w), !Self::owes_drain(w),
-                adopted ==> Self::count(w) < STRIPE_COUNT_MASK,
+                Self::count(w) < STRIPE_COUNT_MASK,
             ensures ({
-                let n = add(w, if adopted { STRIPE_ENABLED | 1 } else { STRIPE_ENABLED });
+                let n = add(w, STRIPE_ENABLED | 1);
                 Self::valid(n) && Self::enabled(n)
-                    && Self::count(n) == add(Self::count(w), if adopted { 1u32 } else { 0u32 })
+                    && Self::count(n) == add(Self::count(w), 1u32)
             }),
         {}
 
@@ -53,8 +53,7 @@ impl StripeWord {
             }),
         {}
 
-        // Inductive step for any interleaving of speculative increments and releases.
-        // Only the winner consumes the token. Neither operation can recreate it.
+        // Once the drain starts, only the last release consumes the stripe's token.
         proof fn release_step(w: u32)
             by (bit_vector)
             requires Self::valid(w), Self::count(w) > 0,
