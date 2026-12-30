@@ -466,24 +466,46 @@ impl ScenarioRead {
         let size = got.meta.size;
         let e_tag = got.meta.e_tag.clone();
         let range = got.range.clone();
-        match got.bytes().await {
-            Ok(bytes) => Answer::Bytes {
-                size,
-                range,
-                bytes,
-                e_tag,
-            },
-            Err(object_store::Error::Precondition { .. }) => {
-                Answer::StreamPrecondition { size, range, e_tag }
+        // Keep a single chunk intact. Hold needs the original region span.
+        let mut stream = got.into_stream();
+        let mut bytes = bytes::Bytes::new();
+        loop {
+            match stream.try_next().await {
+                Ok(Some(chunk)) if bytes.is_empty() => bytes = chunk,
+                Ok(Some(chunk)) => {
+                    let mut joined = bytes::BytesMut::with_capacity(bytes.len() + chunk.len());
+                    joined.extend_from_slice(&bytes);
+                    joined.extend_from_slice(&chunk);
+                    bytes = joined.freeze();
+                }
+                Ok(None) => {
+                    return Answer::Bytes {
+                        size,
+                        range,
+                        bytes,
+                        e_tag,
+                    };
+                }
+                Err(object_store::Error::Precondition { .. }) => {
+                    return Answer::StreamPrecondition {
+                        size,
+                        range,
+                        e_tag,
+                        prefix: bytes,
+                    };
+                }
+                Err(error) => return Self::classify_error(&error),
             }
-            Err(error) => Self::classify_error(&error),
         }
     }
 }
 
 enum Outcome {
     Read(ScenarioRead, Answer),
-    Listed(Option<(usize, usize)>),
+    Listed {
+        file: usize,
+        rejection: Option<usize>,
+    },
     Size(usize, Option<u64>),
     List(Vec<ObjectMeta>),
     Write(usize),
@@ -508,6 +530,7 @@ impl SpawnAction {
     async fn execute(
         self,
         cache: &T4Caching,
+        store: &remote::ProcessStore,
         listed: Option<(model::Version, ObjectMeta)>,
         version: Option<model::Version>,
         floor: usize,
@@ -515,6 +538,9 @@ impl SpawnAction {
         match self {
             Self::Read(read) => {
                 let answer = read.answer(cache).await;
+                if matches!(answer, Answer::StreamPrecondition { .. }) {
+                    store.check_rejection(read.file(), answer.e_tag()).await;
+                }
                 Outcome::Read(read, answer)
             }
             Self::Write { file, .. } => {
@@ -522,7 +548,9 @@ impl SpawnAction {
                 Outcome::Write(file % Model::FILES)
             }
             Self::ReadListed { file, range, .. } => {
-                if let Some((version, meta)) = listed {
+                let (version, meta) = listed.unwrap();
+                let file = file % Model::FILES;
+                let rejection = {
                     let range = listed_range(&range, meta.size);
                     let handle = cache.open_listed(meta);
                     let result = handle.read(range.clone(), None).await;
@@ -538,19 +566,27 @@ impl SpawnAction {
                                     .bytes()
                                     .slice(range.start as usize..range.end as usize)
                             );
+                            None
                         }
                         Err(
                             object_store::Error::Precondition { .. }
                             | object_store::Error::NotFound { .. },
-                        ) => return Outcome::Listed(Some((file % Model::FILES, version.step()))),
+                        ) => {
+                            store
+                                .check_rejection(file, handle.meta().e_tag.as_deref())
+                                .await;
+                            Some(version.step())
+                        }
                         Err(error) => panic!("listed read of {version:?}: {error}"),
                     }
-                }
-                Outcome::Listed(None)
+                };
+                Outcome::Listed { file, rejection }
             }
             Self::List { delimiter } => {
                 let objects = if delimiter {
-                    cache.list_with_delimiter(None).await.unwrap().objects
+                    let result = cache.list_with_delimiter(None).await.unwrap();
+                    assert!(result.common_prefixes.is_empty(), "scenario paths are flat");
+                    result.objects
                 } else {
                     cache.list(None).try_collect().await.unwrap()
                 };

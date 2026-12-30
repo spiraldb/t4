@@ -12,16 +12,17 @@ use super::ScenarioRun;
 use super::SpawnAction;
 use super::Spawned;
 use crate::cache::BLOCK_SIZE_U64;
+use crate::io::sync::Arc;
 use crate::io::sync::thread;
 
 impl ScenarioRun<'_> {
-    pub(super) fn join_spawned(&mut self, step: usize) {
+    pub(super) fn join_spawned(&mut self) {
         self.release_gets();
         // Keep later actions visible to a shutdown that completes before them.
         self.spawned.reverse();
         while let Some(spawned) = self.spawned.pop() {
-            let outcome = spawned.thread.join().expect("a spawned action panicked");
-            self.complete(spawned.start, outcome, step);
+            let (outcome, completed) = spawned.thread.join().expect("a spawned action panicked");
+            self.complete(spawned.start, outcome, completed);
         }
         self.check_log_fault();
     }
@@ -78,17 +79,8 @@ impl ScenarioRun<'_> {
         }
         .unwrap();
         let retirement = match &action {
-            SpawnAction::ForgetUnsynced { file, all } => {
-                let files = (0..Model::FILES).filter(|&index| *all || index == file % Model::FILES);
-                self.note_paths(slot, step, files, true);
-                Retirement::Forget
-            }
-            SpawnAction::Write { file, .. } => {
-                self.note_paths(slot, step, [file % Model::FILES], false);
-                Retirement::Mutation
-            }
-            // Only the returned objects identify which paths this LIST can retire.
-            SpawnAction::List { .. } => Retirement::Mutation,
+            SpawnAction::ForgetUnsynced { .. } => Retirement::Forget,
+            SpawnAction::Write { .. } | SpawnAction::List { .. } => Retirement::Mutation,
             _ => Retirement::None,
         };
         if !matches!(retirement, Retirement::None) {
@@ -120,7 +112,10 @@ impl ScenarioRun<'_> {
                     applied = Some((file, held.store.next_mutation()));
                 }
             }
-            SpawnAction::Read(read) => witnessed = proc.witnessed[read.file()],
+            SpawnAction::Read(read) => {
+                witnessed = proc.witnessed[read.file()];
+                floor = self.model.floor(read.file());
+            }
             SpawnAction::KnownSize { file } => {
                 floor = self.model.floor(file % Model::FILES);
                 if !is_owner && connected {
@@ -143,7 +138,13 @@ impl ScenarioRun<'_> {
             barrier,
         };
         let written = version.clone();
-        let future = async move { action.execute(&cache, listed, version, floor).await };
+        let store = Arc::clone(&held.store);
+        let clock = Arc::clone(&self.script_step);
+        let future = async move {
+            let outcome = action.execute(&cache, &store, listed, version, floor).await;
+            let completed = clock.load(super::Ordering::Relaxed);
+            (outcome, completed)
+        };
         if spawn {
             self.slots[slot].process.as_mut().unwrap().unsynced = true;
             #[cfg(test)]
@@ -161,11 +162,11 @@ impl ScenarioRun<'_> {
                 self.record_write(slot, file, written, is_owner);
             }
         } else {
-            let outcome = self.drive(slot, future);
+            let (outcome, completed) = self.drive(slot, future);
             if let Outcome::Write(file) = outcome {
                 self.record_write(slot, file, written, is_owner);
             }
-            self.complete(start, outcome, step);
+            self.complete(start, outcome, completed);
         }
     }
 
@@ -192,10 +193,15 @@ impl ScenarioRun<'_> {
         clippy::cognitive_complexity,
         reason = "The assertions follow one scenario in execution order."
     )]
-    fn complete(&mut self, start: ActionStart, outcome: Outcome, step: usize) {
+    fn complete(&mut self, start: ActionStart, outcome: Outcome, completed: usize) {
         self.finish_flush(&start.flush);
-        if matches!(outcome, Outcome::Listed(Some(_)) | Outcome::Write(_))
-            || matches!(outcome, Outcome::Forget { connected, .. } if connected || start.connected)
+        if matches!(
+            outcome,
+            Outcome::Listed {
+                rejection: Some(_),
+                ..
+            } | Outcome::Write(_)
+        ) || matches!(outcome, Outcome::Forget { connected, .. } if connected || start.connected)
             || matches!(&outcome, Outcome::List(objects) if !objects.is_empty())
         {
             // A live sender can reconnect, disconnect, or drop before Join observes its result.
@@ -215,7 +221,13 @@ impl ScenarioRun<'_> {
             ..
         } = start;
         if let Outcome::Read(read, answer) = outcome {
-            self.check_and_record_answer(slot, &read, built, witnessed, started, &answer);
+            let bounds = model::ReadBounds {
+                since: built.max(witnessed),
+                retired: floor,
+                started,
+                completed,
+            };
+            self.check_and_record_answer(&start.flush, &read, bounds, &answer, concurrent);
             return;
         }
         if let Outcome::Size(file, Some(size)) = outcome {
@@ -237,27 +249,58 @@ impl ScenarioRun<'_> {
             return;
         }
         // A dropped sender can still retire the owner's blocks before Join.
-        if let Outcome::Forget { file, all, .. } = outcome {
-            self.allow_uncached(started, |read| all || file == read.file);
-            self.disruptions.push((started, None));
-        }
-        // LIST can see new paths after spawn, even after the script drops its client.
+        let flush = &start.flush;
         let mut listed = Vec::new();
-        if let Outcome::List(objects) = &outcome {
-            for meta in objects {
-                let (file, version) = self.remote.listed_step(meta, &current);
-                assert!(version >= current[file]);
-                listed.push((file, version));
+        match &outcome {
+            Outcome::Forget { file, all, .. } => {
+                if flush.was_client {
+                    let files = (0..Model::FILES).filter(|index| *all || index == file);
+                    self.note_client_paths(flush, started, completed, concurrent, files, true);
+                } else {
+                    self.allow_uncached(started, |read| *all || *file == read.file);
+                    self.disruptions
+                        .push((completed + usize::from(concurrent), None));
+                }
             }
-            if owner != Some((slot, built)) {
+            Outcome::Write(file) => {
+                if flush.was_client {
+                    self.note_client_paths(flush, started, completed, concurrent, [*file], true);
+                } else if concurrent {
+                    // A reader can cache the new version between put_opts and forget_write.
+                    self.disruptions.push((completed + 1, None));
+                    self.allow_uncached(started, |read| read.file == *file);
+                }
+            }
+            Outcome::Listed { file, rejection } => {
+                if let Some(version) = rejection {
+                    assert!(
+                        *version < self.model.steps_at(completed)[*file],
+                        "rejected the current listed version of file {file}"
+                    );
+                }
                 self.note_client_paths(
-                    (slot, built),
+                    flush,
                     started,
-                    step,
+                    completed,
+                    concurrent,
+                    [*file],
+                    rejection.is_some(),
+                );
+            }
+            Outcome::List(objects) => {
+                listed = self
+                    .remote
+                    .check_list(&self.model, objects, &current, completed);
+                self.note_client_paths(
+                    flush,
+                    started,
+                    completed,
+                    concurrent,
                     listed.iter().map(|&(file, _)| file),
                     false,
                 );
             }
+            _ => {}
         }
         if self.process(slot).is_none_or(|proc| proc.built != built) {
             return;
@@ -267,13 +310,7 @@ impl ScenarioRun<'_> {
         let mut retired = [0; Model::FILES];
         match outcome {
             Outcome::Read(..) => unreachable!(),
-            Outcome::Listed(rejected) => {
-                if let Some((file, step)) = rejected {
-                    assert!(
-                        step < self.model.current_steps()[file],
-                        "rejected the current listed version of file {file}"
-                    );
-                }
+            Outcome::Listed { .. } => {
                 proc.unsynced = true;
                 return;
             }
@@ -293,17 +330,17 @@ impl ScenarioRun<'_> {
                 return;
             }
             Outcome::List(objects) => {
-                let can_evict = self
-                    .settings
-                    .max_tracked_paths
-                    .is_some_and(|n| n < Model::FILES);
                 for (meta, (file, step)) in objects.into_iter().zip(listed) {
+                    let uncontested = !concurrent
+                        && self
+                            .settings
+                            .max_tracked_paths
+                            .is_none_or(|limit| limit >= Model::FILES);
+                    let Some(verified) = proc.list_entry(meta, uncontested) else {
+                        continue;
+                    };
                     proc.witnessed[file] = proc.witnessed[file].max(step);
-                    // FIFO eviction can fence out a later LIST result, or evict an earlier
-                    // entry before LIST returns. Post-LIST inspection skips both: the caller
-                    // sees every listed version, while only entries still verified at the end
-                    // are required to have retired on the owner.
-                    if !can_evict || proc.verified_list_entry(meta) {
+                    if verified {
                         retired[file] = step;
                     }
                 }

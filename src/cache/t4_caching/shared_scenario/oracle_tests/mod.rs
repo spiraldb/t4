@@ -1,4 +1,6 @@
 mod fetch_counts;
+mod schedules;
+mod snapshots;
 
 use bytes::Bytes;
 use futures_util::StreamExt;
@@ -502,14 +504,17 @@ fn initial_precondition_is_an_unexpected_read_error() {
 fn stream_precondition_requires_a_superseded_tag_and_a_second_window() {
     let window = 32 * BLOCK_SIZE_U64;
     let size = window + 2;
-    let pinned = |range| Answer::StreamPrecondition {
+    let mut model = Model::default();
+    let version = model.write(0, 1, Some(size)).unwrap();
+    let pinned = |range: Range<u64>| Answer::StreamPrecondition {
+        prefix: version
+            .bytes()
+            .slice(range.start as usize..(range.start + window).min(size) as usize),
         size,
         range,
         e_tag: Some("pin".into()),
     };
     let full = pinned(0..size);
-    let mut model = Model::default();
-    model.write(0, 1, Some(size));
     assert_eq!(model.witnessed_step(0, 0, 0, 1, None, &full, Some(1)), None);
 
     // Both versions fit the headers. Only the first ETag lost its match.
@@ -532,12 +537,14 @@ fn stream_precondition_requires_a_superseded_tag_and_a_second_window() {
         assert!(!model.allows(0, 0, 0, 1, Some(&asked), &full, Some(1)));
     }
     let wrong_size = Answer::StreamPrecondition {
+        prefix: version.bytes().slice(..window as usize),
         size: size + 1,
         range: 0..size,
         e_tag: Some("pin".into()),
     };
     assert!(!model.allows(0, 0, 0, 1, None, &wrong_size, Some(1)));
     let no_tag = Answer::StreamPrecondition {
+        prefix: version.bytes().slice(..window as usize),
         size,
         range: 0..size,
         e_tag: None,

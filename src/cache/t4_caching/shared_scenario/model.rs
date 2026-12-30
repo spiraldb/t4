@@ -71,6 +71,7 @@ pub(super) enum Answer {
         e_tag: Option<String>,
     },
     StreamPrecondition {
+        prefix: Bytes,
         size: u64,
         range: Range<u64>,
         e_tag: Option<String>,
@@ -112,6 +113,7 @@ impl Answer {
             }
             (
                 Self::StreamPrecondition {
+                    prefix,
                     size: reported,
                     range,
                     e_tag: Some(_),
@@ -121,7 +123,10 @@ impl Answer {
                 tagged
                     && *reported == size
                     && *range == expected
-                    && range.end - range.start > 32 * BLOCK_SIZE_U64
+                    && !prefix.is_empty()
+                    && (prefix.len() as u64).is_multiple_of(32 * BLOCK_SIZE_U64)
+                    && (prefix.len() as u64) < range.end - range.start
+                    && version.bytes[range.start as usize..].starts_with(prefix)
             }
             (Self::InvalidRange, Err(_)) => true,
             _ => false,
@@ -144,8 +149,14 @@ impl fmt::Debug for Answer {
                 .field("e_tag", e_tag)
                 .field("head", &&bytes[..bytes.len().min(16)])
                 .finish(),
-            Self::StreamPrecondition { size, range, e_tag } => f
+            Self::StreamPrecondition {
+                size,
+                range,
+                e_tag,
+                prefix,
+            } => f
                 .debug_struct("StreamPrecondition")
+                .field("prefix_len", &prefix.len())
                 .field("size", size)
                 .field("range", range)
                 .field("e_tag", e_tag)
@@ -171,6 +182,14 @@ struct Written {
     step: usize,
     version: Option<Version>,
     tagged: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ReadBounds {
+    pub(super) started: usize,
+    pub(super) completed: usize,
+    pub(super) since: usize,
+    pub(super) retired: usize,
 }
 
 impl Model {
@@ -227,7 +246,17 @@ impl Model {
     }
 
     pub(super) fn current_steps(&self) -> [usize; Self::FILES] {
-        std::array::from_fn(|file| self.files[file].last().map_or(0, |w| w.step))
+        self.steps_at(usize::MAX)
+    }
+
+    pub(super) fn steps_at(&self, step: usize) -> [usize; Self::FILES] {
+        std::array::from_fn(|file| {
+            self.files[file]
+                .iter()
+                .rev()
+                .find(|w| w.step <= step)
+                .map_or(0, |w| w.step)
+        })
     }
 
     pub(super) fn retire(&mut self, floors: [usize; Self::FILES]) {
@@ -268,6 +297,18 @@ impl Model {
             "known size {size} of file {file} predates floor {floor}: {:?}",
             self.files[file]
         );
+    }
+
+    pub(super) fn tagged_step(&self, file: usize) -> Option<usize> {
+        self.tagged_step_at(file, usize::MAX)
+    }
+
+    pub(super) fn tagged_step_at(&self, file: usize, step: usize) -> Option<usize> {
+        let last = self.files[file].iter().rev().find(|w| w.step <= step)?;
+        last.version
+            .as_ref()
+            .filter(|_| last.tagged)
+            .map(Version::step)
     }
 
     pub(super) fn current(&self, file: usize) -> Option<Content> {
@@ -333,7 +374,7 @@ impl Model {
         .is_some()
     }
 
-    /// Returns the minimum write step witnessed by a completed path read, if any.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(super) fn witnessed_step(
         &self,
@@ -345,9 +386,33 @@ impl Model {
         answer: &Answer,
         observed_step: Option<usize>,
     ) -> Option<usize> {
+        self.check_read(
+            file,
+            ReadBounds {
+                started,
+                completed: usize::MAX,
+                since: built.max(witnessed),
+                retired: self.floor(file),
+            },
+            asked,
+            answer,
+            observed_step,
+        )
+    }
+
+    /// The first eligible write that explains the headers and all delivered bytes.
+    pub(super) fn check_read(
+        &self,
+        file: usize,
+        bounds: ReadBounds,
+        asked: Option<&GetRange>,
+        answer: &Answer,
+        observed_step: Option<usize>,
+    ) -> Option<usize> {
         let versions = &self.files[file];
+        let versions = &versions[..versions.partition_point(|w| w.step <= bounds.completed)];
         let current_at = |step: usize| versions.iter().rposition(|written| written.step <= step);
-        let at_start = current_at(started);
+        let at_start = current_at(bounds.started);
         if *answer == Answer::NotFound {
             return match at_start {
                 None => Some(0),
@@ -357,12 +422,18 @@ impl Model {
                     .map(|written| written.step),
             };
         }
-        let since_floor = current_at(built.max(witnessed)).unwrap_or(0);
+        let since_floor = current_at(bounds.since).unwrap_or(0);
+        // A local metadata hit can answer an empty range without the owner.
+        let delivered = matches!(answer, Answer::Bytes { bytes, .. } if !bytes.is_empty())
+            || matches!(answer, Answer::StreamPrecondition { .. });
         versions
             .iter()
             .enumerate()
             .skip(since_floor)
             .find(|&(index, written)| {
+                if delivered && written.step < bounds.retired {
+                    return false;
+                }
                 // Only a later write or delete can invalidate the first window's ETag.
                 (!matches!(answer, Answer::StreamPrecondition { .. }) || index + 1 < versions.len())
                     && written.matches_read(index, at_start, asked, answer, observed_step)
