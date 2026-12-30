@@ -354,7 +354,7 @@ impl<V, I: SlotIndex<V>> BoundedPathMap<V, I> {
             }
             #[cfg(not(debug_assertions))]
             {
-                let _ = entries.nth(overflow - 1);
+                drop(entries.nth(overflow - 1));
             }
         }
         let kept_count = entries.len();

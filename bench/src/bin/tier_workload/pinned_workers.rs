@@ -23,7 +23,7 @@ impl CpuAffinity {
         unsafe {
             let mut set = std::mem::MaybeUninit::<libc::cpu_set_t>::zeroed().assume_init();
             libc::CPU_ZERO(&mut set);
-            if libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut set) != 0 {
+            if libc::sched_getaffinity(0, size_of::<libc::cpu_set_t>(), &raw mut set) != 0 {
                 return Err(
                     format!("sched_getaffinity: {}", std::io::Error::last_os_error()).into(),
                 );
@@ -52,7 +52,7 @@ impl CpuAffinity {
             let mut set = std::mem::MaybeUninit::<libc::cpu_set_t>::zeroed().assume_init();
             libc::CPU_ZERO(&mut set);
             libc::CPU_SET(cpu, &mut set);
-            if libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set) != 0 {
+            if libc::sched_setaffinity(0, size_of::<libc::cpu_set_t>(), &raw const set) != 0 {
                 return Err(format!(
                     "sched_setaffinity({cpu}): {}",
                     std::io::Error::last_os_error()

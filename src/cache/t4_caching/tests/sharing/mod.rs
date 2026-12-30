@@ -187,7 +187,8 @@ fn a_client_whose_owner_went_reads_from_its_store() {
     });
 }
 
-fn read_on_thread(cache: T4Caching, meta: ObjectMeta, range: Range<u64>) -> mpsc::Receiver<Bytes> {
+fn read_on_thread(cache: &T4Caching, meta: ObjectMeta, range: Range<u64>) -> mpsc::Receiver<Bytes> {
+    let cache = cache.clone();
     let (done, read) = mpsc::channel();
     thread::spawn(move || {
         drop(done.send(read_listed(&cache, &meta, range)));
@@ -207,7 +208,7 @@ fn a_clients_read_whose_owner_goes_mid_get_reads_from_its_store() {
         let (owner, ..) = process(&path, &data, shared);
         let (client, clients, clients_meta) = process(&path, &data, shared);
         let open = clients.gate_next_get();
-        let read = read_on_thread(client, clients_meta, 0..MIB);
+        let read = read_on_thread(&client, clients_meta, 0..MIB);
         wait_until(|| clients.gets_out_now() == 1, "the client's GET goes out");
 
         drop(owner);
@@ -246,7 +247,7 @@ fn a_clients_stalled_round_get_aborts_immediately_when_owner_disconnects() {
             clients.stall_next_body(MIB as usize / 2);
 
             let expected_stalled = if multi_fetch { 2 } else { 1 };
-            let read = read_on_thread(client, clients_meta, 0..len);
+            let read = read_on_thread(&client, clients_meta, 0..len);
             wait_until(
                 || {
                     clients.stalled.load(Ordering::Relaxed)
@@ -293,12 +294,12 @@ fn a_clients_read_waiting_on_another_when_the_owner_goes_reads_from_its_store() 
         let (fetching, fetchings, fetchings_meta) = process(&path, &data, shared);
         let (waiting, waitings, waitings_meta) = process(&path, &data, shared);
         let open = fetchings.gate_next_get();
-        let fetched = read_on_thread(fetching, fetchings_meta, 0..MIB);
+        let fetched = read_on_thread(&fetching, fetchings_meta, 0..MIB);
         wait_until(
             || fetchings.gets_out_now() == 1,
             "the fetching GET goes out",
         );
-        let waited = read_on_thread(waiting, waitings_meta, 0..MIB);
+        let waited = read_on_thread(&waiting, waitings_meta, 0..MIB);
         wait_until(
             || owner.cache_store().local_cache().unwrap().waiting_reads() == 1,
             "the other session registered its wait",
@@ -471,7 +472,7 @@ fn a_get_waiting_as_its_owner_goes_merges_with_none_of_the_next_cache() {
         let c_meta = listed(&clients, &c);
 
         let open = clients.gate_next_get();
-        let first = read_on_thread(client.clone(), b_meta.clone(), 0..2 * MIB);
+        let first = read_on_thread(&client, b_meta.clone(), 0..2 * MIB);
         wait_until(|| clients.gets_out_now() == 1, "b's first blocks go out");
         // Park `third` in `GetQueue` without re-polling across `drop(owner)` so its old-owner
         // `WaitingGet` is still queued when `second` queues under the new local cache.
@@ -497,7 +498,7 @@ fn a_get_waiting_as_its_owner_goes_merges_with_none_of_the_next_cache() {
             "the size probe makes the client the owner",
         );
         // `c`'s second block, just before `b`'s third.
-        let second = read_on_thread(client.clone(), c_meta, MIB..2 * MIB);
+        let second = read_on_thread(&client, c_meta, MIB..2 * MIB);
         wait_until(|| client.gets_waiting() == 2, "c's second block waits");
 
         drop(open);
@@ -668,7 +669,7 @@ fn a_clients_lent_spans_stay_taken_once_its_owner_goes() {
         let connection = client.cache_store().owner_connection().unwrap();
         let all = connection.region_free_pages().unwrap();
         let open = clients.gate_next_get();
-        let read = read_on_thread(client, clients_meta, 0..MIB);
+        let read = read_on_thread(&client, clients_meta, 0..MIB);
         wait_until(|| clients.gets_out_now() == 1, "the client's GET goes out");
         let free_while_lent = connection.region_free_pages().unwrap();
         assert!(free_while_lent < all, "the read's span is lent");
@@ -738,7 +739,7 @@ fn a_clients_read_whose_wait_ends_uncached_fetches_in_a_second_round() {
         });
         wait_until(|| owners.gets_out_now() == 1, "the owner's GET goes out");
 
-        let clients_read = read_on_thread(client.clone(), clients_meta, 0..MIB);
+        let clients_read = read_on_thread(&client, clients_meta, 0..MIB);
         wait_until(
             || calls_waiting(&client) == [1],
             "the client's finish waits",
@@ -776,7 +777,7 @@ fn a_clients_read_given_up_leaves_no_call_waiting() {
         let (owner, owners, owners_meta) = process(&path, &data, shared);
         let (client, clients, clients_meta) = process(&path, &data, shared);
         let open = owners.gate_next_get();
-        let owned = read_on_thread(owner, owners_meta, 0..MIB);
+        let owned = read_on_thread(&owner, owners_meta, 0..MIB);
         wait_until(|| owners.gets_out_now() == 1, "the owner's GET goes out");
 
         let file = client.open_listed(clients_meta.clone());
@@ -830,7 +831,7 @@ fn a_clients_read_given_up_mid_get_abandons_its_claim() {
         drop(read);
         assert_eq!(calls_waiting(&client), Vec::<u64>::new());
 
-        let owned = read_on_thread(owner, owners_meta, 0..MIB);
+        let owned = read_on_thread(&owner, owners_meta, 0..MIB);
         assert_eq!(owned.recv().unwrap(), data);
         assert_eq!(
             owners.take_asked(),

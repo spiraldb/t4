@@ -1,5 +1,9 @@
 cfg_if::cfg_if! {
     if #[cfg(all(feature = "shuttle", any(test, t4_simulated)))] {
+        // Shuttle replaces the channel in every simulated target. Cargo still sees the dependency.
+        #[cfg(t4_simulated)]
+        use crossbeam_channel as _;
+
         #[allow(unused_imports)]
         pub(crate) use shuttle::sync::{
             Arc, Barrier, LockResult, MutexGuard, PoisonError, RwLock, RwLockReadGuard,

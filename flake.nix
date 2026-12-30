@@ -291,20 +291,10 @@
                 pname = "t4-workspace";
                 cargoExtraArgs = "--locked --offline --workspace --all-features";
                 # Provides libclang and C headers for workspace C/FFI build scripts.
-                nativeBuildInputs = [
-                  pkgs.rustPlatform.bindgenHook
-                  pkgs.cargo-deny
-                ];
+                nativeBuildInputs = [ pkgs.rustPlatform.bindgenHook ];
                 doCheck = false;
-                buildPhaseCargoCommand = ''
-                  cargoWithProfile clippy --locked --offline --workspace --all-targets --all-features -- -D warnings
-                  cargoWithProfile test --locked --offline --package t4-bench --features query-bench --all-targets
-                  cargoWithProfile clippy --locked --offline --package t4 --no-default-features --features object-store --all-targets -- -D warnings
-                  cargoWithProfile test --locked --offline --package t4 --no-default-features --features object-store --lib
-                  RUSTFLAGS="--cfg t4_simulated" cargoWithProfile clippy --locked --offline --package t4-fuzz --bins -- -D warnings
-                  cargo deny --workspace --offline check bans licenses sources
-                  EPHYRA_SEED=1 EPHYRA_TESTS=20000 cargoWithProfile test --locked --offline --package t4-ephyra
-                '';
+                # Crane's dummy source lacks deny.toml. Run the full suite on the real source.
+                buildPhaseCargoCommand = "cargoWithProfile check ${workspaceArgs.cargoExtraArgs} --all-targets";
               };
               workspaceArtifacts = craneLib.buildDepsOnly workspaceArgs;
 
@@ -492,6 +482,16 @@
                 // {
                   cargoArtifacts = workspaceArtifacts;
                   doInstallCargoArtifacts = false;
+                  nativeBuildInputs = workspaceArgs.nativeBuildInputs ++ [ pkgs.cargo-deny ];
+                  buildPhaseCargoCommand = ''
+                    cargoWithProfile clippy --locked --offline --workspace --all-targets --all-features -- -D warnings
+                    cargoWithProfile test --locked --offline --package t4-bench --features query-bench --all-targets
+                    cargoWithProfile clippy --locked --offline --package t4 --no-default-features --features object-store --all-targets -- -D warnings
+                    cargoWithProfile test --locked --offline --package t4 --no-default-features --features object-store --lib
+                    RUSTFLAGS="--cfg t4_simulated" cargoWithProfile clippy --locked --offline --package t4-fuzz --bins -- -D warnings
+                    EPHYRA_SEED=1 EPHYRA_TESTS=20000 cargoWithProfile test --locked --offline --package t4-ephyra
+                    cargo deny --config deny.toml --workspace --offline check bans licenses sources
+                  '';
                 }
               );
               bench-smoke = craneLib.mkCargoDerivation (
