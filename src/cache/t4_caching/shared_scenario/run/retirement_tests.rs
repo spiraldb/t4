@@ -23,26 +23,25 @@ fn completed_read_advances_the_floor_before_join() {
             },
         );
         run.carry_out(3, &write(128));
+        let flush = run.begin_read(0).unwrap();
         let new = block_on(read.answer(&source));
-        run.check_and_record_answer(0, &read, 0, 0, 4, &new);
+        run.check_and_record_answer(&flush, &read, run.read_bounds(0, 0, 4), &new, true);
 
-        let floor = run.process(0).unwrap().witnessed[0];
         let regression = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            run.check_and_record_answer(0, &read, 0, floor, 5, &old);
+            run.check_and_record_answer(&flush, &read, run.read_bounds(0, 0, 5), &old, true);
         }));
         assert!(regression.is_err());
         let earlier = &run.spawned[0].start;
-        let (earlier_built, earlier_started) = (earlier.flush.built, earlier.started);
-        run.check_and_record_answer(
-            0,
-            &read,
-            earlier_built,
-            earlier.witnessed,
-            earlier_started,
-            &old,
-        );
+        let bounds = ReadBounds {
+            since: earlier.witnessed,
+            retired: earlier.floor,
+            started: earlier.started,
+            completed: 5,
+        };
+        let earlier = earlier.flush;
+        run.check_and_record_answer(&earlier, &read, bounds, &old, true);
         assert_eq!(run.process(0).unwrap().witnessed[0], 3);
-        run.join_spawned(5);
+        run.join_spawned();
         assert_eq!(run.process(0).unwrap().witnessed[0], 3);
     });
 }
@@ -551,5 +550,75 @@ fn spawned_forget_can_reach_the_owner_after_reconnection() {
         assert!(run.retirement_after_shutdown(0));
         run.apply(6, &Join);
         run.finish(7);
+    });
+}
+
+#[test]
+fn takeover_retires_the_client_outbox_after_join() {
+    use SharedOperation::*;
+    TestSchedule::check(|| {
+        let settings = SharedSettings::new(2).with_max_tracked_paths(1);
+        let mut run = ScenarioRun::start(&settings);
+        run.apply(
+            1,
+            &WriteBehind {
+                file: 0,
+                size: Some(64),
+            },
+        );
+        run.apply(2, &Drop { process: 0 });
+        run.apply(
+            3,
+            &Spawn {
+                process: 1,
+                action: SpawnAction::Read(ScenarioRead::new(0, None)),
+            },
+        );
+        assert!(run.outboxes.contains_key(&(1, 0)));
+        run.apply(4, &Join);
+        assert_eq!(run.local_owner(), Some((1, 0)));
+        assert!(run.outboxes.is_empty());
+        let before = run.disruptions.len();
+        for file in 1..3 {
+            run.apply(
+                4 + file,
+                &Read {
+                    process: 1,
+                    read: ScenarioRead::new(file, None),
+                },
+            );
+        }
+        assert_eq!(run.disruptions.len(), before);
+        run.finish(7);
+    });
+}
+
+#[test]
+fn an_unpolled_read_cannot_overflow_a_client_outbox() {
+    use SharedOperation::*;
+    TestSchedule::check(|| {
+        let settings = SharedSettings::new(2).with_max_tracked_paths(1);
+        let mut run = ScenarioRun::start(&settings);
+        run.apply(1, &Shutdown { process: 1 });
+        run.apply(2, &Drop { process: 0 });
+        run.apply(
+            3,
+            &ForgetUnsynced {
+                process: 1,
+                file: 1,
+                all: false,
+            },
+        );
+        let before = run.disruptions.len();
+        run.apply(
+            4,
+            &GiveUp {
+                process: 1,
+                read: ScenarioRead::new(0, None),
+                polls: 0,
+            },
+        );
+        assert_eq!(run.disruptions.len(), before);
+        run.finish(5);
     });
 }

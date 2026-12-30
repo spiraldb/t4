@@ -2,8 +2,8 @@ use super::super::fetches::Allowance;
 use super::super::fetches::PendingRead;
 use super::super::fetches::ReadRequest;
 use super::super::fetches::ReadWindow;
+use super::Flush;
 use super::Model;
-use super::Retirement;
 use super::ScenarioRead;
 use super::ScenarioRun;
 use super::SharedOperation;
@@ -27,6 +27,13 @@ pub(super) struct LogFault {
 }
 
 impl ScenarioRun<'_> {
+    pub(super) const ALL_FILES: [bool; Model::FILES] = [true; Model::FILES];
+
+    pub(super) fn disrupt_file(&mut self, step: usize, file: usize) {
+        self.disruptions
+            .push((step, std::array::from_fn(|i| i == file)));
+    }
+
     #[cfg(test)]
     pub(in super::super) fn extra_gets(&self) -> usize {
         self.fetch_history.values().map(|count| count.extra).sum()
@@ -82,79 +89,67 @@ impl ScenarioRun<'_> {
         }
     }
 
-    // A spawned read or mutation can queue paths after an earlier barrier.
-    // Calls on other handles do not extend this client's retirement interval.
-    pub(super) fn refresh_outboxes(&mut self, quiet: bool) {
+    // Only work on this client can queue more paths after a barrier.
+    pub(super) fn refresh_outboxes(&mut self, step: usize, quiet: bool) {
         self.outboxes.retain(|&(slot, built), outbox| {
-            let Some(proc) = self.slots[slot]
+            if self.spawned.iter().any(|task| {
+                let flush = &task.start.flush;
+                flush.was_client && (flush.slot, flush.built) == (slot, built)
+            }) {
+                return true;
+            }
+            let live = self.slots[slot]
                 .process
                 .as_ref()
-                .filter(|p| p.built == built)
-            else {
-                // The owner can receive frames from a closed socket until it settles.
-                return !quiet;
-            };
-            if outbox.paths.contains(&true)
-                && !self.spawned.iter().any(|task| {
-                    let start = &task.start;
-                    start.flush.slot == slot
-                        && start.flush.built == built
-                        && (start.flush.before_observations.is_some()
-                            || !matches!(start.retirement, Retirement::None))
-                })
-                && proc.unconfirmed() == 0
-            {
+                .filter(|p| p.built == built);
+            // The owner can receive frames from a closed socket until it settles.
+            if live.is_none() && !quiet {
+                return true;
+            }
+            let client = live.filter(|p| p.cache.cache_store().local_cache().is_none());
+            if client.is_none_or(|proc| outbox.paths.contains(&true) && proc.unconfirmed() == 0) {
+                // Delivery can follow a WriteBehind that created the file.
+                if outbox.forget.contains(&true) {
+                    self.disruptions.push((step, outbox.forget));
+                }
                 *outbox = Outbox::default();
             }
-            true
+            client.is_some()
         });
     }
 
-    // The real outbox collapses overflow to one ForgetAllPaths. Its length
-    // after a barrier cannot distinguish overflow from a single path.
-    pub(super) fn note_paths(
-        &mut self,
-        slot: usize,
-        step: usize,
-        files: impl IntoIterator<Item = usize>,
-        forget: bool,
-    ) {
-        let proc = self.process(slot).unwrap();
-        if proc.cache.cache_store().local_cache().is_none() {
-            self.note_client_paths((slot, proc.built), step, step, files, forget);
-        }
-    }
-
+    // For a file with one write, all tagged observations preserve the same version.
+    // Only a forget or path overflow can retire that version.
     pub(super) fn note_client_paths(
         &mut self,
-        client: (usize, usize),
+        flush: &Flush,
         started: usize,
         step: usize,
+        concurrent: bool,
         files: impl IntoIterator<Item = usize>,
         forget: bool,
     ) {
         let limit = self.settings.max_tracked_paths.unwrap_or(Model::FILES);
-        if !forget && limit >= Model::FILES {
+        if !flush.was_client || (!forget && limit >= Model::FILES) {
             return;
         }
-        let Some(outbox) = self.outboxes.get_mut(&client) else {
-            return;
-        };
-        // One queued ForgetAllPaths already covers each later path.
-        if !outbox.forget.contains(&false) {
-            return;
-        }
+        let outbox = self.outboxes.get_mut(&(flush.slot, flush.built)).unwrap();
+        let mut affected = [false; Model::FILES];
         for file in files {
             outbox.paths[file] = true;
             outbox.forget[file] |= forget;
+            affected[file] = forget;
         }
-        if outbox.paths.iter().filter(|&&queued| queued).count() > limit {
+        if outbox.forget.contains(&false)
+            && outbox.paths.iter().filter(|&&queued| queued).count() > limit
+        {
             outbox.forget.fill(true);
-            // Outcome::Forget already counts its disruption at this step.
-            if !forget {
-                self.disruptions.push((step, None));
-            }
-            self.allow_uncached(started, |_| true);
+            affected.fill(true);
+        }
+        if affected.contains(&true) {
+            self.allow_uncached(started, |read| affected[read.file]);
+            self.disruptions
+                .push((step + usize::from(concurrent), affected));
         }
     }
 
@@ -183,6 +178,8 @@ impl ScenarioRun<'_> {
     ) {
         // Owner work can retain the heap output after the client cancels.
         if polls > 0 {
+            // A canceled read can leave writes in flight.
+            self.other_chunks += self.model.most_blocks(read.file());
             self.note_fetch(
                 slot,
                 read.file(),
@@ -190,8 +187,6 @@ impl ScenarioRun<'_> {
                 step,
                 usize::MAX,
             );
-        } else {
-            self.note_paths(slot, step, [read.file()], false);
         }
     }
 
@@ -203,7 +198,6 @@ impl ScenarioRun<'_> {
         started: usize,
         through: usize,
     ) {
-        self.note_paths(slot, started, [file], false);
         let proc = self.process(slot).unwrap();
         let mut read = PendingRead {
             file,
@@ -212,12 +206,15 @@ impl ScenarioRun<'_> {
             through,
             client: None,
             allowance: Allowance::Cached,
+            held_region: false,
         };
         if self.outboxes.values().any(|o| o.forget[file]) {
             read.allow_uncached();
         }
         if proc.cache.cache_store().local_cache().is_none() {
             read.client = Some((slot, proc.built));
+            read.held_region = proc.region_unsettled
+                || self.slices.iter().any(|slice| slice.region == read.client);
             if !proc.connected() || proc.is_closed_client() || proc.shutdown_started {
                 read.allow_direct();
             }
@@ -228,9 +225,10 @@ impl ScenarioRun<'_> {
     fn read_windows<'a>(&self, reads: &'a [PendingRead]) -> Vec<ReadWindow<'a>> {
         let mut windows = Vec::new();
         for mut window in reads.iter().filter_map(|r| r.resolve(&self.model)) {
-            if self.settings.region_bytes().is_some() {
-                window.check_heap_output(&mut windows);
-            }
+            window.check_heap_output(
+                &mut windows,
+                self.settings.region_bytes().unwrap_or(1 << 30),
+            );
             windows.push(window);
         }
         windows
@@ -257,7 +255,7 @@ impl ScenarioRun<'_> {
     }
 
     /// One GET fills each stable block until a disruption. A read that loses its
-    /// cache can issue one extra GET per block. Eviction removes this bound.
+    /// cache can issue one extra GET per block in each window. Eviction removes this bound.
     pub(super) fn check_fetches(&mut self, step: usize, after: &SharedOperation) {
         let reads = std::mem::take(&mut self.reads);
         let (paths, fetched) = self.remote.fetched(self.written_paths);
@@ -275,21 +273,21 @@ impl ScenarioRun<'_> {
             return;
         }
         let windows = self.read_windows(&reads);
-        for (&(content, _, block), &count) in &fetched {
-            let Some(written) = self.model.written_once(content) else {
+        for (&(content, written, block), &count) in &fetched {
+            let Some(file) = self.model.single_write_file(content) else {
                 continue;
             };
             let disruptions = self
                 .disruptions
                 .iter()
-                .filter(|&&(at, affected)| at > written && affected.is_none_or(|c| c == content))
+                .filter(|&&(at, affected)| at > written && affected[file])
                 .count();
             // Unused allowances cannot excuse later GETs after the readers finish.
             let previous = self.fetch_history.entry((content, block)).or_default();
             let uncached = windows
                 .iter()
-                .filter(|read| read.permits_get(content, block))
-                .count();
+                .map(|read| read.permitted_gets(content, block))
+                .sum::<usize>();
             previous.extra += uncached.min(count as usize - previous.observed);
             previous.observed = count as usize;
             let extra = previous.extra;

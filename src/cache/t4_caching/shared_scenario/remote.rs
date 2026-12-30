@@ -141,11 +141,39 @@ impl Remote {
             .map(|(_, version, meta)| (version.clone(), meta.clone()))
     }
 
-    pub(super) fn listed_step(
+    pub(super) fn check_list(
         &self,
-        meta: &ObjectMeta,
+        model: &Model,
+        objects: &[ObjectMeta],
         current: &[usize; Model::FILES],
-    ) -> (usize, usize) {
+        completed: usize,
+    ) -> Vec<(usize, usize)> {
+        let end = model.steps_at(completed);
+        let mut seen = [false; Model::FILES];
+        let mut listed = Vec::new();
+        for meta in objects {
+            let (file, version) = self.listed_step(meta, current);
+            assert!(!seen[file], "duplicate LIST entry for file {file}");
+            assert!(
+                (current[file]..=end[file]).contains(&version),
+                "impossible LIST version for file {file}"
+            );
+            seen[file] = true;
+            listed.push((file, version));
+        }
+        for file in 0..Model::FILES {
+            if current[file] == end[file] {
+                let live = model
+                    .contents_during(file, completed, completed)
+                    .next()
+                    .is_some();
+                assert_eq!(seen[file], live, "incomplete LIST for file {file}");
+            }
+        }
+        listed
+    }
+
+    fn listed_step(&self, meta: &ObjectMeta, current: &[usize; Model::FILES]) -> (usize, usize) {
         if let Some(tag) = meta.e_tag.as_ref() {
             let versions = self.versions.lock().unwrap();
             let (file, version, stored) = &versions[tag];
@@ -217,9 +245,10 @@ impl Remote {
         }
     }
 
-    /// `None` for a version the store never held at `path`, or of another size.
+    /// A replayed block must match a write at or above this log's retirement floor.
     pub(super) fn bytes_of(
         &self,
+        model: &Model,
         path: &[u8],
         e_tag: &str,
         size: u64,
@@ -227,7 +256,8 @@ impl Remote {
     ) -> Option<Bytes> {
         let versions = self.versions.lock().unwrap();
         let (file, version, _) = versions.get(e_tag)?;
-        let held = Self::path(*file).as_ref().as_bytes() == path
+        let held = version.step() >= model.floor(*file)
+            && Self::path(*file).as_ref().as_bytes() == path
             && version.content().size() == size
             && range.end <= size;
         held.then(|| (version.bytes()).slice(range.start as usize..range.end as usize))
@@ -274,6 +304,8 @@ impl Remote {
             fetched: Arc::clone(&self.fetched),
             gate: Mutex::default(),
             applied: Default::default(),
+            #[cfg(test)]
+            pause_list: Default::default(),
         }
     }
 }
@@ -286,6 +318,8 @@ pub(super) struct ProcessStore {
     fetched: FetchCounts,
     gate: Mutex<Gate>,
     applied: Mutex<Option<mpsc::Sender<()>>>,
+    #[cfg(test)]
+    pause_list: std::sync::Mutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>>,
 }
 
 #[derive(Debug, Default)]
@@ -302,6 +336,21 @@ impl ProcessStore {
         let (tx, rx) = mpsc::channel();
         *self.applied.lock().unwrap() = Some(tx);
         rx
+    }
+
+    // InMemory assigns a fresh raw ETag to each write and completes HEAD inline.
+    // The script can start a write before it actually reaches the store.
+    pub(super) async fn check_rejection(&self, file: usize, rejected: Option<&str>) {
+        let tag = rejected.expect("a rejected pin needs an ETag");
+        match self.store.head(&Remote::path(file)).await {
+            Ok(meta) => assert_ne!(
+                meta.e_tag.as_deref(),
+                Some(tag),
+                "rejected the current ETag of file {file}"
+            ),
+            Err(object_store::Error::NotFound { .. }) => {}
+            Err(error) => panic!("HEAD of file {file} failed: {error}"),
+        }
     }
 
     fn strip_untagged(untagged: &Mutex<HashSet<String>>, meta: &mut ObjectMeta) {
@@ -327,6 +376,14 @@ impl ProcessStore {
 
     pub(super) fn observations(&self) -> usize {
         self.gate.lock().unwrap().observations
+    }
+
+    #[cfg(test)]
+    pub(super) fn pause_next_list(&self) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
+        let (entered, wait) = mpsc::channel();
+        let (release, resume) = mpsc::channel();
+        *self.pause_list.lock().unwrap() = Some((entered, resume));
+        (wait, release)
     }
 
     pub(super) fn hold(&self) {
@@ -460,6 +517,13 @@ impl ObjectStore for ProcessStore {
     }
 
     async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<ListResult> {
+        #[cfg(test)]
+        let pause = self.pause_list.lock().unwrap().take();
+        #[cfg(test)]
+        if let Some((entered, resume)) = pause {
+            entered.send(()).unwrap();
+            resume.recv().unwrap();
+        }
         let mut listed = self.store.list_with_delimiter(prefix).await?;
         for meta in &mut listed.objects {
             Self::strip_untagged(&self.untagged_etags, meta);

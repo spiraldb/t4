@@ -7,6 +7,8 @@ mod retirement_tests;
 use std::collections::BTreeMap;
 use std::ops::Range;
 use std::pin::pin;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
 use std::task::Context;
 use std::task::Poll;
 use std::task::Waker;
@@ -32,6 +34,7 @@ use super::fetches::PendingRead;
 use super::model::Answer;
 use super::model::Content;
 use super::model::Model;
+use super::model::ReadBounds;
 use super::remote::ProcessStore;
 use super::remote::Remote;
 use super::ticker::Ticker;
@@ -53,6 +56,8 @@ pub(super) struct ScenarioRun<'s> {
     files: Vec<usize>,
     transport: TestTransport,
     remote: Remote,
+    // Sample this before the worker releases the cache. A Shuttle lock can yield to a later write.
+    script_step: Arc<AtomicUsize>,
     model: Model,
     slots: Vec<Slot>,
     spawned: Vec<Spawned>,
@@ -65,8 +70,8 @@ pub(super) struct ScenarioRun<'s> {
     read_fault: Option<usize>,
     log_fault: Option<LogFault>,
     outboxes: BTreeMap<(usize, usize), Outbox>,
-    /// Each step permits a refetch of one content or, for a global disruption, all contents.
-    disruptions: Vec<(usize, Option<Content>)>,
+    /// Each disruption permits one refetch per block of each affected file.
+    disruptions: Vec<(usize, [bool; Model::FILES])>,
     /// Reads since the last quiet step. A spawned read can run until Join.
     reads: Vec<PendingRead>,
     /// Extra GETs for individual blocks outside a stable cache lifetime.
@@ -96,6 +101,7 @@ struct Process {
     witnessed: [usize; Model::FILES],
     pending: [usize; Model::FILES],
     unsynced: bool,
+    region_unsettled: bool,
     shutdown: bool,
     expected_owner: Option<(usize, usize)>,
     // A client can take ownership inside shutdown, before the log closes.
@@ -124,18 +130,20 @@ impl Process {
         }
     }
 
-    // An absent entry accepts any hint. A verified entry accepts the listed
-    // version and rejects an untagged hint for the same path.
-    fn verified_list_entry(&self, mut meta: ObjectMeta) -> bool {
+    // None denotes a conflict. An absent or evicted entry accepts any hint
+    // and proves no retirement. A verified entry rejects an untagged hint.
+    fn list_entry(&self, mut meta: ObjectMeta, uncontested: bool) -> Option<bool> {
         let cache = self.cache.handle_backend();
-        if meta.e_tag.is_none() {
-            return !cache.can_read_cache(&meta);
-        }
-        if !cache.can_read_cache(&meta) {
-            return false;
+        let tagged = meta.e_tag.is_some();
+        if tagged && !cache.can_read_cache(&meta) {
+            return None;
         }
         meta.e_tag = None;
-        !cache.can_read_cache(&meta)
+        if cache.can_read_cache(&meta) {
+            return Some(false);
+        }
+        // Without a tag, the probe cannot distinguish an older verified entry.
+        (tagged || uncontested).then_some(true)
     }
 
     fn connected(&self) -> bool {
@@ -159,7 +167,7 @@ impl Process {
 
 struct Spawned {
     start: ActionStart,
-    thread: JoinHandle<Outcome>,
+    thread: JoinHandle<(Outcome, usize)>,
 }
 
 struct ShutdownBarrier {
@@ -190,9 +198,11 @@ struct ActionStart {
     started: usize,
 }
 
+#[derive(Clone, Copy)]
 struct Flush {
     slot: usize,
     built: usize,
+    was_client: bool,
     had_unconfirmed: bool,
     can_flush: bool,
     before_observations: Option<usize>,
@@ -249,6 +259,7 @@ impl<'s> ScenarioRun<'s> {
             ticker: Ticker::start(transport.clock().clone()),
             transport,
             remote,
+            script_step: Default::default(),
             model: Model::default(),
             slots,
             spawned: Vec::new(),
@@ -298,7 +309,7 @@ impl<'s> ScenarioRun<'s> {
             || owner_disk_closed;
 
         self.carry_out(step, operation);
-        self.refresh_outboxes(false);
+        self.refresh_outboxes(step, false);
         self.check_log_fault();
         if admission_closed {
             self.allow_uncached(step, |_| true);
@@ -315,6 +326,11 @@ impl<'s> ScenarioRun<'s> {
     pub(super) fn before_next_spawn(&mut self, wait: impl FnOnce(&FileSystem) + Send + 'static) {
         let fs = self.file_system.clone();
         self.before_spawn = Some(Box::new(move || wait(&fs)));
+    }
+
+    #[cfg(test)]
+    pub(super) fn process_store(&self, slot: usize) -> &ProcessStore {
+        &self.slots[slot].store
     }
 
     #[cfg(test)]
@@ -423,7 +439,7 @@ impl<'s> ScenarioRun<'s> {
 
     pub(super) fn finish(mut self, step: usize) {
         self.release_handshakes();
-        self.join_spawned(step);
+        self.join_spawned();
         for slot in 0..self.slots.len() {
             self.sync(slot);
         }
@@ -454,6 +470,7 @@ impl<'s> ScenarioRun<'s> {
             witnessed: [0; Model::FILES],
             pending: [0; Model::FILES],
             unsynced: false,
+            region_unsettled: false,
             shutdown: false,
             expected_owner: self.local_owner(),
             shutdown_started: false,
@@ -519,15 +536,13 @@ impl<'s> ScenarioRun<'s> {
     }
 
     fn drop_process(&mut self, process: usize, step: usize) {
-        let slot = self.slot(process);
-        if self.take_process(slot, step).is_some() {
-            self.disruptions.push((step, None));
-        }
+        drop(self.take_process(self.slot(process), step));
     }
 
     fn take_process(&mut self, slot: usize, step: usize) -> Option<Process> {
         self.check_log_fault();
         let dropped = self.slots[slot].process.take()?;
+        self.disruptions.push((step, Self::ALL_FILES));
         if dropped.cache.cache_store().local_cache().is_some() {
             self.allow_direct(step, None);
         }
@@ -548,12 +563,6 @@ impl<'s> ScenarioRun<'s> {
         None
     }
 
-    /// A read given up abandons its claims, and leaves its writes in flight.
-    fn note_given_up(&mut self, read: &ScenarioRead, step: usize) {
-        self.disruptions.push((step, None));
-        self.other_chunks += self.model.most_blocks(read.file());
-    }
-
     /// A read the script waits on must not wait on a GET it holds.
     fn release_gets(&self) {
         for slot in &self.slots {
@@ -561,16 +570,26 @@ impl<'s> ScenarioRun<'s> {
         }
     }
 
+    fn read_bounds(&self, slot: usize, file: usize, step: usize) -> ReadBounds {
+        let proc = self.process(slot).unwrap();
+        ReadBounds {
+            since: proc.built.max(proc.witnessed[file]),
+            retired: self.model.floor(file),
+            started: step,
+            completed: step,
+        }
+    }
+
     // Resolve and check the answer against the same snapshot, even if Join runs much later.
     fn check_and_record_answer(
         &mut self,
-        slot: usize,
+        flush: &Flush,
         read: &ScenarioRead,
-        built: usize,
-        witnessed: usize,
-        started: usize,
+        bounds: ReadBounds,
         answer: &Answer,
+        concurrent: bool,
     ) {
+        let Flush { slot, built, .. } = *flush;
         let observed = answer.e_tag().map(|e_tag| {
             self.remote
                 .step_of_etag(read.file(), e_tag)
@@ -584,19 +603,10 @@ impl<'s> ScenarioRun<'s> {
         let file = read.file();
         let step = self
             .model
-            .witnessed_step(
-                file,
-                built,
-                witnessed,
-                started,
-                read.range(),
-                answer,
-                observed,
-            )
+            .check_read(file, bounds, read.range(), answer, observed)
             .unwrap_or_else(|| {
                 panic!(
-                    "{read:?} by a process built at step {built} (witnessed={witnessed}), \
-                     started at step {started}, answered {answer:?}. Model {:?}",
+                    "{read:?} by a process built at step {built}, {bounds:?}, answered {answer:?}. Model {:?}",
                     self.model
                 )
             });
@@ -611,6 +621,21 @@ impl<'s> ScenarioRun<'s> {
             proc.unsynced |= retired;
             proc.witnessed[file] = proc.witnessed[file].max(step);
         }
+        let forget = match answer {
+            Answer::NotFound
+            | Answer::Bytes { e_tag: None, .. }
+            | Answer::StreamPrecondition { .. } => true,
+            Answer::InvalidRange => self.model.tagged_step_at(file, step).is_none(),
+            _ => false,
+        };
+        self.note_client_paths(
+            flush,
+            bounds.started,
+            bounds.completed,
+            concurrent,
+            [file],
+            forget,
+        );
     }
 
     /// Once no read is in flight: every claim and call ended, every span of a live connection
@@ -630,21 +655,25 @@ impl<'s> ScenarioRun<'s> {
         if let Some(unsettled) = unsettled {
             panic!("after step {step}, {after:?}, the processes never settle: {unsettled}");
         }
-        self.refresh_outboxes(true);
+        self.refresh_outboxes(step, true);
         let owner = self.local_owner();
-        for process in self
-            .slots
-            .iter_mut()
-            .filter_map(|slot| slot.process.as_mut())
-        {
+        for (slot, entry) in self.slots.iter_mut().enumerate() {
+            let Some(process) = &mut entry.process else {
+                continue;
+            };
             process.expected_owner = owner.filter(|_| process.connected());
+            // A held slice exempts the whole region from the free-span check.
+            process.region_unsettled = self
+                .slices
+                .iter()
+                .any(|slice| slice.region == Some((slot, process.built)));
         }
         // Both read EIO and write failure increment failed_chunks at consumption.
         // The writer can also consume a log fault as it drains.
         self.check_log_fault();
         let failures = self.file_system.failed_chunks();
         self.disruptions
-            .extend((self.counted_chunk_failures..failures).map(|_| (step, None)));
+            .extend((self.counted_chunk_failures..failures).map(|_| (step, Self::ALL_FILES)));
         self.counted_chunk_failures = failures;
         let armed = self.file_system.set_read_fault(false);
         self.check_read_fault(armed);
@@ -656,7 +685,7 @@ impl<'s> ScenarioRun<'s> {
     /// Each block the owner's log names, as a kill now would leave it, is the block's own.
     fn check_what_a_kill_keeps(&self, step: usize, after: &SharedOperation) {
         let expected = |path: &[u8], e_tag: &str, size: u64, range: Range<u64>| {
-            self.remote.bytes_of(path, e_tag, size, range)
+            self.remote.bytes_of(&self.model, path, e_tag, size, range)
         };
         for slot in &self.slots {
             let Some(process) = &slot.process else {
@@ -830,6 +859,7 @@ impl ScenarioRun<'_> {
         let flush = Flush {
             slot,
             built: proc.built,
+            was_client: proc.cache.cache_store().local_cache().is_none(),
             had_unconfirmed: proc.unconfirmed() != 0,
             can_flush,
             before_observations: None,
@@ -985,9 +1015,9 @@ impl ScenarioRun<'_> {
         };
         let path = Remote::path(file);
         let expected = block_on(self.slots[slot].store.head(&path)).unwrap();
+        let duplicate = proc.list_entry(expected.clone(), true) == Some(true);
         let cache = proc.cache.clone();
         let flush = self.begin_read(slot).unwrap();
-        self.note_paths(slot, step, [file], false);
         let store = &self.slots[slot].store;
         let options = GetOptions::new()
             .with_head(true)
@@ -1004,11 +1034,14 @@ impl ScenarioRun<'_> {
             "HEAD missed the warm entry"
         );
         self.finish_flush(&flush);
-        let step = self.model.current_steps()[file];
-        let proc = self.slots[slot].process.as_mut().unwrap();
-        proc.witnessed[file] = step;
-        proc.pending[file] = step;
-        self.confirm(slot);
+        let version = self.model.current_steps()[file];
+        self.slots[slot].process.as_mut().unwrap().witnessed[file] = version;
+        self.note_client_paths(&flush, step, step, false, [file], false);
+        // A warm HEAD only waits for its own snapshot. A duplicate can skip an unrelated forget.
+        if !flush.was_client || !duplicate {
+            self.slots[slot].process.as_mut().unwrap().pending[file] = version;
+            self.confirm(slot);
+        }
     }
 
     fn confirm(&mut self, slot: usize) {
