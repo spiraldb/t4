@@ -5,6 +5,7 @@ use super::policy::Io;
 use super::policy::IoEvent;
 use super::policy::IoPhase;
 use super::policy::ReadPolicy;
+use crate::io::sync::catch_foreign_unwind;
 use crate::io::time::Clock;
 
 pub(super) struct IoReport<'r> {
@@ -86,9 +87,72 @@ impl<'r> IoReport<'r> {
 impl Drop for IoReport<'_> {
     fn drop(&mut self) {
         if !self.ended {
-            self.report(IoPhase::Cancelled {
-                after: self.clock.now().saturating_sub(self.started),
-            });
+            self.ended = true;
+            let after = self.clock.now().saturating_sub(self.started);
+            catch_foreign_unwind(|| self.report(IoPhase::Cancelled { after }));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering;
+
+    use super::*;
+    use crate::cache::policy::LocatedRead;
+    use crate::cache::policy::ReadPlan;
+    use crate::io::test_schedule::TestSchedule;
+
+    #[derive(Default)]
+    struct PanickingPolicy {
+        cancellations: AtomicUsize,
+    }
+
+    impl PanickingPolicy {
+        fn start(&self, racer: u8) -> IoReport<'_> {
+            let io = Io::Get {
+                path: b"file",
+                bytes: 0..1,
+                racer,
+            };
+            IoReport::start(self, io, &Clock::default())
+        }
+    }
+
+    impl ReadPolicy for PanickingPolicy {
+        fn plan(&self, _: &LocatedRead<'_>) -> ReadPlan {
+            unreachable!()
+        }
+
+        fn on_io(&self, event: &IoEvent<'_>) {
+            match event.phase() {
+                IoPhase::Answered { .. } => panic!("answer"),
+                IoPhase::Cancelled { .. } => {
+                    self.cancellations.fetch_add(1, Ordering::Relaxed);
+                    panic!("cancellation");
+                }
+                _ => {}
+            }
+        }
+    }
+
+    #[test]
+    fn each_losing_racer_reports_cancellation_despite_policy_panics() {
+        TestSchedule::once(|| {
+            let policy = PanickingPolicy::default();
+            drop(vec![policy.start(1), policy.start(2)]);
+            assert_eq!(policy.cancellations.load(Ordering::Relaxed), 2);
+        });
+    }
+
+    #[test]
+    fn cancellation_preserves_the_original_answer_panic() {
+        TestSchedule::once(|| {
+            let policy = PanickingPolicy::default();
+            let panic = std::panic::catch_unwind(|| policy.start(0).answered()).unwrap_err();
+            assert_eq!(panic.downcast_ref::<&str>(), Some(&"answer"));
+            assert_eq!(policy.cancellations.load(Ordering::Relaxed), 1);
+        });
     }
 }

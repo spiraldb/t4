@@ -288,6 +288,7 @@ impl<'c> TierWork<'c> {
         block: &PlannedBlock,
         reader: DiskChunkReader<'c>,
     ) -> Result<()> {
+        let output = read.output_mut()?;
         let pages = block.window().pages();
         let report = IoReport::start(
             self.reads,
@@ -297,7 +298,13 @@ impl<'c> TierWork<'c> {
             },
             self.clock,
         );
-        let pages = self.tiers.read_pages(read.output_mut()?, &reader, block)?;
+        let pages = match self.tiers.read_pages(output, &reader, block) {
+            Ok(pages) => pages,
+            Err(err) => {
+                report.failed();
+                return Err(err);
+            }
+        };
         self.page_reads
             .push((reader, report.awaiting(pages).boxed()));
         Ok(())
@@ -483,35 +490,67 @@ mod tests {
     use super::*;
     use crate::cache::BLOCK_SIZE_U64 as MIB;
     use crate::cache::policy::IoEvent;
+    use crate::cache::policy::IoPhase;
     use crate::cache::policy::LocatedRead;
     use crate::cache::policy::PlannedGet;
+    use crate::cache::storage::CacheFiles;
     use crate::cache::storage::index::ReadPlan as IndexReadPlan;
+    use crate::io::file_system::FileSystem;
+    use crate::io::sync::Mutex;
     use crate::io::test_schedule::TestSchedule;
+
+    #[derive(Default)]
+    struct DiskReads(Mutex<Vec<IoPhase>>);
+
+    impl ReadPolicy for DiskReads {
+        fn plan(&self, _: &LocatedRead<'_>) -> ReadPlan {
+            panic!("all blocks must hit disk")
+        }
+
+        fn on_io(&self, event: &IoEvent<'_>) {
+            assert!(matches!(event.io(), Io::DiskRead { .. }));
+            self.0.lock().unwrap().push(event.phase());
+        }
+    }
+
+    #[test]
+    fn synchronous_page_read_error_reports_failure() {
+        use std::path::Path;
+
+        use crate::io::io_worker::IoWorker;
+
+        TestSchedule::once(|| {
+            let disk_file = FileSystem::default()
+                .open_cache_file(Path::new("cache"), false)
+                .unwrap();
+            let worker = IoWorker::new(NonZeroU32::MIN, vec![disk_file]).unwrap();
+            worker.fail_read_relay_start();
+            let disk = CacheFiles::on(worker, NonZeroU32::MIN, 1).unwrap();
+            let cache =
+                ObjectCache::new(NonZeroU32::MIN, disk, Arc::new(TestPolicy::new())).unwrap();
+            let file = cache.resolve(b"file", Some("v1"), MIB).unwrap();
+            let events = DiskReads::default();
+            let (mut read, mut work) = cache.start_read(&file, 0..1, None, &events);
+            let block = work.blocks[0];
+            let chunk = cache.tiers.disk().files.allocate_chunk().unwrap();
+            let reader = chunk.publish(block.key());
+            let err = work.queue_page_read(&mut read, &block, reader).unwrap_err();
+            assert!(
+                matches!(err, crate::Error::Io(e) if e.kind() == std::io::ErrorKind::WouldBlock)
+            );
+            assert!(matches!(
+                events.0.lock().unwrap().as_slice(),
+                [IoPhase::Started, IoPhase::Failed { .. }]
+            ));
+        });
+    }
 
     #[test]
     fn no_room_submits_all_page_reads_and_evicts_each_failed_chunk() {
         use std::path::Path;
 
-        use crate::cache::policy::IoPhase;
-        use crate::cache::storage::CacheFiles;
         use crate::cache::storage::DiskFile;
         use crate::cache::storage::index::Location;
-        use crate::io::file_system::FileSystem;
-        use crate::io::sync::Mutex;
-
-        #[derive(Default)]
-        struct DiskReads(Mutex<Vec<IoPhase>>);
-
-        impl ReadPolicy for DiskReads {
-            fn plan(&self, _: &LocatedRead<'_>) -> ReadPlan {
-                panic!("all three blocks must hit disk")
-            }
-
-            fn on_io(&self, event: &IoEvent<'_>) {
-                assert!(matches!(event.io(), Io::DiskRead { .. }));
-                self.0.lock().unwrap().push(event.phase());
-            }
-        }
 
         TestSchedule::once(|| {
             let fs = FileSystem::default();
