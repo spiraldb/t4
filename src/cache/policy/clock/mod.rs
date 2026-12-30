@@ -161,11 +161,11 @@ impl Clock {
     /// Two rotations (`2 * chunk_count` bits): the first clears second chances on visited chunks,
     /// the second takes chunks not hit again.
     fn pick(&self, count: usize) -> Vec<ChunkId> {
-        let mut victims = Vec::new();
         if count == 0 {
-            return victims;
+            return Vec::new();
         }
         let tier_chunks = self.chunk_count as usize;
+        let mut victims = Vec::with_capacity(count.min(tier_chunks));
         let mut remaining_budget = 2usize.saturating_mul(tier_chunks);
 
         while victims.len() < count && remaining_budget > 0 {
@@ -440,6 +440,28 @@ mod tests {
             assert_eq!(pick(&policy, 4), [8, 9]);
             assert!(pick(&policy, 4).is_empty());
             assert!(pick(&policy, 0).is_empty());
+        });
+    }
+
+    #[test]
+    fn pick_reserves_the_requested_count_up_to_the_tier_size() {
+        crate::io::test_schedule::TestSchedule::once(|| {
+            let policy = policy(11);
+            let clock = policy.clock(Tier::Disk);
+            admit(&policy, Tier::Disk, [2, 9]);
+
+            let none = clock.pick(0);
+            assert!(none.is_empty());
+            assert_eq!(none.capacity(), 0);
+
+            let batch = clock.pick(8);
+            assert_eq!(batch, [ChunkId::new(2), ChunkId::new(9)]);
+            assert_eq!(batch.capacity(), 8);
+
+            admit(&policy, Tier::Disk, 0..11);
+            let all = clock.pick(usize::MAX);
+            assert_eq!(all, (0..11).map(ChunkId::new).collect::<Vec<_>>());
+            assert_eq!(all.capacity(), 11);
         });
     }
 
