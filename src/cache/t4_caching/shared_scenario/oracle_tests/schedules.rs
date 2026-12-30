@@ -22,7 +22,7 @@ fn a_read_can_publish_between_the_list_fence_and_the_remote_snapshot() {
         let settings = SharedSettings::new(2).with_tiers(4, 4);
         let mut run = ScenarioRun::start(&settings);
         run.apply(1, &write_behind(0, 64));
-        let (entered, release) = run.process_store(0).pause_next_list();
+        let (entered, release) = run.process_store(0).pause_next_observation();
         run.apply(
             2,
             &Spawn {
@@ -47,6 +47,160 @@ fn a_read_can_publish_between_the_list_fence_and_the_remote_snapshot() {
         );
         run.apply(7, &whole(0, 0));
         run.finish(8);
+    });
+}
+
+// Steps 1 through 3 can prime the slot with an untagged version.
+fn check_fenced_open(mut run: ScenarioRun<'_>, latest: SharedOperation, request: SharedOperation) {
+    let witnessed = run.witnessed(0, 0);
+    run.apply(4, &write_behind(0, 128));
+    let path = Remote::path(0);
+    let earlier = block_on(
+        run.process_store(0)
+            .get_opts(&path, GetOptions::new().with_head(true)),
+    )
+    .unwrap();
+    let expected = earlier.meta.clone();
+    run.apply(5, &latest);
+
+    // Publish the earlier HEAD after the request captures its fence.
+    let cache = run.process_cache(0);
+    let (entered, release) = run.process_store(0).pause_next_observation();
+    run.before_next_spawn(move |_| {
+        entered.recv().unwrap();
+        cache.remember_without_sync(&path, &earlier);
+        release.send(()).unwrap();
+    });
+    run.apply(
+        6,
+        &Spawn {
+            process: 0,
+            action: SpawnAction::KnownSize { file: 0 },
+        },
+    );
+    run.apply(7, &request);
+    run.apply(8, &Join);
+    let observations = run.process_store(0).observations();
+    run.apply(
+        9,
+        &Retain {
+            process: 0,
+            file: 0,
+            listed: false,
+        },
+    );
+    assert_eq!(run.process_store(0).observations(), observations);
+    let verified = run
+        .process_cache(0)
+        .verified_file(&expected.location)
+        .unwrap();
+    assert_eq!(verified.meta(), &expected);
+    assert_eq!(run.witnessed(0, 0), witnessed);
+    run.finish(10);
+}
+
+#[test]
+fn a_fenced_conditional_answer_does_not_advance_the_next_open() {
+    TestSchedule::check(|| {
+        check_fenced_open(
+            ScenarioRun::start(&SharedSettings::new(1)),
+            write_behind(0, 192),
+            ConditionalRead {
+                process: 0,
+                file: 0,
+                kind: Condition::Match,
+                head: true,
+            },
+        );
+    });
+}
+
+#[test]
+fn a_fenced_read_does_not_advance_the_next_open() {
+    TestSchedule::check(|| {
+        for (latest, request) in [
+            (write_behind(0, 192), whole(0, 0)),
+            (WriteBehindUntagged { file: 0, size: 192 }, whole(0, 0)),
+            // Only the earlier 128-byte HEAD covers this range.
+            (
+                write_behind(0, 64),
+                Read {
+                    process: 0,
+                    read: ScenarioRead::new(0, Some(GetRange::Bounded(100..120))),
+                },
+            ),
+        ] {
+            let settings = SharedSettings::new(1);
+            let mut run = ScenarioRun::start(&settings);
+            // An untagged entry forces the next read to go to the store.
+            run.apply(1, &WriteBehindUntagged { file: 0, size: 64 });
+            run.apply(
+                2,
+                &Spawn {
+                    process: 0,
+                    action: SpawnAction::Read(ScenarioRead::new(0, None)),
+                },
+            );
+            run.apply(3, &Join);
+            assert_eq!(run.witnessed(0, 0), 1);
+            check_fenced_open(run, latest, request);
+        }
+    });
+}
+
+#[test]
+fn a_listed_match_allows_an_earlier_read_to_publish_before_a_warm_open() {
+    use crate::io::sync::mpsc;
+
+    TestSchedule::check(|| {
+        let settings = SharedSettings::new(2);
+        let mut run = ScenarioRun::start(&settings);
+        run.apply(1, &write_behind(0, 64));
+
+        // Split the first HEAD from its publication so the owner can serve the new hint first.
+        let path = Remote::path(0);
+        let first = block_on(
+            run.process_store(1)
+                .get_opts(&path, GetOptions::new().with_head(true)),
+        )
+        .unwrap();
+        let client = run.process_cache(1);
+        let (release, wait) = mpsc::channel();
+        run.before_next_spawn(move |_| {
+            wait.recv().unwrap();
+            client.remember_without_sync(&path, &first);
+        });
+        run.apply(
+            2,
+            &Spawn {
+                process: 1,
+                action: SpawnAction::Read(ScenarioRead::new(0, Some(GetRange::Bounded(0..0)))),
+            },
+        );
+        run.apply(3, &write_behind(0, 128));
+        run.apply(4, &whole(0, 0));
+        let retain = |listed| Retain {
+            process: 1,
+            file: 0,
+            listed,
+        };
+        run.apply(5, &retain(true));
+        run.apply(
+            6,
+            &ConditionalRead {
+                process: 1,
+                file: 0,
+                kind: Condition::Match,
+                head: false,
+            },
+        );
+        release.send(()).unwrap();
+        run.apply(7, &Join);
+        let observations = run.process_store(1).observations();
+        run.apply(8, &retain(false));
+        assert_eq!(run.process_store(1).observations(), observations);
+        assert_eq!(run.witnessed(1, 0), 1);
+        run.finish(9);
     });
 }
 
@@ -269,5 +423,197 @@ fn client_not_found_cannot_explain_another_files_refetch() {
         // Evict file 0 outside the script to force an unexplained GET.
         run.process_cache(0).cache_store().forget_all_paths();
         run.apply(4, &whole(0, 0));
+    });
+}
+
+#[test]
+fn a_missing_file_open_keeps_the_retirement_pending_without_an_owner() {
+    SharedScenario::new(
+        SharedSettings::new(2),
+        vec![
+            WriteBehind {
+                file: 0,
+                size: None,
+            },
+            Drop { process: 0 },
+            FailNextListen,
+            Retain {
+                process: 1,
+                file: 0,
+                listed: false,
+            },
+            Restart { process: 0 },
+            CancelShutdown {
+                process: 1,
+                polls: 1,
+            },
+        ],
+    )
+    .check();
+}
+
+#[test]
+fn retained_listed_handle_observes_a_compatible_head() {
+    TestSchedule::check(|| {
+        for cached_list in [false, true] {
+            let settings = SharedSettings::new(2).with_tiers(4, 4).congested_ipc();
+            let mut run = ScenarioRun::start(&settings);
+            run.apply(1, &write_behind(0, 128));
+            run.apply(2, &whole(0, 0));
+            run.apply(3, &write_behind(0, 128));
+            if cached_list {
+                run.apply(
+                    4,
+                    &List {
+                        process: 1,
+                        delimiter: false,
+                    },
+                );
+            }
+            run.apply(
+                5,
+                &Retain {
+                    process: 1,
+                    file: 0,
+                    listed: true,
+                },
+            );
+            let client = run.process_cache(1);
+            if cached_list {
+                run.apply(
+                    6,
+                    &ConditionalRead {
+                        process: 1,
+                        file: 0,
+                        kind: Condition::Match,
+                        head: true,
+                    },
+                );
+                assert_eq!(run.floor(0), 3);
+            } else {
+                // A store hint remains unverified. Stop the HEAD before its barrier.
+                let path = Remote::path(0);
+                let head = block_on(
+                    run.process_store(1)
+                        .get_opts(&path, GetOptions::new().with_head(true)),
+                )
+                .unwrap();
+                client.remember_without_sync(&path, &head);
+                assert_eq!(client.unconfirmed_client_retirements(), 1);
+            }
+            run.apply(
+                7,
+                &ReadRetained {
+                    process: 1,
+                    file: 0,
+                    range: 7..119,
+                },
+            );
+            assert_eq!(client.unconfirmed_client_retirements(), 0);
+            assert_eq!(run.fetch_counts(), [1, 1]);
+            run.apply(
+                8,
+                &Spawn {
+                    process: 1,
+                    action: SpawnAction::ReadRetained {
+                        file: 0,
+                        range: 1..64,
+                    },
+                },
+            );
+            run.apply(9, &Join);
+            assert_eq!(run.fetch_counts(), [1, 1]);
+            drop(client);
+            run.finish(10);
+        }
+    });
+}
+
+#[test]
+fn retained_pin_survives_owner_restart_and_a_late_rejection() {
+    TestSchedule::check(|| {
+        let settings = SharedSettings::new(2).with_tiers(4, 4).congested_ipc();
+        let mut run = ScenarioRun::start(&settings);
+        run.apply(1, &write_behind(0, 128));
+        run.apply(
+            2,
+            &Retain {
+                process: 1,
+                file: 0,
+                listed: false,
+            },
+        );
+        run.apply(3, &Restart { process: 0 });
+        run.apply(4, &Tick);
+        let read = ReadRetained {
+            process: 1,
+            file: 0,
+            range: 2..100,
+        };
+        run.apply(5, &read);
+        assert_eq!(run.fetch_counts(), [1]);
+        run.apply(6, &write_behind(0, 128));
+        run.apply(
+            7,
+            &ConditionalRead {
+                process: 1,
+                file: 0,
+                kind: Condition::Match,
+                head: true,
+            },
+        );
+        assert_eq!(run.floor(0), 6);
+        run.apply(8, &HoldGets { process: 1 });
+        run.apply(
+            9,
+            &Spawn {
+                process: 1,
+                action: SpawnAction::ReadRetained {
+                    file: 0,
+                    range: 0..32,
+                },
+            },
+        );
+        run.wait_for_held_get(1);
+        run.apply(
+            10,
+            &Retain {
+                process: 1,
+                file: 0,
+                listed: false,
+            },
+        );
+        run.apply(11, &Join);
+        assert_eq!(run.fetch_counts(), [1]);
+        run.apply(12, &read);
+        assert_eq!(run.fetch_counts(), [1, 1]);
+        run.apply(13, &Restart { process: 1 });
+        run.apply(14, &read);
+        assert_eq!(run.fetch_counts(), [1, 1]);
+        run.finish(15);
+    });
+}
+
+#[test]
+fn retained_reads_decode_and_charge_each_direct_get_after_shutdown() {
+    use arbtest::arbitrary::Arbitrary;
+    use arbtest::arbitrary::Unstructured;
+
+    let mut input = vec![1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0];
+    input.extend([1, 0].repeat(Model::FILES));
+    input.extend([1, 47, 0, 0]); // The old selector wraps to a path read.
+    let legacy = SharedScenario::decode(&mut Unstructured::new(&input), 47).unwrap();
+    assert!(matches!(legacy.operations()[4], Read { process: 1, .. }));
+
+    input.extend([1, 30]); // Close the client after the open.
+    input.extend([1, 49, 0, 0, 0, 0]); // Read one byte on the script thread.
+    input.extend([1, 50, 0, 0, 0, 0]); // Read the same byte on a worker.
+    input.extend([1, 9]); // Join.
+    let scenario = SharedScenario::arbitrary(&mut Unstructured::new(&input)).unwrap();
+    TestSchedule::check(move || {
+        let run = scenario.run_operations();
+        assert_eq!(run.fetch_counts(), [2]);
+        assert_eq!(run.extra_gets(), 2);
+        run.finish(scenario.operations().len() + 1);
     });
 }

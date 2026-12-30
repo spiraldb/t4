@@ -130,6 +130,26 @@ impl ScenarioRun<'_> {
             &SharedOperation::List { process, delimiter } => {
                 self.action(step, process, SpawnAction::List { delimiter }, false)
             }
+            &SharedOperation::Retain {
+                process,
+                file,
+                listed,
+            } => {
+                self.retain_file(step, self.slot(process), file % Model::FILES, listed);
+            }
+            SharedOperation::ReadRetained {
+                process,
+                file,
+                range,
+            } => self.action(
+                step,
+                *process,
+                SpawnAction::ReadRetained {
+                    file: *file,
+                    range: range.clone(),
+                },
+                false,
+            ),
             SharedOperation::ReadListed {
                 process,
                 file,
@@ -178,26 +198,26 @@ impl ScenarioRun<'_> {
                 }
                 let outcome = self.drive(slot, self.remote.conditional(&cache, file, kind, head));
                 self.finish_flush(&flush);
-                let witnessed_step = match &outcome {
-                    ConditionalOutcome::Matched {
-                        e_tag: Some(tag), ..
+                let step_of =
+                    |tag: &str| self.remote.step_of_etag(file, tag).unwrap_or(current_step);
+                let (witnessed_step, forget) = match &outcome {
+                    ConditionalOutcome::Matched { meta, .. } => (
+                        meta.e_tag.as_deref().map_or(current_step, step_of),
+                        meta.e_tag.is_none(),
+                    ),
+                    ConditionalOutcome::NotModified { e_tag } => (step_of(e_tag), true),
+                    ConditionalOutcome::NotFound | ConditionalOutcome::Precondition { .. } => {
+                        (current_step, true)
                     }
-                    | ConditionalOutcome::NotModified { e_tag: tag } => {
-                        self.remote.step_of_etag(file, tag).unwrap_or(current_step)
-                    }
-                    ConditionalOutcome::Matched { e_tag: None, .. }
-                    | ConditionalOutcome::NotFound
-                    | ConditionalOutcome::Precondition { retired_all: true } => current_step,
-                    ConditionalOutcome::Precondition { retired_all: false } => 0,
                 };
-                let forget = !matches!(outcome, ConditionalOutcome::Matched { e_tag: Some(_), .. });
                 self.note_client_paths(&flush, step, step, concurrent, [file], forget);
                 match outcome {
-                    ConditionalOutcome::Matched { forwarded, .. } if !forwarded || concurrent => {
-                        // A concurrent metadata update can fence out remember_answer.
-                        // The caller still saw this version, even if the owner did not.
+                    ConditionalOutcome::Matched { meta, forwarded } if !forwarded || concurrent => {
+                        // An earlier probe can still replace a list hint before the next warm open.
                         let proc = self.slots[slot].process.as_mut().unwrap();
-                        proc.witnessed[file] = proc.witnessed[file].max(witnessed_step);
+                        if !concurrent || proc.list_entry(meta, false) == Some(true) {
+                            proc.witnessed[file] = proc.witnessed[file].max(witnessed_step);
+                        }
                         if forwarded {
                             self.confirm_mutation(slot, step, &[]);
                         } else {
@@ -429,6 +449,51 @@ impl ScenarioRun<'_> {
             &SharedOperation::Tick => self.transport.advance_clock(Ticker::TICK),
             &SharedOperation::Settle => (0..Self::SETTLE_STEPS).for_each(|_| thread::yield_now()),
         }
+    }
+
+    fn retain_file(&mut self, step: usize, slot: usize, file: usize, listed: bool) {
+        let Some(proc) = self.process(slot) else {
+            return;
+        };
+        let pin = if listed {
+            // A LIST through T4Caching verifies its results. A store hint starts unverified.
+            self.remote
+                .listed(file, self.model.current_steps()[file], 0, false)
+                .map(|(version, meta)| (version, proc.cache().open_listed(meta)))
+        } else {
+            let cache = proc.cache().clone();
+            let since = self.read_bounds(slot, file, step).since;
+            let flush = self.begin_read(slot).unwrap();
+            let result = self.drive(slot, cache.open(&Remote::path(file)));
+            // A warm open can drain the outbox but cannot add a path.
+            if self.finish_flush(&flush) {
+                let forget = result
+                    .as_ref()
+                    .ok()
+                    .is_none_or(|handle| handle.meta().e_tag.is_none());
+                self.note_client_paths(
+                    &flush,
+                    step,
+                    step,
+                    !self.spawned.is_empty(),
+                    [file],
+                    forget,
+                );
+                self.confirm(slot);
+            }
+            match result {
+                Ok(handle) => self
+                    .remote
+                    .pinned_version(file, handle.meta(), self.model.steps_at(since)[file])
+                    .map(|version| (version, handle)),
+                Err(object_store::Error::NotFound { .. }) => {
+                    assert!(self.model.current(file).is_none());
+                    None
+                }
+                Err(error) => panic!("open of file {file}: {error}"),
+            }
+        };
+        self.slots[slot].live_process().retain(file, pin);
     }
 
     // Synchronous mutations keep the same slot until they return. Only results

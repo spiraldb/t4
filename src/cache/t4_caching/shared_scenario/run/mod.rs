@@ -25,6 +25,7 @@ use object_store::ObjectStoreExt;
 use shuttle::future::block_on;
 
 use super::Outcome;
+use super::PinnedFile;
 use super::ScenarioRead;
 use super::ScriptedReads;
 use super::SharedOperation;
@@ -35,10 +36,12 @@ use super::model::Answer;
 use super::model::Content;
 use super::model::Model;
 use super::model::ReadBounds;
+use super::model::Version;
 use super::remote::ProcessStore;
 use super::remote::Remote;
 use super::ticker::Ticker;
 use crate::cache::BLOCK_SIZE_U64;
+use crate::cache::FileHandle;
 use crate::cache::cache_stores::TestTransport;
 use crate::cache::policy::Admit;
 use crate::cache::policy::FixedPlacementPolicy;
@@ -89,6 +92,12 @@ struct Slot {
     process: Option<Process>,
 }
 
+impl Slot {
+    fn live_process(&mut self) -> &mut Process {
+        self.process.as_mut().expect("live process")
+    }
+}
+
 struct HeldSlice {
     region: Option<(usize, usize)>,
     bytes: Bytes,
@@ -97,6 +106,7 @@ struct HeldSlice {
 
 struct Process {
     cache: T4Caching,
+    retained: [Option<(Version, FileHandle)>; Model::FILES],
     built: usize,
     witnessed: [usize; Model::FILES],
     pending: [usize; Model::FILES],
@@ -111,6 +121,19 @@ struct Process {
 
 impl Process {
     const LOG_CLOSED: &str = "the persistence log failed; disk writes are closed";
+
+    fn cache(&self) -> &T4Caching {
+        &self.cache
+    }
+
+    fn retained(&self, file: usize) -> Option<(Version, PinnedFile)> {
+        let (version, handle) = self.retained[file].clone()?;
+        Some((version, PinnedFile::Retained(handle)))
+    }
+
+    fn retain(&mut self, file: usize, pin: Option<(Version, FileHandle)>) {
+        self.retained[file] = pin;
+    }
 
     fn can_lose_log(&self, fs: &FileSystem) -> bool {
         self.retirement_after_shutdown || fs.append_failed()
@@ -130,20 +153,23 @@ impl Process {
         }
     }
 
-    // None denotes a conflict. An absent or evicted entry accepts any hint
-    // and proves no retirement. A verified entry rejects an untagged hint.
-    fn list_entry(&self, mut meta: ObjectMeta, uncontested: bool) -> Option<bool> {
-        let cache = self.cache.handle_backend();
-        let tagged = meta.e_tag.is_some();
-        if tagged && !cache.can_read_cache(&meta) {
-            return None;
-        }
-        meta.e_tag = None;
-        if cache.can_read_cache(&meta) {
+    // None denotes a conflict. An absent or evicted entry proves no retirement.
+    fn list_entry(&self, meta: ObjectMeta, uncontested: bool) -> Option<bool> {
+        let Some(file) = self.cache.verified_file(&meta.location) else {
             return Some(false);
+        };
+        if meta.e_tag.is_some() {
+            return file.has_bytes_of(&meta).then_some(true);
         }
-        // Without a tag, the probe cannot distinguish an older verified entry.
-        (tagged || uncontested).then_some(true)
+        // An untagged hint cannot distinguish an older verified entry.
+        uncontested.then_some(true)
+    }
+
+    fn verified_step(&self, remote: &Remote, file: usize) -> Option<usize> {
+        let known = self.cache.verified_file(&Remote::path(file))?;
+        // Identical untagged metadata proves only the earliest compatible write.
+        let (_, step) = remote.metadata_step(known.meta(), &[0; Model::FILES]);
+        Some(step)
     }
 
     fn connected(&self) -> bool {
@@ -466,6 +492,7 @@ impl<'s> ScenarioRun<'s> {
         }
         self.slots[slot].process = Some(Process {
             cache,
+            retained: Default::default(),
             built: step,
             witnessed: [0; Model::FILES],
             pending: [0; Model::FILES],
@@ -585,7 +612,7 @@ impl<'s> ScenarioRun<'s> {
         &mut self,
         flush: &Flush,
         read: &ScenarioRead,
-        bounds: ReadBounds,
+        mut bounds: ReadBounds,
         answer: &Answer,
         concurrent: bool,
     ) {
@@ -601,6 +628,11 @@ impl<'s> ScenarioRun<'s> {
                 })
         });
         let file = read.file();
+        // A pin fixes the version at open. The retirement floor still applies at read start.
+        if let Some(pin) = read.pin() {
+            assert_eq!(observed, Some(pin), "handle changed its pinned ETag");
+            bounds.since = pin;
+        }
         let step = self
             .model
             .check_read(file, bounds, read.range(), answer, observed)
@@ -618,8 +650,22 @@ impl<'s> ScenarioRun<'s> {
         if let Some(proc) = &mut self.slots[slot].process
             && proc.built == built
         {
-            proc.unsynced |= retired;
-            proc.witnessed[file] = proc.witnessed[file].max(step);
+            // A detached hint can read its own bytes without a change to the path snapshot.
+            proc.unsynced |= retired || read.pin().is_some();
+            // A fence can leave an older verified entry available to the next open.
+            let witnessed = match answer {
+                _ if !concurrent => true,
+                Answer::NotFound => true,
+                Answer::StreamPrecondition { .. } => proc
+                    .verified_step(&self.remote, file)
+                    .is_none_or(|verified| verified >= step),
+                Answer::Bytes { .. } | Answer::InvalidRange | Answer::Other => {
+                    proc.verified_step(&self.remote, file) == Some(step)
+                }
+            };
+            if read.pin().is_none() && witnessed {
+                proc.witnessed[file] = proc.witnessed[file].max(step);
+            }
         }
         let forget = match answer {
             Answer::NotFound

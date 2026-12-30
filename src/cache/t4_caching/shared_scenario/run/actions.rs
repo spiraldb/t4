@@ -7,6 +7,7 @@ use super::ActionStart;
 use super::Flush;
 use super::Model;
 use super::Outcome;
+use super::PinnedFile;
 use super::Retirement;
 use super::ScenarioRun;
 use super::SpawnAction;
@@ -31,7 +32,9 @@ impl ScenarioRun<'_> {
         if !spawn
             && matches!(
                 action,
-                SpawnAction::ReadListed { .. } | SpawnAction::Shutdown
+                SpawnAction::ReadListed { .. }
+                    | SpawnAction::ReadRetained { .. }
+                    | SpawnAction::Shutdown
             )
         {
             self.release_gets();
@@ -42,23 +45,35 @@ impl ScenarioRun<'_> {
         };
         let current = self.model.current_steps();
         let mut floor = 0;
-        let mut listed = None;
-        if let SpawnAction::ReadListed { file, stale, .. } = &action {
-            let file = file % Model::FILES;
-            floor = self.model.floor(file);
-            listed = self.remote.listed(file, current[file], floor, *stale);
-            // Without a listed version there is no call that can flush retirements.
-            if listed.is_none() {
-                return;
+        let pin = match &action {
+            SpawnAction::ReadListed { file, stale, .. } => {
+                let file = file % Model::FILES;
+                floor = self.model.floor(file);
+                let Some((version, meta)) = self.remote.listed(file, current[file], floor, *stale)
+                else {
+                    return;
+                };
+                Some((version, PinnedFile::Listed(meta)))
             }
-        }
+            SpawnAction::ReadRetained { file, .. } => {
+                let file = file % Model::FILES;
+                floor = self.model.floor(file);
+                let Some(pin) = proc_snapshot.retained(file) else {
+                    return;
+                };
+                Some(pin)
+            }
+            _ => None,
+        };
         let connected = proc_snapshot.connected();
         let closed_client = proc_snapshot.is_closed_client();
         let through = if spawn { usize::MAX } else { step };
         if let SpawnAction::Read(read) = &action {
             self.note_read(slot, read, step, through);
-        } else if let (SpawnAction::ReadListed { file, range, .. }, Some((version, _))) =
-            (&action, &listed)
+        } else if let (
+            SpawnAction::ReadListed { file, range, .. } | SpawnAction::ReadRetained { file, range },
+            Some((version, _)),
+        ) = (&action, &pin)
         {
             let content = version.content();
             let range = listed_range(range, content.size());
@@ -72,7 +87,9 @@ impl ScenarioRun<'_> {
         }
         let barrier = matches!(action, SpawnAction::Shutdown).then(|| self.barrier(slot));
         let flush = match action {
-            SpawnAction::Read(_) | SpawnAction::ReadListed { .. } => self.begin_read(slot),
+            SpawnAction::Read(_)
+            | SpawnAction::ReadListed { .. }
+            | SpawnAction::ReadRetained { .. } => self.begin_read(slot),
             SpawnAction::ForgetUnsynced { .. } => self.begin_flush_with(slot, connected),
             SpawnAction::KnownSize { .. } => self.begin_flush_with(slot, !closed_client),
             _ => self.begin_flush(slot),
@@ -141,7 +158,7 @@ impl ScenarioRun<'_> {
         let store = Arc::clone(&held.store);
         let clock = Arc::clone(&self.script_step);
         let future = async move {
-            let outcome = action.execute(&cache, &store, listed, version, floor).await;
+            let outcome = action.execute(&cache, &store, pin, version).await;
             let completed = clock.load(super::Ordering::Relaxed);
             (outcome, completed)
         };
@@ -195,13 +212,8 @@ impl ScenarioRun<'_> {
     )]
     fn complete(&mut self, start: ActionStart, outcome: Outcome, completed: usize) {
         self.finish_flush(&start.flush);
-        if matches!(
-            outcome,
-            Outcome::Listed {
-                rejection: Some(_),
-                ..
-            } | Outcome::Write(_)
-        ) || matches!(outcome, Outcome::Forget { connected, .. } if connected || start.connected)
+        if matches!(outcome, Outcome::Rejected { .. } | Outcome::Write(_))
+            || matches!(outcome, Outcome::Forget { connected, .. } if connected || start.connected)
             || matches!(&outcome, Outcome::List(objects) if !objects.is_empty())
         {
             // A live sender can reconnect, disconnect, or drop before Join observes its result.
@@ -272,21 +284,12 @@ impl ScenarioRun<'_> {
                     self.allow_uncached(started, |read| read.file == *file);
                 }
             }
-            Outcome::Listed { file, rejection } => {
-                if let Some(version) = rejection {
-                    assert!(
-                        *version < self.model.steps_at(completed)[*file],
-                        "rejected the current listed version of file {file}"
-                    );
-                }
-                self.note_client_paths(
-                    flush,
-                    started,
-                    completed,
-                    concurrent,
-                    [*file],
-                    rejection.is_some(),
+            Outcome::Rejected { file, version } => {
+                assert!(
+                    *version < self.model.steps_at(completed)[*file],
+                    "rejected the current pinned version of file {file}"
                 );
+                self.note_client_paths(flush, started, completed, concurrent, [*file], true);
             }
             Outcome::List(objects) => {
                 listed = self
@@ -311,7 +314,7 @@ impl ScenarioRun<'_> {
         let mut retired = [0; Model::FILES];
         match outcome {
             Outcome::Read(..) => unreachable!(),
-            Outcome::Listed { .. } => {
+            Outcome::Rejected { .. } => {
                 proc.unsynced = true;
                 return;
             }
@@ -340,7 +343,9 @@ impl ScenarioRun<'_> {
                     let Some(verified) = proc.list_entry(meta, uncontested) else {
                         continue;
                     };
-                    proc.witnessed[file] = proc.witnessed[file].max(step);
+                    if !concurrent || verified {
+                        proc.witnessed[file] = proc.witnessed[file].max(step);
+                    }
                     if verified {
                         retired[file] = step;
                     }

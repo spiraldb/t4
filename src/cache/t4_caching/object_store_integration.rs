@@ -285,6 +285,15 @@ impl T4Caching {
         self.backend.cache.unconfirmed_client_retirements()
     }
 
+    #[cfg(all(
+        unix,
+        feature = "shuttle",
+        any(test, all(feature = "__fuzz", t4_simulated))
+    ))]
+    pub(super) fn verified_file(&self, path: &Path) -> Option<Arc<KnownFile>> {
+        self.backend.known.get(path)
+    }
+
     #[cfg(all(unix, test, feature = "shuttle"))]
     pub(super) fn remember_without_sync(&self, path: &Path, answer: &GetResult) {
         let known = &self.backend.known;
