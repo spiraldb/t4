@@ -1,6 +1,8 @@
 use std::future::Future;
-use std::pin::{Pin, pin};
-use std::task::{Context, Waker};
+use std::pin::Pin;
+use std::pin::pin;
+use std::task::Context;
+use std::task::Waker;
 
 use futures_util::future::try_join_all;
 use object_store::PutMode;
@@ -894,8 +896,10 @@ fn retained_multipart_upload_does_not_hold_disk_cache_lock() {
 
 #[test]
 fn delayed_write_admission_fenced_by_not_found_failed_condition_and_newer_metadata() {
-    use std::pin::{Pin, pin};
-    use std::task::{Context, Waker};
+    use std::pin::Pin;
+    use std::pin::pin;
+    use std::task::Context;
+    use std::task::Waker;
 
     TestSchedule::once(|| {
         let dir = CacheDirectory::new();

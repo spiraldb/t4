@@ -1,9 +1,16 @@
-use std::future::{Future, ready};
+use std::future::Future;
+use std::future::ready;
 use std::num::NonZeroU8;
 use std::pin::pin;
-use std::task::{Context, Waker};
+use std::task::Context;
+use std::task::Waker;
 
-use object_store::{Attribute, Attributes, CopyMode, CopyOptions, RenameOptions, RenameTargetMode};
+use object_store::Attribute;
+use object_store::Attributes;
+use object_store::CopyMode;
+use object_store::CopyOptions;
+use object_store::RenameOptions;
+use object_store::RenameTargetMode;
 
 use super::*;
 use crate::io::test_schedule::TestSchedule;

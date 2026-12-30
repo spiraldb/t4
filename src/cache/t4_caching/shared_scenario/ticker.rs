@@ -7,8 +7,11 @@
 use std::time::Duration;
 
 use crate::io::sync::Arc;
-use crate::io::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use crate::io::sync::thread::{self, JoinHandle};
+use crate::io::sync::atomic::AtomicBool;
+use crate::io::sync::atomic::AtomicUsize;
+use crate::io::sync::atomic::Ordering;
+use crate::io::sync::thread::JoinHandle;
+use crate::io::sync::thread::{self};
 use crate::io::time::Clock;
 
 pub(super) struct Ticker {

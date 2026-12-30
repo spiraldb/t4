@@ -1,17 +1,25 @@
 //! An owner maps a region only if it can't shrink: shrunk, it would crash the owner with `SIGBUS`.
 
-use crate::io::sync::{Mutex, MutexGuard};
 use std::any::Any;
 use std::collections::BTreeMap;
 use std::io;
 use std::ops::Range;
 #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
-use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+use std::os::fd::AsFd;
+#[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
+use std::os::fd::BorrowedFd;
+#[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
+use std::os::fd::OwnedFd;
 use std::ptr::NonNull;
-use std::sync::{Arc, PoisonError};
+use std::sync::Arc;
+use std::sync::PoisonError;
 
 use bytes::Bytes;
-use rustix::mm::{MapFlags, ProtFlags};
+use rustix::mm::MapFlags;
+use rustix::mm::ProtFlags;
+
+use crate::io::sync::Mutex;
+use crate::io::sync::MutexGuard;
 
 #[cfg(all(feature = "shuttle", any(test, t4_simulated)))]
 pub(in crate::cache::cache_stores::shared) type RegionDescriptor = Arc<SharedMapping>;
@@ -20,8 +28,11 @@ pub(in crate::cache::cache_stores::shared) type RegionDescriptor = OwnedFd;
 
 use crate::PAGE_SIZE_U64;
 use crate::cache::read_output::ReadOutput;
-use crate::io::error::{Error, Result};
-use crate::io::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use crate::io::error::Error;
+use crate::io::error::Result;
+use crate::io::sync::atomic::AtomicBool;
+use crate::io::sync::atomic::AtomicU64;
+use crate::io::sync::atomic::Ordering;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::cache::cache_stores::shared) struct SpanName {
@@ -303,7 +314,8 @@ impl ClientRegion {
         not(all(feature = "shuttle", any(test, t4_simulated)))
     ))]
     fn shared_memory() -> io::Result<OwnedFd> {
-        use rustix::fs::{MemfdFlags, SealFlags};
+        use rustix::fs::MemfdFlags;
+        use rustix::fs::SealFlags;
         let flags = MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING;
         let memory = rustix::fs::memfd_create("t4-region", flags)?;
         rustix::fs::ftruncate(&memory, Self::BYTES)?;
@@ -319,7 +331,8 @@ impl ClientRegion {
     ))]
     fn shared_memory() -> io::Result<OwnedFd> {
         use rustix::fs::Mode;
-        use rustix::shm::{self, OFlags};
+        use rustix::shm::OFlags;
+        use rustix::shm::{self};
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |since| since.subsec_nanos());

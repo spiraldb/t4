@@ -706,7 +706,10 @@ fn disk_failure_releases_claims_before_a_late_finish_and_defers_ended() {
 
 #[test]
 fn disk_failure_cancels_a_stalled_client_get_and_keeps_the_session_usable() {
-    use crate::cache::{RemoteByteStream, RemoteCache, RemoteResult, RemoteStorage};
+    use crate::cache::RemoteByteStream;
+    use crate::cache::RemoteCache;
+    use crate::cache::RemoteResult;
+    use crate::cache::RemoteStorage;
     use crate::io::sync::Mutex;
 
     struct StalledGet {
@@ -772,7 +775,9 @@ fn disk_failure_cancels_a_stalled_client_get_and_keeps_the_session_usable() {
 
 #[test]
 fn oversized_and_invalid_client_plans_use_default_gets_on_the_same_connection() {
-    use crate::cache::policy::{IoEvent, LocatedRead, ReadPolicy};
+    use crate::cache::policy::IoEvent;
+    use crate::cache::policy::LocatedRead;
+    use crate::cache::policy::ReadPolicy;
 
     struct Fragmented;
     impl ReadPolicy for Fragmented {
@@ -820,7 +825,10 @@ fn oversized_and_invalid_client_plans_use_default_gets_on_the_same_connection() 
 
 #[test]
 fn arbtest_arbitrary_client_plans_preserve_connection_and_serve_exact_bytes() {
-    use crate::cache::policy::{Io, IoEvent, LocatedRead, ReadPolicy};
+    use crate::cache::policy::Io;
+    use crate::cache::policy::IoEvent;
+    use crate::cache::policy::LocatedRead;
+    use crate::cache::policy::ReadPolicy;
 
     #[derive(Clone)]
     enum Choice {
@@ -1053,7 +1061,7 @@ fn arbtest_arbitrary_client_plans_preserve_connection_and_serve_exact_bytes() {
             let expected_ranges: Vec<_> = state
                 .expected_fetches
                 .iter()
-                .map(|(range, _, _)| range.clone())
+                .map(|(range, ..)| range.clone())
                 .collect();
             assert_eq!(state.started_racer0, expected_ranges);
             drop(state);

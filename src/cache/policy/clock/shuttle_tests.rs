@@ -1,9 +1,15 @@
 use std::num::NonZeroU32;
 
 use super::ClockPolicy;
-use crate::cache::policy::{BlockRead, DiskHit, PlacementPolicy, Tier};
-use crate::cache::{BlockKey, ChunkId, FileVersionId};
-use crate::io::sync::{Arc, thread};
+use crate::cache::BlockKey;
+use crate::cache::ChunkId;
+use crate::cache::FileVersionId;
+use crate::cache::policy::BlockRead;
+use crate::cache::policy::DiskHit;
+use crate::cache::policy::PlacementPolicy;
+use crate::cache::policy::Tier;
+use crate::io::sync::Arc;
+use crate::io::sync::thread;
 
 fn block() -> BlockKey {
     BlockKey::new(FileVersionId::new(1), 0)

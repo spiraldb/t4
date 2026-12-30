@@ -1,8 +1,11 @@
 #[cfg(verus_only)]
 use vstd::prelude::*;
 
-use crate::cache::{BlockKey, ChunkId};
-use crate::io::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use crate::cache::BlockKey;
+use crate::cache::ChunkId;
+use crate::io::sync::atomic::AtomicU32;
+use crate::io::sync::atomic::AtomicU64;
+use crate::io::sync::atomic::Ordering;
 
 #[cfg_attr(verus_only, verus_verify)]
 const STRIPE_ENABLED: u32 = 1 << 31;

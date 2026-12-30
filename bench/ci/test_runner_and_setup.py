@@ -115,19 +115,23 @@ class TestBenchmarkEnvironment(unittest.TestCase):
                 env = host.build_benchmark_env(host.BENCH_EXTRA_ENV)
             return b"".join(os.fsencode(f"{key}={value}\0") for key, value in env.items())
 
-        base = serialized_env({
-            "BASE_SHA": "a" * 40,
-            "SUDO_COMMAND": "python3 run-suite.py run --allow-missing",
-            "LD_LIBRARY_PATH": "/opt/lib",
-            "RUST_BACKTRACE": "1",
-        })
-        head = serialized_env({
-            "HEAD_SHA": "b" * 40,
-            "PAIRED": "true",
-            "SUDO_COMMAND": "python3 run-suite.py run",
-            "RUST_BACKTRACE": "1",
-            "LD_LIBRARY_PATH": "/opt/lib",
-        })
+        base = serialized_env(
+            {
+                "BASE_SHA": "a" * 40,
+                "SUDO_COMMAND": "python3 run-suite.py run --allow-missing",
+                "LD_LIBRARY_PATH": "/opt/lib",
+                "RUST_BACKTRACE": "1",
+            }
+        )
+        head = serialized_env(
+            {
+                "HEAD_SHA": "b" * 40,
+                "PAIRED": "true",
+                "SUDO_COMMAND": "python3 run-suite.py run",
+                "RUST_BACKTRACE": "1",
+                "LD_LIBRARY_PATH": "/opt/lib",
+            }
+        )
         self.assertEqual(base, head)
         self.assertLess(len(base), 512)
 
@@ -194,18 +198,35 @@ out.write_text(
     def test_non_listing_cache_paths_runs_once_without_taskset(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            write_executable(root / "bench-cache_paths", f"""#!{sys.executable}
+            write_executable(
+                root / "bench-cache_paths",
+                f"""#!{sys.executable}
 import sys
 if "--list" in sys.argv:
     sys.exit(1)
 assert "known_files_" not in sys.argv
 print("cache_paths")
 print("╰─ lookup  100 ns │ 100 ns │ 100 ns │ 100 ns │ 2 │ 4")
-""")
-            args = run_suite.build_parser().parse_args([
-                "run", "--target-dir", tmp, "--nvme-dirs", tmp, "--out-dir", tmp,
-                "--suite", "micro", "--smoke", "--allow-missing", "--keep-page-cache", "--bench-cpus", "0",
-            ])
+""",
+            )
+            args = run_suite.build_parser().parse_args(
+                [
+                    "run",
+                    "--target-dir",
+                    tmp,
+                    "--nvme-dirs",
+                    tmp,
+                    "--out-dir",
+                    tmp,
+                    "--suite",
+                    "micro",
+                    "--smoke",
+                    "--allow-missing",
+                    "--keep-page-cache",
+                    "--bench-cpus",
+                    "0",
+                ]
+            )
             with mock.patch.object(shutil, "which", return_value=None):
                 self.assertEqual(runner.cmd_run(args), 0)
             result = json.loads((root / "results.json").read_text())
@@ -216,10 +237,16 @@ print("╰─ lookup  100 ns │ 100 ns │ 100 ns │ 100 ns │ 2 │ 4")
         for runs, minimum in ((2, 614), (3, 829)):
             reserve = minimum - nvme.PRECONDITION_TEMP_GIB - nvme.EXTRA_RUN_KEEP_TEMP_GIB * runs
             self.assertGreaterEqual(reserve, nvme.MIN_KEEP_TEMP_FREE_GIB)
-            args = run_suite.build_parser().parse_args([
-                "check-paired-retention", "--runs", str(runs), "--nvme-dirs", "/a:/b",
-                "--include-preconditioning",
-            ])
+            args = run_suite.build_parser().parse_args(
+                [
+                    "check-paired-retention",
+                    "--runs",
+                    str(runs),
+                    "--nvme-dirs",
+                    "/a:/b",
+                    "--include-preconditioning",
+                ]
+            )
             for difference, expected in ((-1, "false"), (0, "true")):
                 with self.subTest(runs=runs, difference=difference):
                     usage = [mock.Mock(free=minimum << 30), mock.Mock(free=(minimum << 30) + difference)]
@@ -297,10 +324,7 @@ print("╰─ lookup  100 ns │ 100 ns │ 100 ns │ 100 ns │ 2 │ 4")
                 ["stripe-0", "stripe-1", "stripe-2"],
             )
             self.assertEqual(list(nvme0.iterdir()), [])
-            by_id = {
-                r["id"]: r
-                for r in json.loads((out_dir / "results.json").read_text(encoding="utf-8"))["results"]
-            }
+            by_id = {r["id"]: r for r in json.loads((out_dir / "results.json").read_text(encoding="utf-8"))["results"]}
             for expected in (
                 "nvme/cold_reads/t4/throughput",
                 "nvme/cold_reads/t4/cpu_s_per_gb",
@@ -350,10 +374,7 @@ print("╰─ lookup  100 ns │ 100 ns │ 100 ns │ 100 ns │ 2 │ 4")
                 mock.patch.object(host, "wrap_command", side_effect=lambda c, _: list(c)),
             ):
                 self.assertEqual(runner.cmd_run(v032_args), 0)
-            v032_ids = {
-                r["id"]
-                for r in json.loads((out_v032 / "results.json").read_text(encoding="utf-8"))["results"]
-            }
+            v032_ids = {r["id"] for r in json.loads((out_v032 / "results.json").read_text(encoding="utf-8"))["results"]}
             self.assertIn("nvme/cold_reads/t4/throughput", v032_ids)
             self.assertNotIn("nvme/cold_reads/t4-striped/throughput", v032_ids)
             self.assertNotIn("nvme/cold_reads/t4-qd1-4k/p50_ns", v032_ids)
@@ -405,22 +426,17 @@ print("╰─ lookup  100 ns │ 100 ns │ 100 ns │ 100 ns │ 2 │ 4")
             with mock.patch.object(shutil, "disk_usage", return_value=usage_800):
                 self.assertEqual(runner.cmd_run(args), 0)
             smoke_by_id = {
-                r["id"]: r
-                for r in json.loads((out_dir / "results.json").read_text(encoding="utf-8"))["results"]
+                r["id"]: r for r in json.loads((out_dir / "results.json").read_text(encoding="utf-8"))["results"]
             }
             self.assertEqual(smoke_by_id["nvme/disk_restart/smoke-4m/build_ms"]["details"]["blocks"], 8)
             self.assertEqual(smoke_by_id["nvme/disk_restart/smoke-churn/build_ms"]["details"]["blocks"], 8)
-            self.assertEqual(
-                {p.name for p in nvme0.rglob("*.cache")}, {"t4.cache", "t4-restart.cache"}
-            )
+            self.assertEqual({p.name for p in nvme0.rglob("*.cache")}, {"t4.cache", "t4-restart.cache"})
             for child in list(nvme0.iterdir()):
                 shutil.rmtree(child)
 
             # Mid-run headroom drop aborts and cleans up all retained directories.
             low = mock.Mock(total=200 << 30, used=160 << 30, free=40 << 30)
-            with mock.patch.object(
-                shutil, "disk_usage", side_effect=[usage_800, usage_800, low]
-            ):
+            with mock.patch.object(shutil, "disk_usage", side_effect=[usage_800, usage_800, low]):
                 with self.assertRaisesRegex(RuntimeError, "100 GiB"):
                     runner.cmd_run(args)
             self.assertEqual(list(nvme0.iterdir()), [])
@@ -441,9 +457,7 @@ print("╰─ lookup  100 ns │ 100 ns │ 100 ns │ 100 ns │ 2 │ 4")
                 mock.patch.object(os, "geteuid", return_value=0, create=True),
                 mock.patch.object(os, "sync", create=True) as sync_mock,
             ):
-                self.assertEqual(
-                    host.prepare_host_memory(vm_dir), ["drop_caches", "compact_memory"]
-                )
+                self.assertEqual(host.prepare_host_memory(vm_dir), ["drop_caches", "compact_memory"])
                 sync_mock.assert_called_once()
 
             # Preconditioning writes non-zero files and honors --require-preconditioned on low disk.
@@ -454,15 +468,11 @@ print("╰─ lookup  100 ns │ 100 ns │ 100 ns │ 100 ns │ 2 │ 4")
             low_usage = shutil._ntuple_diskusage(total=2 << 30, used=1 << 30, free=512 << 20)
             with mock.patch.object(shutil, "disk_usage", return_value=low_usage):
                 self.assertEqual(
-                    nvme.precondition_nvme_dirs(
-                        [d0], total_mib=1, min_free_after_gib=2, require_preconditioned=False
-                    ),
+                    nvme.precondition_nvme_dirs([d0], total_mib=1, min_free_after_gib=2, require_preconditioned=False),
                     [],
                 )
                 with self.assertRaisesRegex(RuntimeError, "required but failed"):
-                    nvme.precondition_nvme_dirs(
-                        [d0], total_mib=1, min_free_after_gib=2, require_preconditioned=True
-                    )
+                    nvme.precondition_nvme_dirs([d0], total_mib=1, min_free_after_gib=2, require_preconditioned=True)
 
             # cmd_build stages executables cleanly with and without tier_workload / query-bench.
             repo = tmp_path / "repo"
@@ -529,9 +539,7 @@ print("╰─ lookup  100 ns │ 100 ns │ 100 ns │ 100 ns │ 2 │ 4")
             events: list[str] = []
             dummy_exe = write_executable(tmp_path / "dummy_exe", "#!/bin/sh\nexit 0\n")
             with (
-                mock.patch.object(
-                    host, "warm_executable", side_effect=lambda p: events.append(f"warm:{p.name}")
-                ),
+                mock.patch.object(host, "warm_executable", side_effect=lambda p: events.append(f"warm:{p.name}")),
                 mock.patch.object(
                     subprocess,
                     "run",
@@ -551,14 +559,10 @@ print("╰─ lookup  100 ns │ 100 ns │ 100 ns │ 100 ns │ 2 │ 4")
             micro_nvme.mkdir()
             micro_v2_ids = [r["id"] for r in make_full_v2_records(suite="micro")]
             all_cache_ids = sorted(
-                i.removeprefix("micro/cache_paths/")
-                for i in micro_v2_ids
-                if i.startswith("micro/cache_paths/")
+                i.removeprefix("micro/cache_paths/") for i in micro_v2_ids if i.startswith("micro/cache_paths/")
             )
             all_shared_ids = sorted(
-                i.removeprefix("micro/shared_reads/")
-                for i in micro_v2_ids
-                if i.startswith("micro/shared_reads/")
+                i.removeprefix("micro/shared_reads/") for i in micro_v2_ids if i.startswith("micro/shared_reads/")
             )
             fake_split_cache = f"""\
 #!{sys.executable}
@@ -679,9 +683,7 @@ class TestSetupMetalAndWorkflows(unittest.TestCase):
         return sysfs, procfs
 
     def test_setup_metal_cli_governor_cpus_and_irqs(self) -> None:
-        self.assertEqual(
-            subprocess.run(["bash", "-n", str(SETUP_METAL_PATH)], check=False).returncode, 0
-        )
+        self.assertEqual(subprocess.run(["bash", "-n", str(SETUP_METAL_PATH)], check=False).returncode, 0)
         self.assertEqual(
             subprocess.run(
                 ["bash", str(SETUP_METAL_PATH), "--unknown-flag"],
@@ -710,14 +712,10 @@ class TestSetupMetalAndWorkflows(unittest.TestCase):
             self.assertEqual((pol0 / "scaling_governor").read_text(encoding="utf-8").strip(), "performance")
 
             (pol0 / "scaling_available_governors").write_text("powersave\n", encoding="utf-8")
-            bad_gov = self._run_setup_helper(
-                sys_gov, proc_gov, "configure_and_verify_cpu_governor false"
-            )
+            bad_gov = self._run_setup_helper(sys_gov, proc_gov, "configure_and_verify_cpu_governor false")
             self.assertNotEqual(bad_gov.returncode, 0)
             self.assertIn("does not offer 'performance'", bad_gov.stderr)
-            fb_gov = self._run_setup_helper(
-                sys_gov, proc_gov, "configure_and_verify_cpu_governor true"
-            )
+            fb_gov = self._run_setup_helper(sys_gov, proc_gov, "configure_and_verify_cpu_governor true")
             self.assertEqual(fb_gov.returncode, 0)
 
             # 2. CPU partitioning & IRQ verification (including managed EIO/EPERM vs overlap failure).
@@ -907,8 +905,7 @@ for idx, n in enumerate(names):
             ephemeral_dir.mkdir(parents=True)
             real_ephemeral_root = os.path.realpath(root / "mnt/ephemeral")
             (procfs / "mounts").write_text(
-                f"/dev/nvme0n1p1 / ext4 rw,relatime 0 0\n"
-                f"/dev/md0 {real_ephemeral_root} xfs rw,noatime 0 0\n",
+                f"/dev/nvme0n1p1 / ext4 rw,relatime 0 0\n/dev/md0 {real_ephemeral_root} xfs rw,noatime 0 0\n",
                 encoding="utf-8",
             )
 

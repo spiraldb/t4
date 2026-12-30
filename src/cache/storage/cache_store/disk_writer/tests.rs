@@ -1,6 +1,9 @@
 use std::num::NonZeroU32;
 use std::pin::pin;
-use std::task::{Context, Poll, Wake, Waker};
+use std::task::Context;
+use std::task::Poll;
+use std::task::Wake;
+use std::task::Waker;
 
 use super::*;
 use crate::cache::FileVersionId;
@@ -248,10 +251,16 @@ fn waker_channel_closes_on_finish_and_drop_without_blocking() {
 #[cfg(all(unix, not(feature = "shuttle")))]
 #[test]
 fn dropping_final_cache_from_io_worker_waker_with_queued_write_batch_releases_flock() {
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
+    use std::time::Instant;
 
-    use crate::cache::policy::{Admit, FixedPlacementPolicy, PlacementPolicy, TierSizes};
-    use crate::cache::storage::{CacheFiles, DiskFile, ObjectCache};
+    use crate::cache::policy::Admit;
+    use crate::cache::policy::FixedPlacementPolicy;
+    use crate::cache::policy::PlacementPolicy;
+    use crate::cache::policy::TierSizes;
+    use crate::cache::storage::CacheFiles;
+    use crate::cache::storage::DiskFile;
+    use crate::cache::storage::ObjectCache;
     use crate::io::aligned_buf::AlignedBuf;
     use crate::io::file_system::FileSystem;
 
@@ -414,14 +423,21 @@ fn dropping_final_cache_from_io_worker_waker_with_queued_write_batch_releases_fl
 #[test]
 fn dropping_final_cache_on_io_worker_thread_fails_files_without_deadlocking_writer() {
     use std::ptr::NonNull;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
+    use std::time::Instant;
 
-    use crate::cache::policy::{Admit, FixedPlacementPolicy, PlacementPolicy, TierSizes};
+    use crate::cache::policy::Admit;
+    use crate::cache::policy::FixedPlacementPolicy;
+    use crate::cache::policy::PlacementPolicy;
+    use crate::cache::policy::TierSizes;
+    use crate::cache::storage::CacheFiles;
+    use crate::cache::storage::DiskFile;
+    use crate::cache::storage::ObjectCache;
     use crate::cache::storage::index::PathTable;
-    use crate::cache::storage::{CacheFiles, DiskFile, ObjectCache};
     use crate::io::aligned_buf::AlignedBuf;
     use crate::io::file_system::FileSystem;
-    use crate::io::io_task::{FilePosition, PageWrite};
+    use crate::io::io_task::FilePosition;
+    use crate::io::io_task::PageWrite;
 
     struct DropOnIoWorker {
         _backing: Mutex<AlignedBuf>,

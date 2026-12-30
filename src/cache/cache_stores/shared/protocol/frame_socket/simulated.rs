@@ -1,13 +1,18 @@
 //! Bounded in-process byte streams. Only the transport changes: frames, sender,
 //! client connection and owner sessions are the production implementations.
 use std::collections::VecDeque;
-use std::io::{self, Read};
+use std::io::Read;
+use std::io::{self};
 use std::sync::Arc;
 use std::time::Duration;
 
 use super::super::region::RegionDescriptor;
-use crate::io::file_system::{FileIdentity, OpenFile};
-use crate::io::sync::{Condvar, Mutex, mpsc, thread};
+use crate::io::file_system::FileIdentity;
+use crate::io::file_system::OpenFile;
+use crate::io::sync::Condvar;
+use crate::io::sync::Mutex;
+use crate::io::sync::mpsc;
+use crate::io::sync::thread;
 
 struct ListenerRegistration {
     file: FileIdentity,

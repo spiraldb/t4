@@ -211,7 +211,7 @@ fn a_transient_get_error_does_not_hide_not_found_invalidation() {
             store: "test",
             source: "transient".into(),
         };
-        let (_dir, store, inner, _, _) = planned_by(&reads, Admit::Memory);
+        let (_dir, store, inner, ..) = planned_by(&reads, Admit::Memory);
         let path = Path::from("a");
         block_on(store.head(&path)).unwrap();
 
@@ -259,7 +259,7 @@ fn a_read_given_up_forgets_a_file_a_sibling_get_found_missing() {
             },
         ] {
             let reads = ScriptedReads::one_per_block();
-            let (_dir, store, inner, _, _) = planned_by(&reads, Admit::Memory);
+            let (_dir, store, inner, ..) = planned_by(&reads, Admit::Memory);
             let path = Path::from("a");
             let handle = block_on(store.open(&path)).unwrap();
             inner.take_asked();
@@ -294,7 +294,7 @@ fn a_read_given_up_forgets_a_file_a_sibling_get_found_missing() {
         // On an unpinned `get_range`, sibling `Precondition` aborts the stalled GET immediately
         // and falls back to an unconditional `forward` GET without hanging on the stalled body.
         let reads = ScriptedReads::one_per_block();
-        let (_dir, store, inner, _, _) = planned_by(&reads, Admit::Memory);
+        let (_dir, store, inner, ..) = planned_by(&reads, Admit::Memory);
         let path = Path::from("a");
         block_on(store.head(&path)).unwrap();
         inner.take_asked();

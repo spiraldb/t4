@@ -1,6 +1,8 @@
 use loom::cell::UnsafeCell;
 use loom::sync::Arc;
-use loom::sync::atomic::{AtomicBool, AtomicU32 as LoomAtomicU32, Ordering as LoomOrdering};
+use loom::sync::atomic::AtomicBool;
+use loom::sync::atomic::AtomicU32 as LoomAtomicU32;
+use loom::sync::atomic::Ordering as LoomOrdering;
 use loom::thread;
 
 use super::*;

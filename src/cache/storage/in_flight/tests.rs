@@ -3,7 +3,8 @@ use std::future::poll_fn;
 use futures_util::FutureExt;
 
 use super::*;
-use crate::cache::{ChunkId, FileVersionId};
+use crate::cache::ChunkId;
+use crate::cache::FileVersionId;
 
 fn key(index: u32) -> BlockKey {
     BlockKey::new(FileVersionId::new(1), index)

@@ -1,21 +1,31 @@
-use std::num::{NonZeroU8, NonZeroU32};
+use std::num::NonZeroU8;
+use std::num::NonZeroU32;
 use std::ops::Range;
 use std::time::Duration;
 
-use bytes::{Buf, Bytes};
+use bytes::Buf;
+use bytes::Bytes;
 
+use super::ObjectCache;
+use super::ProvisionalRead;
+use super::Tiers;
+use super::disk_writer::LandedBlock;
+use super::partial_read::BlockFate;
+use super::partial_read::FetchedOutput;
+use super::partial_read::PartialRead;
+use super::partial_read::PreparedFetch;
+use crate::cache::BLOCK_SIZE_U64;
+use crate::cache::BlockKey;
+use crate::cache::FileVersionId;
 use crate::cache::policy::Admit;
 use crate::cache::read_output::ReadOutput;
 use crate::cache::storage::in_flight::FetchClaim;
 use crate::cache::storage::index::FileVersion;
-use crate::cache::storage::memory::{FillingMemoryChunk, MemoryChunkReader};
-use crate::cache::{BLOCK_SIZE_U64, BlockKey, FileVersionId};
-use crate::io::error::{Error, Result};
+use crate::cache::storage::memory::FillingMemoryChunk;
+use crate::cache::storage::memory::MemoryChunkReader;
+use crate::io::error::Error;
+use crate::io::error::Result;
 use crate::io::sync::Arc;
-
-use super::disk_writer::LandedBlock;
-use super::partial_read::{BlockFate, FetchedOutput, PartialRead, PreparedFetch};
-use super::{ObjectCache, ProvisionalRead, Tiers};
 
 impl ObjectCache {
     #[cfg(all(test, any(unix, feature = "shuttle")))]
@@ -500,10 +510,11 @@ mod tests {
     #[cfg(all(feature = "shuttle", any(unix, feature = "object-store")))]
     #[test]
     fn retired_memory_miss_serves_all_waiters_from_one_fetch() {
-        use super::super::test_policy::TestPolicy;
-        use crate::cache::storage::index::PathRetirement;
         use futures_util::FutureExt;
         use shuttle::future::block_on;
+
+        use super::super::test_policy::TestPolicy;
+        use crate::cache::storage::index::PathRetirement;
 
         crate::io::test_schedule::TestSchedule::once(|| {
             for forget_all in [false, true] {
@@ -554,9 +565,12 @@ mod tests {
         on_admit: impl Fn(crate::cache::ChunkId) + Send + Sync + 'static,
     ) -> ObjectCache {
         use crate::cache::ChunkId;
-        use crate::cache::policy::{
-            BlockRead, DiskHit, MemoryVictim, PlacementPolicy, Tier, VictimAction,
-        };
+        use crate::cache::policy::BlockRead;
+        use crate::cache::policy::DiskHit;
+        use crate::cache::policy::MemoryVictim;
+        use crate::cache::policy::PlacementPolicy;
+        use crate::cache::policy::Tier;
+        use crate::cache::policy::VictimAction;
 
         struct AlwaysPickChunkZero<F>(F);
 
@@ -590,8 +604,10 @@ mod tests {
     #[cfg(feature = "shuttle")]
     #[test]
     fn single_block_write_releases_the_claim_and_chunk_on_admission_panic() {
+        use std::panic::AssertUnwindSafe;
+        use std::panic::catch_unwind;
+
         use futures_util::FutureExt;
-        use std::panic::{AssertUnwindSafe, catch_unwind};
 
         crate::io::test_schedule::TestSchedule::once(|| {
             let cache = one_chunk_cache(|_| panic!("policy rejected the block"));
@@ -614,9 +630,11 @@ mod tests {
     #[cfg(feature = "shuttle")]
     #[test]
     fn memory_settlement_wakes_waiters_with_the_location_or_evicted_bytes() {
-        use crate::cache::storage::{in_flight::FetchEnd, index::Location};
-        use crate::io::sync::thread;
         use shuttle::future::block_on;
+
+        use crate::cache::storage::in_flight::FetchEnd;
+        use crate::cache::storage::index::Location;
+        use crate::io::sync::thread;
 
         crate::io::test_schedule::TestSchedule::check(|| {
             for evict in [false, true] {
@@ -658,8 +676,9 @@ mod tests {
     #[cfg(feature = "shuttle")]
     #[test]
     fn eviction_on_admission_preserves_the_block_for_waiters() {
-        use crate::cache::storage::index::Location;
         use shuttle::future::block_on;
+
+        use crate::cache::storage::index::Location;
 
         crate::io::test_schedule::TestSchedule::once(|| {
             for still_indexed in [false, true] {

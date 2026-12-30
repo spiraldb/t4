@@ -6,24 +6,38 @@
 //! target/release/disk_restart --dir /mnt/t4/0 --blocks 20480 --out restart.csv
 //! ```
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::HashSet;
+use std::collections::VecDeque;
 use std::fs::File;
-use std::io::{BufWriter, ErrorKind, Write};
+use std::io::BufWriter;
+use std::io::ErrorKind;
+use std::io::Write;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+use std::time::Instant;
 
 use clap::Parser;
 use object_store::ObjectStore;
 use object_store::path::Path;
 use t4::T4Caching;
-use t4::policy::{
-    Admit, BlockKey, BlockRead, ChunkId, DiskHit, FileVersionId, FixedPlacementPolicy,
-    MemoryVictim, PlacementPolicy, Tier, TierSizes,
-};
+use t4::policy::Admit;
+use t4::policy::BlockKey;
+use t4::policy::BlockRead;
+use t4::policy::ChunkId;
+use t4::policy::DiskHit;
+use t4::policy::FileVersionId;
+use t4::policy::FixedPlacementPolicy;
+use t4::policy::MemoryVictim;
+use t4::policy::PlacementPolicy;
+use t4::policy::Tier;
+use t4::policy::TierSizes;
 use t4_bench::Error;
-use t4_bench::request_cost::{CountedStore, RequestCounter};
+use t4_bench::request_cost::CountedStore;
+use t4_bench::request_cost::RequestCounter;
 use t4_bench::synthetic_objects::SyntheticObjects;
 
 #[cfg(feature = "mimalloc")]

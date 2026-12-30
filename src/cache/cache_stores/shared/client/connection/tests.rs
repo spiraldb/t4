@@ -4,13 +4,17 @@ use std::io::Read;
 use std::io::Write;
 #[cfg(not(feature = "shuttle"))]
 use std::os::unix::net::UnixStream;
-use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::panic::AssertUnwindSafe;
+use std::panic::catch_unwind;
 use std::task::Waker;
 
 use super::*;
 #[cfg(not(feature = "shuttle"))]
 use crate::cache::cache_stores::shared::protocol::OwnerRegion;
-use crate::cache::policy::{FetchRuns, IoPhase, LocatedRead, ReadPlan};
+use crate::cache::policy::FetchRuns;
+use crate::cache::policy::IoPhase;
+use crate::cache::policy::LocatedRead;
+use crate::cache::policy::ReadPlan;
 
 impl Default for CallTable {
     fn default() -> Self {
@@ -29,7 +33,8 @@ impl Default for CallTable {
 #[cfg(all(feature = "object-store", feature = "shuttle"))]
 #[test]
 fn the_reader_confirms_only_the_generation_before_the_answered_call() {
-    use crate::cache::storage::{PathRetirement, PathTable};
+    use crate::cache::storage::PathRetirement;
+    use crate::cache::storage::PathTable;
 
     crate::io::test_schedule::TestSchedule::check(|| {
         let (peer, socket) = FrameSocket::pair().unwrap();
@@ -562,7 +567,8 @@ fn relay_can_drop_the_last_owner_connection() {
 #[test]
 fn dropping_waiting_call_after_table_pop_cancels_waker_before_complete() {
     use std::sync::Arc as StdArc;
-    use std::sync::atomic::{AtomicUsize, Ordering as StdOrdering};
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering as StdOrdering;
     use std::task::Wake;
 
     struct TrackingWake {
@@ -710,7 +716,8 @@ fn dropping_final_owner_connection_under_waker_lock_does_not_deadlock() {
 #[cfg(not(feature = "shuttle"))]
 #[test]
 fn owner_frames_fails_unanswered_calls_after_call_timeout_unless_socket_makes_progress() {
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
+    use std::time::Instant;
 
     // 1. Active owner streaming `DiskRead` frames resets the silence deadline.
     let (mut active_owner, client_end) = UnixStream::pair().unwrap();

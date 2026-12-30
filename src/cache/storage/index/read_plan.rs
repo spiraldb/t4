@@ -3,10 +3,12 @@ use std::ops::Range;
 #[cfg(verus_only)]
 use vstd::prelude::*;
 
-use super::blocks::{BlockTable, Location};
+use super::blocks::BlockTable;
+use super::blocks::Location;
 use super::file_version::FileVersion;
 use super::page_window::PageWindow;
-use crate::cache::{BLOCK_SIZE_U64, BlockKey};
+use crate::cache::BLOCK_SIZE_U64;
+use crate::cache::BlockKey;
 
 #[derive(Debug)]
 pub(in crate::cache::storage) struct ReadPlan {
@@ -328,7 +330,8 @@ impl ReadPlanner {
 mod tests {
     use super::*;
     use crate::cache::ChunkId;
-    use crate::cache::storage::index::{BlockTable, PathTable};
+    use crate::cache::storage::index::BlockTable;
+    use crate::cache::storage::index::PathTable;
 
     const MIB: u64 = BLOCK_SIZE_U64;
     const MIB_U32: u32 = crate::cache::BLOCK_SIZE as u32;

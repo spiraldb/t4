@@ -1,6 +1,7 @@
 use std::fs;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+use std::path::PathBuf;
 
 use t4_fuzz::FuzzTargets;
 

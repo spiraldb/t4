@@ -4,18 +4,26 @@
 //! Backed by a `std::sync::Mutex` (never Shuttle's): each filesystem operation takes the disk
 //! whole, as a system call does, and adds no thread-switch point under Shuttle.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::fmt;
 use std::io;
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::path::Path;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::MutexGuard;
+use std::sync::PoisonError;
 use std::time::Duration;
 
 use super::FileIdentity;
 use crate::PAGE_SIZE_U64;
-use crate::io::error::{Error, Result};
+use crate::io::error::Error;
+use crate::io::error::Result;
 #[cfg(feature = "simulation")]
-use crate::io::io_task::{SimTaskHandle, WorkerRequest};
+use crate::io::io_task::SimTaskHandle;
+#[cfg(feature = "simulation")]
+use crate::io::io_task::WorkerRequest;
 #[cfg(feature = "simulation")]
 use crate::io::sync::mpsc;
 

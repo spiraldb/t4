@@ -2,13 +2,15 @@ use std::num::NonZeroU32;
 
 use bytes::Bytes;
 
-use crate::cache::policy::{Admit, BlockWrite};
-use crate::cache::storage::in_flight::FetchClaim;
-use crate::cache::storage::{FileVersion, VersionHint};
-use crate::cache::{BLOCK_SIZE_U64, BlockKey};
-
 use super::ObjectCache;
 use super::fill::FetchedBlocks;
+use crate::cache::BLOCK_SIZE_U64;
+use crate::cache::BlockKey;
+use crate::cache::policy::Admit;
+use crate::cache::policy::BlockWrite;
+use crate::cache::storage::FileVersion;
+use crate::cache::storage::VersionHint;
+use crate::cache::storage::in_flight::FetchClaim;
 
 impl ObjectCache {
     #[cfg(feature = "object-store")]
@@ -293,10 +295,14 @@ mod shuttle_tests {
     use shuttle::future::block_on;
 
     use super::*;
-    use crate::cache::policy::{ClockPolicy, FetchRuns, FixedPlacementPolicy, PlacementPolicy};
+    use crate::cache::policy::ClockPolicy;
+    use crate::cache::policy::FetchRuns;
+    use crate::cache::policy::FixedPlacementPolicy;
+    use crate::cache::policy::PlacementPolicy;
     use crate::cache::storage::CacheFiles;
     use crate::cache::storage::index::Location;
-    use crate::io::sync::{Arc, thread};
+    use crate::io::sync::Arc;
+    use crate::io::sync::thread;
     use crate::io::test_schedule::TestSchedule;
 
     #[test]
@@ -323,11 +329,12 @@ mod shuttle_tests {
     }
 
     fn logged_single_path_cache() -> ObjectCache {
+        use std::num::NonZeroUsize;
+        use std::path::Path;
+
         use crate::cache::storage::DiskFile;
         use crate::cache::storage::cache_store::test_policy::TestPolicy;
         use crate::io::file_system::FileSystem;
-        use std::num::NonZeroUsize;
-        use std::path::Path;
 
         let disk = CacheFiles::open(
             &FileSystem::default(),
@@ -489,8 +496,13 @@ mod shuttle_tests {
 
     #[test]
     fn admit_written_spills_to_disk_when_memory_is_pinned_under_clock_policy() {
-        use crate::cache::policy::{BlockRead, ChunkId, DiskHit, MemoryVictim, Tier};
-        use crate::io::sync::atomic::{AtomicUsize, Ordering};
+        use crate::cache::policy::BlockRead;
+        use crate::cache::policy::ChunkId;
+        use crate::cache::policy::DiskHit;
+        use crate::cache::policy::MemoryVictim;
+        use crate::cache::policy::Tier;
+        use crate::io::sync::atomic::AtomicUsize;
+        use crate::io::sync::atomic::Ordering;
 
         struct CountPicks {
             clock: ClockPolicy,

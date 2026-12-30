@@ -7,27 +7,44 @@ mod retirement_tests;
 use std::collections::BTreeMap;
 use std::ops::Range;
 use std::pin::pin;
-use std::task::{Context, Poll, Waker};
+use std::task::Context;
+use std::task::Poll;
+use std::task::Waker;
 use std::time::Duration;
 
 use bytes::Bytes;
-use object_store::{GetOptions, ObjectMeta, ObjectStore, ObjectStoreExt};
+use fetch_counts::FetchCount;
+use fetch_counts::LogFault;
+use fetch_counts::Outbox;
+use object_store::GetOptions;
+use object_store::ObjectMeta;
+use object_store::ObjectStore;
+use object_store::ObjectStoreExt;
 use shuttle::future::block_on;
 
+use super::Outcome;
+use super::ScenarioRead;
+use super::ScriptedReads;
+use super::SharedOperation;
+use super::SharedSettings;
+use super::SpawnAction;
 use super::fetches::PendingRead;
-use super::model::{Answer, Content, Model};
-use super::remote::{ProcessStore, Remote};
+use super::model::Answer;
+use super::model::Content;
+use super::model::Model;
+use super::remote::ProcessStore;
+use super::remote::Remote;
 use super::ticker::Ticker;
-use super::{Outcome, ScenarioRead, ScriptedReads, SharedOperation, SharedSettings, SpawnAction};
 use crate::cache::BLOCK_SIZE_U64;
 use crate::cache::cache_stores::TestTransport;
-use crate::cache::policy::{Admit, FixedPlacementPolicy};
+use crate::cache::policy::Admit;
+use crate::cache::policy::FixedPlacementPolicy;
 use crate::cache::t4_caching::T4Caching;
 use crate::cache::test_waker::HostileExecutor;
 use crate::io::file_system::FileSystem;
 use crate::io::sync::Arc;
-use crate::io::sync::thread::{self, JoinHandle};
-use fetch_counts::{FetchCount, LogFault, Outbox};
+use crate::io::sync::thread::JoinHandle;
+use crate::io::sync::thread::{self};
 
 pub(super) struct ScenarioRun<'s> {
     settings: &'s SharedSettings,

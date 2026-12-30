@@ -676,9 +676,10 @@ fn admit_committed_to_disk_and_spillover_persist_across_restart() {
 #[cfg(feature = "shuttle")]
 #[test]
 fn concurrent_admit_committed_races_remote_file_read_safely() {
+    use shuttle::future::block_on;
+
     use crate::io::sync::thread;
     use crate::io::test_schedule::TestSchedule;
-    use shuttle::future::block_on;
 
     let mib = crate::cache::BLOCK_SIZE_U64;
     let payload = Bytes::from(

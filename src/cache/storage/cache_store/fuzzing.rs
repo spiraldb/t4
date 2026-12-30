@@ -1,22 +1,36 @@
-use std::collections::{BTreeMap, HashSet};
-use std::num::{NonZeroU32, NonZeroUsize};
+use std::collections::BTreeMap;
+use std::collections::HashSet;
+use std::num::NonZeroU32;
+use std::num::NonZeroUsize;
 use std::path::Path;
 
+use arbitrary::Arbitrary;
+use arbitrary::Unstructured;
+
 use super::ObjectCache;
-use crate::cache::policy::{ClockPolicy, PlacementPolicy, Tier};
+use crate::cache::BLOCK_SIZE_U64;
+use crate::cache::BlockKey;
+use crate::cache::ChunkId;
+use crate::cache::FileVersionId;
+use crate::cache::policy::ClockPolicy;
+use crate::cache::policy::PlacementPolicy;
+use crate::cache::policy::Tier;
+use crate::cache::storage::CacheFiles;
+use crate::cache::storage::FileVersion;
 use crate::cache::storage::cache_file_owner::CacheFileOwner;
 use crate::cache::storage::chunks::ChunkTable;
-use crate::cache::storage::index::{BlockTable, Location, PathTable};
-use crate::cache::storage::persistence::{
-    CommittedLogPrefixes, LogBase, LogMutation, PersistenceLog, VersionOnDisk,
-};
-use crate::cache::storage::{CacheFiles, FileVersion};
-use crate::cache::{BLOCK_SIZE_U64, BlockKey, ChunkId, FileVersionId};
+use crate::cache::storage::index::BlockTable;
+use crate::cache::storage::index::Location;
+use crate::cache::storage::index::PathTable;
+use crate::cache::storage::persistence::CommittedLogPrefixes;
+use crate::cache::storage::persistence::LogBase;
+use crate::cache::storage::persistence::LogMutation;
+use crate::cache::storage::persistence::PersistenceLog;
+use crate::cache::storage::persistence::VersionOnDisk;
 use crate::io::file_system::FileSystem;
 use crate::io::io_worker::IoWorker;
 use crate::io::sync::Arc;
 use crate::sim::Simulation;
-use arbitrary::{Arbitrary, Unstructured};
 
 #[derive(Debug)]
 pub struct FuzzedLogBase {

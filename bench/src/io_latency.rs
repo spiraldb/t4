@@ -1,11 +1,20 @@
 use std::fmt;
-use std::io::{self, Write};
+use std::io::Write;
+use std::io::{self};
 use std::ops::Range;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::PoisonError;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use t4::policy::{Io, IoEvent, IoPhase, LocatedRead, ReadPlan, ReadPolicy};
+use t4::policy::Io;
+use t4::policy::IoEvent;
+use t4::policy::IoPhase;
+use t4::policy::LocatedRead;
+use t4::policy::ReadPlan;
+use t4::policy::ReadPolicy;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LatencySummary {

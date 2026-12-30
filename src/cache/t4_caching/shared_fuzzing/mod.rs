@@ -5,12 +5,18 @@ use std::ops::Range;
 use object_store::ObjectMeta;
 use shuttle::future::block_on;
 
+use crate::cache::BLOCK_SIZE_U64;
+use crate::cache::T4Caching;
 use crate::cache::cache_stores::TestTransport;
-pub use crate::cache::cache_stores::fuzzing::{FuzzedHello, FuzzedPath, FuzzedSpan, FuzzedStep};
-use crate::cache::cache_stores::fuzzing::{MisbehavingClient, SharedFiles};
-use crate::cache::{BLOCK_SIZE_U64, T4Caching};
+pub use crate::cache::cache_stores::fuzzing::FuzzedHello;
+pub use crate::cache::cache_stores::fuzzing::FuzzedPath;
+pub use crate::cache::cache_stores::fuzzing::FuzzedSpan;
+pub use crate::cache::cache_stores::fuzzing::FuzzedStep;
+use crate::cache::cache_stores::fuzzing::MisbehavingClient;
+use crate::cache::cache_stores::fuzzing::SharedFiles;
 use crate::io::file_system::FileSystem;
-use crate::io::sync::{Arc, thread};
+use crate::io::sync::Arc;
+use crate::io::sync::thread;
 #[cfg(t4_simulated)]
 use crate::io::test_schedule::TestSchedule;
 

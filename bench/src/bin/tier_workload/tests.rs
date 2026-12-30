@@ -1,8 +1,10 @@
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
 
 use super::cold_point::SingleFileFixture;
 use super::compaction_churn::CompactionChurnFixture;
-use super::pinned_workers::{CpuAffinity, PinnedWorkers};
+use super::pinned_workers::CpuAffinity;
+use super::pinned_workers::PinnedWorkers;
 use super::read_batch::ReadBatch;
 use super::*;
 

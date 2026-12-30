@@ -1,19 +1,27 @@
 use std::future::poll_fn;
 use std::num::NonZeroU32;
-use std::task::{Context, Poll, Wake, Waker};
+use std::task::Context;
+use std::task::Poll;
+use std::task::Wake;
+use std::task::Waker;
 
 use super::Tiers;
 use super::publication::Victim;
+use crate::cache::BlockKey;
+use crate::cache::ChunkId;
 use crate::cache::storage::disk::CacheFiles;
 use crate::cache::storage::in_flight::WakerSlots;
-use crate::cache::{BlockKey, ChunkId};
 use crate::io::error::Result;
+use crate::io::sync::Arc;
+use crate::io::sync::Condvar;
+use crate::io::sync::Mutex;
 #[cfg(test)]
 use crate::io::sync::atomic::Ordering;
 #[cfg(test)]
 use crate::io::sync::mpsc;
-use crate::io::sync::thread::{self, Thread, ThreadId};
-use crate::io::sync::{Arc, Condvar, Mutex};
+use crate::io::sync::thread::Thread;
+use crate::io::sync::thread::ThreadId;
+use crate::io::sync::thread::{self};
 use crate::io::waker_relay::WakerRelay;
 
 mod batch;
@@ -969,20 +977,30 @@ mod tests;
 
 #[cfg(all(test, unix, feature = "object-store", not(feature = "shuttle")))]
 mod restart_tests {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{Arc, Mutex, mpsc};
+    use std::sync::Arc;
+    use std::sync::Mutex;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::Ordering;
+    use std::sync::mpsc;
     use std::time::Duration;
 
     use bytes::Bytes;
-    use object_store::{ObjectStoreExt, memory::InMemory, path::Path};
+    use object_store::ObjectStoreExt;
+    use object_store::memory::InMemory;
+    use object_store::path::Path;
     use pollster::block_on;
 
     use crate::cache::BLOCK_SIZE_U64 as MIB;
     use crate::cache::T4Caching;
-    use crate::cache::policy::{
-        Admit, BlockKey, BlockRead, ChunkId, ClockPolicy, DiskHit, MemoryVictim, PlacementPolicy,
-        Tier,
-    };
+    use crate::cache::policy::Admit;
+    use crate::cache::policy::BlockKey;
+    use crate::cache::policy::BlockRead;
+    use crate::cache::policy::ChunkId;
+    use crate::cache::policy::ClockPolicy;
+    use crate::cache::policy::DiskHit;
+    use crate::cache::policy::MemoryVictim;
+    use crate::cache::policy::PlacementPolicy;
+    use crate::cache::policy::Tier;
 
     struct DiskAdmission<F> {
         clock: ClockPolicy,

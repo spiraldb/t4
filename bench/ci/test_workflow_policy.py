@@ -45,8 +45,10 @@ class TestComparisonPolicy(unittest.TestCase):
             for value in values:
                 other = self.micro_payload(**{**geometry, key: value})
                 for base, head, paired in (
-                    (current, other, None), (other, current, None),
-                    (legacy, current, other), (current, legacy, other),
+                    (current, other, None),
+                    (other, current, None),
+                    (legacy, current, other),
+                    (current, legacy, other),
                 ):
                     with self.subTest(key=key, value=value), self.assertRaisesRegex(ValueError, key):
                         compare.compare_payloads(base, head, paired_base_payload=paired)
@@ -67,10 +69,10 @@ class TestWorkflowPolicy(unittest.TestCase):
         main = WORKFLOW.read_text()
         self.assertEqual(main.count('--expected-suite "$SUITE"'), 2)
         self.assertIn("types: [opened, labeled, unlabeled, synchronize, reopened]", main)
-        builds = main[main.index("- name: Preserve benchmark"):main.index("- name: Tune bare-metal")]
+        builds = main[main.index("- name: Preserve benchmark") : main.index("- name: Tune bare-metal")]
         self.assertLess(builds.index("bins-anchor"), builds.index("bins-base"))
         self.assertLess(builds.index("bins-base"), builds.index("bins-head"))
-        self.assertEqual(builds.count('trap \'git checkout --force "$HEAD_SHA"\' EXIT'), 2)
+        self.assertEqual(builds.count("trap 'git checkout --force \"$HEAD_SHA\"' EXIT"), 2)
 
     def test_only_superseded_pr_runs_can_pass_after_cancellation(self) -> None:
         main = WORKFLOW.read_text()
@@ -86,14 +88,26 @@ class TestWorkflowPolicy(unittest.TestCase):
             return "$RUNS_EXIT"
         }
         """
-        newer_success = dict(run_number=18, head_sha="tested", pull_requests=[{"number": 42}],
-                             status="completed", conclusion="success")
+        newer_success = dict(
+            run_number=18, head_sha="tested", pull_requests=[{"number": 42}], status="completed", conclusion="success"
+        )
 
         def check(expected: int, *runs: dict, **overrides: str) -> None:
-            env = dict(os.environ, GITHUB_EVENT_NAME="pull_request", GITHUB_REPOSITORY="owner/repo",
-                       GITHUB_RUN_NUMBER="17", PR_NUMBER="42", HEAD_SHA="tested", CURRENT_SHA="tested",
-                       PLAN_RESULT="success", SHOULD_RUN="true", BENCHMARK_RESULT="cancelled",
-                       PR_EXIT="0", RUNS_EXIT="0", RUNS=json.dumps({"workflow_runs": runs}))
+            env = dict(
+                os.environ,
+                GITHUB_EVENT_NAME="pull_request",
+                GITHUB_REPOSITORY="owner/repo",
+                GITHUB_RUN_NUMBER="17",
+                PR_NUMBER="42",
+                HEAD_SHA="tested",
+                CURRENT_SHA="tested",
+                PLAN_RESULT="success",
+                SHOULD_RUN="true",
+                BENCHMARK_RESULT="cancelled",
+                PR_EXIT="0",
+                RUNS_EXIT="0",
+                RUNS=json.dumps({"workflow_runs": runs}),
+            )
             env.update(overrides)
             with self.subTest(runs=runs, **overrides):
                 run = subprocess.run(["bash", "-c", fake_gh + script], env=env, capture_output=True, text=True)
@@ -125,9 +139,14 @@ class TestWorkflowPolicy(unittest.TestCase):
             check(1)
             check(1, newer_success | {"conclusion": "failure"}, newer_success | {"run_number": 16})
             for change in (
-                {"status": "in_progress", "conclusion": None}, {"status": "in_progress"},
-                {"conclusion": "failure"}, {"conclusion": "cancelled"}, {"head_sha": "other"},
-                {"run_number": 17}, {"run_number": 16}, {"pull_requests": [{"number": 43}]},
+                {"status": "in_progress", "conclusion": None},
+                {"status": "in_progress"},
+                {"conclusion": "failure"},
+                {"conclusion": "cancelled"},
+                {"head_sha": "other"},
+                {"run_number": 17},
+                {"run_number": 16},
+                {"pull_requests": [{"number": 43}]},
             ):
                 check(1, newer_success | change)
 
@@ -148,13 +167,22 @@ class TestWorkflowPolicy(unittest.TestCase):
             report = Path(tmp) / "results" / "comparison.md"
             report.parent.mkdir()
             for present, sha, expected in (
-                (False, "tested", ""), (True, "new", ""), (True, "tested", "current=true"),
+                (False, "tested", ""),
+                (True, "new", ""),
+                (True, "tested", "current=true"),
             ):
                 if present:
                     report.touch()
                 output.write_text("")
-                env = dict(os.environ, RUNNER_TEMP=tmp, GITHUB_OUTPUT=str(output),
-                           GITHUB_REPOSITORY="owner/repo", PR_NUMBER="42", HEAD_SHA="tested", CURRENT_SHA=sha)
+                env = dict(
+                    os.environ,
+                    RUNNER_TEMP=tmp,
+                    GITHUB_OUTPUT=str(output),
+                    GITHUB_REPOSITORY="owner/repo",
+                    PR_NUMBER="42",
+                    HEAD_SHA="tested",
+                    CURRENT_SHA=sha,
+                )
                 subprocess.run(["bash", "-c", fake_gh + script], env=env, check=True)
                 self.assertEqual(output.read_text().strip(), expected)
 

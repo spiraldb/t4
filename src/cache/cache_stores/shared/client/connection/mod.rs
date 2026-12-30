@@ -1,9 +1,3 @@
-use crate::io::sync::Mutex;
-#[cfg(test)]
-use crate::io::sync::atomic::AtomicU64;
-use crate::io::sync::atomic::{AtomicBool, Ordering};
-use crate::io::sync::thread::{self, JoinHandle};
-use crate::io::waker_relay::WakerRelay;
 use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::future::Future;
@@ -11,25 +5,48 @@ use std::io;
 use std::path::Path;
 use std::pin::Pin;
 use std::sync::PoisonError;
-use std::task::{Context, Poll, Waker};
+use std::task::Context;
+use std::task::Poll;
+use std::task::Waker;
 use std::time::Duration;
 
 #[cfg(feature = "object-store")]
 use bytes::Bytes;
 
 #[cfg(feature = "object-store")]
-use super::super::{ClientRetirements, RetirementReceipt};
+use super::super::ClientRetirements;
+#[cfg(feature = "object-store")]
+use super::super::RetirementReceipt;
 use crate::cache::cache_stores::VersionIdSource;
-use crate::cache::cache_stores::shared::protocol::{
-    ClientFrame, ClientRegion, FrameReader, FrameReceiver, FrameSender, FrameSocket, Hello,
-    MAX_OPEN_READS, OwnerAddress, OwnerFrame, PROTOCOL_VERSION, RegionSpan,
-};
+use crate::cache::cache_stores::shared::protocol::ClientFrame;
+use crate::cache::cache_stores::shared::protocol::ClientRegion;
+use crate::cache::cache_stores::shared::protocol::FrameReader;
+use crate::cache::cache_stores::shared::protocol::FrameReceiver;
+use crate::cache::cache_stores::shared::protocol::FrameSender;
+use crate::cache::cache_stores::shared::protocol::FrameSocket;
+use crate::cache::cache_stores::shared::protocol::Hello;
+use crate::cache::cache_stores::shared::protocol::MAX_OPEN_READS;
+use crate::cache::cache_stores::shared::protocol::OwnerAddress;
+use crate::cache::cache_stores::shared::protocol::OwnerFrame;
+use crate::cache::cache_stores::shared::protocol::PROTOCOL_VERSION;
+use crate::cache::cache_stores::shared::protocol::RegionSpan;
 use crate::cache::cache_stores::shared::spin_wait::SpinWait;
-use crate::cache::policy::{Io, IoEvent, ReadPolicy};
-use crate::io::error::{Error, Result};
+use crate::cache::policy::Io;
+use crate::cache::policy::IoEvent;
+use crate::cache::policy::ReadPolicy;
+use crate::io::error::Error;
+use crate::io::error::Result;
 use crate::io::file_system::FileSystem;
 use crate::io::io_task::TaskCompletion;
 use crate::io::sync::Arc;
+use crate::io::sync::Mutex;
+use crate::io::sync::atomic::AtomicBool;
+#[cfg(test)]
+use crate::io::sync::atomic::AtomicU64;
+use crate::io::sync::atomic::Ordering;
+use crate::io::sync::thread::JoinHandle;
+use crate::io::sync::thread::{self};
+use crate::io::waker_relay::WakerRelay;
 
 pub(in crate::cache) struct OwnerConnection {
     region: Option<std::sync::Arc<ClientRegion>>,
@@ -139,10 +156,13 @@ impl OwnerConnection {
     }
 
     pub(in crate::cache::cache_stores::shared) fn owner_absent(error: &io::Error) -> bool {
-        use io::ErrorKind::{
-            BrokenPipe, ConnectionRefused, ConnectionReset, NotFound, TimedOut, UnexpectedEof,
-            WouldBlock,
-        };
+        use io::ErrorKind::BrokenPipe;
+        use io::ErrorKind::ConnectionRefused;
+        use io::ErrorKind::ConnectionReset;
+        use io::ErrorKind::NotFound;
+        use io::ErrorKind::TimedOut;
+        use io::ErrorKind::UnexpectedEof;
+        use io::ErrorKind::WouldBlock;
         matches!(
             error.kind(),
             ConnectionRefused

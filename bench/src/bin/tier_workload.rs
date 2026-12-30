@@ -18,24 +18,37 @@
 //! Synchronous hot-RAM microbenchmarks live exclusively in `divan` (`bench/benches/cache_paths.rs`).
 
 use std::fs::File;
-use std::io::{BufWriter, ErrorKind, Write};
+use std::io::BufWriter;
+use std::io::ErrorKind;
+use std::io::Write;
 use std::num::NonZeroU64;
 use std::ops::Range;
-use std::path::{Path as FsPath, PathBuf};
-use std::sync::{Arc, OnceLock};
-use std::time::{Duration, Instant};
+use std::path::Path as FsPath;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::OnceLock;
+use std::time::Duration;
+use std::time::Instant;
 
 use bytes::Bytes;
-use clap::{Parser, ValueEnum};
+use clap::Parser;
+use clap::ValueEnum;
+use object_store::ObjectStore;
+use object_store::ObjectStoreExt;
 use object_store::path::Path;
-use object_store::{ObjectStore, ObjectStoreExt};
-use t4::policy::{Admit, FetchRuns, FixedPlacementPolicy};
-use t4::{FileHandle, T4Caching};
+use t4::FileHandle;
+use t4::T4Caching;
+use t4::policy::Admit;
+use t4::policy::FetchRuns;
+use t4::policy::FixedPlacementPolicy;
 use t4_bench::Error;
 #[cfg(test)]
 use t4_bench::host_counters::HostProbe;
-use t4_bench::host_counters::{PageCache, ProcessCpuClock};
-use t4_bench::request_cost::{CountedStore, RequestCounter, RequestCounts};
+use t4_bench::host_counters::PageCache;
+use t4_bench::host_counters::ProcessCpuClock;
+use t4_bench::request_cost::CountedStore;
+use t4_bench::request_cost::RequestCounter;
+use t4_bench::request_cost::RequestCounts;
 use t4_bench::synthetic_objects::SyntheticObjects;
 
 #[path = "tier_workload/cold_point.rs"]

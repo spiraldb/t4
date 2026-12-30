@@ -1,8 +1,12 @@
 use std::num::NonZeroU32;
 
 use super::MemoryPool;
-use crate::cache::{BlockKey, ChunkId, FileVersionId};
-use crate::io::sync::{Arc, Barrier, thread};
+use crate::cache::BlockKey;
+use crate::cache::ChunkId;
+use crate::cache::FileVersionId;
+use crate::io::sync::Arc;
+use crate::io::sync::Barrier;
+use crate::io::sync::thread;
 
 fn block(file: u64) -> BlockKey {
     BlockKey::new(FileVersionId::new(file), 0)

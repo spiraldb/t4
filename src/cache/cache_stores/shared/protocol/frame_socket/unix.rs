@@ -1,22 +1,31 @@
-use std::io::{self, IoSlice, Read};
+use std::io::IoSlice;
+use std::io::Read;
+use std::io::{self};
 use std::mem::MaybeUninit;
 use std::net::Shutdown;
-use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+use std::os::fd::AsFd;
+use std::os::fd::BorrowedFd;
+use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
-use std::sync::{
-    Arc,
-    atomic::{AtomicU64, Ordering},
-};
-use std::time::{Duration, Instant};
+use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+use std::time::Instant;
 
 use bytes::BytesMut;
-use rustix::event::{PollFd, PollFlags, Timespec};
+use rustix::event::PollFd;
+use rustix::event::PollFlags;
+use rustix::event::Timespec;
+use rustix::net::AncillaryDrain;
+use rustix::net::RecvAncillaryMessage;
+use rustix::net::RecvFlags;
+use rustix::net::SendAncillaryBuffer;
+use rustix::net::SendFlags;
 use rustix::net::sockopt;
-use rustix::net::{
-    AncillaryDrain, RecvAncillaryMessage, RecvFlags, SendAncillaryBuffer, SendFlags,
-};
 
-use super::super::{ShutdownBell, ShutdownWake};
+use super::super::ShutdownBell;
+use super::super::ShutdownWake;
 use crate::cache::cache_stores::shared::spin_wait::SpinWait;
 
 /// A send to a gone peer fails rather than raise `SIGPIPE`, which the process, a user's app,
@@ -142,8 +151,10 @@ impl FrameSocket {
 
         #[cfg(not(target_vendor = "apple"))]
         {
-            use rustix::net::{RecvAncillaryBuffer, ReturnFlags};
             use std::io::IoSliceMut;
+
+            use rustix::net::RecvAncillaryBuffer;
+            use rustix::net::ReturnFlags;
 
             #[cfg(target_os = "linux")]
             let flags = call_flags.union(RecvFlags::CMSG_CLOEXEC);
@@ -527,7 +538,8 @@ impl FrameSocket {
         frame: &[u8],
         count: usize,
     ) -> (Self, io::PipeReader) {
-        use rustix::fs::{OFlags, fcntl_setfl};
+        use rustix::fs::OFlags;
+        use rustix::fs::fcntl_setfl;
         use rustix::net::SendAncillaryMessage;
 
         let (sender, receiver) = UnixStream::pair().unwrap();
@@ -580,11 +592,14 @@ mod tests {
     #[cfg(target_vendor = "apple")]
     #[test]
     fn darwin_kernel_rejects_more_than_254_scm_rights_descriptors() {
-        use rustix::net::{SendAncillaryBuffer, SendAncillaryMessage};
-        use std::io::{self, IoSlice};
+        use std::io::IoSlice;
+        use std::io::{self};
         use std::mem::MaybeUninit;
         use std::os::fd::AsFd;
         use std::os::unix::net::UnixStream;
+
+        use rustix::net::SendAncillaryBuffer;
+        use rustix::net::SendAncillaryMessage;
 
         const ABOVE_LIMIT: usize = FrameSocket::MAX_TEST_SCM_RIGHTS + 1;
         let (sender, _receiver) = UnixStream::pair().unwrap();

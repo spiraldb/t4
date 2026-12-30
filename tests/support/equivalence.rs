@@ -6,29 +6,73 @@ use std::marker::PhantomData;
 use std::num::NonZeroU8;
 use std::ops::Range;
 use std::pin::pin;
-use std::sync::{Arc, Mutex, MutexGuard};
-use std::task::{Context, Poll, Waker};
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::MutexGuard;
+use std::task::Context;
+use std::task::Poll;
+use std::task::Waker;
 use std::time::Duration;
 
 use bytes::Bytes;
-use futures_util::future::{BoxFuture, join, join_all};
-use futures_util::stream::{BoxStream, TryStreamExt};
+use futures_util::future::BoxFuture;
+use futures_util::future::join;
+use futures_util::future::join_all;
+use futures_util::stream::BoxStream;
+use futures_util::stream::TryStreamExt;
+use object_store::CopyOptions;
+use object_store::GetOptions;
+use object_store::GetRange;
+use object_store::GetResult;
+use object_store::ListResult;
+use object_store::MultipartUpload;
+use object_store::ObjectMeta;
+use object_store::ObjectStore;
+use object_store::ObjectStoreExt;
+use object_store::PutMultipartOptions;
+use object_store::PutOptions;
+use object_store::PutPayload;
+use object_store::PutResult;
 use object_store::memory::InMemory;
 use object_store::path::Path;
-use object_store::{
-    CopyOptions, GetOptions, GetRange, GetResult, ListResult, MultipartUpload, ObjectMeta,
-    ObjectStore, ObjectStoreExt, PutMultipartOptions, PutOptions, PutPayload, PutResult,
-};
-use t4::policy::{
-    Admit, BlockKey, BlockRead, BlockSource, BlockWrite, ChunkId, DiskHit, IoEvent, LocatedRead,
-    MemoryVictim, PlacementPolicy, PlannedGet, ReadPlan, ReadPolicy, Tier, TierSizes, VictimAction,
-};
-use t4::{FileHandle, T4Caching, T4CachingBuilder};
-use t4_models::{
-    BLOCK_SIZE, ByteRange, ByteScript, FileName, ObjectContent, Op, PAGE_SIZE, PageAlignment,
-    PolicyChoice, ReadOutcome, ReadRequest, ReadsChoice, ReferenceStore, Scenario, StoreErrorKind,
-    TierConfig, assert_same_bytes, store_error_kind,
-};
+use t4::FileHandle;
+use t4::T4Caching;
+use t4::T4CachingBuilder;
+use t4::policy::Admit;
+use t4::policy::BlockKey;
+use t4::policy::BlockRead;
+use t4::policy::BlockSource;
+use t4::policy::BlockWrite;
+use t4::policy::ChunkId;
+use t4::policy::DiskHit;
+use t4::policy::IoEvent;
+use t4::policy::LocatedRead;
+use t4::policy::MemoryVictim;
+use t4::policy::PlacementPolicy;
+use t4::policy::PlannedGet;
+use t4::policy::ReadPlan;
+use t4::policy::ReadPolicy;
+use t4::policy::Tier;
+use t4::policy::TierSizes;
+use t4::policy::VictimAction;
+use t4_models::BLOCK_SIZE;
+use t4_models::ByteRange;
+use t4_models::ByteScript;
+use t4_models::FileName;
+use t4_models::ObjectContent;
+use t4_models::Op;
+use t4_models::PAGE_SIZE;
+use t4_models::PageAlignment;
+use t4_models::PolicyChoice;
+use t4_models::ReadOutcome;
+use t4_models::ReadRequest;
+use t4_models::ReadsChoice;
+use t4_models::ReferenceStore;
+use t4_models::Scenario;
+use t4_models::StoreErrorKind;
+use t4_models::TierConfig;
+use t4_models::assert_same_bytes;
+use t4_models::store_error_kind;
 
 /// Lookup callback for expected bytes of a committed `(path, e_tag, size, range)` block.
 pub(super) type ExpectedVersionBytes<'a> =

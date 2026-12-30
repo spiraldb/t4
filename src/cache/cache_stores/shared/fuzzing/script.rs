@@ -1,7 +1,8 @@
 //! The session generator and the simulated client share these frame inputs.
 use std::ops::Range;
 
-use crate::cache::policy::{ReadIntent, ReadPlan};
+use crate::cache::policy::ReadIntent;
+use crate::cache::policy::ReadPlan;
 
 #[derive(Clone, Debug)]
 pub enum FuzzedHello {

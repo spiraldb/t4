@@ -39,7 +39,14 @@ def build_parser() -> argparse.ArgumentParser:
     run_p.add_argument("--nvme-dirs", required=True)
     run_p.add_argument("--out-dir", required=True)
     run_p.add_argument("--suite", choices=["all", *VALID_SUITES], default="all")
-    for flag in ("--include-competitors", "--smoke", "--keep-page-cache", "--keep-temp-dirs", "--nvme-backed", "--allow-missing"):
+    for flag in (
+        "--include-competitors",
+        "--smoke",
+        "--keep-page-cache",
+        "--keep-temp-dirs",
+        "--nvme-backed",
+        "--allow-missing",
+    ):
         run_p.add_argument(flag, action="store_true")
     run_p.add_argument("--bench-cpus", default=None)
     run_p.add_argument("--commit", default="unknown")
@@ -49,7 +56,8 @@ def build_parser() -> argparse.ArgumentParser:
     pair_p.add_argument("--nvme-dirs", required=True)
     pair_p.add_argument("--runs", type=int, default=2)
     pair_p.add_argument(
-        "--include-preconditioning", action="store_true",
+        "--include-preconditioning",
+        action="store_true",
         help=f"Reserve {PRECONDITION_TEMP_GIB} GiB for the precondition step on each filesystem.",
     )
     pair_p.set_defaults(func=cmd_check_paired_retention)
@@ -66,7 +74,9 @@ def build_parser() -> argparse.ArgumentParser:
     cmp_p.add_argument("--head", required=True)
     cmp_p.add_argument("--out-md", required=True)
     cmp_p.add_argument("--out-json", required=True)
-    cmp_p.add_argument("--regression-threshold", type=float, help="Override all percentage gates (default: 6%%, 8%% or 10%% by metric)")
+    cmp_p.add_argument(
+        "--regression-threshold", type=float, help="Override all percentage gates (default: 6%%, 8%% or 10%% by metric)"
+    )
     cmp_p.add_argument("--min-abs-delta-ns", type=float, default=DEFAULT_MIN_ABS_DELTA_NS)
     cmp_p.add_argument("--min-abs-delta-ms", type=float, default=DEFAULT_MIN_ABS_DELTA_MS)
     cmp_p.add_argument("--min-abs-delta-s-per-gb", type=float, default=DEFAULT_MIN_ABS_DELTA_S_PER_GB)

@@ -7,34 +7,62 @@ use std::cell::Cell;
 use std::collections::HashMap;
 use std::num::NonZeroU32;
 use std::ops::Range;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::OnceLock;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
 use std::thread::ThreadId;
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use chrono::{DateTime, Utc};
+use chrono::DateTime;
+use chrono::Utc;
 use divan::Bencher;
 use divan::counter::BytesCount;
 use futures_util::future::ready;
-use futures_util::stream::{self, BoxStream, StreamExt};
+use futures_util::stream::BoxStream;
+use futures_util::stream::StreamExt;
+use futures_util::stream::{self};
+use object_store::CopyOptions;
+use object_store::GetOptions;
+use object_store::GetResult;
+use object_store::GetResultPayload;
+use object_store::ListResult;
+use object_store::MultipartUpload;
+use object_store::ObjectMeta;
+use object_store::ObjectStore;
+use object_store::ObjectStoreExt;
+use object_store::PutMultipartOptions;
+use object_store::PutOptions;
+use object_store::PutPayload;
+use object_store::PutResult;
 use object_store::memory::InMemory;
 use object_store::path::Path;
-use object_store::{
-    CopyOptions, GetOptions, GetResult, GetResultPayload, ListResult, MultipartUpload, ObjectMeta,
-    ObjectStore, ObjectStoreExt, PutMultipartOptions, PutOptions, PutPayload, PutResult,
-};
 use pollster::block_on;
-use t4::policy::{
-    Admit, BlockKey, BlockRead, ChunkId, ClockPolicy, DiskHit, FixedPlacementPolicy, MemoryVictim,
-    PlacementPolicy, Tier,
-};
-use t4::{
-    FileHandle, PAGE_SIZE_U64, RemoteByteStream, RemoteCache, RemoteFile, RemoteResult,
-    RemoteStorage, T4Caching,
-};
-use t4_bench::fixture_pool::{FixturePool, RoundLifecycle};
-use t4_bench::request_cost::{CountedStore, RequestCounter};
+use t4::FileHandle;
+use t4::PAGE_SIZE_U64;
+use t4::RemoteByteStream;
+use t4::RemoteCache;
+use t4::RemoteFile;
+use t4::RemoteResult;
+use t4::RemoteStorage;
+use t4::T4Caching;
+use t4::policy::Admit;
+use t4::policy::BlockKey;
+use t4::policy::BlockRead;
+use t4::policy::ChunkId;
+use t4::policy::ClockPolicy;
+use t4::policy::DiskHit;
+use t4::policy::FixedPlacementPolicy;
+use t4::policy::MemoryVictim;
+use t4::policy::PlacementPolicy;
+use t4::policy::Tier;
+use t4_bench::fixture_pool::FixturePool;
+use t4_bench::fixture_pool::RoundLifecycle;
+use t4_bench::request_cost::CountedStore;
+use t4_bench::request_cost::RequestCounter;
 use t4_bench::synthetic_objects::SyntheticObjects;
 
 #[cfg(feature = "mimalloc")]

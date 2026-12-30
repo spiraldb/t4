@@ -3,11 +3,16 @@ use std::task::Waker;
 
 #[cfg(test)]
 use crate::io::sync::Arc;
+use crate::io::sync::Mutex;
 #[cfg(test)]
-use crate::io::sync::atomic::{AtomicBool, AtomicUsize};
-use crate::io::sync::atomic::{AtomicU8, Ordering};
+use crate::io::sync::atomic::AtomicBool;
+use crate::io::sync::atomic::AtomicU8;
+#[cfg(test)]
+use crate::io::sync::atomic::AtomicUsize;
+use crate::io::sync::atomic::Ordering;
+use crate::io::sync::catch_foreign_unwind;
+use crate::io::sync::mpsc;
 use crate::io::sync::thread;
-use crate::io::sync::{Mutex, catch_foreign_unwind, mpsc};
 
 /// Crossbeam 0.5.17 spins and yields before `recv` parks on an empty channel.
 /// At QD=1 the worker and the relay can both pay this cost after a read.
@@ -34,7 +39,9 @@ pub(super) fn parked_messages<T>(rx: &mpsc::Receiver<T>) -> impl Iterator<Item =
 mod inline_waker {
     use std::mem::ManuallyDrop;
     use std::sync::Arc;
-    use std::task::{RawWaker, RawWakerVTable, Waker};
+    use std::task::RawWaker;
+    use std::task::RawWakerVTable;
+    use std::task::Waker;
 
     pub(super) fn wrap(inner: Waker) -> Waker {
         let raw = Arc::into_raw(Arc::new(inner)).cast::<()>();
@@ -470,7 +477,8 @@ pub(super) mod loom_tests {
     use std::sync::Arc as StdArc;
     use std::task::Wake;
 
-    use loom::sync::atomic::{AtomicUsize, Ordering as LoomOrdering};
+    use loom::sync::atomic::AtomicUsize;
+    use loom::sync::atomic::Ordering as LoomOrdering;
     use loom::thread as loom_thread;
 
     use super::*;

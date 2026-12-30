@@ -6,17 +6,26 @@ mod fixed_placement;
 mod read;
 mod stragglers;
 
-pub use super::{BlockKey, ChunkId, FileVersionId};
-pub use clock::ClockPolicy;
-pub use fixed_placement::FixedPlacementPolicy;
-pub use read::{
-    BlockSource, FetchRuns, Io, IoEvent, IoPhase, LocatedRead, PlannedGet, ReadIntent, ReadPlan,
-    ReadPolicy,
-};
-pub use stragglers::RaceStragglers;
-
 use std::num::NonZeroU32;
 use std::ops::Range;
+
+pub use clock::ClockPolicy;
+pub use fixed_placement::FixedPlacementPolicy;
+pub use read::BlockSource;
+pub use read::FetchRuns;
+pub use read::Io;
+pub use read::IoEvent;
+pub use read::IoPhase;
+pub use read::LocatedRead;
+pub use read::PlannedGet;
+pub use read::ReadIntent;
+pub use read::ReadPlan;
+pub use read::ReadPolicy;
+pub use stragglers::RaceStragglers;
+
+pub use super::BlockKey;
+pub use super::ChunkId;
+pub use super::FileVersionId;
 
 /// Every victim picked, the cache frees or gives back with [`Self::on_admit`], so a policy may
 /// forget a chunk when it picks it. A picked chunk may hold no block by then; the cache skips it.

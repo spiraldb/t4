@@ -2,7 +2,10 @@ mod fetch_counts;
 
 use bytes::Bytes;
 use futures_util::StreamExt;
-use object_store::{GetOptions, GetRange, ObjectStore, ObjectStoreExt};
+use object_store::GetOptions;
+use object_store::GetRange;
+use object_store::ObjectStore;
+use object_store::ObjectStoreExt;
 use shuttle::future::block_on;
 
 use super::*;
@@ -430,7 +433,8 @@ fn shared_multi_path_mutations_and_multipart_uploads_preserve_coherence() {
 
 #[test]
 fn repeated_copy_reusing_content_resolves_witnessed_step_by_exact_etag() {
-    use model::{Answer, Model};
+    use model::Answer;
+    use model::Model;
 
     // Unit-check `Model::allows` and `Model::witnessed_step` when `copy_from` reuses identical
     // `Content` at step 2 and step 4 with an intervening overwrite at step 3:
@@ -722,7 +726,8 @@ fn late_empty_read_uses_the_witness_at_spawn() {
 #[test]
 fn missing_source_retires_the_warm_destination() {
     use SharedOperation::*;
-    use arbtest::arbitrary::{Arbitrary, Unstructured};
+    use arbtest::arbitrary::Arbitrary;
+    use arbtest::arbitrary::Unstructured;
 
     for tag in [43, 44] {
         // Use the fuzz decoder. The general generator starts with every path present.

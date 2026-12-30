@@ -1,0 +1,5 @@
+line-length = 120
+
+[format]
+# ruff 0.16+ formats Python code blocks inside Markdown by default; keep Markdown out of the formatter.
+exclude = ["*.md"]

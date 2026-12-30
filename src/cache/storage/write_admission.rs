@@ -1,7 +1,9 @@
-use crate::io::sync::atomic::Ordering;
-use crate::io::sync::{Mutex, MutexGuard};
 use std::collections::HashMap;
 use std::sync::PoisonError;
+
+use crate::io::sync::Mutex;
+use crate::io::sync::MutexGuard;
+use crate::io::sync::atomic::Ordering;
 
 #[derive(Default)]
 struct AdmissionTrack {
@@ -256,14 +258,17 @@ mod tests {
 
 #[cfg(all(test, any(loom, feature = "shuttle")))]
 fn last_waiter_drops_during_write_admission() {
-    use super::in_flight::InFlight;
-    use crate::cache::{BlockKey, FileVersionId, policy::Admit};
-    use crate::io::sync::Arc;
     use futures_util::FutureExt;
     #[cfg(all(loom, not(feature = "shuttle")))]
     use loom::thread;
     #[cfg(feature = "shuttle")]
     use shuttle::thread;
+
+    use super::in_flight::InFlight;
+    use crate::cache::BlockKey;
+    use crate::cache::FileVersionId;
+    use crate::cache::policy::Admit;
+    use crate::io::sync::Arc;
 
     let in_flight = Arc::new(InFlight::default());
     let key = BlockKey::new(FileVersionId::new(1), 0);
@@ -299,7 +304,8 @@ fn write_admission_races_with_waiter_drop() {
 #[cfg(all(loom, test, not(feature = "shuttle")))]
 mod loom_tests {
     use super::*;
-    use crate::io::sync::{Arc, atomic::AtomicBool};
+    use crate::io::sync::Arc;
+    use crate::io::sync::atomic::AtomicBool;
 
     #[test]
     fn loom_write_admission_releases_claims_and_publishes_slot_retirement() {

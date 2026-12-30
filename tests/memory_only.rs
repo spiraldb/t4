@@ -1,12 +1,19 @@
 use std::ops::Range;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
 
 use async_trait::async_trait;
 use bytes::Bytes;
 use futures_util::stream;
-use t4::policy::{Admit, FixedPlacementPolicy};
-use t4::{Error, PAGE_SIZE, RemoteByteStream, RemoteCache, RemoteResult, RemoteStorage};
+use t4::Error;
+use t4::PAGE_SIZE;
+use t4::RemoteByteStream;
+use t4::RemoteCache;
+use t4::RemoteResult;
+use t4::RemoteStorage;
+use t4::policy::Admit;
+use t4::policy::FixedPlacementPolicy;
 
 const BLOCK: u64 = 1 << 20;
 

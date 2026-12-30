@@ -1,7 +1,14 @@
-use super::{
-    Admit, BlockKey, BlockRead, BlockWrite, ChunkId, ClockPolicy, DiskHit, MemoryVictim,
-    PlacementPolicy, Tier, TierSizes,
-};
+use super::Admit;
+use super::BlockKey;
+use super::BlockRead;
+use super::BlockWrite;
+use super::ChunkId;
+use super::ClockPolicy;
+use super::DiskHit;
+use super::MemoryVictim;
+use super::PlacementPolicy;
+use super::Tier;
+use super::TierSizes;
 
 /// Places every fetched block as one [`Admit`] says, and never moves a disk hit to memory:
 /// for benchmarks that measure one tier alone.

@@ -31,10 +31,27 @@ mod t4_caching;
 #[cfg_attr(not(test), allow(dead_code))]
 mod test_waker;
 
-pub use network::{RemoteByteStream, RemoteError, RemoteResult};
-pub use t4_caching::{CacheBuilder, RemoteCache, RemoteCacheBuilder, RemoteFile, RemoteStorage};
+use std::fmt;
+use std::time::Duration;
+
+use bbtree::bbtree_map::InsertError;
+#[cfg(all(unix, feature = "__fuzz"))]
+pub use cache_stores::FuzzedFrame;
+use futures_util::future::BoxFuture;
+pub use network::RemoteByteStream;
+pub use network::RemoteError;
+pub use network::RemoteResult;
+#[cfg(all(unix, feature = "__fuzz"))]
+pub use storage::FuzzedLogBase;
+#[cfg(all(unix, feature = "__fuzz"))]
+pub use storage::FuzzedLogEntry;
+#[cfg(all(unix, feature = "__fuzz"))]
+pub use storage::FuzzedLogRecords;
+#[cfg(all(unix, feature = "__fuzz"))]
+pub use storage::FuzzedVersion;
+pub use t4_caching::CacheBuilder;
 #[cfg(feature = "object-store")]
-pub use t4_caching::{FileHandle, T4Caching, T4CachingBuilder};
+pub use t4_caching::FileHandle;
 #[cfg(all(
     unix,
     feature = "__fuzz",
@@ -42,24 +59,91 @@ pub use t4_caching::{FileHandle, T4Caching, T4CachingBuilder};
     feature = "object-store",
     t4_simulated
 ))]
-pub use t4_caching::{
-    FuzzedHello, FuzzedPath, FuzzedRead, FuzzedSession, FuzzedSpan, FuzzedStep, ScenarioRead,
-    SharedOperation, SharedScenario, SharedSettings,
-};
-#[cfg(all(unix, feature = "__fuzz"))]
-pub use {
-    cache_stores::FuzzedFrame,
-    storage::{FuzzedLogBase, FuzzedLogEntry, FuzzedLogRecords, FuzzedVersion},
-};
-
-use std::fmt;
-use std::time::Duration;
-
-use crate::io::sync::Arc;
-use bbtree::bbtree_map::InsertError;
-use futures_util::future::BoxFuture;
+pub use t4_caching::FuzzedHello;
+#[cfg(all(
+    unix,
+    feature = "__fuzz",
+    feature = "shuttle",
+    feature = "object-store",
+    t4_simulated
+))]
+pub use t4_caching::FuzzedPath;
+#[cfg(all(
+    unix,
+    feature = "__fuzz",
+    feature = "shuttle",
+    feature = "object-store",
+    t4_simulated
+))]
+pub use t4_caching::FuzzedRead;
+#[cfg(all(
+    unix,
+    feature = "__fuzz",
+    feature = "shuttle",
+    feature = "object-store",
+    t4_simulated
+))]
+pub use t4_caching::FuzzedSession;
+#[cfg(all(
+    unix,
+    feature = "__fuzz",
+    feature = "shuttle",
+    feature = "object-store",
+    t4_simulated
+))]
+pub use t4_caching::FuzzedSpan;
+#[cfg(all(
+    unix,
+    feature = "__fuzz",
+    feature = "shuttle",
+    feature = "object-store",
+    t4_simulated
+))]
+pub use t4_caching::FuzzedStep;
+pub use t4_caching::RemoteCache;
+pub use t4_caching::RemoteCacheBuilder;
+pub use t4_caching::RemoteFile;
+pub use t4_caching::RemoteStorage;
+#[cfg(all(
+    unix,
+    feature = "__fuzz",
+    feature = "shuttle",
+    feature = "object-store",
+    t4_simulated
+))]
+pub use t4_caching::ScenarioRead;
+#[cfg(all(
+    unix,
+    feature = "__fuzz",
+    feature = "shuttle",
+    feature = "object-store",
+    t4_simulated
+))]
+pub use t4_caching::SharedOperation;
+#[cfg(all(
+    unix,
+    feature = "__fuzz",
+    feature = "shuttle",
+    feature = "object-store",
+    t4_simulated
+))]
+pub use t4_caching::SharedScenario;
+#[cfg(all(
+    unix,
+    feature = "__fuzz",
+    feature = "shuttle",
+    feature = "object-store",
+    t4_simulated
+))]
+pub use t4_caching::SharedSettings;
+#[cfg(feature = "object-store")]
+pub use t4_caching::T4Caching;
+#[cfg(feature = "object-store")]
+pub use t4_caching::T4CachingBuilder;
 #[cfg(verus_only)]
 use vstd::prelude::*;
+
+use crate::io::sync::Arc;
 
 /// The caller's runtime's timer: t4 has no runtime of its own.
 type Sleep = Arc<dyn Fn(Duration) -> BoxFuture<'static, ()> + Send + Sync>;

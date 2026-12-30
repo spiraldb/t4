@@ -6,26 +6,23 @@ use bytes::Bytes;
 use futures_util::future::BoxFuture;
 
 use super::FileVersionId;
-use super::policy::{ReadIntent, ReadPolicy};
-use super::storage::{FetchedBlocks, ObjectCache, PartialRead};
+use super::policy::ReadIntent;
+use super::policy::ReadPolicy;
+use super::storage::FetchedBlocks;
+use super::storage::ObjectCache;
+use super::storage::PartialRead;
 use crate::io::error::Result;
 
 mod in_process;
 #[cfg(unix)]
 mod shared;
 
+pub(super) use in_process::InProcessCacheStore;
+use in_process::InProcessRound;
+pub(super) use in_process::PlacementMaker;
+pub(super) use in_process::TierSettings;
 #[cfg(all(unix, feature = "__fuzz"))]
 pub use shared::FuzzedFrame;
-#[cfg(all(
-    unix,
-    feature = "shuttle",
-    feature = "object-store",
-    any(test, all(feature = "__fuzz", t4_simulated))
-))]
-pub(super) use shared::fuzzing;
-
-use in_process::InProcessRound;
-pub(super) use in_process::{InProcessCacheStore, PlacementMaker, TierSettings};
 #[cfg(all(
     unix,
     any(
@@ -39,6 +36,13 @@ pub(super) use in_process::{InProcessCacheStore, PlacementMaker, TierSettings};
 use shared::OwnerConnection;
 #[cfg(unix)]
 pub(super) use shared::SharedCacheStore;
+#[cfg(all(
+    unix,
+    feature = "shuttle",
+    feature = "object-store",
+    any(test, all(feature = "__fuzz", t4_simulated))
+))]
+pub(super) use shared::fuzzing;
 
 pub(super) enum CacheStore {
     InProcess(InProcessCacheStore),

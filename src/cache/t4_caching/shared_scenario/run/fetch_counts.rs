@@ -1,5 +1,12 @@
-use super::super::fetches::{Allowance, PendingRead, ReadRequest, ReadWindow};
-use super::{Model, Retirement, ScenarioRead, ScenarioRun, SharedOperation};
+use super::super::fetches::Allowance;
+use super::super::fetches::PendingRead;
+use super::super::fetches::ReadRequest;
+use super::super::fetches::ReadWindow;
+use super::Model;
+use super::Retirement;
+use super::ScenarioRead;
+use super::ScenarioRun;
+use super::SharedOperation;
 
 #[derive(Default)]
 pub(super) struct FetchCount {

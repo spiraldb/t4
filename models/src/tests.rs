@@ -539,7 +539,10 @@ fn reference_store_forbids_stale_clamping_or_oob_after_external_growth() {
 
 #[test]
 fn read_plan_oracle_bitmap_matches_all_acceptance_rules() {
-    use ModelBlockSource::{Disk, InFlight, Memory, Remote};
+    use ModelBlockSource::Disk;
+    use ModelBlockSource::InFlight;
+    use ModelBlockSource::Memory;
+    use ModelBlockSource::Remote;
 
     // 0-byte file accepts only empty plan.
     let zero = ReadPlanOracle::new(0, 0, vec![]);

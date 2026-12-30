@@ -1,12 +1,14 @@
-#[cfg(feature = "shuttle")]
-use super::FrameSocket as UnixStream;
 use std::io::Write;
 #[cfg(not(feature = "shuttle"))]
 use std::os::unix::net::UnixStream;
 use std::task::Wake;
 
+#[cfg(feature = "shuttle")]
+use super::FrameSocket as UnixStream;
 use super::SessionWaker;
-use crate::cache::cache_stores::shared::protocol::{ClientFrame, FrameSocket, OwnerRegion};
+use crate::cache::cache_stores::shared::protocol::ClientFrame;
+use crate::cache::cache_stores::shared::protocol::FrameSocket;
+use crate::cache::cache_stores::shared::protocol::OwnerRegion;
 
 #[test]
 fn backpressured_session_detects_peer_close_but_ignores_data() {
@@ -112,26 +114,39 @@ fn a_frame_queued_wakes_the_session_from_another_thread_only() {
 
 #[cfg(not(feature = "shuttle"))]
 mod acceptor_and_session_tests {
-    use std::io::{Read, Write};
+    use std::io::Read;
+    use std::io::Write;
     use std::num::NonZeroU32;
-    use std::os::unix::net::{UnixListener, UnixStream};
+    use std::os::unix::net::UnixListener;
+    use std::os::unix::net::UnixStream;
     use std::sync::PoisonError;
     use std::time::Duration;
 
     use rustix::fs::Uid;
     use rustix::process::geteuid;
 
-    use super::super::{
-        Acceptor, ClientSession, OwnerListener, Session, SessionWaker, ShutdownWake,
-    };
-    use crate::cache::cache_stores::shared::protocol::{
-        ClientFrame, FrameReceiver, FrameSocket, OwnerFrame,
-    };
-    use crate::cache::policy::{ClockPolicy, PlacementPolicy, PlannedGet, ReadPlan};
+    use super::super::Acceptor;
+    use super::super::ClientSession;
+    use super::super::OwnerListener;
+    use super::super::Session;
+    use super::super::SessionWaker;
+    use super::super::ShutdownWake;
+    use crate::cache::cache_stores::shared::protocol::ClientFrame;
+    use crate::cache::cache_stores::shared::protocol::FrameReceiver;
+    use crate::cache::cache_stores::shared::protocol::FrameSocket;
+    use crate::cache::cache_stores::shared::protocol::OwnerFrame;
+    use crate::cache::policy::ClockPolicy;
+    use crate::cache::policy::PlacementPolicy;
+    use crate::cache::policy::PlannedGet;
+    use crate::cache::policy::ReadPlan;
     use crate::cache::storage::ObjectCache;
     use crate::io::file_system::FileIdentity;
-    use crate::io::sync::atomic::{AtomicBool, Ordering};
-    use crate::io::sync::{Arc, Mutex, MutexGuard, thread};
+    use crate::io::sync::Arc;
+    use crate::io::sync::Mutex;
+    use crate::io::sync::MutexGuard;
+    use crate::io::sync::atomic::AtomicBool;
+    use crate::io::sync::atomic::Ordering;
+    use crate::io::sync::thread;
 
     fn test_cache() -> Arc<ObjectCache> {
         let policy: Arc<dyn PlacementPolicy> =
@@ -753,18 +768,29 @@ mod acceptor_and_session_tests {
 
 #[test]
 fn a_session_can_drop_the_owner_while_a_sibling_needs_its_policy_lock() {
-    use super::{FrameReceiver, OwnerFrame, OwnerListener};
-    use crate::cache::BlockKey;
-    use crate::cache::cache_stores::shared::protocol::{ClientRegion, Hello};
-    use crate::cache::policy::{Admit, BlockRead, DiskHit, MemoryVictim, PlacementPolicy, Tier};
-    use crate::cache::storage::ObjectCache;
-    use crate::io::file_system::FileSystem;
-    #[cfg(feature = "shuttle")]
-    use crate::io::sync::Barrier;
-    use crate::io::sync::{Arc, Mutex, mpsc};
     use std::num::NonZeroU32;
     #[cfg(not(feature = "shuttle"))]
     use std::sync::Barrier;
+
+    use super::FrameReceiver;
+    use super::OwnerFrame;
+    use super::OwnerListener;
+    use crate::cache::BlockKey;
+    use crate::cache::cache_stores::shared::protocol::ClientRegion;
+    use crate::cache::cache_stores::shared::protocol::Hello;
+    use crate::cache::policy::Admit;
+    use crate::cache::policy::BlockRead;
+    use crate::cache::policy::DiskHit;
+    use crate::cache::policy::MemoryVictim;
+    use crate::cache::policy::PlacementPolicy;
+    use crate::cache::policy::Tier;
+    use crate::cache::storage::ObjectCache;
+    use crate::io::file_system::FileSystem;
+    use crate::io::sync::Arc;
+    #[cfg(feature = "shuttle")]
+    use crate::io::sync::Barrier;
+    use crate::io::sync::Mutex;
+    use crate::io::sync::mpsc;
 
     struct DropOwnerOnRead {
         owner: Mutex<Option<OwnerListener>>,
@@ -882,13 +908,15 @@ fn a_session_can_drop_the_owner_while_a_sibling_needs_its_policy_lock() {
 #[cfg(feature = "object-store")]
 #[test]
 fn batched_starts_resolve_after_retirement_without_republishing_the_old_version() {
-    use super::{ClientReads, OwnerFrame};
+    use std::num::NonZeroU32;
+    use std::task::Context;
+
+    use super::ClientReads;
+    use super::OwnerFrame;
     use crate::cache::cache_stores::shared::protocol::OwnedPathRetirement;
     use crate::cache::policy::ClockPolicy;
     use crate::cache::storage::ObjectCache;
     use crate::io::sync::Arc;
-    use std::num::NonZeroU32;
-    use std::task::Context;
 
     crate::io::test_schedule::TestSchedule::once(|| {
         let cache = ObjectCache::open(
@@ -956,11 +984,13 @@ fn batched_starts_resolve_after_retirement_without_republishing_the_old_version(
 fn client_reads_caps_open_reads_and_heap_output_bytes() {
     crate::io::test_schedule::TestSchedule::once(|| {
         use std::num::NonZeroU32;
-        use std::task::{Context, Waker};
+        use std::task::Context;
+        use std::task::Waker;
 
         use super::ClientReads;
         use crate::cache::cache_stores::shared::protocol::OwnerFrame;
-        use crate::cache::policy::{ClockPolicy, PlacementPolicy};
+        use crate::cache::policy::ClockPolicy;
+        use crate::cache::policy::PlacementPolicy;
         use crate::cache::storage::ObjectCache;
         use crate::io::sync::Arc;
 
@@ -1072,13 +1102,18 @@ fn client_reads_caps_open_reads_and_heap_output_bytes() {
 fn cancelled_heap_read_keeps_budget_reserved_until_in_flight_disk_read_drops_memory() {
     crate::io::test_schedule::TestSchedule::once(|| {
         use std::num::NonZeroU32;
-        use std::task::{Context, Waker};
+        use std::task::Context;
+        use std::task::Waker;
 
         use super::ClientReads;
         use crate::cache::BLOCK_SIZE_U64;
         use crate::cache::cache_stores::shared::protocol::OwnerFrame;
-        use crate::cache::policy::{Admit, FixedPlacementPolicy, PlacementPolicy, TierSizes};
-        use crate::cache::storage::{CacheFiles, ObjectCache};
+        use crate::cache::policy::Admit;
+        use crate::cache::policy::FixedPlacementPolicy;
+        use crate::cache::policy::PlacementPolicy;
+        use crate::cache::policy::TierSizes;
+        use crate::cache::storage::CacheFiles;
+        use crate::cache::storage::ObjectCache;
         use crate::io::io_worker::IoWorker;
         use crate::io::sync::Arc;
 
@@ -1274,11 +1309,15 @@ fn cancelled_heap_read_keeps_budget_reserved_until_in_flight_disk_read_drops_mem
 fn client_reads_caps_queued_inbox_bytes_and_frames_and_releases_on_drain_or_end() {
     crate::io::test_schedule::TestSchedule::once(|| {
         use std::num::NonZeroU32;
-        use std::task::{Context, Waker};
+        use std::task::Context;
+        use std::task::Waker;
 
         use super::ClientReads;
         use crate::cache::BLOCK_SIZE;
-        use crate::cache::policy::{ClockPolicy, PlacementPolicy, PlannedGet, ReadPlan};
+        use crate::cache::policy::ClockPolicy;
+        use crate::cache::policy::PlacementPolicy;
+        use crate::cache::policy::PlannedGet;
+        use crate::cache::policy::ReadPlan;
         use crate::cache::storage::ObjectCache;
         use crate::io::sync::Arc;
 
@@ -1422,9 +1461,11 @@ fn client_reads_caps_queued_inbox_bytes_and_frames_and_releases_on_drain_or_end(
 }
 
 fn cache_with_two_paths() -> crate::cache::storage::ObjectCache {
-    use crate::cache::policy::{ClockPolicy, PlacementPolicy};
-    use crate::cache::storage::ObjectCache;
     use std::num::NonZeroU32;
+
+    use crate::cache::policy::ClockPolicy;
+    use crate::cache::policy::PlacementPolicy;
+    use crate::cache::storage::ObjectCache;
 
     let policy: crate::io::sync::Arc<dyn PlacementPolicy> =
         crate::io::sync::Arc::new(ClockPolicy::new(NonZeroU32::new(2).unwrap(), None));
@@ -1584,10 +1625,12 @@ fn failed_reply_does_not_wait_for_a_partial_tail_or_eof() {
 #[test]
 fn client_reads_executes_protocol_v7_forgets_without_object_store_feature() {
     crate::io::test_schedule::TestSchedule::once(|| {
-        use std::task::{Context, Waker};
+        use std::task::Context;
+        use std::task::Waker;
 
         use super::ClientReads;
-        use crate::cache::cache_stores::shared::protocol::{OwnedPathRetirement, OwnerFrame};
+        use crate::cache::cache_stores::shared::protocol::OwnedPathRetirement;
+        use crate::cache::cache_stores::shared::protocol::OwnerFrame;
         let cache = cache_with_two_paths();
         let waker = std::sync::Arc::new(SessionWaker::new().unwrap());
         let task_waker = Waker::from(std::sync::Arc::clone(&waker));

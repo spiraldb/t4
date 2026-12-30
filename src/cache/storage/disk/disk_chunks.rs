@@ -4,6 +4,9 @@ use std::num::NonZeroU32;
 #[cfg(verus_only)]
 use vstd::prelude::*;
 
+use crate::cache::BLOCK_SIZE_U64;
+use crate::cache::BlockKey;
+use crate::cache::ChunkId;
 use crate::cache::storage::cache_file_owner::CacheFileOwner;
 #[cfg(any(
     all(test, feature = "shuttle"),
@@ -11,9 +14,12 @@ use crate::cache::storage::cache_file_owner::CacheFileOwner;
     feature = "simulation"
 ))]
 use crate::cache::storage::chunks::ChunkAtRestError;
-use crate::cache::storage::chunks::{ChunkLease, ChunkPin, ChunkTable, ChunkTier};
-use crate::cache::{BLOCK_SIZE_U64, BlockKey, ChunkId};
-use crate::io::error::{Error, Result};
+use crate::cache::storage::chunks::ChunkLease;
+use crate::cache::storage::chunks::ChunkPin;
+use crate::cache::storage::chunks::ChunkTable;
+use crate::cache::storage::chunks::ChunkTier;
+use crate::io::error::Error;
+use crate::io::error::Result;
 use crate::io::io_task::FilePosition;
 use crate::io::sync::Arc;
 

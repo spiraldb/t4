@@ -1,9 +1,11 @@
 //! Shared checks for store adapters and asynchronous test gates.
 
 use std::sync::Mutex;
-use std::task::{Poll, Waker};
+use std::task::Poll;
+use std::task::Waker;
 
-use crate::{ByteRange, ReadOutcome};
+use crate::ByteRange;
+use crate::ReadOutcome;
 
 /// A closed gate holds its callers until the test opens it.
 #[derive(Default)]
@@ -81,7 +83,8 @@ impl StoreErrorKind {
 #[macro_export]
 macro_rules! store_error_kind {
     ($error:expr) => {{
-        use ::object_store::{Error, GetRange};
+        use ::object_store::Error;
+        use ::object_store::GetRange;
         use $crate::StoreErrorKind as Kind;
         match $error {
             Error::NotFound { .. } => Kind::NotFound,

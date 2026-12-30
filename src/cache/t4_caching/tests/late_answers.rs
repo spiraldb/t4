@@ -1,7 +1,8 @@
 //! Which of a store's answers the cache keeps when one comes late. An e_tag can't always tell them
 //! apart: S3 can give the same content the same e_tag, and some stores give none.
 
-use object_store::{Attribute, Attributes};
+use object_store::Attribute;
+use object_store::Attributes;
 
 use super::*;
 use crate::io::test_schedule::TestSchedule;
@@ -722,7 +723,8 @@ fn a_late_not_found_evicts_a_verified_entry_without_an_intervening_local_write()
 
 #[test]
 fn one_delete_result_respects_the_inner_buffer_limit() {
-    use super::super::known_files::{InFlightDeletes, KnownFiles};
+    use super::super::known_files::InFlightDeletes;
+    use super::super::known_files::KnownFiles;
     TestSchedule::once(|| {
         let (_dir, cache, _) = t4_caching();
         let known = Arc::new(KnownFiles::new(

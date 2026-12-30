@@ -1,16 +1,29 @@
 use std::collections::VecDeque;
 use std::io;
-use std::os::fd::{AsFd, AsRawFd, OwnedFd};
+use std::os::fd::AsFd;
+use std::os::fd::AsRawFd;
+use std::os::fd::OwnedFd;
 use std::sync::Arc;
 
-use io_uring::{EnterFlags, IoUring, opcode, squeue, types};
-use rustix::event::{EventfdFlags, eventfd};
-use rustix::io::{read, retry_on_intr, write};
+use io_uring::EnterFlags;
+use io_uring::IoUring;
+use io_uring::opcode;
+use io_uring::squeue;
+use io_uring::types;
+use rustix::event::EventfdFlags;
+use rustix::event::eventfd;
+use rustix::io::read;
+use rustix::io::retry_on_intr;
+use rustix::io::write;
 
-use crate::io::backend_loop::{CompletionEvent, IoDriver, SubmissionEntry};
-use crate::io::error::{Error, Result};
+use crate::io::backend_loop::CompletionEvent;
+use crate::io::backend_loop::IoDriver;
+use crate::io::backend_loop::SubmissionEntry;
+use crate::io::error::Error;
+use crate::io::error::Result;
 use crate::io::file_system::OpenFile;
-use crate::io::io_task::{FilePosition, WorkerRequest};
+use crate::io::io_task::FilePosition;
+use crate::io::io_task::WorkerRequest;
 use crate::io::submission_bell::SubmissionBell as BellState;
 use crate::io::sync::mpsc;
 
@@ -397,7 +410,8 @@ impl IoDriver for UringDriver {
 #[cfg(test)]
 mod tests {
     use std::fs::File;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
+    use std::time::Instant;
 
     use super::*;
     use crate::PAGE_SIZE_NZ_U32;
@@ -640,9 +654,10 @@ mod tests {
 
     #[test]
     fn one_in_flight_wakes_on_submission_and_last_sender_drop() {
+        use std::num::NonZeroU32;
+
         use crate::io::io_task::PageWrite;
         use crate::io::io_worker::IoWorker;
-        use std::num::NonZeroU32;
 
         let (reader, writer) = io::pipe().unwrap();
         let files = vec![
@@ -901,10 +916,11 @@ mod tests {
 
     #[test]
     fn dropping_worker_releases_file_locks_immediately() {
+        use std::num::NonZeroU32;
+
         use crate::io::file_system::FileSystem;
         use crate::io::io_task::PageWrite;
         use crate::io::io_worker::IoWorker;
-        use std::num::NonZeroU32;
 
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("locked.cache");

@@ -1,16 +1,23 @@
 use std::collections::HashMap;
 use std::num::NonZeroUsize;
+use std::sync::Arc;
+use std::sync::PoisonError;
 use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, PoisonError};
+
+use bbtree::BBTreeMap;
 
 use super::file_version::FileVersion;
-use crate::cache::bounded_path_map::{BoundedPathMap, Mutation, SlotIndex};
+use crate::cache::FileVersionId;
+use crate::cache::InsertOrAbort;
+use crate::cache::bounded_path_map::BoundedPathMap;
+use crate::cache::bounded_path_map::Mutation;
+use crate::cache::bounded_path_map::SlotIndex;
 #[cfg(feature = "object-store")]
 use crate::cache::storage::write_admission::AdmissionTickets;
-use crate::cache::{FileVersionId, InsertOrAbort};
-use crate::io::sync::atomic::{AtomicU64, Ordering};
-use crate::io::sync::{Mutex, MutexGuard};
-use bbtree::BBTreeMap;
+use crate::io::sync::Mutex;
+use crate::io::sync::MutexGuard;
+use crate::io::sync::atomic::AtomicU64;
+use crate::io::sync::atomic::Ordering;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::cache::storage) enum WriteNaming {
@@ -717,7 +724,7 @@ impl PathTable {
         self.paths.for_each_slot(|size, entry| {
             expected.push((entry.id.get(), *size, Arc::clone(entry)));
         });
-        expected.sort_unstable_by_key(|(id, _, _)| *id);
+        expected.sort_unstable_by_key(|(id, ..)| *id);
         let mut actual = Vec::new();
         self.paths.index().entries.scan::<u64, ()>(.., |id, entry| {
             actual.push((*id, Arc::clone(entry)));
@@ -1090,12 +1097,12 @@ impl PathTable {
 // State tests run in both modes; concurrent resolutions use the seeded runner.
 #[cfg(test)]
 mod tests {
-    #[cfg(feature = "shuttle")]
-    use crate::io::sync::Barrier;
     use std::collections::HashSet;
 
     use super::*;
     use crate::cache::BLOCK_SIZE_U64;
+    #[cfg(feature = "shuttle")]
+    use crate::io::sync::Barrier;
 
     #[test]
     fn identity_bytes_round_trip_at_the_inline_limit() {

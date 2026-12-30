@@ -334,10 +334,12 @@ fn adapter_reads_confirm_the_snapshot_before_return() {
 
 #[test]
 fn a_stream_error_confirms_the_same_generation_as_a_warm_read() {
+    use std::num::NonZeroUsize;
+
+    use futures_util::StreamExt;
+
     use crate::cache::storage::PathRetirement;
     use crate::cache::t4_caching::known_files::KnownFiles;
-    use futures_util::StreamExt;
-    use std::num::NonZeroUsize;
 
     crate::io::test_schedule::TestSchedule::once(|| {
         let settings = SharedSettings::new(2);
@@ -410,8 +412,9 @@ fn self_rename_leaves_no_live_version_at_the_retirement_floor() {
 
 #[test]
 fn concurrent_forwarded_match_only_witnesses_the_returned_version() {
-    use super::super::Condition;
     use SharedOperation::*;
+
+    use super::super::Condition;
     crate::io::test_schedule::TestSchedule::check(|| {
         let settings = SharedSettings::new(2);
         let mut run = ScenarioRun::start(&settings);

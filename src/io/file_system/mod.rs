@@ -11,14 +11,17 @@ mod os;
 ))]
 mod simulated;
 
+#[cfg(feature = "simulation")]
+pub(crate) use simulated::InMemoryDisk;
+#[cfg(feature = "simulation")]
+pub(crate) use simulated::LogAppendFault;
 #[cfg(any(
     feature = "simulation",
     all(feature = "shuttle", any(test, t4_simulated))
 ))]
 pub(crate) use simulated::OpenFile as SimOpenFile;
-
 #[cfg(feature = "simulation")]
-pub(crate) use simulated::{InMemoryDisk, LogAppendFault, SimHost};
+pub(crate) use simulated::SimHost;
 
 cfg_if::cfg_if! {
     if #[cfg(all(feature = "shuttle", any(test, t4_simulated)))] {

@@ -1,16 +1,24 @@
-use std::num::{NonZeroU8, NonZeroU64};
+use std::num::NonZeroU8;
+use std::num::NonZeroU64;
 use std::time::Duration;
 
-use crate::io::test_schedule::TestSchedule;
 use bytes::Bytes;
 use futures_util::FutureExt;
-use futures_util::future::{Either, ready, select};
+use futures_util::future::Either;
+use futures_util::future::ready;
+use futures_util::future::select;
 use shuttle::future::block_on;
 
-use super::{GetQueue, GetTurn, JoinedOutcome, Sleep};
+use super::GetQueue;
+use super::GetTurn;
+use super::JoinedOutcome;
+use super::Sleep;
 use crate::cache::FileVersionId;
-use crate::cache::cache_stores::{FileVersionKey, VersionIdSource};
-use crate::io::sync::{Arc, thread};
+use crate::cache::cache_stores::FileVersionKey;
+use crate::cache::cache_stores::VersionIdSource;
+use crate::io::sync::Arc;
+use crate::io::sync::thread;
+use crate::io::test_schedule::TestSchedule;
 
 const BLOCK: u64 = 8;
 const MOST: u64 = 2 * BLOCK;

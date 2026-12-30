@@ -2,36 +2,70 @@
 //! store under it does. Unix only, as the disk tier is.
 #![cfg(unix)]
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
+use std::collections::HashSet;
 use std::fmt;
 use std::future::Future;
 use std::ops::Range;
 use std::pin::pin;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
-use std::task::{Context, Poll, Waker};
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
+use std::task::Context;
+use std::task::Poll;
+use std::task::Waker;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use ephyra::{Arbitrary, Gen, GenExt, Source, any, gens};
-use futures_util::stream::{self, BoxStream};
-use futures_util::{StreamExt, TryStreamExt};
+use ephyra::Arbitrary;
+use ephyra::Gen;
+use ephyra::GenExt;
+use ephyra::Source;
+use ephyra::any;
+use ephyra::gens;
+use futures_util::StreamExt;
+use futures_util::TryStreamExt;
+use futures_util::stream::BoxStream;
+use futures_util::stream::{self};
+use object_store::Attribute;
+use object_store::Attributes;
+use object_store::CopyOptions;
+use object_store::Error;
+use object_store::GetOptions;
+use object_store::GetRange;
+use object_store::GetResult;
+use object_store::GetResultPayload;
+use object_store::ListResult;
+use object_store::MultipartUpload;
+use object_store::ObjectMeta;
+use object_store::ObjectStore;
+use object_store::ObjectStoreExt;
+use object_store::PutMode;
+use object_store::PutMultipartOptions;
+use object_store::PutOptions;
+use object_store::PutPayload;
+use object_store::PutResult;
+use object_store::RenameOptions;
+use object_store::UpdateVersion;
+use object_store::UploadPart;
 use object_store::memory::InMemory;
 use object_store::path::Path;
-use object_store::{
-    Attribute, Attributes, CopyOptions, Error, GetOptions, GetRange, GetResult, GetResultPayload,
-    ListResult, MultipartUpload, ObjectMeta, ObjectStore, ObjectStoreExt, PutMode,
-    PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions, UpdateVersion,
-    UploadPart,
-};
 use pollster::block_on;
-use t4::policy::{Admit, FixedPlacementPolicy};
-use t4::{FileHandle, T4Caching};
-use t4_models::{
-    BLOCK_SIZE, ByteRange, ObjectContent, PAGE_SIZE, PageAlignment, ReadOutcome, StoreErrorKind,
-    assert_same_bytes, store_error_kind,
-};
+use t4::FileHandle;
+use t4::T4Caching;
+use t4::policy::Admit;
+use t4::policy::FixedPlacementPolicy;
+use t4_models::BLOCK_SIZE;
+use t4_models::ByteRange;
+use t4_models::ObjectContent;
+use t4_models::PAGE_SIZE;
+use t4_models::PageAlignment;
+use t4_models::ReadOutcome;
+use t4_models::StoreErrorKind;
+use t4_models::assert_same_bytes;
+use t4_models::store_error_kind;
 
 #[path = "store_transparency/provenance.rs"]
 mod provenance;

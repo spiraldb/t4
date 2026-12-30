@@ -1,5 +1,9 @@
 #[cfg(any(miri, loom, not(any(unix, windows))))]
-use std::alloc::{Layout, alloc_zeroed, dealloc};
+use std::alloc::Layout;
+#[cfg(any(miri, loom, not(any(unix, windows))))]
+use std::alloc::alloc_zeroed;
+#[cfg(any(miri, loom, not(any(unix, windows))))]
+use std::alloc::dealloc;
 use std::any::Any;
 use std::num::NonZeroU32;
 use std::ops::Range;
@@ -7,11 +11,21 @@ use std::ptr::NonNull;
 
 use bytes::Bytes;
 #[cfg(all(unix, not(any(miri, loom))))]
-use rustix::mm::{MapFlags, ProtFlags};
+use rustix::mm::MapFlags;
+#[cfg(all(unix, not(any(miri, loom))))]
+use rustix::mm::ProtFlags;
 #[cfg(all(windows, not(any(miri, loom))))]
-use windows_sys::Win32::System::Memory::{
-    MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
-};
+use windows_sys::Win32::System::Memory::MEM_COMMIT;
+#[cfg(all(windows, not(any(miri, loom))))]
+use windows_sys::Win32::System::Memory::MEM_RELEASE;
+#[cfg(all(windows, not(any(miri, loom))))]
+use windows_sys::Win32::System::Memory::MEM_RESERVE;
+#[cfg(all(windows, not(any(miri, loom))))]
+use windows_sys::Win32::System::Memory::PAGE_READWRITE;
+#[cfg(all(windows, not(any(miri, loom))))]
+use windows_sys::Win32::System::Memory::VirtualAlloc;
+#[cfg(all(windows, not(any(miri, loom))))]
+use windows_sys::Win32::System::Memory::VirtualFree;
 
 #[cfg(any(
     all(test, feature = "shuttle"),
@@ -19,16 +33,24 @@ use windows_sys::Win32::System::Memory::{
     feature = "simulation"
 ))]
 use super::chunks::ChunkAtRestError;
-use super::chunks::{ChunkLease, ChunkPin, ChunkTable, ChunkTier, OwnedChunkHold};
+use super::chunks::ChunkLease;
+use super::chunks::ChunkPin;
+use super::chunks::ChunkTable;
+use super::chunks::ChunkTier;
+use super::chunks::OwnedChunkHold;
 use crate::PAGE_SIZE;
-use crate::cache::{BLOCK_SIZE, BlockKey, ChunkId};
+use crate::cache::BLOCK_SIZE;
+use crate::cache::BlockKey;
+use crate::cache::ChunkId;
 use crate::io::aligned_buf::AlignedBuf;
-use crate::io::error::{Error, Result};
+use crate::io::error::Error;
+use crate::io::error::Result;
 use crate::io::sync::Arc;
 
 mod caller_pins;
 
-use caller_pins::{CallerPins, PromoteOutcome};
+use caller_pins::CallerPins;
+use caller_pins::PromoteOutcome;
 
 struct PoolInner {
     memory: PoolMemory,

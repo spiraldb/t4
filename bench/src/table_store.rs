@@ -1,23 +1,35 @@
-use std::num::{NonZeroU8, NonZeroUsize};
+use std::num::NonZeroU8;
+use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
 use clap::ValueEnum;
+use object_store::ClientOptions;
+use object_store::ObjectStore;
+use object_store::StaticCredentialProvider;
 use object_store::aws::AmazonS3Builder;
-use object_store::client::{HttpClient, HttpConnector, ReqwestConnector, SpawnedReqwestConnector};
-use object_store::gcp::{GcpCredential, GoogleCloudStorageBuilder};
+use object_store::client::HttpClient;
+use object_store::client::HttpConnector;
+use object_store::client::ReqwestConnector;
+use object_store::client::SpawnedReqwestConnector;
+use object_store::gcp::GcpCredential;
+use object_store::gcp::GoogleCloudStorageBuilder;
 use object_store::limit::LimitStore;
 use object_store::local::LocalFileSystem;
 use object_store::path::Path;
-use object_store::{ClientOptions, ObjectStore, StaticCredentialProvider};
 use t4::T4Caching;
-use t4::policy::{Admit, FetchRuns, FixedPlacementPolicy, RaceStragglers};
-use tokio::runtime::{Handle, Runtime};
+use t4::policy::Admit;
+use t4::policy::FetchRuns;
+use t4::policy::FixedPlacementPolicy;
+use t4::policy::RaceStragglers;
+use tokio::runtime::Handle;
+use tokio::runtime::Runtime;
 use url::Url;
 
 use crate::Error;
-use crate::io_latency::{IoLatencies, TimedReads};
+use crate::io_latency::IoLatencies;
+use crate::io_latency::TimedReads;
 
 /// A directory's URL ends in `/`, as DataFusion reads a table's URL.
 #[derive(Clone, Debug)]
@@ -330,8 +342,9 @@ impl CacheOptions {
 #[cfg(test)]
 mod tests {
     use futures_util::FutureExt;
+    use object_store::GetOptions;
+    use object_store::ObjectStoreExt;
     use object_store::memory::InMemory;
-    use object_store::{GetOptions, ObjectStoreExt};
 
     use super::*;
 

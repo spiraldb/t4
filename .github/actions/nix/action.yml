@@ -20,7 +20,7 @@ runs:
   using: composite
   steps:
     - name: Install Nix
-      uses: DeterminateSystems/nix-installer-action@3138316df39ed29be04236d7ffc686fa525866aa # v23
+      uses: DeterminateSystems/nix-installer-action@3138316df39ed29be04236d7ffc686fa525866aa  # v23
       with:
         # Determinate Nix 3.25.0 enables `provenance` by default (10 columns in `ValidPaths`),
         # which breaks cache-nix-action v7.0.2's hardcoded 9-column `merge.sql` on every cache
@@ -69,7 +69,7 @@ runs:
     # GitHub rate-limited it on every run.
     - name: Restore the Nix store
       id: store
-      uses: nix-community/cache-nix-action@7df957e333c1e5da7721f60227dbba6d06080569 # v7.0.2
+      uses: nix-community/cache-nix-action@7df957e333c1e5da7721f60227dbba6d06080569  # v7.0.2
       with:
         # The store DB schema and the files a dependency build is made from.
         primary-key: nix-${{ runner.os }}-${{ runner.arch }}-${{ steps.nix-schema.outputs.hash }}-${{ hashFiles('flake.lock', 'flake.nix', 'Cargo.lock', '**/Cargo.toml') }}

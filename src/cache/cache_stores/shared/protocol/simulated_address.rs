@@ -1,8 +1,11 @@
 //! An explicitly owned listener registry: one per simulated group of processes.
-use super::{FrameSocket, Listener, Transport};
+use std::io;
+
+use super::FrameSocket;
+use super::Listener;
+use super::Transport;
 use crate::io::error::Result;
 use crate::io::file_system::FileIdentity;
-use std::io;
 
 pub(in crate::cache::cache_stores::shared) struct OwnerAddress {
     file: FileIdentity,

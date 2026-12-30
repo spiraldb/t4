@@ -1,10 +1,15 @@
 use std::future::Future;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::task::{Context, Poll, Wake, Waker};
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
+use std::task::Context;
+use std::task::Poll;
+use std::task::Wake;
+use std::task::Waker;
 
 use futures_util::future::BoxFuture;
-use t4::sim::{SimRng, Simulation};
+use t4::sim::SimRng;
+use t4::sim::Simulation;
 
 /// Minimal deterministic single-threaded cooperative executor (zero OS threads).
 pub(super) struct LocalExecutor {
@@ -157,7 +162,13 @@ impl LocalExecutor {
 
 #[test]
 fn self_wakes_allow_the_disk_read_and_timer_to_advance_on_successive_turns() {
-    use super::{Admit, BLOCK, Bytes, Duration, FixedPlacementPolicy, ReferenceStore, RemoteCache};
+    use super::Admit;
+    use super::BLOCK;
+    use super::Bytes;
+    use super::Duration;
+    use super::FixedPlacementPolicy;
+    use super::ReferenceStore;
+    use super::RemoteCache;
 
     let sim = Simulation::manual(42);
     let exec = LocalExecutor::new(sim.clone());

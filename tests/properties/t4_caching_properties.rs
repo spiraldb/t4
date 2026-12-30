@@ -4,11 +4,15 @@ use std::time::Duration;
 use arbtest::arbtest;
 use pollster::block_on;
 #[cfg(feature = "__fuzz")]
-use t4::policy::{ChunkId, Tier};
-use t4_models::{Op, Scenario};
+use t4::policy::ChunkId;
+#[cfg(feature = "__fuzz")]
+use t4::policy::Tier;
+use t4_models::Op;
+use t4_models::Scenario;
 
 use super::PropertyBudget;
-use super::equivalence::{self, EquivalenceHarness};
+use super::equivalence::EquivalenceHarness;
+use super::equivalence::{self};
 
 #[cfg(feature = "__fuzz")]
 struct ActiveInspector;
@@ -127,9 +131,13 @@ fn t4_caching_deterministic_seeds() {
 #[test]
 fn switching_disk_file_sets_scopes_local_retirements_to_each_log() {
     use arbtest::arbitrary::Unstructured;
-    use t4_models::{
-        BLOCK_SIZE, ByteRange, CacheFileNames, FileName, FileSize, PAGE_SIZE, ReadRequest,
-    };
+    use t4_models::BLOCK_SIZE;
+    use t4_models::ByteRange;
+    use t4_models::CacheFileNames;
+    use t4_models::FileName;
+    use t4_models::FileSize;
+    use t4_models::PAGE_SIZE;
+    use t4_models::ReadRequest;
 
     let mut u = Unstructured::new(&[0u8; 256]);
     let scenario = Scenario::arbitrary_bounded(&mut u, 1, 1, false).unwrap();
@@ -180,7 +188,10 @@ fn switching_disk_file_sets_scopes_local_retirements_to_each_log() {
 #[test]
 fn write_through_releases_each_canceled_write_before_the_next_operation() {
     use arbtest::arbitrary::Unstructured;
-    use t4_models::{FileName, FileSize, PAGE_SIZE, TierConfig};
+    use t4_models::FileName;
+    use t4_models::FileSize;
+    use t4_models::PAGE_SIZE;
+    use t4_models::TierConfig;
 
     let scenario =
         Scenario::arbitrary_bounded(&mut Unstructured::new(&[255; 256]), 1, 1, false).unwrap();
@@ -209,7 +220,9 @@ fn write_through_releases_each_canceled_write_before_the_next_operation() {
 #[cfg(unix)]
 #[test]
 fn shared_owner_and_client_match_the_reference_model() {
-    use t4_models::{FileName, FileSize, PAGE_SIZE};
+    use t4_models::FileName;
+    use t4_models::FileSize;
+    use t4_models::PAGE_SIZE;
 
     let mut completed = 0;
     arbtest(|u| {
@@ -242,7 +255,11 @@ fn shared_owner_and_client_match_the_reference_model() {
 
 #[test]
 fn failed_copy_retires_the_destination_before_the_next_pinned_read() {
-    use t4_models::{ByteRange, FileName, FileSize, PAGE_SIZE, ReadRequest};
+    use t4_models::ByteRange;
+    use t4_models::FileName;
+    use t4_models::FileSize;
+    use t4_models::PAGE_SIZE;
+    use t4_models::ReadRequest;
 
     let file = FileName::new(0);
     let size = FileSize::new(PAGE_SIZE);
@@ -265,7 +282,12 @@ fn failed_copy_retires_the_destination_before_the_next_pinned_read() {
 #[test]
 fn if_match_can_hit_a_listed_version_from_an_independent_log() {
     use arbtest::arbitrary::Unstructured;
-    use t4_models::{ByteRange, CacheFileNames, FileName, FileSize, PAGE_SIZE, PolicyChoice};
+    use t4_models::ByteRange;
+    use t4_models::CacheFileNames;
+    use t4_models::FileName;
+    use t4_models::FileSize;
+    use t4_models::PAGE_SIZE;
+    use t4_models::PolicyChoice;
 
     // The write goes to disk. Both the pinned probe and the restart probe leave it there.
     let seed = [0, 0, 0, 0, 0, 0, 1, 1, 1, 0, 1, 0, 0, 1, 0, 0, 0, 1];
@@ -317,7 +339,10 @@ fn if_match_can_hit_a_listed_version_from_an_independent_log() {
 
 #[test]
 fn suffix_refreshes_the_etag_after_an_empty_overwrite() {
-    use t4_models::{ByteRange, FileName, FileSize, ReadRequest};
+    use t4_models::ByteRange;
+    use t4_models::FileName;
+    use t4_models::FileSize;
+    use t4_models::ReadRequest;
 
     let file = FileName::new(0);
     let size = FileSize::new(0);
@@ -331,7 +356,11 @@ fn suffix_refreshes_the_etag_after_an_empty_overwrite() {
 
 #[test]
 fn offset_get_preserves_page_offsets_across_stream_windows() {
-    use t4_models::{BLOCK_SIZE, ByteRange, FileName, FileSize, ReadRequest};
+    use t4_models::BLOCK_SIZE;
+    use t4_models::ByteRange;
+    use t4_models::FileName;
+    use t4_models::FileSize;
+    use t4_models::ReadRequest;
 
     let file = FileName::new(0);
     let ops = [

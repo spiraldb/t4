@@ -2,7 +2,9 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::num::NonZeroU8;
 use std::pin::Pin;
-use std::task::{Context, Poll, Waker};
+use std::task::Context;
+use std::task::Poll;
+use std::task::Waker;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -12,7 +14,9 @@ use super::index::Location;
 use crate::cache::BlockKey;
 use crate::cache::Sleep;
 use crate::cache::policy::Admit;
-use crate::io::sync::{Arc, Mutex, MutexGuard};
+use crate::io::sync::Arc;
+use crate::io::sync::Mutex;
+use crate::io::sync::MutexGuard;
 use crate::io::time::Clock;
 
 #[derive(Debug, Default)]

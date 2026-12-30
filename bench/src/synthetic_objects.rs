@@ -11,14 +11,25 @@ use std::ops::Range;
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use chrono::{DateTime, Utc};
+use chrono::DateTime;
+use chrono::Utc;
 use futures_util::future::ready;
-use futures_util::stream::{self, BoxStream, StreamExt};
+use futures_util::stream::BoxStream;
+use futures_util::stream::StreamExt;
+use futures_util::stream::{self};
+use object_store::CopyOptions;
+use object_store::GetOptions;
+use object_store::GetResult;
+use object_store::GetResultPayload;
+use object_store::ListResult;
+use object_store::MultipartUpload;
+use object_store::ObjectMeta;
+use object_store::ObjectStore;
+use object_store::PutMultipartOptions;
+use object_store::PutOptions;
+use object_store::PutPayload;
+use object_store::PutResult;
 use object_store::path::Path;
-use object_store::{
-    CopyOptions, GetOptions, GetResult, GetResultPayload, ListResult, MultipartUpload, ObjectMeta,
-    ObjectStore, PutMultipartOptions, PutOptions, PutPayload, PutResult,
-};
 
 pub struct SyntheticObjects {
     objects: BTreeMap<Path, SyntheticObject>,
@@ -356,7 +367,8 @@ impl ObjectStore for SyntheticObjects {
 
 #[cfg(test)]
 mod tests {
-    use object_store::{GetRange, ObjectStoreExt};
+    use object_store::GetRange;
+    use object_store::ObjectStoreExt;
 
     use super::*;
 

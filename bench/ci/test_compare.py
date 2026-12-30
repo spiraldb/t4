@@ -91,12 +91,8 @@ def run_cli_compare(
         tmp_path = Path(tmp)
         base_path, head_path = tmp_path / "base.json", tmp_path / "head.json"
         out_md, out_json = tmp_path / "comparison.md", tmp_path / "comparison.json"
-        base_path.write_text(
-            json.dumps(make_results_payload("1111111111", base_records)), encoding="utf-8"
-        )
-        head_path.write_text(
-            json.dumps(make_results_payload("2222222222", head_records)), encoding="utf-8"
-        )
+        base_path.write_text(json.dumps(make_results_payload("1111111111", base_records)), encoding="utf-8")
+        head_path.write_text(json.dumps(make_results_payload("2222222222", head_records)), encoding="utf-8")
         argv = [
             "compare",
             "--base",
@@ -139,15 +135,17 @@ class TestCmdCompareAndMergeQueueTransitions(unittest.TestCase):
         warm = {f"micro/cache_paths/warm_ram_read/{size}" for size in (4096, 65536, 1048576)}
         hits = {"micro/cache_paths/full_pool_try_read_memory_hit/4096/t=1"}
         for size in (4096, 1048576):
-            warm.update({
-                f"micro/cache_paths/remote_warm_ram_read/{size}",
-                f"micro/cache_paths/remote_immutable_warm_ram_read/{size}",
-                f"micro/cache_paths/contended_warm_ram_read/{size}/t=1",
-                f"micro/cache_paths/object_store_get_range_warm/{size}",
-                f"micro/cache_paths/object_store_trait_get_range_warm/{size}",
-                f"micro/shared_reads/owner_reads_hot/{size}",
-                f"micro/shared_reads/unshared_reads_hot/{size}",
-            })
+            warm.update(
+                {
+                    f"micro/cache_paths/remote_warm_ram_read/{size}",
+                    f"micro/cache_paths/remote_immutable_warm_ram_read/{size}",
+                    f"micro/cache_paths/contended_warm_ram_read/{size}/t=1",
+                    f"micro/cache_paths/object_store_get_range_warm/{size}",
+                    f"micro/cache_paths/object_store_trait_get_range_warm/{size}",
+                    f"micro/shared_reads/owner_reads_hot/{size}",
+                    f"micro/shared_reads/unshared_reads_hot/{size}",
+                }
+            )
             hits.add(f"micro/cache_paths/contended_try_read_memory_hit/{size}/t=1")
             hits.add(f"micro/cache_paths/distinct_try_read_memory_hit/{size}/t=1")
         for prefix in ("", "remote_", "remote_immutable_"):
@@ -489,9 +487,7 @@ class TestCmdCompareAndMergeQueueTransitions(unittest.TestCase):
             # Introducing a regression on a compatible gated metric (`cold_reads` throughput) against
             # the saved baseline still trips the gate!
             regressed_records = [
-                dict(r, value=round(r["value"] * 0.75, 3))
-                if r["id"] == "nvme/cold_reads/t4/throughput"
-                else r
+                dict(r, value=round(r["value"] * 0.75, 3)) if r["id"] == "nvme/cold_reads/t4/throughput" else r
                 for r in head_records
             ]
             reg_head = make_results_payload(
@@ -543,9 +539,7 @@ class TestCmdCompareAndMergeQueueTransitions(unittest.TestCase):
         )
         self.assertEqual(rc_fb_rescaled, 0)
         self.assertEqual(sum_fb_rescaled["rescaled"], 1)
-        self.assertEqual(
-            sum_fb_rescaled["comparisons"][0]["geometry_note"], "rescaled (64->32 file_blocks)"
-        )
+        self.assertEqual(sum_fb_rescaled["comparisons"][0]["geometry_note"], "rescaled (64->32 file_blocks)")
 
     def test_median_mean_alignment_informational_metrics_and_payload_validation(self) -> None:
         legacy_median = [
@@ -706,8 +700,12 @@ class TestCmdCompareAndMergeQueueTransitions(unittest.TestCase):
                 bad = make_results_payload("bad", rows, **{key: value})
                 if key == "nvme_backed" and value is None:
                     del bad["system"][key]
-                for base, head, paired in ((bad, current, None), (current, bad, None),
-                                           (legacy, current, bad), (current, legacy, bad)):
+                for base, head, paired in (
+                    (bad, current, None),
+                    (current, bad, None),
+                    (legacy, current, bad),
+                    (current, legacy, bad),
+                ):
                     with self.subTest(key=key, value=value), self.assertRaisesRegex(ValueError, key):
                         compare.compare_payloads(base, head, paired_base_payload=paired)
 

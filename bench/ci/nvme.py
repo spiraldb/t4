@@ -72,9 +72,7 @@ def precondition_nvme_dirs(
         except OSError as exc:
             return skip_or_fail(f"disk_usage {path}: {exc}")
         if free < required:
-            return skip_or_fail(
-                f"on {path}: free={free / (1 << 30):.1f} GiB < required={required / (1 << 30):.1f} GiB"
-            )
+            return skip_or_fail(f"on {path}: free={free / (1 << 30):.1f} GiB < required={required / (1 << 30):.1f} GiB")
 
     chunk_bytes = min(PRECONDITION_CHUNK_BYTES, per_dir_bytes)
     created_files: list[Path] = []
@@ -181,9 +179,7 @@ def resolve_striped_dirs(phase_dirs: list[Path], stripe_count: int = SINGLE_MOUN
     return subdirs
 
 
-def can_retain_paired_runs(
-    nvme_dirs: list[Path], runs: int = 2, *, include_preconditioning: bool = False
-) -> bool:
+def can_retain_paired_runs(nvme_dirs: list[Path], runs: int = 2, *, include_preconditioning: bool = False) -> bool:
     if runs < 2:
         raise ValueError(f"--runs must be >= 2, got {runs}")
     # Reserve the full allocation on each filesystem. Several paths can share one device.

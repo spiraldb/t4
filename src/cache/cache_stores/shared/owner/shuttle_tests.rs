@@ -5,12 +5,22 @@ use std::sync::atomic::Ordering;
 
 use bytes::Bytes;
 
-use super::{ClientSession, FrameReceiver, FrameSocket};
-use crate::cache::cache_stores::shared::protocol::{ClientFrame, NextStep, OwnerFrame};
-use crate::cache::policy::{ClockPolicy, PlacementPolicy, PlannedGet, ReadPlan};
-use crate::cache::storage::{CacheFiles, ObjectCache};
+use super::ClientSession;
+use super::FrameReceiver;
+use super::FrameSocket;
+use crate::cache::cache_stores::shared::protocol::ClientFrame;
+use crate::cache::cache_stores::shared::protocol::NextStep;
+use crate::cache::cache_stores::shared::protocol::OwnerFrame;
+use crate::cache::policy::ClockPolicy;
+use crate::cache::policy::PlacementPolicy;
+use crate::cache::policy::PlannedGet;
+use crate::cache::policy::ReadPlan;
+use crate::cache::storage::CacheFiles;
+use crate::cache::storage::ObjectCache;
 use crate::io::file_system::FileIdentity;
-use crate::io::sync::{Arc, atomic::AtomicBool, thread};
+use crate::io::sync::Arc;
+use crate::io::sync::atomic::AtomicBool;
+use crate::io::sync::thread;
 use crate::io::test_schedule::TestSchedule;
 
 struct SessionPeer {

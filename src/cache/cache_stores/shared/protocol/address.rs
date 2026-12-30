@@ -1,11 +1,13 @@
 use std::io;
-use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::net::UnixListener;
+use std::os::unix::net::UnixStream;
 #[cfg(not(target_os = "linux"))]
 use std::path::PathBuf;
 
 use rustix::fs::Uid;
 
-use crate::io::error::{Error, Result};
+use crate::io::error::Error;
+use crate::io::error::Result;
 use crate::io::file_system::FileIdentity;
 
 /// On Linux an abstract socket's name: no file holds it, and it goes with the owner's

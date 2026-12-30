@@ -1,22 +1,32 @@
-use crate::io::sync::atomic::{AtomicU64, Ordering};
 use std::future::Future;
 use std::num::NonZeroU8;
 use std::ops::Range;
-use std::pin::{Pin, pin};
+use std::pin::Pin;
+use std::pin::pin;
 use std::time::Duration;
+
+use bytes::Bytes;
+use futures_util::future::Either;
+use futures_util::future::FutureExt;
+use futures_util::future::pending;
+use futures_util::future::select;
+use futures_util::future::select_ok;
+use futures_util::stream::TryStreamExt;
 
 use super::Network;
 use super::RangeCollector;
 use super::RangeReader;
 use super::ReadOutput;
-use super::get_queue::{GetPlace, GetTurn, JoinedOutcome, JoinedParts};
+use super::get_queue::GetPlace;
+use super::get_queue::GetTurn;
+use super::get_queue::JoinedOutcome;
+use super::get_queue::JoinedParts;
 use crate::cache::cache_stores::CacheStoreFetch;
 use crate::cache::io_report::IoReport;
 use crate::cache::policy::Io;
+use crate::io::sync::atomic::AtomicU64;
+use crate::io::sync::atomic::Ordering;
 use crate::io::time::Clock;
-use bytes::Bytes;
-use futures_util::future::{Either, FutureExt, pending, select, select_ok};
-use futures_util::stream::TryStreamExt;
 
 struct BodyLanding<'f, F> {
     place: &'f GetPlace,

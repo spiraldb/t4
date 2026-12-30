@@ -1,0 +1,14 @@
+include = ["*.toml", "*/Cargo.toml", ".github/*.toml"]
+exclude = ["target/**"]
+
+[formatting]
+allowed_blank_lines = 1
+indent_string = "    "
+reorder_keys = false
+
+[[rule]]
+include = ["Cargo.toml", "*/Cargo.toml"]
+keys = ["workspace.dependencies", "dependencies", "dev-dependencies"]
+
+[rule.formatting]
+reorder_keys = true

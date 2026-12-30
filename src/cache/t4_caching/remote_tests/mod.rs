@@ -1,20 +1,48 @@
-use super::*;
+#[cfg(not(feature = "shuttle"))]
+use std::sync::atomic::AtomicUsize;
+#[cfg(not(feature = "shuttle"))]
+use std::sync::atomic::Ordering;
+
 use futures_util::stream;
+#[cfg(not(feature = "shuttle"))]
+use pollster::block_on;
 
 #[cfg(not(feature = "shuttle"))]
-use super::super::test_support::{CountingWaker, ManualGate};
+use super::super::test_support::CountingWaker;
+#[cfg(not(feature = "shuttle"))]
+use super::super::test_support::ManualGate;
+use super::*;
 #[cfg(not(feature = "shuttle"))]
 use crate::cache::ChunkId;
 #[cfg(not(feature = "shuttle"))]
-use crate::cache::policy::{
-    Admit, BlockRead, BlockWrite, DiskHit, FetchRuns, FixedPlacementPolicy, Io, IoEvent,
-    LocatedRead, MemoryVictim, PlacementPolicy, ReadPlan, ReadPolicy, Tier,
-};
+use crate::cache::policy::Admit;
+#[cfg(not(feature = "shuttle"))]
+use crate::cache::policy::BlockRead;
+#[cfg(not(feature = "shuttle"))]
+use crate::cache::policy::BlockWrite;
+#[cfg(not(feature = "shuttle"))]
+use crate::cache::policy::DiskHit;
+#[cfg(not(feature = "shuttle"))]
+use crate::cache::policy::FetchRuns;
+#[cfg(not(feature = "shuttle"))]
+use crate::cache::policy::FixedPlacementPolicy;
+#[cfg(not(feature = "shuttle"))]
+use crate::cache::policy::Io;
+#[cfg(not(feature = "shuttle"))]
+use crate::cache::policy::IoEvent;
+#[cfg(not(feature = "shuttle"))]
+use crate::cache::policy::LocatedRead;
+#[cfg(not(feature = "shuttle"))]
+use crate::cache::policy::MemoryVictim;
+#[cfg(not(feature = "shuttle"))]
+use crate::cache::policy::PlacementPolicy;
+#[cfg(not(feature = "shuttle"))]
+use crate::cache::policy::ReadPlan;
+#[cfg(not(feature = "shuttle"))]
+use crate::cache::policy::ReadPolicy;
+#[cfg(not(feature = "shuttle"))]
+use crate::cache::policy::Tier;
 use crate::io::sync::Mutex;
-#[cfg(not(feature = "shuttle"))]
-use pollster::block_on;
-#[cfg(not(feature = "shuttle"))]
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[cfg(not(feature = "shuttle"))]
 mod reads;

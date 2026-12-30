@@ -1,4 +1,5 @@
-use crate::io::backend_loop::{CompletionEvent, SubmissionEntry};
+use crate::io::backend_loop::CompletionEvent;
+use crate::io::backend_loop::SubmissionEntry;
 use crate::io::file_system::OpenFile;
 use crate::io::io_task::FilePosition;
 
@@ -77,7 +78,8 @@ impl SubmissionEntry {
         offset: u64,
         mut syscall: impl FnMut(std::os::fd::RawFd, libc::off_t) -> libc::ssize_t,
     ) -> std::io::Result<usize> {
-        use std::os::fd::{AsFd, AsRawFd};
+        use std::os::fd::AsFd;
+        use std::os::fd::AsRawFd;
         let fd = file.as_fd().as_raw_fd();
         let pos = libc::off_t::try_from(offset)
             .map_err(|_| std::io::Error::from_raw_os_error(libc::EINVAL))?;

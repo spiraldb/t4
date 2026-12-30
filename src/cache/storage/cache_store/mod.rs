@@ -1,30 +1,46 @@
 //! Tiers are exclusive: a block is in one at a time, and the index names it there.
 
-use std::num::{NonZeroU32, NonZeroUsize};
+use std::num::NonZeroU32;
+use std::num::NonZeroUsize;
 use std::ops::Range;
 use std::time::Duration;
+
+use disk_writer::DiskTier;
+use disk_writer::DiskWriter;
 
 use super::chunks::ChunkTier;
 use super::disk::CacheFiles;
 use super::in_flight::InFlight;
 #[cfg(unix)]
 use super::in_flight::WaitDeadline;
-use super::index::{
-    BlockTable, FileVersion, Location, PathRetirement, PathTable, PlannedBlock, ReadPlan,
-    RetiredVersions, UncacheableObject, VersionHint,
-};
-use super::memory::{MemoryChunkReader, MemoryPool};
+use super::index::BlockTable;
+use super::index::FileVersion;
+use super::index::Location;
+use super::index::PathRetirement;
+use super::index::PathTable;
+use super::index::PlannedBlock;
+use super::index::ReadPlan;
+use super::index::RetiredVersions;
+use super::index::UncacheableObject;
+use super::index::VersionHint;
+use super::memory::MemoryChunkReader;
+use super::memory::MemoryPool;
 #[cfg(all(unix, test, feature = "object-store", not(feature = "shuttle")))]
 use super::persistence::LogBase;
 use super::persistence::VersionOnDisk;
-use crate::cache::policy::{PlacementPolicy, ReadIntent, ReadPolicy, Tier};
+use crate::cache::BlockKey;
+use crate::cache::FileVersionId;
+use crate::cache::policy::PlacementPolicy;
+use crate::cache::policy::ReadIntent;
+use crate::cache::policy::ReadPolicy;
+use crate::cache::policy::Tier;
 #[cfg(unix)]
 use crate::cache::read_output::ReadOutput;
-use crate::cache::{BlockKey, FileVersionId};
 use crate::io::error::Result;
-use crate::io::sync::atomic::{AtomicBool, Ordering};
-use crate::io::sync::{Arc, Mutex};
-use disk_writer::{DiskTier, DiskWriter};
+use crate::io::sync::Arc;
+use crate::io::sync::Mutex;
+use crate::io::sync::atomic::AtomicBool;
+use crate::io::sync::atomic::Ordering;
 
 #[cfg(any(
     all(test, feature = "shuttle"),
@@ -48,11 +64,18 @@ mod write_through;
 
 pub(in crate::cache) use fill::FetchedBlocks;
 #[cfg(all(unix, feature = "__fuzz"))]
-pub use fuzzing::{FuzzedLogBase, FuzzedLogEntry, FuzzedLogRecords, FuzzedVersion};
+pub use fuzzing::FuzzedLogBase;
+#[cfg(all(unix, feature = "__fuzz"))]
+pub use fuzzing::FuzzedLogEntry;
+#[cfg(all(unix, feature = "__fuzz"))]
+pub use fuzzing::FuzzedLogRecords;
+#[cfg(all(unix, feature = "__fuzz"))]
+pub use fuzzing::FuzzedVersion;
 #[cfg(unix)]
 pub(in crate::cache) use located_run::LocatedRun;
 pub(in crate::cache) use partial_read::PartialRead;
-pub(in crate::cache) use tier_work::{HeldRun, TierWork};
+pub(in crate::cache) use tier_work::HeldRun;
+pub(in crate::cache) use tier_work::TierWork;
 
 pub(in crate::cache) struct ObjectCache {
     clock: crate::io::time::Clock,
@@ -483,10 +506,12 @@ impl ObjectCache {
 use changes::ChangesGuard;
 
 mod changes {
-    use super::{CacheFiles, Tiers};
+    use std::sync::PoisonError;
+
+    use super::CacheFiles;
+    use super::Tiers;
     use crate::cache::storage::persistence::LogChanges;
     use crate::io::sync::MutexGuard;
-    use std::sync::PoisonError;
 
     pub(super) enum ChangesGuard<'a> {
         Logged(LogChanges<'a>),

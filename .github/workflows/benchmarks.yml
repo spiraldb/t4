@@ -109,7 +109,7 @@ jobs:
     steps:
       - name: Check out benchmark policy
         if: github.event_name == 'merge_group' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
         with:
           sparse-checkout: bench/ci
           fetch-depth: 1
@@ -246,12 +246,12 @@ jobs:
     timeout-minutes: 35
     steps:
       - name: Initialize RunsOn s3-cache and sccache
-        uses: runs-on/action@4a3bfc79f21a9b97e972e2ba75a2b0b1e9688670 # v2.7.1
+        uses: runs-on/action@4a3bfc79f21a9b97e972e2ba75a2b0b1e9688670  # v2.7.1
         with:
           sccache: s3
 
       - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
@@ -322,17 +322,17 @@ jobs:
           sudo apt-get install -y -qq build-essential pkg-config clang libclang-dev xfsprogs
 
       - name: Install pinned Rust toolchain
-        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31  # master
         with:
           toolchain: "1.100.1"
 
       - name: Install sccache
-        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba  # v0.0.11
         with:
           version: v0.21.0
 
       - name: Restore Rust cargo cache
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2
         with:
           shared-key: t4-bench-${{ inputs.machine_family || 'c8gd.metal-24xl' }}
           save-if: ${{ github.ref_name == 'main' && github.event_name == 'workflow_dispatch' }}
@@ -716,7 +716,7 @@ jobs:
 
       - name: Upload benchmark artifacts
         if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7
         with:
           name: t4-benchmarks-${{ needs.plan.outputs.head_sha }}
           path: ${{ runner.temp }}/results/
@@ -823,7 +823,7 @@ jobs:
       - name: Download benchmark comparison
         id: download
         continue-on-error: true
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8
         with:
           name: t4-benchmarks-${{ needs.plan.outputs.head_sha }}
           path: ${{ runner.temp }}/results/
@@ -844,7 +844,7 @@ jobs:
 
       - name: Comment paired comparison on pull request
         if: steps.check.outputs.current == 'true'
-        uses: thollander/actions-comment-pull-request@24bffb9b452ba05a4f3f77933840a6a841d1b32b # v3.0.1
+        uses: thollander/actions-comment-pull-request@24bffb9b452ba05a4f3f77933840a6a841d1b32b  # v3.0.1
         with:
           file-path: ${{ runner.temp }}/results/comparison.md
           comment-tag: t4-benchmarks-compare

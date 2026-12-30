@@ -1,13 +1,20 @@
 use std::sync::Arc;
 use std::thread::JoinHandle;
 
-use crossbeam_channel::{Receiver, Select, Sender, unbounded};
+use crossbeam_channel::Receiver;
+use crossbeam_channel::Select;
+use crossbeam_channel::Sender;
+use crossbeam_channel::unbounded;
 
-use crate::io::backend_loop::{CompletionEvent, IoDriver, SubmissionEntry};
-use crate::io::error::{Error, Result};
+use crate::io::backend_loop::CompletionEvent;
+use crate::io::backend_loop::IoDriver;
+use crate::io::backend_loop::SubmissionEntry;
+use crate::io::error::Error;
+use crate::io::error::Result;
 use crate::io::file_system::OpenFile;
 use crate::io::io_task::WorkerRequest;
-use crate::io::sync::{catch_foreign_unwind, mpsc};
+use crate::io::sync::catch_foreign_unwind;
+use crate::io::sync::mpsc;
 
 struct IoJob {
     files: Arc<[OpenFile]>,
@@ -180,7 +187,8 @@ pub(super) fn new_backend(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering;
 
     use super::*;
 

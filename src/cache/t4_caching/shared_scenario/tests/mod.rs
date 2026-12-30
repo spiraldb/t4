@@ -3,8 +3,9 @@
 mod coherence;
 mod lifecycle;
 
-use super::*;
 use SharedOperation::*;
+
+use super::*;
 
 const MIB: u64 = crate::cache::BLOCK_SIZE_U64;
 

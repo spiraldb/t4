@@ -3,12 +3,14 @@ use std::ops::Range;
 
 use bytes::Bytes;
 use futures_util::future::BoxFuture;
+use object_store::Extensions;
+use object_store::ObjectMeta;
 use object_store::path::Path;
-use object_store::{Extensions, ObjectMeta};
 
 use super::T4Caching;
 use super::known_files::KnownFile;
-use super::object_store_integration::{ObjectBackend, ObjectRead};
+use super::object_store_integration::ObjectBackend;
+use super::object_store_integration::ObjectRead;
 use crate::cache::policy::ReadIntent;
 use crate::cache::storage::ObjectCache;
 use crate::io::sync::Arc;

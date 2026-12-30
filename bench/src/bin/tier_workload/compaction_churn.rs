@@ -1,21 +1,29 @@
 use std::ops::Range;
-use std::path::{Path as FsPath, PathBuf};
+use std::path::Path as FsPath;
+use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use std::time::Instant;
 
 use object_store::ObjectStore;
 use object_store::path::Path;
 use t4::T4Caching;
-use t4::policy::{Admit, FixedPlacementPolicy};
+use t4::policy::Admit;
+use t4::policy::FixedPlacementPolicy;
 use t4_bench::Error;
 use t4_bench::host_counters::ProcessCpuClock;
-use t4_bench::request_cost::{CountedStore, RequestCounter, RequestCounts};
+use t4_bench::request_cost::CountedStore;
+use t4_bench::request_cost::RequestCounter;
+use t4_bench::request_cost::RequestCounts;
 use t4_bench::synthetic_objects::SyntheticObjects;
 
+use super::BLOCK_BYTES;
+use super::CaseResult;
+use super::POINT_BYTES;
+use super::ScopedCacheFiles;
+use super::WorkloadConfig;
+use super::WorkloadRunner;
 use super::read_batch::ReadBatch;
-use super::{
-    BLOCK_BYTES, CaseResult, POINT_BYTES, ScopedCacheFiles, WorkloadConfig, WorkloadRunner,
-};
 
 pub(super) struct CompactionChurnBatchSample {
     log_after_warmup: std::io::Result<std::fs::File>,

@@ -1,18 +1,20 @@
 use std::num::NonZeroU32;
 
-use crate::cache::io_report::IoReport;
-use crate::cache::policy::{Io, MemoryVictim, ReadPolicy, VictimAction};
-use crate::cache::storage::disk::DiskChunkReader;
-use crate::cache::storage::index::PlannedBlock;
-use crate::cache::storage::memory::{MemoryChunkReader, MemoryChunkWriter};
-use crate::io::error::Result;
-
-#[cfg(all(test, feature = "shuttle"))]
-use crate::cache::ChunkId;
-
 use super::Tiers;
 use super::disk_writer::VictimEnqueue;
 use super::publication::MemoryPlacement;
+#[cfg(all(test, feature = "shuttle"))]
+use crate::cache::ChunkId;
+use crate::cache::io_report::IoReport;
+use crate::cache::policy::Io;
+use crate::cache::policy::MemoryVictim;
+use crate::cache::policy::ReadPolicy;
+use crate::cache::policy::VictimAction;
+use crate::cache::storage::disk::DiskChunkReader;
+use crate::cache::storage::index::PlannedBlock;
+use crate::cache::storage::memory::MemoryChunkReader;
+use crate::cache::storage::memory::MemoryChunkWriter;
+use crate::io::error::Result;
 
 impl Tiers {
     /// If the block left disk meanwhile, the memory copy still serves the caller, then goes back.
@@ -170,7 +172,8 @@ pub(super) enum Promotion<'cache> {
 mod tests {
     use std::num::NonZeroU32;
     use std::path::Path;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering;
 
     #[cfg(not(feature = "shuttle"))]
     use pollster::block_on;
@@ -178,14 +181,23 @@ mod tests {
     use shuttle::future::block_on;
 
     use crate::cache::BLOCK_SIZE_U64;
-    use crate::cache::policy::{
-        Admit, BlockRead, ClockPolicy, DiskHit, FetchRuns, MemoryVictim, PlacementPolicy, Tier,
-    };
+    use crate::cache::BlockKey;
+    use crate::cache::ChunkId;
+    use crate::cache::policy::Admit;
+    use crate::cache::policy::BlockRead;
+    use crate::cache::policy::ClockPolicy;
+    use crate::cache::policy::DiskHit;
+    use crate::cache::policy::FetchRuns;
+    use crate::cache::policy::MemoryVictim;
+    use crate::cache::policy::PlacementPolicy;
+    use crate::cache::policy::Tier;
+    use crate::cache::storage::CacheFiles;
+    use crate::cache::storage::DiskFile;
+    use crate::cache::storage::ObjectCache;
     use crate::cache::storage::index::Location;
-    use crate::cache::storage::{CacheFiles, DiskFile, ObjectCache};
-    use crate::cache::{BlockKey, ChunkId};
     use crate::io::file_system::FileSystem;
-    use crate::io::sync::{Arc, thread};
+    use crate::io::sync::Arc;
+    use crate::io::sync::thread;
 
     struct CountingToDiskPolicy {
         inner: ClockPolicy,
@@ -559,8 +571,10 @@ mod tests {
     #[cfg(feature = "shuttle")]
     #[test]
     fn full_queue_panic_restores_the_rest_of_the_memory_batch() {
+        use std::panic::AssertUnwindSafe;
+        use std::panic::catch_unwind;
+
         use crate::io::io_worker::IoWorker;
-        use std::panic::{AssertUnwindSafe, catch_unwind};
 
         for double_panic in [false, true] {
             crate::io::test_schedule::TestSchedule::check(move || {
@@ -606,9 +620,10 @@ mod tests {
     #[cfg(feature = "shuttle")]
     #[test]
     fn fifo_evicted_victim_rejected_on_unlogged_disk_write_evicts_memory_source() {
+        use std::num::NonZeroUsize;
+
         use super::super::disk_writer::PendingWrite;
         use crate::io::io_worker::IoWorker;
-        use std::num::NonZeroUsize;
 
         crate::io::test_schedule::TestSchedule::check(|| {
             let file = FileSystem::default()
@@ -665,9 +680,12 @@ mod tests {
     #[cfg(feature = "shuttle")]
     #[test]
     fn disk_admission_panic_keeps_only_the_completed_prefix_in_the_log() {
-        use super::super::disk_writer::{LandedBlock, PendingWrite};
+        use std::panic::AssertUnwindSafe;
+        use std::panic::catch_unwind;
+
+        use super::super::disk_writer::LandedBlock;
+        use super::super::disk_writer::PendingWrite;
         use crate::cache::read_output::ReadOutput;
-        use std::panic::{AssertUnwindSafe, catch_unwind};
 
         crate::io::test_schedule::TestSchedule::check(|| {
             let disk = CacheFiles::open(
@@ -718,7 +736,8 @@ mod tests {
 
     #[test]
     fn memory_admission_panic_calls_policy_once_and_evicts_block() {
-        use std::panic::{AssertUnwindSafe, catch_unwind};
+        use std::panic::AssertUnwindSafe;
+        use std::panic::catch_unwind;
 
         crate::io::test_schedule::TestSchedule::once(|| {
             let policy = Arc::new(CountingToDiskPolicy::new(

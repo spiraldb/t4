@@ -483,8 +483,9 @@ fn disk_error_returns_while_a_remote_fetch_stalls() {
 
 #[test]
 fn timeout_allows_retry_while_a_younger_waiter_gets_the_original_result() {
-    use crate::cache::storage::in_flight::WaitTimer;
     use futures_util::FutureExt;
+
+    use crate::cache::storage::in_flight::WaitTimer;
 
     crate::io::test_schedule::TestSchedule::once(|| {
         let (cache, policy) = cache(2, 1);

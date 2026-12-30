@@ -14,30 +14,60 @@ pub mod sim;
 
 use std::num::NonZeroU32;
 
+pub use cache::CacheBuilder;
+#[cfg(feature = "object-store")]
+pub use cache::FileHandle;
+pub use cache::RemoteByteStream;
+pub use cache::RemoteCache;
+pub use cache::RemoteCacheBuilder;
+pub use cache::RemoteError;
+pub use cache::RemoteFile;
+pub use cache::RemoteResult;
+pub use cache::RemoteStorage;
+#[cfg(feature = "object-store")]
+pub use cache::T4Caching;
+#[cfg(feature = "object-store")]
+pub use cache::T4CachingBuilder;
+pub use cache::policy;
+pub use io::error::Error;
+pub use io::error::Result;
 #[cfg(verus_only)]
 use vstd::prelude::*;
-
-pub use cache::{
-    CacheBuilder, RemoteByteStream, RemoteCache, RemoteCacheBuilder, RemoteError, RemoteFile,
-    RemoteResult, RemoteStorage, policy,
-};
-#[cfg(feature = "object-store")]
-pub use cache::{FileHandle, T4Caching, T4CachingBuilder};
-pub use io::error::{Error, Result};
 
 #[cfg(all(unix, feature = "__fuzz"))]
 #[doc(hidden)]
 pub mod __fuzz {
-    pub use crate::cache::{
-        FuzzedFrame, FuzzedLogBase, FuzzedLogEntry, FuzzedLogRecords, FuzzedVersion,
-    };
+    pub use crate::cache::FuzzedFrame;
     /// Built with `--cfg t4_simulated` alone: the owner and its clients run on shuttle.
     #[cfg(all(feature = "shuttle", feature = "object-store", t4_simulated))]
-    pub use crate::cache::{
-        FuzzedHello, FuzzedPath, FuzzedRead, FuzzedSession, FuzzedSpan, FuzzedStep,
-    };
+    pub use crate::cache::FuzzedHello;
+    pub use crate::cache::FuzzedLogBase;
+    pub use crate::cache::FuzzedLogEntry;
+    pub use crate::cache::FuzzedLogRecords;
+    /// Built with `--cfg t4_simulated` alone: the owner and its clients run on shuttle.
     #[cfg(all(feature = "shuttle", feature = "object-store", t4_simulated))]
-    pub use crate::cache::{ScenarioRead, SharedOperation, SharedScenario, SharedSettings};
+    pub use crate::cache::FuzzedPath;
+    /// Built with `--cfg t4_simulated` alone: the owner and its clients run on shuttle.
+    #[cfg(all(feature = "shuttle", feature = "object-store", t4_simulated))]
+    pub use crate::cache::FuzzedRead;
+    /// Built with `--cfg t4_simulated` alone: the owner and its clients run on shuttle.
+    #[cfg(all(feature = "shuttle", feature = "object-store", t4_simulated))]
+    pub use crate::cache::FuzzedSession;
+    /// Built with `--cfg t4_simulated` alone: the owner and its clients run on shuttle.
+    #[cfg(all(feature = "shuttle", feature = "object-store", t4_simulated))]
+    pub use crate::cache::FuzzedSpan;
+    /// Built with `--cfg t4_simulated` alone: the owner and its clients run on shuttle.
+    #[cfg(all(feature = "shuttle", feature = "object-store", t4_simulated))]
+    pub use crate::cache::FuzzedStep;
+    pub use crate::cache::FuzzedVersion;
+    #[cfg(all(feature = "shuttle", feature = "object-store", t4_simulated))]
+    pub use crate::cache::ScenarioRead;
+    #[cfg(all(feature = "shuttle", feature = "object-store", t4_simulated))]
+    pub use crate::cache::SharedOperation;
+    #[cfg(all(feature = "shuttle", feature = "object-store", t4_simulated))]
+    pub use crate::cache::SharedScenario;
+    #[cfg(all(feature = "shuttle", feature = "object-store", t4_simulated))]
+    pub use crate::cache::SharedSettings;
 }
 
 #[cfg_attr(verus_only, verus_verify)]

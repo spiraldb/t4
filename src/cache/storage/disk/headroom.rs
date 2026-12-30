@@ -1,14 +1,21 @@
 use std::io;
 use std::sync::PoisonError;
+use std::sync::atomic::AtomicU64 as MaskWord;
+use std::sync::atomic::Ordering as MaskOrdering;
 
-use super::disk_chunks::{DiskChunkWriter, DiskChunks, DiskStriping};
-use crate::cache::{BLOCK_SIZE_U64, ChunkId};
+use super::disk_chunks::DiskChunkWriter;
+use super::disk_chunks::DiskChunks;
+use super::disk_chunks::DiskStriping;
+use crate::cache::BLOCK_SIZE_U64;
+use crate::cache::ChunkId;
 use crate::io::file_system::OpenFile;
 #[cfg(all(unix, test))]
 use crate::io::sync::Arc;
 use crate::io::sync::Mutex;
-use crate::io::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::atomic::{AtomicU64 as MaskWord, Ordering as MaskOrdering};
+use crate::io::sync::atomic::AtomicU32;
+use crate::io::sync::atomic::AtomicU64;
+use crate::io::sync::atomic::AtomicUsize;
+use crate::io::sync::atomic::Ordering;
 
 #[cfg(all(unix, test))]
 type FreeSpaceProbeHook = Arc<dyn Fn() -> io::Result<u64> + Send + Sync>;
@@ -476,7 +483,8 @@ mod tests {
 
     use super::*;
     use crate::io::file_system::FileSystem;
-    use crate::io::sync::{mpsc, thread};
+    use crate::io::sync::mpsc;
+    use crate::io::sync::thread;
 
     #[cfg(not(feature = "shuttle"))]
     #[test]
@@ -588,9 +596,14 @@ mod tests {
     #[cfg(all(feature = "simulation", not(feature = "shuttle")))]
     #[test]
     fn simulated_overwrite_preserves_the_reserve_after_the_last_sparse_write() {
-        use crate::policy::{Admit, FixedPlacementPolicy};
-        use crate::{RemoteByteStream, RemoteCache, RemoteResult, RemoteStorage};
         use bytes::Bytes;
+
+        use crate::RemoteByteStream;
+        use crate::RemoteCache;
+        use crate::RemoteResult;
+        use crate::RemoteStorage;
+        use crate::policy::Admit;
+        use crate::policy::FixedPlacementPolicy;
 
         #[derive(Debug)]
         struct Source;
@@ -739,7 +752,8 @@ mod tests {
     #[cfg(feature = "shuttle")]
     #[test]
     fn mc37_short_miss_cannot_hide_a_concurrent_full_extent_release() {
-        use crate::cache::{BlockKey, FileVersionId};
+        use crate::cache::BlockKey;
+        use crate::cache::FileVersionId;
 
         shuttle::check_dfs(
             || {

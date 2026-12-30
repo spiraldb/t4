@@ -1,11 +1,19 @@
 use std::num::NonZeroU32;
 
-use super::{
-    Admit, BlockRead, BlockWrite, DiskHit, MemoryVictim, PlacementPolicy, ReadIntent, Tier,
-    VictimAction,
-};
-use crate::cache::{BlockKey, ChunkId};
-use crate::io::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use super::Admit;
+use super::BlockRead;
+use super::BlockWrite;
+use super::DiskHit;
+use super::MemoryVictim;
+use super::PlacementPolicy;
+use super::ReadIntent;
+use super::Tier;
+use super::VictimAction;
+use crate::cache::BlockKey;
+use crate::cache::ChunkId;
+use crate::io::sync::atomic::AtomicU64;
+use crate::io::sync::atomic::AtomicUsize;
+use crate::io::sync::atomic::Ordering;
 
 /// A CLOCK for each tier. A disk block moves to memory on its second hit since the hand last
 /// passed it, so one read of a cold block pushes nothing out of memory.
@@ -377,7 +385,9 @@ mod tests {
     use super::*;
     use crate::cache::FileVersionId;
     #[cfg(feature = "shuttle")]
-    use crate::io::sync::atomic::{AtomicBool, fence};
+    use crate::io::sync::atomic::AtomicBool;
+    #[cfg(feature = "shuttle")]
+    use crate::io::sync::atomic::fence;
 
     fn policy(chunk_count: u32) -> ClockPolicy {
         let chunk_count = NonZeroU32::new(chunk_count).unwrap();

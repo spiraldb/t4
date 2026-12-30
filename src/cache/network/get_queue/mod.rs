@@ -1,11 +1,15 @@
 //! Late racers bypass the cap: waiting would make a slow GET slower.
 
+use std::collections::HashMap;
+use std::collections::VecDeque;
 use std::collections::hash_map::Entry;
-use std::collections::{HashMap, VecDeque};
 use std::future::poll_fn;
-use std::num::{NonZeroU8, NonZeroU64};
+use std::num::NonZeroU8;
+use std::num::NonZeroU64;
 use std::ops::Range;
-use std::task::{Context, Poll, Waker};
+use std::task::Context;
+use std::task::Poll;
+use std::task::Waker;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -14,8 +18,12 @@ use futures_util::future::BoxFuture;
 use super::Sleep;
 use crate::cache::cache_stores::FileVersionKey;
 use crate::io::io_task::TaskCompletion;
-use crate::io::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use crate::io::sync::{Arc, Mutex, MutexGuard};
+use crate::io::sync::Arc;
+use crate::io::sync::Mutex;
+use crate::io::sync::MutexGuard;
+use crate::io::sync::atomic::AtomicU64;
+use crate::io::sync::atomic::AtomicUsize;
+use crate::io::sync::atomic::Ordering;
 use crate::io::waker_relay::WakerRelay;
 
 pub(super) struct GetQueue {

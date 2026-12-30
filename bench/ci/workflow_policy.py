@@ -24,12 +24,14 @@ def is_bench_relevant_path(path: str) -> bool:
         return path in ("Cargo.toml", "Cargo.lock") or is_bench_harness_path(path)
     return not (
         path in ("src/io/simulated.rs", "src/io/file_system/simulated.rs", "src/cache/test_waker.rs")
-        or path.startswith((
-            "src/sim/",
-            "src/io/test_schedule/",
-            "src/cache/t4_caching/shared_scenario/",
-            "src/cache/t4_caching/shared_fuzzing/",
-        ))
+        or path.startswith(
+            (
+                "src/sim/",
+                "src/io/test_schedule/",
+                "src/cache/t4_caching/shared_scenario/",
+                "src/cache/t4_caching/shared_fuzzing/",
+            )
+        )
         or any(part in path for part in ("/tests/", "/remote_tests/", "/fuzzing/"))
         or path.endswith(("/tests.rs", "_tests.rs", "/fuzzing.rs", "/replay_oracle.rs"))
     )

@@ -1,28 +1,51 @@
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::BTreeMap;
+use std::collections::VecDeque;
 use std::fmt;
-use std::future::{Future, poll_fn};
+use std::future::Future;
+use std::future::poll_fn;
 use std::ops::Range;
 use std::pin::Pin;
 use std::sync::PoisonError;
-use std::task::{Context, Poll};
+use std::task::Context;
+use std::task::Poll;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use bytes::Bytes;
 use futures_util::future::BoxFuture;
-use futures_util::stream::{self, BoxStream, StreamExt, TryStreamExt};
+use futures_util::stream::BoxStream;
+use futures_util::stream::StreamExt;
+use futures_util::stream::TryStreamExt;
+use futures_util::stream::{self};
+use object_store::Attribute;
+use object_store::Attributes;
+use object_store::CopyOptions;
+use object_store::GetOptions;
+use object_store::GetRange;
+use object_store::GetResult;
+use object_store::GetResultPayload;
+use object_store::ListResult;
+use object_store::MultipartUpload;
+use object_store::ObjectMeta;
+use object_store::ObjectStore;
+use object_store::ObjectStoreExt;
+use object_store::PutMultipartOptions;
+use object_store::PutOptions;
+use object_store::PutPayload;
+use object_store::PutResult;
 use object_store::memory::InMemory;
 use object_store::path::Path;
-use object_store::{
-    Attribute, Attributes, CopyOptions, GetOptions, GetRange, GetResult, GetResultPayload,
-    ListResult, MultipartUpload, ObjectMeta, ObjectStore, ObjectStoreExt, PutMultipartOptions,
-    PutOptions, PutPayload, PutResult,
-};
 
 use super::*;
 use crate::cache::test_waker::HostileExecutor;
-use crate::io::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use crate::io::sync::{Arc, Mutex, MutexGuard, mpsc, thread};
+use crate::io::sync::Arc;
+use crate::io::sync::Mutex;
+use crate::io::sync::MutexGuard;
+use crate::io::sync::atomic::AtomicBool;
+use crate::io::sync::atomic::AtomicU64;
+use crate::io::sync::atomic::Ordering;
+use crate::io::sync::mpsc;
+use crate::io::sync::thread;
 use crate::io::test_schedule::TestSchedule;
 
 mod hostile_executor;

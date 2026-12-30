@@ -1,10 +1,15 @@
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Condvar, Mutex, MutexGuard};
-use std::time::{Duration, Instant};
+use std::sync::Condvar;
+use std::sync::Mutex;
+use std::sync::MutexGuard;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+use std::time::Instant;
 
 use t4_bench::Error;
 use t4_bench::host_counters::HostProbe;
-use t4_bench::request_cost::{RequestCounter, RequestCounts};
+use t4_bench::request_cost::RequestCounter;
+use t4_bench::request_cost::RequestCounts;
 
 pub(super) struct CpuAffinity {
     #[cfg(target_os = "linux")]

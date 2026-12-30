@@ -5,9 +5,12 @@ use std::sync::PoisonError;
 use bbtree::BBTreeMap;
 
 use crate::cache::InsertOrAbort;
+use crate::io::sync::Mutex;
+use crate::io::sync::MutexGuard;
 #[cfg(any(test, feature = "object-store"))]
-use crate::io::sync::atomic::{AtomicU64, Ordering};
-use crate::io::sync::{Mutex, MutexGuard};
+use crate::io::sync::atomic::AtomicU64;
+#[cfg(any(test, feature = "object-store"))]
+use crate::io::sync::atomic::Ordering;
 
 /// The eviction mutex serializes index updates. Callbacks under a leaf latch
 /// must never yield or call back into the path map.

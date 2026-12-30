@@ -6,17 +6,26 @@
 //! ```
 
 use std::fs::File;
-use std::io::{BufWriter, Write};
+use std::io::BufWriter;
+use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::{Duration, Instant};
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+use std::time::Instant;
 
 use clap::Parser;
 use t4_bench::Error;
-use t4_bench::disk_caches::{Blocks, DiskCache, DiskCacheKind};
-use t4_bench::host_counters::{HostCounters, HostProbe, PageCache, ProcessCpuClock};
-use t4_bench::request_cost::{CountedStore, RequestCounter};
+use t4_bench::disk_caches::Blocks;
+use t4_bench::disk_caches::DiskCache;
+use t4_bench::disk_caches::DiskCacheKind;
+use t4_bench::host_counters::HostCounters;
+use t4_bench::host_counters::HostProbe;
+use t4_bench::host_counters::PageCache;
+use t4_bench::host_counters::ProcessCpuClock;
+use t4_bench::request_cost::CountedStore;
+use t4_bench::request_cost::RequestCounter;
 
 #[cfg(feature = "mimalloc")]
 #[global_allocator]

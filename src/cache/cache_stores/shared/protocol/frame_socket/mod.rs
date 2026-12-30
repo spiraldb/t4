@@ -1,16 +1,24 @@
 //! Frame parsing and ordered sending, shared by Unix and modeled sockets.
-use crate::io::io_task::TaskCompletion;
-use crate::io::sync::{
-    Arc as SyncArc, Condvar, Mutex, MutexGuard,
-    thread::{self, JoinHandle},
-};
-use crate::io::waker_relay::WakerRelay;
-use bytes::{Buf, Bytes, BytesMut};
 use std::collections::VecDeque;
 use std::future::poll_fn;
-use std::io::{self, IoSlice};
-use std::sync::{Arc, PoisonError};
+use std::io::IoSlice;
+use std::io::{self};
+use std::sync::Arc;
+use std::sync::PoisonError;
 use std::time::Duration;
+
+use bytes::Buf;
+use bytes::Bytes;
+use bytes::BytesMut;
+
+use crate::io::io_task::TaskCompletion;
+use crate::io::sync::Arc as SyncArc;
+use crate::io::sync::Condvar;
+use crate::io::sync::Mutex;
+use crate::io::sync::MutexGuard;
+use crate::io::sync::thread::JoinHandle;
+use crate::io::sync::thread::{self};
+use crate::io::waker_relay::WakerRelay;
 
 #[cfg(all(feature = "shuttle", any(test, t4_simulated)))]
 pub(super) mod simulated;
@@ -736,17 +744,24 @@ impl SenderQueue {
 
 #[cfg(test)]
 mod tests {
-    use std::io::{Read, Write};
+    use std::io::Read;
+    use std::io::Write;
     #[cfg(not(feature = "shuttle"))]
     use std::os::unix::net::UnixStream;
     #[cfg(not(feature = "shuttle"))]
     use std::time::Duration;
 
-    use super::{FrameReceiver, FrameSender, FrameSocket};
+    use super::FrameReceiver;
+    use super::FrameSender;
+    use super::FrameSocket;
 
     #[test]
     fn miri_partial_write_resumes_at_every_byte_across_the_stack_slice_limit() {
-        use super::{Bytes, IoSlice, Outbound, SenderState, VecDeque};
+        use super::Bytes;
+        use super::IoSlice;
+        use super::Outbound;
+        use super::SenderState;
+        use super::VecDeque;
 
         for payloads in [5, 6] {
             let batch = || {
@@ -1067,8 +1082,11 @@ mod tests {
     #[cfg(not(feature = "shuttle"))]
     #[test]
     fn relay_wakes_bulk_waiter_on_overflow_or_peer_close() {
-        use std::sync::{Arc, mpsc};
-        use std::task::{Context, Wake, Waker};
+        use std::sync::Arc;
+        use std::sync::mpsc;
+        use std::task::Context;
+        use std::task::Wake;
+        use std::task::Waker;
         use std::thread;
         use std::time::Instant;
 
@@ -1111,11 +1129,15 @@ mod tests {
 
     #[test]
     fn send_failures_close_the_socket_and_wake_room_waiters() {
-        use crate::io::sync::atomic::{AtomicBool, Ordering};
-        use crate::io::waker_relay::WakerRelay;
         use std::io::ErrorKind;
         use std::sync::Arc;
-        use std::task::{Context, Wake, Waker};
+        use std::task::Context;
+        use std::task::Wake;
+        use std::task::Waker;
+
+        use crate::io::sync::atomic::AtomicBool;
+        use crate::io::sync::atomic::Ordering;
+        use crate::io::waker_relay::WakerRelay;
 
         #[derive(Debug)]
         enum Failure {
@@ -1198,8 +1220,9 @@ mod tests {
     #[cfg(feature = "object-store")]
     #[test]
     fn direct_send_remainder_precedes_queued_and_backpressured_frames() {
-        use futures_util::task::noop_waker_ref;
         use std::task::Context;
+
+        use futures_util::task::noop_waker_ref;
 
         crate::io::test_schedule::TestSchedule::once(|| {
             #[cfg(not(feature = "shuttle"))]

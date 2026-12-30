@@ -5,8 +5,10 @@
 
 use std::io;
 
-use crate::io::file_system::{FileSystem, OpenFile};
-use crate::{PAGE_SIZE, PAGE_SIZE_U64};
+use crate::PAGE_SIZE;
+use crate::PAGE_SIZE_U64;
+use crate::io::file_system::FileSystem;
+use crate::io::file_system::OpenFile;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct CacheFileOwner([u8; 16]);

@@ -530,7 +530,9 @@ mod tests {
 
     #[test]
     fn remote_runs_are_the_reads_adjacent_remote_blocks() {
-        use BlockSource::{Disk, Memory, Remote};
+        use BlockSource::Disk;
+        use BlockSource::Memory;
+        use BlockSource::Remote;
         let sources = [Remote, Remote, Memory, Remote, Disk, Remote, Remote];
         assert_eq!(
             read(&sources, 3).remote_runs().collect::<Vec<_>>(),
@@ -541,7 +543,8 @@ mod tests {
 
     #[test]
     fn the_default_fetches_each_run_once() {
-        use BlockSource::{Memory, Remote};
+        use BlockSource::Memory;
+        use BlockSource::Remote;
         let sources = [Remote, Memory, Remote, Remote];
         let plan = FetchRuns::default().plan(&read(&sources, 0));
         assert_eq!(
@@ -681,7 +684,8 @@ mod tests {
     #[allow(clippy::single_range_in_vec_init)]
     #[test]
     fn a_plan_must_cover_every_remote_block_once_within_the_file() {
-        use BlockSource::{Memory, Remote};
+        use BlockSource::Memory;
+        use BlockSource::Remote;
         let sources = [Remote, Memory, Remote];
         let located = read(&sources, 4);
         let accepts = |gets: &[Range<u32>]| {
@@ -704,7 +708,8 @@ mod tests {
 
     #[test]
     fn a_plan_covers_a_block_in_flight_only_racing_it() {
-        use BlockSource::{InFlight, Remote};
+        use BlockSource::InFlight;
+        use BlockSource::Remote;
         let sources = [Remote, InFlight { requests: 1 }, Remote];
         let located = read(&sources, 0);
         let accepts = |gets: &[(Range<u32>, u8)]| {

@@ -2,9 +2,16 @@ use std::num::NonZeroU32;
 use std::sync::PoisonError;
 
 use super::free_chunks::FreeChunks;
-use crate::cache::{BLOCK_SIZE, BlockKey, ChunkId};
-use crate::io::sync::atomic::{AtomicU32, AtomicU64, Ordering, fence};
-use crate::io::sync::{Arc, Mutex, MutexGuard};
+use crate::cache::BLOCK_SIZE;
+use crate::cache::BlockKey;
+use crate::cache::ChunkId;
+use crate::io::sync::Arc;
+use crate::io::sync::Mutex;
+use crate::io::sync::MutexGuard;
+use crate::io::sync::atomic::AtomicU32;
+use crate::io::sync::atomic::AtomicU64;
+use crate::io::sync::atomic::Ordering;
+use crate::io::sync::atomic::fence;
 
 #[cfg(any(
     all(test, feature = "shuttle"),
@@ -1047,7 +1054,9 @@ mod loom_tests {
     fn loom_clock_retire_refill_race() {
         use std::num::NonZeroU32;
 
-        use crate::cache::policy::{ClockPolicy, PlacementPolicy, Tier};
+        use crate::cache::policy::ClockPolicy;
+        use crate::cache::policy::PlacementPolicy;
+        use crate::cache::policy::Tier;
 
         loom::model(|| {
             let table = Arc::new(ChunkTable::new(1));

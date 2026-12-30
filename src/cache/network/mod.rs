@@ -6,7 +6,8 @@ use std::ops::Range;
 use std::time::Duration;
 
 use bytes::Bytes;
-use futures_util::{Stream, TryStreamExt};
+use futures_util::Stream;
+use futures_util::TryStreamExt;
 
 use super::Sleep;
 use super::policy::ReadPolicy;

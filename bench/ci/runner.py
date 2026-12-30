@@ -105,7 +105,12 @@ def cmd_run(args: argparse.Namespace) -> int:
                     raise
                 if not args.keep_page_cache:
                     prepare_host_memory()
-                divan_args = ["--bench", "--color", "never", *(("--sample-count", "2", "--sample-size", "2") if args.smoke else ("--max-time", "2"))]
+                divan_args = [
+                    "--bench",
+                    "--color",
+                    "never",
+                    *(("--sample-count", "2", "--sample-size", "2") if args.smoke else ("--max-time", "2")),
+                ]
                 bench_cpus = slice_cpu_list(cpus, MICRO_BENCH_MAX_CPUS[bench_name]) if cpus else None
                 log_path = out_dir / f"divan-{bench_name}.log"
                 if bench_name == "shared_reads":
@@ -140,9 +145,7 @@ def cmd_run(args: argparse.Namespace) -> int:
                         log_path=out_dir / f"divan-{bench_name}-known_files.log",
                         extra_env=BENCH_EXTRA_ENV,
                     )
-                    parsed = parse_divan_output(bench_name, hot_stdout) + parse_divan_output(
-                        bench_name, scale_stdout
-                    )
+                    parsed = parse_divan_output(bench_name, hot_stdout) + parse_divan_output(bench_name, scale_stdout)
                 else:
                     stdout, _ = run_cmd(
                         [str(exe), *divan_args],
@@ -197,7 +200,9 @@ def cmd_run(args: argparse.Namespace) -> int:
             cold_exe = find_executable(target_dir, "cold_reads")
             cold_help = binary_help_text(cold_exe) if args.allow_missing else None
             nvme_cpus = slice_cpu_list(cpus, NVME_SUITE_MAX_CPUS) if cpus else None
-            for case in build_cold_read_cases(smoke=bool(args.smoke), include_competitors=bool(args.include_competitors)):
+            for case in build_cold_read_cases(
+                smoke=bool(args.smoke), include_competitors=bool(args.include_competitors)
+            ):
                 if cold_help is not None:
                     if case.striped and "repeatable" not in cold_help:
                         print(f"Skipping {case.label} on legacy cold_reads without repeatable --dir", flush=True)
@@ -290,15 +295,15 @@ def cmd_run(args: argparse.Namespace) -> int:
                         log_path=out_dir / f"disk_restart-{case_name}.log",
                         extra_env=BENCH_EXTRA_ENV,
                     )
-                    records.extend(parse_disk_restart_csv(
-                        restart_csv, case_name, blocks=blocks, file_blocks=file_blocks, restarts=restarts
-                    ))
+                    records.extend(
+                        parse_disk_restart_csv(
+                            restart_csv, case_name, blocks=blocks, file_blocks=file_blocks, restarts=restarts
+                        )
+                    )
 
         total_seconds = time.monotonic() - started_all
         detected_schema = (
-            detect_target_schema_version(target_dir, records)
-            if args.allow_missing
-            else WORKLOAD_SCHEMA_VERSION
+            detect_target_schema_version(target_dir, records) if args.allow_missing else WORKLOAD_SCHEMA_VERSION
         )
         system.update(
             {

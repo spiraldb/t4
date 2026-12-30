@@ -7,15 +7,21 @@
 //! ```
 
 use std::num::NonZeroUsize;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
 use clap::Parser;
-use datafusion::error::{DataFusionError, Result};
+use datafusion::error::DataFusionError;
+use datafusion::error::Result;
 use datafusion::execution::SessionStateBuilder;
-use datafusion::prelude::{ParquetReadOptions, SessionConfig, SessionContext};
-use futures_util::stream::{self, StreamExt, TryStreamExt};
+use datafusion::prelude::ParquetReadOptions;
+use datafusion::prelude::SessionConfig;
+use datafusion::prelude::SessionContext;
+use futures_util::stream::StreamExt;
+use futures_util::stream::TryStreamExt;
+use futures_util::stream::{self};
 use vortex_datafusion::VortexFormatFactory;
 
 #[cfg(feature = "mimalloc")]

@@ -8,12 +8,16 @@ repository = "https://github.com/spiraldb/t4"
 exclude = [
     "/.envrc",
     "/.github",
+    "/.yamllint.yaml",
     "/AGENTS.md",
     "/doc/archive/08-spiral-presentation",
     "/doc/archive/08-spiral-presentation.md",
     "/flake.lock",
     "/flake.nix",
     "/renovate.json",
+    "/ruff.toml",
+    "/rustfmt.toml",
+    "/taplo.toml",
     "/tests",
 ]
 
@@ -33,25 +37,25 @@ __fuzz = ["object-store", "simulation", "dep:arbitrary"]
 
 [dependencies]
 arbitrary = { version = "1", optional = true }
+async-trait = "0.1"
 # The SeqCst fences in Tiers::publish_block and BlockTable::remove_version_with
 # rely on the atomic visibility rules that we audited in bbtree 0.2.2.
 bbtree = "=0.2.2"
+bytes = "1"
 cfg-if = "1.0.4"
-shuttle = { version = "=0.9.12", optional = true }
+# The persistence log's checksums (`doc/13-persistence.md`), on the CPU's CRC
+# instruction where it has one.
+crc32c = "0.6.9"
 crossbeam-channel = "0.5"
-# Verus's specs and proofs; ghost code, erased when compiled normally.
-# `0.0.0-2026-11-01-0251` is the crates.io `vstd` release that matches
-# `verusVersion = "0.2026.11.02.8bf68ee"` in `flake.nix` and `bbtree = "=0.2.2"` above.
-vstd = { version = "=0.0.0-2026-11-01-0251", optional = true }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 # The cache's front end is an `ObjectStore` over another (`doc/03-cache.md`,
 # decision 10): 0.14, as DataFusion 56 uses.
 object_store = { version = "0.14.2", default-features = false, optional = true }
-async-trait = "0.1"
-bytes = "1"
-# The persistence log's checksums (`doc/13-persistence.md`), on the CPU's CRC
-# instruction where it has one.
-crc32c = "0.6.9"
+shuttle = { version = "=0.9.12", optional = true }
+# Verus's specs and proofs; ghost code, erased when compiled normally.
+# `0.0.0-2026-11-01-0251` is the crates.io `vstd` release that matches
+# `verusVersion = "0.2026.11.02.8bf68ee"` in `flake.nix` and `bbtree = "=0.2.2"` above.
+vstd = { version = "=0.0.0-2026-11-01-0251", optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 io-uring = { version = "0.7.17", optional = true }
@@ -61,7 +65,14 @@ libc = "0.2"
 # The cache's memory pool, an anonymous mapping, and the room left on the
 # cache files' drives; a shared cache's handshake, descriptors sent by
 # SCM_RIGHTS, and its region, a memfd (Linux) or POSIX shared memory (macOS).
-rustix = { version = "1.1.6", features = ["event", "fs", "mm", "net", "process", "shm"] }
+rustix = { version = "1.1.6", features = [
+    "event",
+    "fs",
+    "mm",
+    "net",
+    "process",
+    "shm",
+] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.101", features = ["Win32_System_Memory"] }
@@ -85,7 +96,11 @@ verify = true
 # Verus sets `verus_only` while it verifies; ghost-only imports sit behind it.
 # `t4_simulated` builds the shuttle tests' simulated world outside the test binary, for the
 # `shared_owner` and `shared_mode` fuzz targets (`fuzz/README.md`).
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(verus_only)', 'cfg(t4_simulated)', 'cfg(loom)'] }
+unexpected_cfgs = { level = "warn", check-cfg = [
+    'cfg(verus_only)',
+    'cfg(t4_simulated)',
+    'cfg(loom)',
+] }
 
 [lints.clippy]
 # A module with submodules is a `mod.rs` in its own directory, never a

@@ -206,7 +206,9 @@ fn the_owner_refuses_memory_that_could_shrink() {
 #[cfg(target_os = "linux")]
 #[test]
 fn the_owner_refuses_an_unsealed_memfd() {
-    use rustix::fs::{MemfdFlags, ftruncate, memfd_create};
+    use rustix::fs::MemfdFlags;
+    use rustix::fs::ftruncate;
+    use rustix::fs::memfd_create;
     let memfd = memfd_create("t4-test", MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING).unwrap();
     ftruncate(&memfd, ClientRegion::BYTES).unwrap();
     assert!(OwnerRegion::accept(memfd).is_err());
@@ -215,7 +217,11 @@ fn the_owner_refuses_an_unsealed_memfd() {
 #[cfg(target_os = "linux")]
 #[test]
 fn the_owner_accepts_shrink_sealed_tmpfs_memfd_and_refuses_hugetlb() {
-    use rustix::fs::{MemfdFlags, SealFlags, fcntl_add_seals, ftruncate, memfd_create};
+    use rustix::fs::MemfdFlags;
+    use rustix::fs::SealFlags;
+    use rustix::fs::fcntl_add_seals;
+    use rustix::fs::ftruncate;
+    use rustix::fs::memfd_create;
 
     let regular = memfd_create("t4-test", MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING).unwrap();
     ftruncate(&regular, PAGE).unwrap();

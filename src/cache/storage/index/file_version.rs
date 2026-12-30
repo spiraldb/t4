@@ -3,7 +3,9 @@ use std::ops::Range;
 #[cfg(verus_only)]
 use vstd::prelude::*;
 
-use crate::cache::{BLOCK_SIZE_U64, BlockKey, FileVersionId};
+use crate::cache::BLOCK_SIZE_U64;
+use crate::cache::BlockKey;
+use crate::cache::FileVersionId;
 
 #[cfg_attr(verus_only, verus_verify)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

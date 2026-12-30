@@ -2,9 +2,11 @@
 
 use std::fmt;
 use std::fs;
-use std::io::{self, Read};
+use std::io::Read;
+use std::io::{self};
 use std::os::unix::fs::MetadataExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+use std::path::PathBuf;
 use std::process::Command;
 use std::time::Duration;
 

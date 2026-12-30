@@ -1,6 +1,3 @@
-#[cfg(feature = "shuttle")]
-use super::protocol::FrameSocket as UnixStream;
-use crate::io::sync::mpsc;
 use std::io::Write;
 use std::num::NonZeroU8;
 use std::ops::Range;
@@ -21,19 +18,46 @@ use rustix::process::geteuid;
 #[cfg(feature = "shuttle")]
 use shuttle::future::block_on;
 
-use super::protocol::{
-    ClientFrame, ClientRegion, FetchSpec, FrameReceiver, FrameSender, FrameSocket, Hello,
-    MOST_READ_BYTES, NextStep, OwnerAddress, OwnerFrame, PROTOCOL_VERSION, SpanName,
-};
-use super::{ClientRead, ClientRetirements, OwnerConnection, OwnerListener, protocol};
-use crate::cache::policy::{
-    Admit, BlockSource, FetchRuns, FixedPlacementPolicy, IoPhase, PlannedGet, ReadPlan,
-};
+use super::ClientRead;
+use super::ClientRetirements;
+use super::OwnerConnection;
+use super::OwnerListener;
+use super::protocol;
+use super::protocol::ClientFrame;
+use super::protocol::ClientRegion;
+use super::protocol::FetchSpec;
+use super::protocol::FrameReceiver;
+use super::protocol::FrameSender;
+#[cfg(feature = "shuttle")]
+use super::protocol::FrameSocket as UnixStream;
+use super::protocol::FrameSocket;
+use super::protocol::Hello;
+use super::protocol::MOST_READ_BYTES;
+use super::protocol::NextStep;
+use super::protocol::OwnerAddress;
+use super::protocol::OwnerFrame;
+use super::protocol::PROTOCOL_VERSION;
+use super::protocol::SpanName;
+use crate::cache::CacheBuilder;
+use crate::cache::FileVersionId;
+use crate::cache::T4Caching;
+use crate::cache::T4CachingBuilder;
+use crate::cache::policy::Admit;
+use crate::cache::policy::BlockSource;
+use crate::cache::policy::FetchRuns;
+use crate::cache::policy::FixedPlacementPolicy;
+use crate::cache::policy::IoPhase;
+use crate::cache::policy::PlannedGet;
+use crate::cache::policy::ReadPlan;
 use crate::cache::read_output::ReadOutput;
-use crate::cache::storage::{FileVersion, LocatedRun, PathTable};
-use crate::cache::{CacheBuilder, FileVersionId, T4Caching, T4CachingBuilder};
-use crate::io::file_system::{FileIdentity, FileSystem, OpenFile};
+use crate::cache::storage::FileVersion;
+use crate::cache::storage::LocatedRun;
+use crate::cache::storage::PathTable;
+use crate::io::file_system::FileIdentity;
+use crate::io::file_system::FileSystem;
+use crate::io::file_system::OpenFile;
 use crate::io::sync::Arc;
+use crate::io::sync::mpsc;
 
 mod backpressure;
 mod frames;
@@ -134,7 +158,8 @@ impl RawClient {
                 Ok(Some(_)) => {}
                 Ok(None) => return true,
                 Err(error) => {
-                    use std::io::ErrorKind::{TimedOut, WouldBlock};
+                    use std::io::ErrorKind::TimedOut;
+                    use std::io::ErrorKind::WouldBlock;
                     return !matches!(error.kind(), WouldBlock | TimedOut);
                 }
             }

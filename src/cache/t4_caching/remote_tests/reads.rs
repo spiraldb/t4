@@ -506,7 +506,8 @@ fn shared_client_shutdown_disconnects_cleanly_while_owner_flushes_log() {
 
 #[test]
 fn only_a_timer_enables_the_default_late_race() {
-    use crate::cache::policy::{BlockSource, RaceStragglers};
+    use crate::cache::policy::BlockSource;
+    use crate::cache::policy::RaceStragglers;
 
     let source = TestStorage::bytes(Bytes::new());
     let read = LocatedRead::new(b"f", 4, 0..4, None, 0, &[BlockSource::Remote]);
@@ -538,9 +539,11 @@ impl ReadPolicy for GetEvents {
 
 #[test]
 fn direct_reads_hold_the_byte_budget_until_the_body_ends() {
-    use crate::cache::policy::IoPhase::*;
-    use futures_util::StreamExt;
     use std::time::Duration;
+
+    use futures_util::StreamExt;
+
+    use crate::cache::policy::IoPhase::*;
 
     let source = TestStorage::new(|_, _, range| match range.start {
         0 => Ok(stream::iter([Ok(Bytes::from_static(b"a"))])
@@ -598,9 +601,11 @@ fn direct_reads_hold_the_byte_budget_until_the_body_ends() {
 #[cfg(feature = "simulation")]
 #[test]
 fn a_direct_get_needs_a_full_window_without_progress_to_free_its_budget() {
-    use crate::cache::policy::IoPhase;
-    use futures_util::StreamExt;
     use std::time::Duration;
+
+    use futures_util::StreamExt;
+
+    use crate::cache::policy::IoPhase;
 
     let sim = crate::sim::Simulation::new(12);
     let window = Duration::from_secs(1);
@@ -647,11 +652,14 @@ fn a_direct_get_needs_a_full_window_without_progress_to_free_its_budget() {
 
 #[test]
 fn a_late_winner_reports_the_outcome_of_its_block_writes() {
-    use crate::cache::FileVersionId;
-    use crate::cache::cache_stores::{CacheStoreFetch, FileVersionKey, VersionIdSource};
-    use crate::cache::policy::IoPhase::*;
     use std::num::NonZeroU8;
     use std::time::Duration;
+
+    use crate::cache::FileVersionId;
+    use crate::cache::cache_stores::CacheStoreFetch;
+    use crate::cache::cache_stores::FileVersionKey;
+    use crate::cache::cache_stores::VersionIdSource;
+    use crate::cache::policy::IoPhase::*;
 
     #[derive(Clone, Copy)]
     enum Stop {
@@ -732,8 +740,9 @@ fn a_late_winner_reports_the_outcome_of_its_block_writes() {
 #[cfg(feature = "simulation")]
 #[test]
 fn healthy_large_gets_survive_a_footer_burst_and_both_sizes_race_on_stalls() {
-    use crate::cache::policy::RaceStragglers;
     use std::time::Duration;
+
+    use crate::cache::policy::RaceStragglers;
 
     let sim = crate::sim::Simulation::new(9);
     let large = 4 << 20;
@@ -805,9 +814,15 @@ fn healthy_large_gets_survive_a_footer_burst_and_both_sizes_race_on_stalls() {
 #[cfg(feature = "simulation")]
 #[test]
 fn streaming_late_racer_keeps_hung_primary_place_unfrozen() {
-    use crate::cache::policy::{IoEvent, LocatedRead, PlannedGet, ReadPlan, ReadPolicy};
-    use futures_util::StreamExt;
     use std::time::Duration;
+
+    use futures_util::StreamExt;
+
+    use crate::cache::policy::IoEvent;
+    use crate::cache::policy::LocatedRead;
+    use crate::cache::policy::PlannedGet;
+    use crate::cache::policy::ReadPlan;
+    use crate::cache::policy::ReadPolicy;
 
     struct QuickLateRace;
     impl ReadPolicy for QuickLateRace {

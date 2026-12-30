@@ -1,17 +1,27 @@
-use std::fs::{File, OpenOptions, TryLockError};
-use std::io::{self, Write};
+use std::fs::File;
+use std::fs::OpenOptions;
+use std::fs::TryLockError;
+use std::io::Write;
+use std::io::{self};
 #[cfg(unix)]
-use std::os::fd::{AsFd, BorrowedFd};
+use std::os::fd::AsFd;
 #[cfg(unix)]
-use std::os::unix::fs::{FileExt, MetadataExt};
-use std::path::{Path, PathBuf};
-use std::time::{Duration, UNIX_EPOCH};
+use std::os::fd::BorrowedFd;
+#[cfg(unix)]
+use std::os::unix::fs::FileExt;
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
+use std::path::Path;
+use std::path::PathBuf;
+use std::time::Duration;
+use std::time::UNIX_EPOCH;
 
 #[cfg(unix)]
 use rustix::fs::OFlags;
 
 use super::FileIdentity;
-use crate::io::error::{Error, Result};
+use crate::io::error::Error;
+use crate::io::error::Result;
 
 /// Every process shares the one, so it holds nothing; built by `default`, as the simulated one.
 #[derive(Clone, Debug, Default)]
@@ -374,7 +384,9 @@ impl AsFd for OpenFile {
 mod tests {
     use std::os::unix::fs::symlink;
 
-    use super::{FileSystem, OpenFile, io};
+    use super::FileSystem;
+    use super::OpenFile;
+    use super::io;
 
     #[test]
     fn positioned_transfers_retry_interruptions_and_stop_at_eof() {
