@@ -279,6 +279,30 @@ fn compatible_snapshots_share_one_observation_until_displacement() {
 }
 
 #[test]
+fn clear_and_map_drop_revoke_all_retained_snapshots() {
+    crate::io::test_schedule::TestSchedule::once(|| {
+        let known = KnownFiles::with_capacity(NonZeroUsize::new(2).unwrap());
+        let populate = || {
+            let mut retained = Vec::new();
+            for meta in [verified("a"), verified("b")] {
+                retained.push(known.remember_listed(meta.clone()));
+                known.remember_meta(&meta, &known.before(&meta.location));
+                retained.push(known.get(&meta.location).unwrap());
+            }
+            assert!(retained.iter().all(|file| file.is_live_verified()));
+            retained
+        };
+        let cleared = populate();
+        known.forget_in_flight(true, []);
+        assert!(cleared.iter().all(|file| !file.is_live_verified()));
+        let current = populate();
+        assert!(cleared.iter().all(|file| !file.is_live_verified()));
+        drop(known);
+        assert!(current.iter().all(|file| !file.is_live_verified()));
+    });
+}
+
+#[test]
 fn cold_probe_before_admitted_write_cannot_install() {
     crate::io::test_schedule::TestSchedule::once(|| {
         let store = test_store();

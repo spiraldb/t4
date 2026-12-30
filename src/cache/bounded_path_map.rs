@@ -21,7 +21,8 @@ pub(in crate::cache) trait SlotIndex<V> {
         false
     }
     fn record_current(&self, _observed_gen: u64) {}
-    fn record_evicted(&self, header: &Self::Header, cleared_references: bool);
+    fn record_evicted(&self, _header: &Self::Header, _cleared_references: bool) {}
+    fn record_evicted_value(&self, _value: &V) {}
 }
 
 #[cfg(any(test, feature = "object-store"))]
@@ -33,35 +34,38 @@ pub(in crate::cache) struct ObservationCounters {
 }
 
 #[cfg(any(test, feature = "object-store"))]
+#[derive(Debug, Default)]
 pub(in crate::cache) struct Observations {
-    fifo_gen: u64,
-    observed_gen: u64,
+    // The leaf latch orders access. Shared snapshots rule out plain mutable fields.
+    fifo_gen: std::sync::atomic::AtomicU64,
+    observed_gen: std::sync::atomic::AtomicU64,
 }
 
 #[cfg(any(test, feature = "object-store"))]
-impl<V> SlotIndex<V> for ObservationCounters {
-    type Header = Observations;
+impl<V: AsRef<Observations>> SlotIndex<V> for ObservationCounters {
+    type Header = ();
     // The observation fence requires strict FIFO order.
     const SECOND_CHANCE: bool = false;
 
-    fn on_insert(&self, _: &mut V, fifo_gen: u64, observed_gen: u64) -> Observations {
-        Observations {
-            fifo_gen,
-            observed_gen,
-        }
+    fn on_insert(&self, value: &mut V, fifo_gen: u64, observed_gen: u64) {
+        let slot = value.as_ref();
+        slot.fifo_gen.store(fifo_gen, Ordering::Relaxed);
+        slot.observed_gen.store(observed_gen, Ordering::Relaxed);
     }
 
-    fn fifo_gen(header: &Observations, _: &V) -> u64 {
-        header.fifo_gen
+    fn fifo_gen(_: &(), value: &V) -> u64 {
+        value.as_ref().fifo_gen.load(Ordering::Relaxed)
     }
 
     fn record_current(&self, observed_gen: u64) {
         self.current.store(observed_gen, Ordering::Release);
     }
 
-    fn record_evicted(&self, header: &Observations, _: bool) {
-        self.max_evicted
-            .fetch_max(header.observed_gen, Ordering::Release);
+    fn record_evicted_value(&self, value: &V) {
+        self.max_evicted.fetch_max(
+            value.as_ref().observed_gen.load(Ordering::Relaxed),
+            Ordering::Release,
+        );
     }
 }
 
@@ -69,9 +73,6 @@ pub(in crate::cache) struct Slot<V, I: SlotIndex<V>> {
     header: I::Header,
     value: V,
 }
-
-#[cfg(all(target_pointer_width = "64", any(test, feature = "object-store")))]
-const _: () = assert!(size_of::<Slot<std::sync::Arc<()>, ObservationCounters>>() == 24);
 
 #[must_use]
 pub(in crate::cache) enum Mutation<V, R> {
@@ -206,7 +207,7 @@ struct EvictionState {
 }
 
 #[cfg(any(test, feature = "object-store"))]
-impl<V> ObservedPathMap<V> {
+impl<V: AsRef<Observations>> ObservedPathMap<V> {
     pub(in crate::cache) fn new_observed(capacity: NonZeroUsize) -> Self {
         Self::with_index(capacity, ObservationCounters::default())
     }
@@ -227,7 +228,7 @@ impl<V> ObservedPathMap<V> {
     /// Lock-free lookup of `key`'s unique monotonic observation generation.
     #[cfg(feature = "object-store")]
     pub(in crate::cache) fn observation_of(&self, key: &[u8]) -> Option<u64> {
-        self.entries.read(key, |_, slot| slot.header.observed_gen)
+        self.read_with_observation(key, |obs, _| obs)
     }
 
     /// Lock-free read path passing both the slot's observation generation and its value.
@@ -237,8 +238,12 @@ impl<V> ObservedPathMap<V> {
         key: &[u8],
         f: impl FnOnce(u64, &V) -> R,
     ) -> Option<R> {
-        self.entries
-            .read(key, |_, slot| f(slot.header.observed_gen, &slot.value))
+        self.entries.read(key, |_, slot| {
+            f(
+                slot.value.as_ref().observed_gen.load(Ordering::Relaxed),
+                &slot.value,
+            )
+        })
     }
 
     /// The constructor receives the new observation under the eviction mutex.
@@ -269,7 +274,10 @@ impl<V> ObservedPathMap<V> {
         let mut state = self.lock_state();
         let next_obs = state.next_observed_gen.wrapping_add(1);
         let extracted = self.entries.update(key, |_, slot| {
-            slot.header.observed_gen = next_obs;
+            slot.value
+                .as_ref()
+                .observed_gen
+                .store(next_obs, Ordering::Relaxed);
             extract(&slot.value)
         })?;
         state.next_observed_gen = next_obs;
@@ -534,6 +542,7 @@ impl<V, I: SlotIndex<V>> BoundedPathMap<V, I> {
                         // A reader on another stripe must see the fence if it sees a miss.
                         self.index
                             .record_evicted(&slot.header, chances != state.live);
+                        self.index.record_evicted_value(&slot.value);
                         self.index.on_remove(&slot.value);
                         true
                     })
@@ -566,9 +575,32 @@ mod tests {
     use super::*;
     use crate::io::sync::Arc;
 
-    impl<V> ObservedPathMap<V> {
+    type TestMap<V> = ObservedPathMap<TestEntry<V>>;
+
+    struct TestEntry<V> {
+        observations: Observations,
+        value: V,
+    }
+
+    impl<V> TestEntry<V> {
+        fn new(value: V) -> Self {
+            Self {
+                observations: Observations::default(),
+                value,
+            }
+        }
+    }
+
+    impl<V> AsRef<Observations> for TestEntry<V> {
+        fn as_ref(&self) -> &Observations {
+            &self.observations
+        }
+    }
+
+    impl<V> ObservedPathMap<TestEntry<V>> {
         fn insert(&self, key: &[u8], value: V) -> Option<V> {
-            self.insert_observed(key, |_| value)
+            self.insert_observed(key, |_| TestEntry::new(value))
+                .map(|entry| entry.value)
         }
     }
 
@@ -592,7 +624,7 @@ mod tests {
                 assert!(map.insert(b"a", v).is_some());
                 assert_eq!(key_ptr(), original);
             }
-            let reused = map.mutate(b"a", |_, value| Some(*value), |_| panic!("duplicate"));
+            let reused = map.mutate(b"a", |_, entry| Some(entry.value), |_| panic!("duplicate"));
             assert!(matches!(reused, Mutation::Reused(49)));
             assert_eq!(map.len(), 3);
             assert_eq!(map.queue_len(), 3);
@@ -604,30 +636,41 @@ mod tests {
             assert_eq!(map.current_observation(), 44);
             assert_eq!(map.max_evicted_observation(), 43);
             assert_eq!(map.len(), 3);
-            assert_eq!(map.read(b"a", |v| *v), None);
-            assert_eq!(map.read(b"b", |v| *v), Some(2));
-            assert_eq!(map.read(b"c", |v| *v), Some(3));
-            assert_eq!(map.read(b"d", |v| *v), Some(4));
+            assert_eq!(map.read(b"a", |entry| entry.value), None);
+            assert_eq!(map.read(b"b", |entry| entry.value), Some(2));
+            assert_eq!(map.read(b"c", |entry| entry.value), Some(3));
+            assert_eq!(map.read(b"d", |entry| entry.value), Some(4));
 
             // `remove_if` removes only when the predicate matches and does not advance
             // `max_evicted_observation`.
-            assert_eq!(map.remove_if(b"b", |v| *v == 99), None);
-            assert_eq!(map.read(b"b", |v| *v), Some(2));
-            assert_eq!(map.remove_if(b"b", |v| *v == 2), Some(2));
-            assert_eq!(map.read(b"b", |v| *v), None);
+            assert_eq!(
+                map.remove_if(b"b", |entry| entry.value == 99)
+                    .map(|entry| entry.value),
+                None
+            );
+            assert_eq!(map.read(b"b", |entry| entry.value), Some(2));
+            assert_eq!(
+                map.remove_if(b"b", |entry| entry.value == 2)
+                    .map(|entry| entry.value),
+                Some(2)
+            );
+            assert_eq!(map.read(b"b", |entry| entry.value), None);
             assert_eq!(map.len(), 2);
             assert_eq!(map.max_evicted_observation(), 43);
 
             // `bump_observation` advances `current_observation` in place without changing FIFO
             // order or growing the eviction queue.
-            assert_eq!(map.bump_observation(b"missing", |v| *v), None);
-            assert_eq!(map.bump_observation(b"c", |v| *v), Some((45, 3)));
+            assert_eq!(map.bump_observation(b"missing", |entry| entry.value), None);
+            assert_eq!(
+                map.bump_observation(b"c", |entry| entry.value),
+                Some((45, 3))
+            );
             assert_eq!(map.current_observation(), 45);
             assert_eq!(map.len(), 2);
             assert_eq!(map.insert(b"e", 5), None);
             assert_eq!(map.insert(b"f", 6), None);
             assert_eq!(
-                map.read(b"c", |v| *v),
+                map.read(b"c", |entry| entry.value),
                 None,
                 "FIFO order preserved across bump_observation"
             );
@@ -643,7 +686,7 @@ mod tests {
             // Repeatedly insert and remove the same key: queue stays <= max(16, 2 * cap).
             for step in 0..200u64 {
                 map.insert(b"churn", step);
-                assert_eq!(map.remove(b"churn"), Some(step));
+                assert_eq!(map.remove(b"churn").map(|entry| entry.value), Some(step));
                 assert!(map.queue_len() <= 16, "queue_len={}", map.queue_len());
             }
             assert_eq!(map.len(), 0);
@@ -652,24 +695,24 @@ mod tests {
             // never evict the re-inserted `a` ahead of older `b`.
             let map2 = ObservedPathMap::new_observed(NonZeroUsize::new(2).unwrap());
             map2.insert(b"a", 1);
-            assert_eq!(map2.remove(b"a"), Some(1));
+            assert_eq!(map2.remove(b"a").map(|entry| entry.value), Some(1));
             map2.insert(b"b", 2);
             map2.insert(b"a", 3);
             map2.insert(b"c", 4);
             assert_eq!(
-                map2.read(b"b", |v| *v),
+                map2.read(b"b", |entry| entry.value),
                 None,
                 "older `b` evicted before newer `a`"
             );
-            assert_eq!(map2.read(b"a", |v| *v), Some(3));
-            assert_eq!(map2.read(b"c", |v| *v), Some(4));
+            assert_eq!(map2.read(b"a", |entry| entry.value), Some(3));
+            assert_eq!(map2.read(b"c", |entry| entry.value), Some(4));
         });
     }
 
     #[test]
     fn values_drop_outside_eviction_mutex_and_leaf_latches() {
         struct ReentrantOnDrop {
-            map: Arc<ObservedPathMap<Option<ReentrantOnDrop>>>,
+            map: Arc<TestMap<Option<ReentrantOnDrop>>>,
         }
 
         impl Drop for ReentrantOnDrop {
@@ -682,7 +725,7 @@ mod tests {
         }
 
         crate::io::test_schedule::TestSchedule::once(|| {
-            let map: Arc<ObservedPathMap<Option<ReentrantOnDrop>>> =
+            let map: Arc<TestMap<Option<ReentrantOnDrop>>> =
                 Arc::new(ObservedPathMap::new_observed(NonZeroUsize::new(1).unwrap()));
             let val = || {
                 Some(ReentrantOnDrop {
@@ -691,7 +734,7 @@ mod tests {
             };
             map.insert(b"a", val());
             map.insert(b"a", val()); // replaced value drop (insert)
-            let _ = map.mutate(b"a", |_, _| None::<()>, |_| val()); // replaced value drop
+            let _ = map.mutate(b"a", |_, _| None::<()>, |_| TestEntry::new(val())); // replaced value drop
             map.insert(b"b", val()); // evicted value drop
             map.remove(b"b"); // removed value drop
             map.insert(b"c", val());
@@ -704,7 +747,7 @@ mod tests {
     fn restore_unique_keeps_fifo_tail_and_drops_overflow_outside_locks() {
         struct ReentrantOnDrop {
             id: usize,
-            map: Arc<ObservedPathMap<ReentrantOnDrop>>,
+            map: Arc<TestMap<ReentrantOnDrop>>,
         }
 
         impl Drop for ReentrantOnDrop {
@@ -715,7 +758,7 @@ mod tests {
         }
 
         crate::io::test_schedule::TestSchedule::once(|| {
-            let map: Arc<ObservedPathMap<ReentrantOnDrop>> =
+            let map: Arc<TestMap<ReentrantOnDrop>> =
                 Arc::new(ObservedPathMap::new_observed(NonZeroUsize::new(2).unwrap()));
             let keys: Vec<Vec<u8>> = (0..5).map(|i| format!("k{i}").into_bytes()).collect();
             let items: Vec<(&[u8], ReentrantOnDrop)> = keys
@@ -731,13 +774,17 @@ mod tests {
                     )
                 })
                 .collect();
-            map.restore_unique(items.into_iter());
+            map.restore_unique(
+                items
+                    .into_iter()
+                    .map(|(key, value)| (key, TestEntry::new(value))),
+            );
             assert_eq!(map.len(), 2);
             assert_eq!(map.queue_len(), 2);
-            assert_eq!(map.read(b"k0", |v| v.id), None);
-            assert_eq!(map.read(b"k2", |v| v.id), None);
-            assert_eq!(map.read(b"k3", |v| v.id), Some(3));
-            assert_eq!(map.read(b"k4", |v| v.id), Some(4));
+            assert_eq!(map.read(b"k0", |entry| entry.value.id), None);
+            assert_eq!(map.read(b"k2", |entry| entry.value.id), None);
+            assert_eq!(map.read(b"k3", |entry| entry.value.id), Some(3));
+            assert_eq!(map.read(b"k4", |entry| entry.value.id), Some(4));
 
             // Next insert evicts `k3` (oldest of the kept FIFO tail).
             map.insert(
@@ -747,9 +794,9 @@ mod tests {
                     map: Arc::clone(&map),
                 },
             );
-            assert_eq!(map.read(b"k3", |v| v.id), None);
-            assert_eq!(map.read(b"k4", |v| v.id), Some(4));
-            assert_eq!(map.read(b"k5", |v| v.id), Some(5));
+            assert_eq!(map.read(b"k3", |entry| entry.value.id), None);
+            assert_eq!(map.read(b"k4", |entry| entry.value.id), Some(4));
+            assert_eq!(map.read(b"k5", |entry| entry.value.id), Some(5));
 
             map.retain(|_, _| false);
             assert_eq!(map.len(), 0);
@@ -771,11 +818,11 @@ mod tests {
             }
             assert_eq!(map.len(), 2);
             assert_eq!(
-                map.read(format!("path/{:060}", 198).as_bytes(), |v| *v),
+                map.read(format!("path/{:060}", 198).as_bytes(), |entry| entry.value),
                 Some(198)
             );
             assert_eq!(
-                map.read(format!("path/{:060}", 199).as_bytes(), |v| *v),
+                map.read(format!("path/{:060}", 199).as_bytes(), |entry| entry.value),
                 Some(199)
             );
         });
@@ -852,7 +899,11 @@ mod tests {
         crate::io::test_schedule::TestSchedule::once_panics("a base names a path once", || {
             let map = ObservedPathMap::new_observed(NonZeroUsize::new(2).unwrap());
             let items: Vec<(&[u8], usize)> = vec![(b"dup", 1), (b"k1", 2), (b"dup", 3), (b"k2", 4)];
-            map.restore_unique(items.into_iter());
+            map.restore_unique(
+                items
+                    .into_iter()
+                    .map(|(key, value)| (key, TestEntry::new(value))),
+            );
         });
     }
 
@@ -862,7 +913,11 @@ mod tests {
         crate::io::test_schedule::TestSchedule::once_panics("a base names a path once", || {
             let map = ObservedPathMap::new_observed(NonZeroUsize::new(2).unwrap());
             let items: Vec<(&[u8], usize)> = vec![(b"dup", 1), (b"dup", 2), (b"k1", 3), (b"k2", 4)];
-            map.restore_unique(items.into_iter());
+            map.restore_unique(
+                items
+                    .into_iter()
+                    .map(|(key, value)| (key, TestEntry::new(value))),
+            );
         });
     }
 }

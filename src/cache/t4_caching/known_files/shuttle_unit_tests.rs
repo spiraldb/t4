@@ -55,7 +55,7 @@ fn compatible_error_racing_fifo_eviction_keeps_the_fence() {
         let files = Arc::new(KnownFiles::with_capacity(NonZeroUsize::MIN));
         let a = verified("a");
         let path = &a.location;
-        files.remember_meta(&a, &files.before(path));
+        let retained = files.remember_meta(&a, &files.before(path));
         let listing = files.before_listing();
         assert_ne!(KnownFiles::stripe(b"a"), KnownFiles::stripe(b"b"));
         let writer = Arc::clone(&files);
@@ -70,6 +70,7 @@ fn compatible_error_racing_fifo_eviction_keeps_the_fence() {
         };
         assert!(files.forget_on_error(path, &condition, &error));
         eviction.join().unwrap();
+        assert!(!retained.is_live_verified());
 
         let mut contradicted_x = a;
         contradicted_x.e_tag = Some("x".into());
@@ -78,6 +79,32 @@ fn compatible_error_racing_fifo_eviction_keeps_the_fence() {
                 .remember_list_result(&contradicted_x, &listing)
                 .is_live_verified()
         );
+    });
+}
+
+#[test]
+fn compatible_refresh_and_fifo_eviction_agree_on_the_live_observation() {
+    TestSchedule::check(|| {
+        let files = Arc::new(KnownFiles::with_capacity(NonZeroUsize::MIN));
+        let mut a = verified("a");
+        let path = &a.location;
+        let original = files.remember_meta(&a, &files.before(path));
+        let before = files.before(path);
+        let writer = Arc::clone(&files);
+        let eviction = shuttle::thread::spawn(move || {
+            let b = verified("b");
+            writer.remember_meta(&b, &writer.before(&b.location));
+        });
+        a.version = Some("same bytes".into());
+        let refreshed = files.remember_meta(&a, &before);
+        eviction.join().unwrap();
+
+        let live = files
+            .metas
+            .observation_of(KnownFiles::key(path))
+            .unwrap_or(0);
+        assert_eq!(original.live_observation(), live);
+        assert_eq!(refreshed.live_observation(), live);
     });
 }
 

@@ -15,7 +15,9 @@ use object_store::{Attributes, GetOptions, GetResult, GetResultPayload, ObjectMe
 use vstd::prelude::*;
 
 use super::write_staging::StagedWrite;
-use crate::cache::bounded_path_map::ObservedPathMap;
+#[cfg(target_pointer_width = "64")]
+use crate::cache::bounded_path_map::{ObservationCounters, Slot};
+use crate::cache::bounded_path_map::{Observations, ObservedPathMap};
 use crate::cache::cache_stores::CacheStore;
 use crate::cache::storage::{
     AdmissionGate, AdmissionTickets, FileVersion, PathRetirement, VersionHint,
@@ -23,22 +25,23 @@ use crate::cache::storage::{
 use crate::io::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use crate::io::sync::{Arc, Mutex, MutexGuard};
 
-/// An immutable snapshot from a caller or the store.
+/// Keep the hit flags near the Arc count. Only a store answer can satisfy HEAD.
 #[derive(Debug)]
+#[repr(C)]
 pub(super) struct KnownFile {
-    meta: ObjectMeta,
+    verified: bool,
     /// Classify the tag once. Memory hits need no scan of the tag.
     has_strong_etag: bool,
-    /// LIST responses omit attributes.
-    attributes: Option<Attributes>,
-    /// Snapshots can read the generation. Only the slot owns its lease.
-    observation: Arc<AtomicU64>,
+    /// A caller hint that conflicts with a verified slot bypasses block widening.
+    detached_hint: AtomicBool,
     /// The owner must confirm this retirement before a reader uses this snapshot.
     barrier_gen: AtomicU64,
     version_hint: VersionHint,
-    /// A caller hint that conflicts with a verified slot never owns its lease; clears once a
-    /// store response verifies or rejects the hint so later supersession bypasses block widening.
-    detached_hint: AtomicBool,
+    meta: ObjectMeta,
+    /// LIST responses omit attributes.
+    attributes: Option<Attributes>,
+    slot: Observations,
+    lease: Arc<SlotLease>,
 }
 
 impl KnownFile {
@@ -55,15 +58,17 @@ impl KnownFile {
         barrier_gen: u64,
     ) -> Arc<Self> {
         Arc::new(Self {
+            slot: Observations::default(),
+            verified: true,
+            lease: compatible
+                .map(|file| Arc::clone(&file.lease))
+                .unwrap_or_default(),
             meta: ObjectMeta {
                 location: location.clone(),
                 ..meta.clone()
             },
             has_strong_etag: meta.e_tag.as_deref().is_some_and(Self::is_strong_etag),
             attributes: attributes.cloned(),
-            observation: compatible
-                .map(|file| Arc::clone(&file.observation))
-                .unwrap_or_default(),
             barrier_gen: AtomicU64::new(compatible.map_or(barrier_gen, |file| {
                 file.barrier_gen.load(Ordering::Acquire).max(barrier_gen)
             })),
@@ -119,7 +124,7 @@ impl KnownFile {
     }
 
     fn live_observation(&self) -> u64 {
-        self.observation.load(Ordering::Acquire)
+        self.lease.observation.load(Ordering::Acquire)
     }
 
     /// Only LIST omits attributes. An absent version in that response adds no evidence.
@@ -156,44 +161,67 @@ impl KnownFile {
     }
 }
 
-/// Only compatible replacements share the lease. The last slot revokes all
-/// snapshots, even when the map evicts the slot without an explicit removal.
-struct SlotLease(Arc<AtomicU64>);
+/// Compatible snapshots share one observation. Only verified map entries and their
+/// temporary writer copies count as owners. Reader handles never delay revocation.
+#[derive(Debug, Default)]
+struct SlotLease {
+    observation: AtomicU64,
+    // A writer can clone an entry under the leaf latch. This counter must never yield.
+    owners: std::sync::atomic::AtomicUsize,
+}
 
-impl SlotLease {
-    fn publish(&self, observation: u64) {
-        self.0.store(observation, Ordering::Release);
+struct KnownEntry {
+    file: Arc<KnownFile>,
+}
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(size_of::<Slot<KnownEntry, ObservationCounters>>() == 8);
+
+impl AsRef<Observations> for KnownEntry {
+    fn as_ref(&self) -> &Observations {
+        &self.file.slot
     }
 }
 
-impl Drop for SlotLease {
+impl Clone for KnownEntry {
+    fn clone(&self) -> Self {
+        Self::new(&self.file)
+    }
+}
+
+impl Drop for KnownEntry {
     fn drop(&mut self) {
-        self.publish(0);
+        let lease = &self.file.lease;
+        if self.file.verified && lease.owners.fetch_sub(1, Ordering::AcqRel) == 1 {
+            lease.observation.store(0, Ordering::Release);
+        }
     }
 }
-
-#[derive(Clone)]
-enum KnownEntry {
-    Verified {
-        file: Arc<KnownFile>,
-        lease: Arc<SlotLease>,
-    },
-    /// A caller hint permits conditional reads but cannot satisfy a HEAD.
-    Listed(Arc<KnownFile>),
-}
-
-#[cfg(all(
-    target_pointer_width = "64",
-    not(all(feature = "shuttle", any(test, t4_simulated)))
-))]
-const _: () = assert!(size_of::<KnownEntry>() == 16);
 
 impl KnownEntry {
+    fn new(file: &Arc<KnownFile>) -> Self {
+        if file.verified {
+            file.lease.owners.fetch_add(1, Ordering::Relaxed);
+        }
+        Self {
+            file: Arc::clone(file),
+        }
+    }
+
+    fn publish(&self, observation: u64) {
+        if self.file.verified {
+            self.file
+                .lease
+                .observation
+                .store(observation, Ordering::Release);
+        }
+    }
+
     /// A 304 supports the requested tag. A 412 rules out the requested tag.
     fn on_conditional_error(&self, retirement: PathRetirement<'_>) -> bool {
-        self.file()
+        self.file
             .strong_etag()
-            .is_some_and(|tag| !retirement.matches_meta(tag, self.file().meta.size))
+            .is_some_and(|tag| !retirement.matches_meta(tag, self.file.meta.size))
     }
 
     fn duplicate(
@@ -201,24 +229,16 @@ impl KnownEntry {
         meta: &ObjectMeta,
         attributes: Option<&Attributes>,
     ) -> Option<Arc<KnownFile>> {
-        match self {
-            Self::Verified { file, .. } if file.covers(meta, attributes) => Some(Arc::clone(file)),
-            _ => None,
-        }
+        (self.file.verified && self.file.covers(meta, attributes)).then(|| Arc::clone(&self.file))
     }
 
     fn listed_hit(&self, meta: &ObjectMeta) -> Option<Arc<KnownFile>> {
-        match self {
-            Self::Verified { file, .. } if file.has_bytes_of(meta) => Some(Arc::clone(file)),
-            Self::Listed(file) if file.meta == *meta => Some(Arc::clone(file)),
-            _ => None,
-        }
-    }
-
-    fn file(&self) -> &Arc<KnownFile> {
-        match self {
-            Self::Verified { file, .. } | Self::Listed(file) => file,
-        }
+        let hit = if self.file.verified {
+            self.file.has_bytes_of(meta)
+        } else {
+            self.file.meta == *meta
+        };
+        hit.then(|| Arc::clone(&self.file))
     }
 }
 
@@ -485,9 +505,8 @@ impl KnownFiles {
 
     pub(super) fn get(&self, location: &Path) -> Option<Arc<KnownFile>> {
         self.metas
-            .read(Self::key(location), |entry| match entry {
-                KnownEntry::Verified { file, .. } => Some(Arc::clone(file)),
-                KnownEntry::Listed(_) => None,
+            .read(Self::key(location), |entry| {
+                entry.file.verified.then(|| Arc::clone(&entry.file))
             })
             .flatten()
     }
@@ -507,11 +526,9 @@ impl KnownFiles {
     /// touching `CacheStore` once a newer version is known).
     pub(super) fn can_read_cache(&self, meta: &ObjectMeta) -> bool {
         self.metas
-            .read(Self::key(&meta.location), |entry| match entry {
-                KnownEntry::Verified { file, .. } => Some(file.has_bytes_of(meta)),
-                KnownEntry::Listed(_) => None,
+            .read(Self::key(&meta.location), |entry| {
+                !entry.file.verified || entry.file.has_bytes_of(meta)
             })
-            .flatten()
             .unwrap_or(true)
     }
 
@@ -524,13 +541,10 @@ impl KnownFiles {
         let key = Self::key(location);
         self.metas
             .read(key, |entry| {
-                if entry.file().strong_etag() != Some(expected_e_tag) {
+                if entry.file.strong_etag() != Some(expected_e_tag) {
                     return None;
                 }
-                match entry {
-                    KnownEntry::Verified { file, .. } => Some((Arc::clone(file), false)),
-                    KnownEntry::Listed(file) => Some((Arc::clone(file), true)),
-                }
+                Some((Arc::clone(&entry.file), !entry.file.verified))
             })
             .flatten()
     }
@@ -635,13 +649,13 @@ impl KnownFiles {
             .metas
             .read_with_observation(key, |obs, entry| (obs, entry.clone()));
         let (slot_obs, kind) = match &current {
-            Some((obs, entry @ KnownEntry::Verified { .. })) => {
+            Some((obs, entry)) if entry.file.verified => {
                 if let Some(file) = entry.duplicate(meta, attributes) {
                     return file;
                 }
                 (*obs, SlotKind::Verified)
             }
-            Some((obs, KnownEntry::Listed(_))) => (*obs, SlotKind::Listed),
+            Some((obs, _)) => (*obs, SlotKind::Listed),
             None => (0, SlotKind::Absent),
         };
         let fence = ObservationFence {
@@ -657,8 +671,8 @@ impl KnownFiles {
         }
         let compatible = current
             .map(|(_, entry)| entry)
-            .filter(|entry| entry.file().has_bytes_of(meta));
-        let barrier_gen = if !matches!(&compatible, Some(KnownEntry::Verified { .. })) {
+            .filter(|entry| entry.file.has_bytes_of(meta));
+        let barrier_gen = if compatible.as_ref().is_none_or(|entry| !entry.file.verified) {
             self.retire_cache_paths(Some((key, Self::other_versions(meta))))
         } else {
             0
@@ -667,19 +681,15 @@ impl KnownFiles {
             location,
             meta,
             attributes,
-            compatible.as_ref().map(|entry| entry.file().as_ref()),
+            compatible.as_ref().map(|entry| entry.file.as_ref()),
             barrier_gen,
         );
-        let lease = match compatible {
-            Some(KnownEntry::Verified { lease, .. }) => lease,
-            _ => Arc::new(SlotLease(Arc::clone(&file.observation))),
-        };
+        // Transfer ownership before insertion. Another stripe can evict either entry.
+        let entry = KnownEntry::new(&file);
+        drop(compatible);
         self.metas.insert_observed(key, |obs| {
-            lease.publish(obs);
-            KnownEntry::Verified {
-                file: Arc::clone(&file),
-                lease,
-            }
+            entry.publish(obs);
+            entry
         });
         file
     }
@@ -692,21 +702,18 @@ impl KnownFiles {
         let _writes = self.stripe_for(key).writes.lock();
         let (hit, detached_hint) = self
             .metas
-            .read(key, |entry| {
-                (
-                    entry.listed_hit(&meta),
-                    matches!(entry, KnownEntry::Verified { .. }),
-                )
-            })
+            .read(key, |entry| (entry.listed_hit(&meta), entry.file.verified))
             .unwrap_or_default();
         if let Some(file) = hit {
             return file;
         }
         let file = Arc::new(KnownFile {
+            slot: Observations::default(),
+            verified: false,
             has_strong_etag: Self::single_etag(meta.e_tag.as_deref()).is_some(),
             meta,
             attributes: None,
-            observation: Arc::default(),
+            lease: Arc::default(),
             barrier_gen: AtomicU64::new(0),
             version_hint: VersionHint::new(),
             detached_hint: AtomicBool::new(detached_hint),
@@ -715,9 +722,7 @@ impl KnownFiles {
             return file;
         }
         self.metas
-            .insert_observed(Self::key(&file.meta.location), |_| {
-                KnownEntry::Listed(Arc::clone(&file))
-            });
+            .insert_observed(Self::key(&file.meta.location), |_| KnownEntry::new(&file));
         file
     }
 
@@ -774,14 +779,9 @@ impl KnownFiles {
         let generation = retirement.map_or(0, |scope| self.retire_cache_paths(Some((key, scope))));
         if let Some((obs, entry)) = bumped {
             if generation != 0 {
-                entry
-                    .file()
-                    .barrier_gen
-                    .store(generation, Ordering::Release);
+                entry.file.barrier_gen.store(generation, Ordering::Release);
             }
-            if let KnownEntry::Verified { lease, .. } = entry {
-                lease.publish(obs);
-            }
+            entry.publish(obs);
         }
     }
 
@@ -822,10 +822,7 @@ impl KnownFiles {
     pub(super) fn forget_if_current(&self, file: &Arc<KnownFile>) -> bool {
         let key = Self::key(&file.meta.location);
         let mut writes = self.stripe_for(key).writes.lock();
-        let current = self
-            .metas
-            .read(key, |entry| Arc::ptr_eq(entry.file(), file))
-            == Some(true);
+        let current = self.metas.read(key, |entry| Arc::ptr_eq(&entry.file, file)) == Some(true);
         if current {
             self.apply_path_invalidation(&mut writes, key, MetasMutation::Remove, None);
         }
@@ -848,7 +845,7 @@ impl KnownFiles {
     /// A malformed response contradicts the pin. A different verified version can remain.
     pub(super) fn forget_rejected_read(&self, pinned: &ObjectMeta) {
         self.invalidate_except(&pinned.location, PathRetirement::All, |entry| {
-            matches!(entry, KnownEntry::Verified { file, .. } if !file.has_bytes_of(pinned))
+            entry.file.verified && !entry.file.has_bytes_of(pinned)
         });
     }
 
@@ -894,11 +891,11 @@ impl KnownFiles {
         let mut writes = self.stripe_for(key).writes.lock();
         let compatible = self.metas.read(key, Clone::clone).filter(keep);
         let (action, scope) = match &compatible {
-            Some(KnownEntry::Verified { file, .. }) => (
+            Some(entry) if entry.file.verified => (
                 MetasMutation::BumpCompatibleObservation { verified: true },
-                Self::other_versions(&file.meta),
+                Self::other_versions(&entry.file.meta),
             ),
-            Some(KnownEntry::Listed(_)) => (
+            Some(_) => (
                 MetasMutation::BumpCompatibleObservation { verified: false },
                 retirement,
             ),
