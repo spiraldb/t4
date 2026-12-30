@@ -858,10 +858,10 @@ impl KnownFiles {
         };
         let action = match self.metas.read(key, |entry| {
             // Only an explicit version can connect snapshots across a removal.
-            let same = entry.file.slot.lineage() == Some(lineage)
-                || (file.meta.version.is_some()
-                    && entry.file.meta.version == file.meta.version
-                    && entry.file.matches_untagged(&file.meta));
+            let same = entry.file.matches_untagged(&file.meta)
+                && (entry.file.slot.lineage() == Some(lineage)
+                    || (file.meta.version.is_some()
+                        && entry.file.meta.version == file.meta.version));
             (same, entry.file.verified)
         }) {
             Some((false, verified)) => MetasMutation::BumpCompatibleObservation { verified },

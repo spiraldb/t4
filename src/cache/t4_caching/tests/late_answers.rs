@@ -769,6 +769,44 @@ fn only_a_version_id_connects_untagged_handles_across_an_invalidation() {
 }
 
 #[test]
+fn an_unversioned_refresh_does_not_let_a_failed_handle_forget_a_distinct_version() {
+    TestSchedule::once(|| {
+        let (_dir, cache, store) = cached();
+        let old = Version::new("v1", None, "gzip", 1);
+        let mut unversioned = old.clone();
+        unversioned.meta.version = None;
+        let new = Version::new("v2", None, "zstd", 2);
+        let path = &old.meta.location;
+        store.hold(Some(&old));
+        let handle = block_on(cache.open(path)).unwrap();
+
+        let refresh = |version: &Version| {
+            store.hold(Some(version));
+            let options = GetOptions::new()
+                .with_head(true)
+                .with_if_none_match(Some("other"));
+            assert_eq!(
+                block_on(cache.get_opts(path, options)).unwrap().meta,
+                version.meta
+            );
+        };
+        refresh(&unversioned);
+        let intermediate = block_on(cache.open(path)).unwrap();
+        assert_eq!(intermediate.meta(), &unversioned.meta);
+        refresh(&new);
+        assert_eq!(store.take_asked(), [Asked::Head, Asked::Head, Asked::Head]);
+
+        fail_extent(&handle, &store);
+        assert_eq!(block_on(cache.head(path)).unwrap(), new.meta);
+        assert_eq!(store.take_asked(), [bounded(0..100)]);
+
+        // The unversioned handle still shares the current entry's lineage.
+        fail_extent(&intermediate, &store);
+        assert_eq!(cache.known_files_len(), 0);
+    });
+}
+
+#[test]
 fn a_stripe_collision_does_not_detach_an_unversioned_handle() {
     TestSchedule::once(|| {
         for upgrade in [false, true] {
