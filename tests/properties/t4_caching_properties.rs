@@ -40,6 +40,15 @@ type ActiveInspector = equivalence::NoopCacheInspector;
 struct T4CachingRunner;
 
 impl T4CachingRunner {
+    fn run_in_memory(ops: &[Op]) {
+        use arbtest::arbitrary::Unstructured;
+
+        let scenario =
+            Scenario::arbitrary_bounded(&mut Unstructured::new(&[255; 64]), 1, 0, true).unwrap();
+        assert!(scenario.config().is_memory_only());
+        block_on(EquivalenceHarness::<ActiveInspector>::new(&scenario).run(ops));
+    }
+
     fn run(scenario: &Scenario) {
         let mut harness = EquivalenceHarness::<ActiveInspector>::new(scenario);
         block_on(harness.run(scenario.operations()));
@@ -229,4 +238,108 @@ fn shared_owner_and_client_match_the_reference_model() {
     .size_max(1024)
     .run();
     assert!(completed > 0);
+}
+
+#[test]
+fn failed_copy_retires_the_destination_before_the_next_pinned_read() {
+    use t4_models::{ByteRange, FileName, FileSize, PAGE_SIZE, ReadRequest};
+
+    let file = FileName::new(0);
+    let size = FileSize::new(PAGE_SIZE);
+    for behind in [false, true] {
+        // Step zero retains a warm handle. Each step checks memory before the pinned read.
+        let mut ops = vec![Op::Put { file, size }];
+        if behind {
+            ops.push(Op::PutBehind { file, size });
+        }
+        ops.push(Op::Copy {
+            from: FileName::new(1),
+            to: file,
+        });
+        ops.push(Op::Get(ReadRequest::new(file, ByteRange::Full)));
+        T4CachingRunner::run_in_memory(&ops);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn if_match_can_hit_a_listed_version_from_an_independent_log() {
+    use arbtest::arbitrary::Unstructured;
+    use t4_models::{ByteRange, CacheFileNames, FileName, FileSize, PAGE_SIZE, PolicyChoice};
+
+    // The write goes to disk. Both the pinned probe and the restart probe leave it there.
+    let seed = [0, 0, 0, 0, 0, 0, 1, 1, 1, 0, 1, 0, 0, 1, 0, 0, 0, 1];
+    let scenario = Scenario::arbitrary_bounded(&mut Unstructured::new(&seed), 1, 0, false).unwrap();
+    let config = scenario.config();
+    assert!(config.with_log());
+    assert_eq!(config.disk_files().indices(), &[0]);
+    assert_eq!(config.policy(), &PolicyChoice::Scripted(vec![1, 0, 0]));
+    assert_eq!(config.write_through_limit(), Some(PAGE_SIZE));
+
+    // The generator owns the hint and condition enums.
+    let hint = Op::arbitrary_within(&mut Unstructured::new(&[20, 0, 1]), 1).unwrap();
+    let get = Op::arbitrary_within(&mut Unstructured::new(&[22, 0, 0, 0, 1]), 1).unwrap();
+    let file = FileName::new(0);
+    assert!(matches!(hint, Op::OpenListedHint { file: f, kind } if f == file && kind.stale()));
+    assert!(
+        matches!(get, Op::ConditionalGet { file: f, range: ByteRange::Full, head: false, cond } if f == file && cond.if_match() && cond.stale())
+    );
+    let size = FileSize::new(PAGE_SIZE);
+    let ops = [
+        Op::Put { file, size },
+        Op::Restart {
+            on: Some(CacheFileNames::new(vec![1])),
+        },
+        Op::Put {
+            file,
+            size: FileSize::new(2 * PAGE_SIZE),
+        },
+        Op::Head { file },
+        // The next periodic HEAD and LIST probes run after the conditional GET.
+        Op::Restart {
+            on: Some(CacheFileNames::new(vec![0])),
+        },
+        hint,
+        get,
+    ];
+    let mut harness = EquivalenceHarness::<ActiveInspector>::new(&scenario);
+    block_on(async {
+        for (step, op) in ops.iter().enumerate() {
+            harness.run_step(step, op).await;
+            if matches!(op, Op::OpenListedHint { .. }) {
+                // A miss rejects the old tag and removes its blocks before the conditional GET.
+                let path = object_store::path::Path::from(file.path_str());
+                assert_eq!(harness.cache().known_size(&path).await, Some(PAGE_SIZE));
+            }
+        }
+    });
+}
+
+#[test]
+fn suffix_refreshes_the_etag_after_an_empty_overwrite() {
+    use t4_models::{ByteRange, FileName, FileSize, ReadRequest};
+
+    let file = FileName::new(0);
+    let size = FileSize::new(0);
+    let ops = [
+        Op::Put { file, size },
+        Op::PutBehind { file, size },
+        Op::Get(ReadRequest::new(file, ByteRange::Suffix(1))),
+    ];
+    T4CachingRunner::run_in_memory(&ops);
+}
+
+#[test]
+fn offset_get_preserves_page_offsets_across_stream_windows() {
+    use t4_models::{BLOCK_SIZE, ByteRange, FileName, FileSize, ReadRequest};
+
+    let file = FileName::new(0);
+    let ops = [
+        Op::Put {
+            file,
+            size: FileSize::new(34 * BLOCK_SIZE),
+        },
+        Op::Get(ReadRequest::new(file, ByteRange::Offset(1))),
+    ];
+    T4CachingRunner::run_in_memory(&ops);
 }

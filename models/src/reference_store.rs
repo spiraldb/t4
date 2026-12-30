@@ -32,11 +32,11 @@ pub struct FileState {
     /// last forgot this path or witnessed a newer version: an un-invalidated `KnownFiles` entry
     /// may still serve them.
     stale: Vec<StaleVersion>,
+    /// A caller hint can authorize an If-Match hit without a verified path observation.
+    listed_hint: Option<(String, u64)>,
     /// Every `(e_tag, size)` ever bound on this logical file.
     known_versions: HashSet<(String, u64)>,
-    /// Per-log-slot local retirements across same-boot restarts; switching to a distinct disk
-    /// file-set (`log_slot`) isolates retirements that never touched that log, while a new store
-    /// observation clears the retirement across all slots.
+    /// Each log retains its own retirement history across restarts.
     locally_retired_by_slot: HashMap<u64, HashSet<(String, u64)>>,
 }
 
@@ -65,12 +65,14 @@ impl FileState {
 
     fn forget_cached(&mut self) {
         self.stale.clear();
+        self.listed_hint = None;
         self.observed_by_cache = false;
     }
 
     fn retire_local_on(&mut self, log_slot: u64, rejected_tag: Option<&str>) {
         if let Some(tag) = rejected_tag {
             self.stale.retain(|old| old.e_tag() != Some(tag));
+            self.listed_hint.take_if(|(listed, _)| listed == tag);
         } else {
             self.forget_cached();
         }
@@ -82,6 +84,18 @@ impl FileState {
             .entry(log_slot)
             .or_default()
             .extend(retired.cloned());
+    }
+
+    fn retire_except_current(&mut self, log_slot: u64) {
+        self.stale.clear();
+        self.listed_hint = None;
+        if let Some(current) = &self.current_etag {
+            let retired = self.known_versions.iter().filter(|(tag, _)| tag != current);
+            self.locally_retired_by_slot
+                .entry(log_slot)
+                .or_default()
+                .extend(retired.cloned());
+        }
     }
 
     pub fn stale_etags(&self) -> impl Iterator<Item = &str> + '_ {
@@ -104,12 +118,13 @@ impl FileState {
         &'a self,
         range: &'a ByteRange,
     ) -> impl Iterator<Item = Option<ObjectContent>> + 'a {
-        std::iter::once(self.current).chain(
-            self.stale
-                .iter()
-                .filter(|v| !range.crosses_eof(v.content.size()))
-                .map(|v| Some(v.content)),
-        )
+        std::iter::once(self.current).chain(self.stale_for(range).map(|v| Some(v.content)))
+    }
+
+    fn stale_for<'a>(&'a self, range: &'a ByteRange) -> impl Iterator<Item = &'a StaleVersion> {
+        self.stale
+            .iter()
+            .filter(|v| !range.crosses_eof(v.content.size()))
     }
 
     /// Prefer an externally superseded version. Otherwise use a real retired tag when possible.
@@ -225,9 +240,38 @@ impl ReferenceStore {
     /// example after a partial/cancelled read or an ambiguous `get_range`).
     pub fn mark_observed(&mut self, file: FileName) {
         let state = &mut self.files[file.index()];
-        if state.current.is_some() {
+        if let Some(current) = state.current {
             state.observed_by_cache = true;
+            if let Some(tag) = &state.current_etag
+                && let Some(retired) = state.locally_retired_by_slot.get_mut(&self.active_log_slot)
+            {
+                retired.remove(&(tag.clone(), current.size()));
+            }
         }
+    }
+
+    /// A hint can replace a Listed entry. FIFO eviction can still force a store request.
+    pub fn observe_open_listed_hint(&mut self, file: FileName, e_tag: Option<&str>, size: u64) {
+        let state = &mut self.files[file.index()];
+        state.listed_hint = e_tag
+            .map(|tag| (tag.to_owned(), size))
+            .filter(|key| state.known_versions.contains(key));
+    }
+
+    /// Verified metadata pins the size. A caller hint can serve only a nonempty range within EOF.
+    pub fn allows_stale_if_match(&self, file: FileName, range: &ByteRange, tag: &str) -> bool {
+        let state = self.file(file);
+        if let Some(old) = state.stale.iter().find(|old| old.e_tag() == Some(tag)) {
+            return !state.is_locally_retired_on(self.active_log_slot, tag, old.content.size());
+        }
+        let Some((listed, size)) = &state.listed_hint else {
+            return false;
+        };
+        listed == tag
+            && state.current_etag() != Some(tag)
+            && !state.is_locally_retired_on(self.active_log_slot, tag, *size)
+            && !range.crosses_eof(*size)
+            && range.resolve(*size).is_some_and(|span| !span.is_empty())
     }
 
     /// A single-path read with metadata can install the current version in `KnownFiles`.
@@ -261,24 +305,18 @@ impl ReferenceStore {
         let log_slot = self.active_log_slot;
         let state = &mut self.files[file.index()];
         if state.current_etag.as_deref() == Some(observed_etag) {
-            state.stale.clear();
             if retires_blocks {
-                let retired = state
-                    .known_versions
-                    .iter()
-                    .filter(|(tag, _)| tag != observed_etag)
-                    .cloned();
-                state
-                    .locally_retired_by_slot
-                    .entry(log_slot)
-                    .or_default()
-                    .extend(retired);
+                state.retire_except_current(log_slot);
+            } else {
+                state.stale.clear();
+                state.listed_hint = None;
             }
         } else if let Some(pos) = state
             .stale
             .iter()
             .rposition(|version| version.e_tag() == Some(observed_etag))
         {
+            state.listed_hint = None;
             let drained = state.stale.drain(..pos);
             if retires_blocks {
                 let retired = drained.filter_map(|old| {
@@ -324,37 +362,22 @@ impl ReferenceStore {
         request: &ReadRequest,
         outcome: &ReadOutcome<B>,
     ) {
-        let state = &mut self.files[request.file().index()];
+        let file = request.file();
+        let state = self.file(file);
         let Some(current) = state.current else {
             return;
         };
         if !outcome.matches(Some(current), request.range()) {
             return;
         }
-        state.observed_by_cache = true;
-        match outcome {
-            ReadOutcome::Bytes { .. } => {
-                if !state.stale.iter().any(|stale| {
-                    !request.range().crosses_eof(stale.content.size())
-                        && outcome.matches(Some(stale.content), request.range())
-                }) {
-                    state.stale.clear();
-                }
-            }
-            ReadOutcome::InvalidRange
-                if state
-                    .stale
-                    .iter()
-                    .all(|stale| request.range().crosses_eof(stale.content.size())) =>
-            {
-                state.stale.clear();
-            }
-            _ => {}
+        let unique = !state.stale_for(request.range()).any(|stale| {
+            matches!(outcome, ReadOutcome::InvalidRange)
+                || outcome.matches(Some(stale.content), request.range())
+        });
+        self.mark_observed(file);
+        if unique {
+            self.files[file.index()].retire_except_current(self.active_log_slot);
         }
-    }
-
-    fn forget_local(&mut self, file: FileName) {
-        self.files[file.index()].forget_cached();
     }
 
     /// Applies an adapter `copy(from, to)` and reports whether `succeeded` matches the model.
@@ -368,7 +391,7 @@ impl ReferenceStore {
             self.write_through(to, Some(content));
         } else {
             self.observe_not_found(from);
-            self.forget_local(to);
+            self.files[to.index()].retire_local_on(self.active_log_slot, None);
         }
         succeeded == expected_ok
     }
@@ -404,6 +427,10 @@ impl ReferenceStore {
     /// the backing store, clears its local retirement entry across every log slot.
     pub fn bind_current_etag(&mut self, file: FileName, e_tag: impl Into<String>) {
         let e_tag = e_tag.into();
+        // A repeated HEAD on the store alone cannot put a retired version back in the cache.
+        if self.file(file).current_etag() == Some(&e_tag) {
+            return;
+        }
         if let Some(content) = self.files[file.index()].current {
             self.versions
                 .insert((file.path_str(), e_tag.clone()), content);
@@ -475,6 +502,13 @@ impl ReferenceStore {
             .any(|content| outcome.matches(content, request.range()))
     }
 
+    /// A stale ETag must satisfy the same EOF rule as its bytes, even for empty objects.
+    pub fn allows_path_read_etag(&self, file: FileName, range: &ByteRange, e_tag: &str) -> bool {
+        let state = self.file(file);
+        state.current_etag() == Some(e_tag)
+            || state.stale_for(range).any(|old| old.e_tag() == Some(e_tag))
+    }
+
     /// Returns whether `e_tag` is a permitted version for a newly opened handle on `file` (via
     /// `open` or `open_listed`).
     pub fn allows_opened_etag(&self, file: FileName, e_tag: &str) -> bool {
@@ -488,13 +522,9 @@ impl ReferenceStore {
     /// Returns whether `outcome` is an allowed answer for a read through a `FileHandle` pinned to
     /// `(file, e_tag)`.
     ///
-    /// A pinned handle may never return bytes from a different version. Out-of-bounds or inverted
-    /// ranges fail with `InvalidRange` against the pinned version's size. When `e_tag` was retired
-    /// by a local adapter mutation and not re-established in the backing store, cached hits are
-    /// rejected and the read must fail with `Precondition` or `NotFound`. When `e_tag` is still
-    /// current in the backing store, valid ranges must match that version's bytes; after an
-    /// external overwrite or delete, valid ranges may either return the pinned version's cached
-    /// bytes or fail with `Precondition` / `NotFound`.
+    /// The pinned size determines whether a range is valid. A valid read of the live version
+    /// must return its bytes even if the cache retired its local copy. After an external change,
+    /// the handle can return cached bytes until local retirement or fail with `Precondition` or `NotFound`.
     pub fn allows_pinned_read<B: AsRef<[u8]>>(
         &self,
         file: FileName,
@@ -506,13 +536,12 @@ impl ReferenceStore {
             return false;
         };
         let state = self.file(file);
-        let retired = state.is_locally_retired_on(self.active_log_slot, e_tag, pinned.size());
-        if matches!(outcome, ReadOutcome::Bytes { .. }) {
-            return !retired && outcome.matches(Some(pinned), range);
-        }
-        let still_current = !retired
-            && state.current_etag() == Some(e_tag)
+        let still_current = state.current_etag() == Some(e_tag)
             && state.current().map(ObjectContent::size) == Some(pinned.size());
+        if matches!(outcome, ReadOutcome::Bytes { .. }) {
+            let retired = state.is_locally_retired_on(self.active_log_slot, e_tag, pinned.size());
+            return (still_current || !retired) && outcome.matches(Some(pinned), range);
+        }
         outcome.allows_pinned_error(range, pinned.size(), still_current)
     }
 
@@ -545,5 +574,155 @@ impl ReferenceStore {
             return false;
         };
         !resolved.is_empty() && actual == pinned.bytes(resolved)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_source_retires_cached_bytes_but_preserves_the_live_destination() {
+        let file = FileName::new(0);
+        let missing = FileName::new(1);
+        let range = ByteRange::Bounded(0..16);
+        let mut store = ReferenceStore::new();
+        let original = store.next_content(FileSize::new(64));
+        store.write_through(file, Some(original));
+        store.bind_current_etag(file, "v1");
+        store.observe_refresh(file, "v1");
+        let answer = ReadOutcome::of(Some(original), &range);
+        let bytes = original.bytes(0..16);
+        let cached = |model: &ReferenceStore, allowed| {
+            assert_eq!(
+                model.allows_pinned_memory_hit(file, "v1", 0..16, Some(&bytes)),
+                allowed
+            );
+            assert_eq!(
+                model.expected_version_bytes(b"file-0", "v1", 64, 0..16),
+                allowed.then(|| bytes.clone())
+            );
+        };
+        for mutate in [ReferenceStore::apply_copy, ReferenceStore::apply_rename] {
+            let mut live = store.clone();
+            assert!(mutate(&mut live, missing, file, false));
+            // The harness checks the store after each operation, outside the cache.
+            live.bind_current_etag(file, "v1");
+            cached(&live, false);
+            assert!(live.allows_pinned_read(file, "v1", &range, &answer));
+            assert!(!live.allows_pinned_read(file, "v1", &range, &ReadOutcome::precondition()));
+            assert!(!live.allows_pinned_read(file, "v1", &range, &ReadOutcome::not_found()));
+            live.restart_on(1);
+            cached(&live, true);
+            live.observe_refresh(file, "v1");
+            live.restart_on(0);
+            cached(&live, false);
+            live.observe_refresh(file, "v1");
+            cached(&live, true);
+
+            let mut replaced = store.clone();
+            let current = replaced.next_content(FileSize::new(64));
+            replaced.write_behind(file, Some(current));
+            replaced.bind_current_etag(file, "v2");
+            assert!(mutate(&mut replaced, missing, file, false));
+            assert_eq!(replaced.file(file).current(), Some(current));
+            cached(&replaced, false);
+            assert!(!replaced.allows_pinned_read(file, "v1", &range, &answer));
+            replaced.mark_observed(file);
+            assert!(!replaced.file(file).is_locally_retired_on(0, "v2", 64));
+            cached(&replaced, false);
+        }
+    }
+
+    #[test]
+    fn a_unique_range_answer_retires_superseded_blocks_only_on_its_log() {
+        let file = FileName::new(0);
+        let mut store = ReferenceStore::new();
+        let content = store.next_content(FileSize::new(64));
+        for tag in ["v1", "v2"] {
+            store.write_behind(file, Some(content));
+            store.bind_current_etag(file, tag);
+            store.mark_observed(file);
+        }
+        for range in [0..16, 0..65, 64..65] {
+            let mut model = store.clone();
+            let read = ReadRequest::new(file, ByteRange::Bounded(range.clone()));
+            model.observe_unambiguous_path_read(
+                &read,
+                &ReadOutcome::of(Some(content), read.range()),
+            );
+            assert_eq!(
+                model.file(file).is_locally_retired_on(0, "v1", 64),
+                range.end > 64
+            );
+            assert!(!model.file(file).is_locally_retired_on(1, "v1", 64));
+        }
+        store.observe_listed_refresh(file, "v2", false);
+        assert!(!store.file(file).is_locally_retired_on(0, "v1", 64));
+        store.observe_listed_refresh(file, "v2", true);
+        assert!(store.file(file).is_locally_retired_on(0, "v1", 64));
+    }
+
+    #[test]
+    fn listed_hints_only_allow_nonempty_in_bounds_hits_on_unretired_versions() {
+        let file = FileName::new(0);
+        let mut store = ReferenceStore::new();
+        for (tag, size) in [("empty", 0), ("old", 64), ("current", 64)] {
+            let version = store.next_content(FileSize::new(size));
+            store.write_behind(file, Some(version));
+            store.bind_current_etag(file, tag);
+        }
+        let allows =
+            |model: &ReferenceStore, range| model.allows_stale_if_match(file, &range, "old");
+        assert!(!allows(&store, ByteRange::Full));
+        store.observe_open_listed_hint(file, Some("empty"), 0);
+        assert!(!store.allows_stale_if_match(file, &ByteRange::Full, "empty"));
+        store.observe_open_listed_hint(file, Some("old"), 65);
+        assert!(!allows(&store, ByteRange::Full));
+        store.observe_open_listed_hint(file, Some("old"), 64);
+        assert!(allows(&store, ByteRange::Full));
+        assert!(allows(&store, ByteRange::Bounded(1..64)));
+        assert!(!store.allows_opened_etag(file, "old"));
+        for range in [
+            ByteRange::Bounded(0..65),
+            ByteRange::Bounded(1..1),
+            ByteRange::Suffix(0),
+            ByteRange::Suffix(65),
+            ByteRange::Offset(64),
+        ] {
+            assert!(!allows(&store, range));
+        }
+        store.restart();
+        assert!(!allows(&store, ByteRange::Full));
+        store.observe_open_listed_hint(file, Some("old"), 64);
+        store.observe_precondition(file, "old");
+        store.observe_open_listed_hint(file, Some("old"), 64);
+        assert!(!allows(&store, ByteRange::Full));
+        store.restart_on(1);
+        store.observe_open_listed_hint(file, Some("old"), 64);
+        assert!(allows(&store, ByteRange::Full));
+        store.observe_listed_refresh(file, "current", false);
+        assert!(!allows(&store, ByteRange::Full));
+        store.observe_open_listed_hint(file, Some("old"), 64);
+        assert!(allows(&store, ByteRange::Full));
+        store.observe_refresh(file, "current");
+        assert!(!allows(&store, ByteRange::Full));
+    }
+
+    #[test]
+    fn a_suffix_on_an_empty_object_requires_the_current_etag() {
+        let file = FileName::new(0);
+        let mut store = ReferenceStore::new();
+        for tag in ["v1", "v2"] {
+            let empty = store.next_content(FileSize::new(0));
+            store.write_behind(file, Some(empty));
+            store.bind_current_etag(file, tag);
+            store.mark_observed(file);
+        }
+        assert!(store.allows_path_read_etag(file, &ByteRange::Full, "v1"));
+        for range in [ByteRange::Suffix(0), ByteRange::Suffix(1)] {
+            assert!(!store.allows_path_read_etag(file, &range, "v1"));
+            assert!(store.allows_path_read_etag(file, &range, "v2"));
+        }
     }
 }

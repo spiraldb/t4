@@ -78,6 +78,8 @@ impl CacheInspector for NoopCacheInspector {
 pub(super) struct PathReadResult {
     outcome: ReadOutcome<Bytes>,
     observed_meta: Option<ObjectMeta>,
+    // A joined buffer loses the addresses of the original stream chunks.
+    stream_aligned: Option<bool>,
 }
 
 impl PathReadResult {
@@ -85,6 +87,7 @@ impl PathReadResult {
         Self {
             outcome,
             observed_meta: Some(meta),
+            stream_aligned: None,
         }
     }
 
@@ -244,23 +247,36 @@ impl StoreAdapter {
         PathReadResult {
             outcome: store_error_kind!(error).into(),
             observed_meta: None,
+            stream_aligned: None,
         }
     }
 
     async fn collect_get_result(result: object_store::Result<GetResult>) -> PathReadResult {
-        match result {
-            Ok(got) => {
-                let meta = got.meta.clone();
-                let range = got.range.clone();
-                match got.bytes().await {
-                    Ok(bytes) => {
-                        PathReadResult::with_meta(ReadOutcome::Bytes { range, bytes }, meta)
-                    }
-                    Err(error) => Self::failed_read(&error),
-                }
-            }
-            Err(error) => Self::failed_read(&error),
+        let got = match result {
+            Ok(got) => got,
+            Err(error) => return Self::failed_read(&error),
+        };
+        let meta = got.meta.clone();
+        let range = got.range.clone();
+        let mut chunks = match got.into_stream().try_collect::<Vec<Bytes>>().await {
+            Ok(chunks) => chunks,
+            Err(error) => return Self::failed_read(&error),
+        };
+        let mut offset = range.start;
+        let mut aligned = true;
+        for chunk in &chunks {
+            aligned &= chunk.is_empty() || chunk.as_ptr() as u64 % PAGE_SIZE == offset % PAGE_SIZE;
+            offset += chunk.len() as u64;
         }
+        assert_eq!(offset, range.end, "stream length disagrees with {range:?}");
+        let bytes = if chunks.len() <= 1 {
+            chunks.pop().unwrap_or_default()
+        } else {
+            Bytes::from(chunks.concat())
+        };
+        let mut result = PathReadResult::with_meta(ReadOutcome::Bytes { range, bytes }, meta);
+        result.stream_aligned = Some(aligned);
+        result
     }
 
     /// Executes `request` through `get`, `get_range`, or `get_opts`, retaining zero-copy
@@ -278,6 +294,7 @@ impl StoreAdapter {
                             bytes,
                         },
                         observed_meta: None,
+                        stream_aligned: None,
                     }
                 }
                 Err(error) => Self::failed_read(&error),
@@ -417,15 +434,19 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
             .expect("a cache, but while it is built again")
     }
 
+    pub(super) async fn run_step(&mut self, step: usize, operation: &Op) {
+        self.apply(step, operation).await;
+        self.check_model().await;
+        self.exercise_pinned_handles(step, operation).await;
+        self.check_what_a_kill_keeps(operation).await;
+        if let Some(in_use) = self.at_rest(operation) {
+            self.check_policy_can_pick(&in_use, operation);
+        }
+    }
+
     pub(super) async fn run(&mut self, operations: &[Op]) {
         for (step, operation) in operations.iter().enumerate() {
-            self.apply(step, operation).await;
-            self.check_model().await;
-            self.exercise_pinned_handles(step, operation).await;
-            self.check_what_a_kill_keeps(operation).await;
-            if let Some(in_use) = self.at_rest(operation) {
-                self.check_policy_can_pick(&in_use, operation);
-            }
+            self.run_step(step, operation).await;
         }
         #[cfg(unix)]
         if let Some(last_restart) = operations
@@ -629,13 +650,14 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
         };
         let expected = self.store.get_opts(&path, opts.clone()).await;
         let answer = self.cache().get_opts(&path, opts.clone()).await;
-        // A verified If-Match body can still use a cached version after an external write.
-        let pinned = !head && if_match && state.stale_etags().any(|old| old == tag);
+        let pinned = !head && if_match && self.model.allows_stale_if_match(file, range, &tag);
         match answer {
             Ok(got) => {
                 opts.check_preconditions(&got.meta).unwrap();
                 let observed = got.meta.e_tag.clone().unwrap();
-                if !pinned {
+                if pinned {
+                    assert_eq!(observed, tag);
+                } else {
                     assert_eq!(got.meta, expected.unwrap().meta);
                 }
                 let version = self.model.version(path.as_ref(), &observed).unwrap();
@@ -775,9 +797,11 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
     }
 
     /// Take caller pins immediately before teardown. Other steps check quiescence with no pins.
-    async fn retain_slices(&self) -> Vec<(Bytes, Vec<u8>, u64)> {
+    async fn retain_slices(&mut self) -> Vec<(Bytes, Vec<u8>, u64)> {
         let mut pins = Vec::new();
-        for (file, state) in self.model.files() {
+        for index in 0..FileName::COUNT {
+            let file = FileName::new(index);
+            let state = self.model.file(file);
             let Some(version) = state.current() else {
                 continue;
             };
@@ -789,6 +813,8 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
             let start = (version.size() - 1).min(37);
             let range = start..version.size().min(start + PAGE_SIZE);
             let bytes = handle.read(range.clone(), None).await.unwrap();
+            self.model
+                .observe_refresh(file, handle.meta().e_tag.as_deref().unwrap());
             pins.push((bytes, version.bytes(range), start));
             if pins.len() == 4 {
                 break;
@@ -1085,9 +1111,8 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
                 let Ok(mut meta) = self.store.head(&path).await else {
                     return;
                 };
-                let state = self.model.file(file);
                 if kind.stale() {
-                    if let Some((tag, size)) = state.stale_hint() {
+                    if let Some((tag, size)) = self.model.file(file).stale_hint() {
                         meta.e_tag = Some(tag.to_owned());
                         meta.size = size;
                     } else {
@@ -1105,6 +1130,9 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
                     meta.e_tag = None;
                 }
                 let handle = self.cache().open_listed(meta.clone());
+                self.model
+                    .observe_open_listed_hint(file, meta.e_tag.as_deref(), meta.size);
+                let state = self.model.file(file);
                 assert_eq!(handle.meta().e_tag, meta.e_tag);
                 assert_eq!(handle.meta().size, meta.size);
                 let span = 0..PAGE_SIZE;
@@ -1143,7 +1171,7 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
                     assert!(hit.is_none());
                     assert!(outcome.matches(state.current(), &ByteRange::Bounded(span)));
                 }
-                if !kind.stale() {
+                if !kind.stale() && matches!(outcome, ReadOutcome::Bytes { .. }) {
                     self.model.mark_observed(file);
                 }
             }
@@ -1276,7 +1304,8 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
             );
             if let Some(e_tag) = meta.e_tag.as_deref() {
                 assert!(
-                    self.model.allows_opened_etag(read.file(), e_tag),
+                    self.model
+                        .allows_path_read_etag(read.file(), read.range(), e_tag),
                     "{read:?} returned disallowed ETag {e_tag}; the model: {:?}",
                     self.model.file(read.file())
                 );
@@ -1307,7 +1336,10 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
         if self.model.file(read.file()).stale().is_empty()
             && let ReadOutcome::Bytes { range, bytes } = &result.outcome
         {
-            PageAlignment::assert_offset(bytes, range.start, "T4Caching path read");
+            match result.stream_aligned {
+                Some(aligned) => assert!(aligned, "{read:?} returned a misaligned stream chunk"),
+                None => PageAlignment::assert_offset(bytes, range.start, "T4Caching path read"),
+            }
         }
     }
 
