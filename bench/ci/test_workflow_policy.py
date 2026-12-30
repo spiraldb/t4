@@ -18,6 +18,8 @@ if __package__:
 
 import compare
 import inventory
+import nvme
+from test_support import run_suite
 
 WORKFLOW = Path(__file__).resolve().parents[2] / ".github/workflows/benchmarks.yml"
 
@@ -64,6 +66,26 @@ class TestComparisonPolicy(unittest.TestCase):
 
 @unittest.skipUnless(WORKFLOW.is_file(), "requires repo workflow files")
 class TestWorkflowPolicy(unittest.TestCase):
+    def test_paired_preconditioning_matches_retention(self) -> None:
+        step = WORKFLOW.read_text().split("- name: Precondition paired NVMe drives", 1)[1].split("- name:", 1)[0]
+        script = textwrap.dedent(step.split("run: |", 1)[1])
+        fake_sudo = 'sudo() { printf "%s\\n" "$@"; }\n'
+        for keep, minimum in (
+            ("true", nvme.MIN_PAIRED_KEEP_TEMP_FREE_GIB),
+            ("false", nvme.MIN_KEEP_TEMP_FREE_GIB),
+            (None, nvme.MIN_KEEP_TEMP_FREE_GIB),
+        ):
+            with self.subTest(keep=keep):
+                env = dict(os.environ, RUNNER_TEMP="/tmp", T4_BENCH_PRECONDITION_DIRS="/a:/b")
+                env.pop("T4_BENCH_KEEP_TEMP_DIRS", None)
+                if keep is not None:
+                    env["T4_BENCH_KEEP_TEMP_DIRS"] = keep
+                cmd = subprocess.check_output(["bash", "-c", fake_sudo + script], env=env, text=True).splitlines()
+                args = run_suite.build_parser().parse_args(cmd[cmd.index("precondition-nvme") :])
+                self.assertEqual(args.nvme_dirs, "/a:/b")
+                self.assertTrue(args.require_preconditioned)
+                self.assertEqual(args.min_free_after_gib, minimum)
+
     def test_workflow_checks_labels_build_order_and_comparison_suite(self) -> None:
         main = WORKFLOW.read_text()
         self.assertEqual(main.count('--expected-suite "$SUITE"'), 2)

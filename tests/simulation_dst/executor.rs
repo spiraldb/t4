@@ -80,7 +80,6 @@ impl LocalExecutor {
         }
     }
 
-    #[cfg(feature = "object-store")]
     pub(super) fn simulation(&self) -> &Simulation {
         &self.sim
     }

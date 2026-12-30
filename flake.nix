@@ -371,7 +371,10 @@
                   postBuild = ''
                     cargoWithProfile clippy ${commonArgs.cargoExtraArgs} --all-targets -- -D warnings
                     cargoWithProfile clippy ${commonArgs.cargoExtraArgs} --no-default-features --all-targets -- -D warnings
+                    cargoWithProfile clippy ${commonArgs.cargoExtraArgs} --no-default-features --features simulation --all-targets -- -D warnings
                     cargoWithProfile clippy ${commonArgs.cargoExtraArgs} --no-default-features --features shuttle --all-targets -- -D warnings
+                  '' + pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
+                    cargoWithProfile clippy ${commonArgs.cargoExtraArgs} --no-default-features --features io-uring --all-targets -- -D warnings
                   '';
                 }
               );
@@ -382,8 +385,9 @@
                   cargoTestExtraArgs = "--features __fuzz";
                   postBuild = ''
                     cargoWithProfile test ${commonArgs.cargoExtraArgs} --no-default-features
+                    cargoWithProfile test ${commonArgs.cargoExtraArgs} --test properties
                     cargoWithProfile test ${commonArgs.cargoExtraArgs} --features simulation --lib
-                    cargoWithProfile test ${commonArgs.cargoExtraArgs} --features simulation,__fuzz --test simulation_dst
+                    cargoWithProfile test ${commonArgs.cargoExtraArgs} --features simulation --test simulation_dst
                     cargoWithProfile test --locked --offline --package t4-models
                   '';
                 }
@@ -488,7 +492,7 @@
                     cargoWithProfile test --locked --offline --package t4-bench --features query-bench --all-targets
                     cargoWithProfile clippy --locked --offline --package t4 --no-default-features --features object-store --all-targets -- -D warnings
                     cargoWithProfile test --locked --offline --package t4 --no-default-features --features object-store --lib
-                    RUSTFLAGS="--cfg t4_simulated" cargoWithProfile clippy --locked --offline --package t4-fuzz --bins -- -D warnings
+                    RUSTFLAGS="--cfg t4_simulated" cargoWithProfile clippy --locked --offline --package t4-fuzz --all-targets -- -D warnings
                     EPHYRA_SEED=1 EPHYRA_TESTS=20000 cargoWithProfile test --locked --offline --package t4-ephyra
                     cargo deny --config deny.toml --workspace --offline check bans licenses sources
                   '';
