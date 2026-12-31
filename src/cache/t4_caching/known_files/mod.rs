@@ -52,19 +52,22 @@ use crate::io::sync::atomic::Ordering;
 use crate::io::waker_relay::WakerRelay;
 
 /// RFC 9110 section 8.8.3 permits commas inside a quoted opaque tag.
-/// Some stores also use a single bare token.
+/// For store compatibility, accept a bare token or spaces and tabs inside quotes.
 pub(super) struct EntityTag;
 
 impl EntityTag {
     fn strong(tag: &str) -> bool {
-        let opaque = match tag.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
-            Some(opaque) => opaque,
+        let (opaque, quoted) = match tag.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+            Some(opaque) => (opaque, true),
             None if tag.is_empty() || tag == "*" || tag.starts_with("W/") || tag.contains(',') => {
                 return false;
             }
-            None => tag,
+            None => (tag, false),
         };
-        opaque.bytes().all(|b| b > b' ' && b != b'"' && b != 127)
+        opaque.bytes().all(|b| match b {
+            b' ' | b'\t' => quoted,
+            _ => b > b' ' && b != b'"' && b != 127,
+        })
     }
 
     pub(super) fn matches(condition: &str, response: Option<&str>) -> bool {

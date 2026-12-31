@@ -488,7 +488,14 @@ fn open_listed_retains_live_verified_across_get_opts_attributes_upgrade() {
 
 #[test]
 fn strong_etags_agree_for_pins_and_if_match_lists() {
-    for tag in [r#""a,b""#, r#""""#, "bare", r#""é""#] {
+    for tag in [
+        r#""a,b""#,
+        r#""""#,
+        "bare",
+        r#""é""#,
+        r#""never written""#,
+        "\"a\tb\"",
+    ] {
         assert_eq!(KnownFiles::single_etag(Some(tag)), Some(tag));
         assert!(EntityTag::matches(
             &format!("W/\"old\", {tag}, other"),
@@ -505,13 +512,35 @@ fn strong_etags_agree_for_pins_and_if_match_lists() {
         "a\"b",
         "\"a\"b\"",
         "W/\"x\"",
-        "\"bad tag\"",
+        r#""a", "b""#,
+        " \"x\"",
         "\"bad\x01tag\"",
+        "\"bad\x7ftag\"",
+        "\"bad\ntag\"",
     ] {
         assert_eq!(KnownFiles::single_etag(Some(tag)), None);
         assert!(!EntityTag::matches(&format!("other, {tag}"), Some(tag)));
     }
     assert!(!EntityTag::matches(r#""a,b", "c""#, Some("b")));
+}
+
+#[test]
+fn a_failed_if_match_with_quoted_whitespace_preserves_a_different_verified_tag() {
+    TestSchedule::once(|| {
+        let known = KnownFiles::with_capacity(NonZeroUsize::MIN);
+        let meta = verified("current");
+        let path = &meta.location;
+        let live = known.remember_meta(&meta, &known.before(path));
+        for tag in [r#""never written""#, "\"never\twritten\""] {
+            let options = GetOptions::new().with_if_match(Some(tag));
+            let error = options.check_preconditions(&meta).unwrap_err();
+            assert!(matches!(error, object_store::Error::Precondition { .. }));
+            let before = live.live_observation();
+            assert!(known.forget_on_error(path, &options, &error));
+            assert!(Arc::ptr_eq(&known.get(path).unwrap(), &live));
+            assert!(live.live_observation() > before);
+        }
+    });
 }
 
 #[test]
