@@ -10,6 +10,7 @@ use std::task::Poll;
 use std::task::Waker;
 use std::time::Duration;
 
+#[cfg(feature = "object-store")]
 use bytes::Bytes;
 
 use super::super::ClientRetirements;
@@ -31,6 +32,7 @@ use crate::cache::cache_stores::shared::spin_wait::SpinWait;
 use crate::cache::policy::Io;
 use crate::cache::policy::IoEvent;
 use crate::cache::policy::ReadPolicy;
+#[cfg(feature = "object-store")]
 use crate::cache::storage::PathTable;
 use crate::io::error::Error;
 use crate::io::error::Result;
@@ -362,6 +364,7 @@ impl OwnerConnection {
         }
     }
 
+    #[cfg(feature = "object-store")]
     pub(in crate::cache::cache_stores::shared) async fn known_size(
         &self,
         path: &[u8],
@@ -383,6 +386,7 @@ impl OwnerConnection {
             .map(|_| ())
     }
 
+    #[cfg(feature = "object-store")]
     async fn size_request(&self, frame: impl FnOnce(u64) -> ClientFrame) -> Result<Option<u64>> {
         let waiting = self.calls.wait()?;
         let request = frame(waiting.number);
@@ -507,6 +511,7 @@ struct CallTable {
 
 enum PendingRetirement {
     StartRead(RetirementReceipt),
+    #[cfg(feature = "object-store")]
     KnownSize(RetirementReceipt),
 }
 
@@ -519,6 +524,7 @@ impl PendingRetirement {
                 | OwnerFrame::Uncacheable { .. }
                 | OwnerFrame::Failed { .. },
             ) => Some(receipt),
+            #[cfg(feature = "object-store")]
             (Self::KnownSize(receipt), OwnerFrame::KnownSize { .. }) => Some(receipt),
             _ => None,
         }

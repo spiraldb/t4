@@ -187,11 +187,6 @@ impl ObjectCache {
         self.tiers.paths.capacity().get()
     }
 
-    #[cfg(feature = "object-store")]
-    pub(in crate::cache) fn paths_capacity(&self) -> NonZeroUsize {
-        self.tiers.paths.capacity()
-    }
-
     #[cfg(all(unix, test, feature = "object-store"))]
     pub(in crate::cache) fn pending_log_metadata_counts(&self) -> (usize, usize) {
         self.tiers
@@ -316,6 +311,7 @@ impl ObjectCache {
         }
     }
 
+    #[cfg(any(unix, feature = "object-store"))]
     pub(in crate::cache) fn known_size(&self, path: &[u8]) -> Option<u64> {
         self.tiers.paths.known_size(path)
     }

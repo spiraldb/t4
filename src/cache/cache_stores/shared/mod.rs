@@ -59,6 +59,7 @@ pub(in crate::cache) struct SharedCacheStore {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Probe {
     Read,
+    #[cfg(feature = "object-store")]
     Size,
     #[cfg(feature = "object-store")]
     Barrier(u64),
@@ -947,6 +948,7 @@ impl SharedCacheStore {
         }
     }
 
+    #[cfg(feature = "object-store")]
     pub(super) async fn known_size(&self, path: &[u8]) -> Option<u64> {
         match self.role.server(Probe::Size).await {
             Server::Owned(store) => store.local_cache().known_size(path),
