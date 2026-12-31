@@ -67,7 +67,7 @@ struct Cache {
 struct CacheResources {
     cache: Cache,
     #[cfg(feature = "object-store")]
-    known_files_capacity: NonZeroUsize,
+    max_tracked_paths: Option<NonZeroUsize>,
     #[cfg(feature = "object-store")]
     write_through_limit: u64,
 }
@@ -280,7 +280,8 @@ impl<T> CacheBuilder<T> {
     /// The metadata cache uses strict FIFO order.
     ///
     /// The limit must exceed zero. The path index defaults to `max(65_536, 4 * total_chunks)`.
-    /// The metadata cache in `T4Caching` defaults to [`Self::DEFAULT_MIN_TRACKED_PATHS`] (`65_536`).
+    /// The `T4Caching` metadata cache uses the same default for local caches and shared owners.
+    /// A connected shared client defaults to [`Self::DEFAULT_MIN_TRACKED_PATHS`] (`65_536`) until it takes ownership.
     pub fn with_max_tracked_paths(mut self, max_paths: usize) -> Self {
         self.max_tracked_paths = Some(max_paths);
         self
@@ -408,10 +409,6 @@ impl<T> CacheBuilder<T> {
         self
     }
 
-    #[cfg_attr(
-        feature = "object-store",
-        expect(clippy::expect_used, reason = "The default path limit is positive.")
-    )]
     pub fn build(mut self) -> crate::Result<T> {
         let memory_chunks = Self::chunks(self.memory_capacity)?;
         if self.bypass_below > 0 && self.placement.is_some() {
@@ -463,11 +460,6 @@ impl<T> CacheBuilder<T> {
             )?),
             None => None,
         };
-        #[cfg(feature = "object-store")]
-        let known_files_capacity = max_tracked_paths.unwrap_or_else(|| {
-            NonZeroUsize::new(Self::DEFAULT_MIN_TRACKED_PATHS)
-                .expect("default tracked paths is non-zero")
-        });
         let queue_depth = NonZeroU32::new(self.queue_depth)
             .ok_or(crate::Error::InvalidArgument("queue depth must be > 0"))?;
         if let Some(timeout) = self.in_flight_wait_timeout {
@@ -538,7 +530,7 @@ impl<T> CacheBuilder<T> {
                 reads,
             },
             #[cfg(feature = "object-store")]
-            known_files_capacity,
+            max_tracked_paths,
             #[cfg(feature = "object-store")]
             write_through_limit: self.write_through_limit.unwrap_or(0),
         }))
@@ -585,8 +577,18 @@ impl<T> fmt::Debug for CacheBuilder<T> {
 
 impl Cache {
     #[cfg(feature = "object-store")]
-    fn known_files(&self, capacity: NonZeroUsize) -> known_files::KnownFiles {
-        known_files::KnownFiles::new(capacity, Arc::downgrade(&self.cache_store))
+    #[expect(clippy::expect_used, reason = "The default path limit is positive.")]
+    fn known_files(&self, max_tracked_paths: Option<NonZeroUsize>) -> known_files::KnownFiles {
+        let store = Arc::downgrade(&self.cache_store);
+        if let Some(limit) =
+            max_tracked_paths.or_else(|| self.local_cache().map(ObjectCache::paths_capacity))
+        {
+            return known_files::KnownFiles::new(limit, store);
+        }
+        let initial = NonZeroUsize::new(PathTable::DEFAULT_MIN_CAPACITY)
+            .expect("default tracked paths is non-zero");
+        known_files::KnownFiles::new(initial, store)
+            .with_promoted_capacity(self.cache_store.shared_paths_capacity())
     }
 
     pub(super) async fn known_size(&self, path: &[u8], e_tag: Option<&str>) -> Option<u64> {

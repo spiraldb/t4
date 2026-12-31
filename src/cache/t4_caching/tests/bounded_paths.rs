@@ -1653,3 +1653,58 @@ fn known_files_scale_with_tier_chunks_unless_the_builder_sets_a_limit() {
         assert_eq!(limited.known_files_capacity(), 3);
     });
 }
+
+#[cfg(not(feature = "shuttle"))]
+#[test]
+fn shared_client_uses_the_local_path_limit_after_takeover() {
+    for limit in [None, Some(128)] {
+        let dir = CacheDirectory::new();
+        let inner = Arc::new(CountingStore::default());
+        let build = || {
+            let builder = T4Caching::builder(Arc::<CountingStore>::clone(&inner))
+                .with_memory_capacity(2 * MIB)
+                .with_disk_file(dir.path().join("large"), 16_384 * MIB)
+                .with_direct_io(false)
+                .with_multiprocess_sharing();
+            match limit {
+                Some(paths) => builder.with_max_tracked_paths(paths),
+                None => builder,
+            }
+            .build()
+            .unwrap()
+        };
+        let owner = build();
+        let client = build();
+        let store = client.cache_store();
+        let initial = limit.unwrap_or(65_536);
+        let expected = limit.unwrap_or(4 * (16_384 + 2));
+        assert_eq!(owner.known_files_capacity(), expected);
+        assert!(store.local_cache().is_none());
+        assert_eq!(client.known_files_capacity(), initial);
+
+        drop(owner);
+        let probe = Path::from("probe");
+        wait_until(
+            || {
+                let _ = block_on(client.known_size(&probe));
+                store.local_cache().is_some()
+            },
+            "client takes over ownership",
+        );
+        assert_eq!(client.known_files_capacity(), expected);
+        assert_eq!(
+            store.local_cache().unwrap().paths_capacity().get(),
+            expected
+        );
+
+        put(inner.as_ref(), &probe, &Bytes::from_static(b"x"));
+        let meta = block_on(inner.head(&probe)).unwrap();
+        for index in 0..=initial {
+            client.open_listed(ObjectMeta {
+                location: Path::from(index.to_string()),
+                ..meta.clone()
+            });
+        }
+        assert_eq!(client.known_files_len(), (initial + 1).min(expected));
+    }
+}
