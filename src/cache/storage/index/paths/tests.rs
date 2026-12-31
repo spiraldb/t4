@@ -43,10 +43,9 @@ fn only_matching_reads_and_writes_earn_a_second_chance() {
         assert_eq!(table.known_size(b"a"), Some(64));
         assert_eq!(table.find(b"a", "v2", 64), None);
         assert_eq!(table.find(b"a", "v1", 65), None);
-        let (version_c, retired) = table.name_for_write(b"c", "v1", 64);
+        let (version_c, retired) = table.name(b"c", "v1", 64);
         assert_eq!(retired.evicted(), Some(version_a.id()));
         assert_eq!(table.eviction_pass(), 0);
-        let version_c = version_c.unwrap().0;
         let hint = table.write_hint(version_c);
         let entry = table.version_meta(version_c.id()).unwrap();
         assert!(entry.referenced.load(Ordering::Relaxed));
@@ -57,16 +56,9 @@ fn only_matching_reads_and_writes_earn_a_second_chance() {
         );
         let generation = entry.fifo_gen;
         assert_eq!(table.find(b"b", "v1", 64), Some(version_b));
-        let (version_d, retired) = table.name_for_write(b"d", "v1", 64);
+        let (version_d, retired) = table.name(b"d", "v1", 64);
         assert_eq!(retired.evicted(), Some(version_b.id()));
-        assert_eq!(
-            table
-                .write_hint(version_d.unwrap().0)
-                .load_unpacked()
-                .unwrap()
-                .2,
-            1
-        );
+        assert_eq!(table.write_hint(version_d).load_unpacked().unwrap().2, 1);
         assert_eq!(table.eviction_pass(), 1);
         assert!(!entry.referenced.load(Ordering::Relaxed));
         assert_eq!(
@@ -91,7 +83,7 @@ fn adoption_gives_a_persisted_version_a_second_chance() {
         assert_eq!(table.adopt(b"a", "v1", a), Some((a, None)));
         let (b, _) = table.stage_read(b"b", "v1", 64).unwrap();
         assert!(table.commit_provisional(b"b", "v1", b).0);
-        let (_, retired) = table.name_for_write(b"c", "v1", 64);
+        let (_, retired) = table.name(b"c", "v1", 64);
         assert_eq!(retired.evicted(), Some(b.id()));
         assert!(table.contains_id(a.id()));
     });
@@ -426,9 +418,8 @@ fn provisional_stage_preserves_committed_coalesces_misses_and_honors_forget() {
 
         let (early_e1, is_prov) = table.stage_read(b"e", "v1", 100).unwrap();
         assert!(is_prov);
-        let (outcome_e2, retired_e) = table.name_for_write(b"e", "v2", 200);
-        let (named_e2, naming) = outcome_e2.unwrap();
-        assert!(naming.has_fresh_id() && named_e2.id() > early_e1.id());
+        let (named_e2, retired_e) = table.name(b"e", "v2", 200);
+        assert!(named_e2.id() > early_e1.id());
         assert_eq!(retired_e.as_slice(), &[early_e1.id()]);
         assert!(!table.commit_provisional(b"e", "v1", early_e1).0);
         assert_eq!(table.find(b"e", "v2", 200), Some(named_e2));
@@ -464,26 +455,51 @@ fn provisional_capacity_limits() {
     });
 }
 
-#[cfg(not(loom))]
 #[test]
-fn write_hits_retire_unused_provisionals_and_preserve_the_last_id() {
+fn tagged_admission_promotes_and_reuses_the_last_id() {
     TestSchedule::once(|| {
         let table = PathTable::new();
-        table.resume_ids_at(FileVersionId::LIMIT - 2);
-        let (unused, _) = table.stage_read(b"a", "v1", 64).unwrap();
-        let restored = FileVersion::named(FileVersionId::new(1), 64).unwrap();
-        table.adopt(b"a", "v1", restored).unwrap();
-        let (hit, retired) = table.name_for_write(b"a", "v1", 64);
-        assert_eq!(hit, Ok((restored, WriteNaming::Existing)));
-        assert_eq!(retired.as_slice(), &[unused.id()]);
-        assert_eq!(table.name_for_write(b"a", "v1", 64).0, hit);
-        assert_eq!(table.next_id(), FileVersionId::LIMIT - 1);
-
-        let (last, _) = table.stage_read(b"a", "v2", 64).unwrap();
-        let (promoted, retired) = table.name_for_write(b"a", "v2", 64);
-        assert_eq!(promoted, Ok((last, WriteNaming::PromotedProvisional)));
-        assert_eq!(retired.as_slice(), &[restored.id()]);
+        let old = id_of(&table, "p", "v1", 64);
+        let (other, _) = table.stage_read(b"p", "v2", 32).unwrap();
+        let (immutable, _) = table.stage_read(b"\xffp", "", 64).unwrap();
+        table.resume_ids_at(FileVersionId::LIMIT - 1);
+        let (pending, _) = table.stage_read(b"p", "v2", 64).unwrap();
+        let admit_tagged = || table.admit_committed(b"p", "v2", 64, Some(b"\xffp"), true);
+        let (promoted, retired) = admit_tagged();
+        assert_eq!(promoted, Ok(pending));
+        assert_eq!(retired.as_slice(), &[immutable.id(), other.id(), old]);
+        assert!(!table.commit_provisional(b"p", "v2", other).0);
+        assert!(!table.commit_provisional(b"\xffp", "", immutable).0);
+        assert!(!table.commit_provisional(b"p", "v2", pending).0);
+        let (hit, retired) = admit_tagged();
+        assert_eq!(hit, Ok(pending));
+        assert!(retired.as_slice().is_empty());
+        assert_eq!(table.find(b"p", "v2", 64), Some(pending));
         assert_eq!(table.next_id(), FileVersionId::LIMIT);
+        table.check_at_rest().unwrap();
+    });
+}
+
+#[test]
+fn committed_replacement_retires_matching_reads_even_at_id_exhaustion() {
+    TestSchedule::once(|| {
+        let table = PathTable::new();
+        let original = id_of(&table, "p", "v1", 64);
+        let (pending, _) = table.stage_read(b"p", "v2", 64).unwrap();
+        let (new, retired) = table.admit_committed(b"p", "v2", 64, None, false);
+        let new = new.unwrap();
+        assert!(new.id() > pending.id());
+        assert_eq!(retired.as_slice(), &[pending.id(), original]);
+        assert!(!table.commit_provisional(b"p", "v2", pending).0);
+
+        let (other, _) = table.stage_read(b"p", "v3", 64).unwrap();
+        table.resume_ids_at(FileVersionId::LIMIT);
+        let (result, retired) = table.admit_committed(b"p", "v2", 64, None, false);
+        assert_eq!(result, Err(UncacheableObject::VersionIdsExhausted));
+        assert_eq!(retired.as_slice(), &[other.id(), new.id()]);
+        assert!(table.find(b"p", "v2", 64).is_none());
+        assert!(!table.commit_provisional(b"p", "v3", other).0);
+        table.check_at_rest().unwrap();
     });
 }
 
@@ -502,17 +518,13 @@ fn mint_id_degrades_gracefully_at_max_file_version_id_without_panicking() {
 
         // Existing committed hits continue working without minting a new ID.
         assert_eq!(table.stage_read(b"last", "v1", 64), Ok((last, false)));
-        let (hit, retired) = table.name_for_write(b"last", "v1", 64);
-        assert_eq!(hit, Ok((last, WriteNaming::Existing)));
-        assert!(retired.as_slice().is_empty());
-
         // Subsequent misses and overwrites bypass cleanly without panicking or leaving stale
         // versions behind.
         assert_eq!(
             table.stage_read(b"overflow", "v1", 64),
             Err(UncacheableObject::VersionIdsExhausted)
         );
-        let (exhausted, retired) = table.name_for_write(b"last", "v2", 64);
+        let (exhausted, retired) = table.admit_committed(b"last", "v2", 64, None, true);
         assert_eq!(exhausted, Err(UncacheableObject::VersionIdsExhausted));
         assert_eq!(retired.as_slice(), &[last.id()]);
         assert_eq!(table.find(b"last", "v1", 64), None);

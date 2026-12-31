@@ -35,6 +35,10 @@ impl TinyClockDstWorkload {
         }
     }
 
+    fn object_version(tag: Option<&str>) -> t4::ObjectVersion {
+        tag.map_or(t4::ObjectVersion::Immutable, t4::ObjectVersion::from)
+    }
+
     fn object_size(path_idx: usize) -> u64 {
         // Ensure index 0 is 0-byte and the remaining 6 paths cover 4097, BLOCK + 137, 2 * BLOCK + 4095.
         if path_idx == 0 {
@@ -200,12 +204,12 @@ impl TinyClockDstWorkload {
         assert_eq!(sim.file_device("drive1/b.cache").unwrap(), 1);
 
         // The hot block and three cold files fit in the path FIFO. Only CLOCK can evict it.
-        let hot_file = cache.open(Self::path_name(1), Some("v1".into()), 4097);
+        let hot_file = cache.open(Self::path_name(1), "v1", 4097);
         drop(exec.drive(hot_file.read(0..4097, None)).unwrap());
         for index in [2, 3, 5] {
             let path = Self::path_name(index);
             let size = Self::object_size(index);
-            let cold = cache.open(&path, Some("v1".into()), size);
+            let cold = cache.open(&path, "v1", size);
             for start in (0..size).step_by(BLOCK as usize) {
                 let gets = store.gets();
                 assert!(hot_file.try_read_memory(0..4097).is_some());
@@ -256,7 +260,7 @@ impl TinyClockDstWorkload {
                     let size = Self::object_size(path_idx);
                     let path = Self::path_name(path_idx);
                     let version = Self::VERSIONS[active_ver[path_idx]];
-                    let file = cache.open(path.as_str(), version.map(str::to_owned), size);
+                    let file = cache.open(path.as_str(), Self::object_version(version), size);
                     if size == 0 {
                         assert!(file.try_read_memory(0..1).is_none());
                         let err = exec.drive(file.read(0..1, None)).unwrap_err();
@@ -297,7 +301,7 @@ impl TinyClockDstWorkload {
                         let pin_version = Self::VERSIONS[active_ver[pin_idx]];
                         let sz = Self::object_size(pin_idx);
                         let pin_file =
-                            cache.open(pin_path.as_str(), pin_version.map(str::to_owned), sz);
+                            cache.open(pin_path.as_str(), Self::object_version(pin_version), sz);
                         if let Some(mem) = pin_file.try_read_memory(0..sz.min(4096)) {
                             pins.push((
                                 mem,
@@ -313,7 +317,7 @@ impl TinyClockDstWorkload {
                     let r2 = Self::pick_range(&mut rng, size);
                     let c1 = r1.start..r1.end.min(size);
                     let c2 = r2.start..r2.end.min(size);
-                    let f1 = cache.open(path.as_str(), version.map(str::to_owned), size);
+                    let f1 = cache.open(path.as_str(), Self::object_version(version), size);
                     let f2 = f1.clone();
                     let outs = exec.drive_all(vec![
                         Box::pin(async move { f1.read(r1, None).await.unwrap() }),
@@ -346,7 +350,7 @@ impl TinyClockDstWorkload {
                     let clamped = range.start..range.end.min(size);
                     let polls = 1 + (rng.next_u64() % 3) as usize;
                     {
-                        let file = cache.open(path.as_str(), version.map(str::to_owned), size);
+                        let file = cache.open(path.as_str(), Self::object_version(version), size);
                         let mut fut = std::pin::pin!(file.read(range, None));
                         let (_flag, waker) = TestWaker::flag();
                         let mut cx = Context::from_waker(&waker);
@@ -394,8 +398,11 @@ impl TinyClockDstWorkload {
                     let full = store.expected(&path, version, 0..size);
                     let cut = (size as usize) / 2;
                     let pieces = [full.slice(..cut), Bytes::new(), full.slice(cut..)];
-                    let admitted =
-                        exec.drive(cache.admit_committed(path, version.map(str::to_owned), pieces));
+                    let admitted = exec.drive(cache.admit_committed(
+                        path,
+                        Self::object_version(version),
+                        pieces,
+                    ));
                     assert_eq!(admitted.size(), size);
                 }
                 // Graceful `shutdown().await` warm restart.
@@ -414,7 +421,7 @@ impl TinyClockDstWorkload {
                     };
                     let bytes = store.expected(&path, Some("v1"), 0..size);
                     let before = sim.io_stats();
-                    exec.drive(cache.admit_committed(&path, Some("v1".into()), [bytes]));
+                    exec.drive(cache.admit_committed(&path, "v1", [bytes]));
                     sim.run_until_idle();
                     if op == 20 {
                         for idx in 0..3_u8 {
@@ -423,11 +430,7 @@ impl TinyClockDstWorkload {
                             }
                             let flush_p = format!("clock-dst/restart-flush-{step:03}-{idx}");
                             let flush_b = PatternBuilder::bytes(150 + idx, size as usize);
-                            exec.drive(cache.admit_committed(
-                                &flush_p,
-                                Some("v1".into()),
-                                [flush_b],
-                            ));
+                            exec.drive(cache.admit_committed(&flush_p, "v1", [flush_b]));
                             sim.run_until_idle();
                         }
                     }
@@ -436,7 +439,7 @@ impl TinyClockDstWorkload {
                         // bit protects it while Batch 2's `flush_batch_paths` commits `path`'s
                         // `Add` record to `<log>` before `drop(cache)` without `shutdown()`.
                         let probe_gets = store.gets();
-                        let warm_probe = cache.open(&path, Some("v1".into()), size);
+                        let warm_probe = cache.open(&path, "v1", size);
                         assert_eq!(
                             exec.drive(warm_probe.read(0..size, None)).unwrap(),
                             store.expected(&path, Some("v1"), 0..size)
@@ -450,11 +453,7 @@ impl TinyClockDstWorkload {
                             }
                             let flush_p = format!("clock-dst/restart-flush-{step:03}-{idx}");
                             let flush_b = PatternBuilder::bytes(160 + idx, size as usize);
-                            exec.drive(cache.admit_committed(
-                                &flush_p,
-                                Some("v2".into()),
-                                [flush_b],
-                            ));
+                            exec.drive(cache.admit_committed(&flush_p, "v2", [flush_b]));
                             sim.run_until_idle();
                         }
                     }
@@ -470,7 +469,7 @@ impl TinyClockDstWorkload {
                         if self.with_log && wrote {
                             assert!(sim.file_size("drive0/t4.log").unwrap() > 0);
                         }
-                        exec.drive(cache.admit_committed(&path, Some("empty".into()), []));
+                        exec.drive(cache.admit_committed(&path, "empty", []));
                         if self.with_log {
                             assert_eq!(sim.file_size("drive0/t4.log").unwrap(), 0);
                         }
@@ -485,7 +484,7 @@ impl TinyClockDstWorkload {
                     }
                     cache = build();
                     let persisted = 0..4097;
-                    let file = cache.open(&path, Some("v1".into()), size);
+                    let file = cache.open(&path, "v1", size);
                     let gets = store.gets();
                     let reads = sim.io_stats().chunk_reads();
                     assert_eq!(
@@ -509,7 +508,7 @@ impl TinyClockDstWorkload {
                     for n in 3..=18 {
                         let path = Self::spill_path(n);
                         let version = format!("v{n}");
-                        let file = cache.open(&path, Some(version.clone()), Self::object_size(1));
+                        let file = cache.open(&path, version.clone(), Self::object_size(1));
                         let bytes = exec.drive(file.read(0..4097, None)).unwrap();
                         assert_eq!(bytes, store.expected(&path, Some(&version), 0..4097));
                         if sim.pending_io_count() > 0 || (sim.step() && sim.pending_io_count() > 0)
@@ -530,7 +529,7 @@ impl TinyClockDstWorkload {
                         let path = Self::path_name(idx);
                         let version = Self::VERSIONS[active];
                         let size = Self::object_size(idx);
-                        let file = cache.open(&path, version.map(str::to_owned), size);
+                        let file = cache.open(&path, Self::object_version(version), size);
                         assert_eq!(
                             exec.drive(file.read(0..size, None)).unwrap(),
                             store.expected(&path, version, 0..size)
@@ -567,13 +566,13 @@ impl TinyClockDstWorkload {
             let p3 = Self::spill_path(39);
             let sz3 = Self::object_size(1);
             let pin = |index| {
-                let file = cache.open(Self::spill_path(index), Some(format!("v{index}")), sz3);
+                let file = cache.open(Self::spill_path(index), format!("v{index}"), sz3);
                 drop(exec.drive(file.read(0..sz3, None)).unwrap());
                 file.try_read_memory(0..sz3).expect("resident probe block")
             };
             let pin1 = pin(37);
             let pin2 = pin(38);
-            let f3a = cache.open(&p3, Some("v39".into()), sz3);
+            let f3a = cache.open(&p3, "v39", sz3);
             let f3b = f3a.clone();
             let before = store.gets();
             let outs = exec.drive_all(vec![
@@ -591,7 +590,7 @@ impl TinyClockDstWorkload {
         for extra_v in 3..=36u8 {
             let churn_path = Self::spill_path(extra_v);
             let ver = format!("v{extra_v}");
-            let f = cache.open(churn_path.as_str(), Some(ver.clone()), churn_size);
+            let f = cache.open(churn_path.as_str(), ver.clone(), churn_size);
             let got = exec.drive(f.read(0..churn_size, None)).unwrap();
             assert_eq!(got, store.expected(&churn_path, Some(&ver), 0..churn_size));
             drop(got);
@@ -690,7 +689,7 @@ fn manual_simulation_check_at_rest_flushes_parked_partial_batch_without_blocking
         .build()
         .unwrap();
     for i in 0..17u8 {
-        let f = cache.open(format!("b{i}"), Some("v1".into()), BLOCK);
+        let f = cache.open(format!("b{i}"), "v1", BLOCK);
         drop(exec.drive(f.read(0..BLOCK, None)).unwrap());
     }
     // With 16 RAM chunks (`batch_size = 16`), evicting 1 victim parks a 1-block partial batch;
@@ -774,7 +773,7 @@ impl ClockTierFixture {
 
     fn file(&self, cache: &RemoteCache, path: &str) -> t4::RemoteFile {
         let size = self.contents(path).len() as u64;
-        cache.open(path, Some(Self::VERSION.into()), size)
+        cache.open(path, Self::VERSION, size)
     }
 
     fn read(&self, cache: &RemoteCache, path: &str) {
@@ -1096,7 +1095,7 @@ fn batched_clock_policy_partial_victim_compaction_and_faults() {
         let unused = limit - log_size();
         let padding = "p".repeat(unused as usize - 100);
         let admit = |version: &str, pieces: &[Bytes]| {
-            let admitted = cache.admit_committed(&padding, Some(version.into()), pieces.to_vec());
+            let admitted = cache.admit_committed(&padding, version, pieces.to_vec());
             tiers.exec.drive(admitted)
         };
         let padded = admit("v1", &[Bytes::from_static(b"padding")]);

@@ -568,7 +568,7 @@ fn parked_partial_victim_batch_flushes_and_compacts_on_retirement() {
 }
 
 #[test]
-fn idle_retirement_promotes_a_provisional_version_before_crash() {
+fn idle_retirement_replaces_a_provisional_version_before_crash() {
     // Two Paths and the first Add fit below 880 bytes. The last Add and Free cross it.
     let target = "a".repeat(512);
     let survivor = "b".repeat(256);
@@ -590,9 +590,9 @@ fn idle_retirement_promotes_a_provisional_version_before_crash() {
                 .unwrap()
         };
         let cache = build();
-        exec.drive(cache.admit_committed(&target, Some("old".into()), [old.clone()]));
+        exec.drive(cache.admit_committed(&target, "old", [old.clone()]));
         sim.run_until_idle();
-        let file = cache.open(&target, Some("new".into()), 3);
+        let file = cache.open(&target, "new", 3);
         let mut read = Box::pin(file.read(0..3, None));
         // Stall the read so the survivor gets a later ID than the provisional version.
         assert!(
@@ -601,7 +601,7 @@ fn idle_retirement_promotes_a_provisional_version_before_crash() {
                 .is_pending()
         );
         assert_eq!(source.gets_started(), 1);
-        exec.drive(cache.admit_committed(&survivor, Some("live".into()), [old.clone()]));
+        exec.drive(cache.admit_committed(&survivor, "live", [old.clone()]));
         sim.run_until_idle();
         let before = sim.file_size("objects.log").unwrap();
         assert!(before > 512);
@@ -610,10 +610,10 @@ fn idle_retirement_promotes_a_provisional_version_before_crash() {
             Some(0) => sim.fail_next_log_append(io::ErrorKind::Other),
             Some(bytes) => sim.tear_next_log_append(bytes),
         }
-        // Release the claim before promotion so the sole admission can persist the block.
+        // Release the read claim before the write replaces the provisional ID.
         drop(read);
         drop(file);
-        exec.drive(cache.admit_committed(&target, Some("new".into()), [new.clone()]));
+        exec.drive(cache.admit_committed(&target, "new", [new.clone()]));
         if fault.is_none() {
             assert!(sim.file_size("objects.log").unwrap() > before);
             assert!(sim.step());
@@ -632,11 +632,11 @@ fn idle_retirement_promotes_a_provisional_version_before_crash() {
             if fault.is_none() { 2 } else { 0 }
         );
         if fault.is_none() {
-            let live = reopened.open(&survivor, Some("live".into()), 3);
+            let live = reopened.open(&survivor, "live", 3);
             let gets = source.gets_started();
             assert_eq!(exec.drive(live.read(0..3, None)).unwrap(), old);
-            let promoted = reopened.open(&target, Some("new".into()), 3);
-            assert_eq!(exec.drive(promoted.read(0..3, None)).unwrap(), new);
+            let replacement = reopened.open(&target, "new", 3);
+            assert_eq!(exec.drive(replacement.read(0..3, None)).unwrap(), new);
             assert_eq!(source.gets_started(), gets);
         }
         exec.drive(reopened.shutdown()).unwrap();

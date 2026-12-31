@@ -2,6 +2,7 @@ mod bounded_path_map;
 mod cache_stores;
 mod io_report;
 mod network;
+mod object_version;
 mod page_align;
 pub mod policy;
 mod read_output;
@@ -41,6 +42,7 @@ use futures_util::future::BoxFuture;
 pub use network::RemoteByteStream;
 pub use network::RemoteError;
 pub use network::RemoteResult;
+pub use object_version::ObjectVersion;
 #[cfg(all(unix, feature = "__fuzz"))]
 pub use storage::FuzzedLogBase;
 #[cfg(all(unix, feature = "__fuzz"))]
@@ -201,8 +203,15 @@ struct CachePath;
 impl CachePath {
     const IMMUTABLE_PREFIX: &[u8] = &[0xff];
 
-    fn encode_immutable(path: &str) -> Vec<u8> {
-        [Self::IMMUTABLE_PREFIX, path.as_bytes()].concat()
+    fn encode_immutable(path: impl AsRef<[u8]>) -> Vec<u8> {
+        [Self::IMMUTABLE_PREFIX, path.as_ref()].concat()
+    }
+
+    fn opposite_key(key: &[u8]) -> Option<std::borrow::Cow<'_, [u8]>> {
+        if let Some(path) = key.strip_prefix(Self::IMMUTABLE_PREFIX) {
+            return Some(path.into());
+        }
+        (key.len() < storage::PathTable::MAX_PATH_LEN).then(|| Self::encode_immutable(key).into())
     }
 
     fn logical_path(key: &[u8]) -> &[u8] {
@@ -433,6 +442,16 @@ mod tests {
             assert_eq!(CachePath::logical_path(&encoded), path.as_bytes());
             assert_eq!(CachePath::logical_path(path.as_bytes()), path.as_bytes());
         }
+        for len in [0, 1023] {
+            let path = vec![b'p'; len];
+            let key = CachePath::opposite_key(&path).unwrap();
+            assert_eq!(key.as_ref(), CachePath::encode_immutable(&path));
+            assert_eq!(
+                CachePath::opposite_key(&key).as_deref(),
+                Some(path.as_slice())
+            );
+        }
+        assert!(CachePath::opposite_key(&[b'p'; 1024]).is_none());
         assert_eq!(
             CachePath::logical_path(&[0xff, 0xff, b'x']),
             &[0xff, b'x'][..]

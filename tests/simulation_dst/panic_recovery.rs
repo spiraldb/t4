@@ -42,7 +42,7 @@ fn manual_simulation_writer_panic_recovers_slot_wakes_waiters_and_fails_shutdown
 
     let mut noop_cx = Context::from_waker(Waker::noop());
     // Fill the 1-slot DiskQueue (`p0`) so `p1` parks in `waiting_landings`.
-    let f0 = cache.open("p0", Some("v1".into()), BLOCK);
+    let f0 = cache.open("p0", "v1", BLOCK);
     let mut fut0 = Box::pin(f0.read(0..4096, None));
     assert_eq!(
         match fut0.as_mut().poll(&mut noop_cx) {
@@ -56,7 +56,7 @@ fn manual_simulation_writer_panic_recovers_slot_wakes_waiters_and_fails_shutdown
 
     let (read_woken, read_waker) = TestWaker::flag();
     let mut read_cx = Context::from_waker(&read_waker);
-    let f1 = cache.open("p1", Some("v1".into()), BLOCK);
+    let f1 = cache.open("p1", "v1", BLOCK);
     let mut fut1 = Box::pin(f1.read(0..4096, None));
     assert!(fut1.as_mut().poll(&mut read_cx).is_pending());
 
@@ -107,7 +107,7 @@ fn manual_simulation_writer_panic_recovers_slot_wakes_waiters_and_fails_shutdown
 
     // Log mutex must remain unpoisoned so subsequent new-path reads still succeed.
     let exec = LocalExecutor::new(sim);
-    let f2 = cache.open("p2", Some("v1".into()), BLOCK);
+    let f2 = cache.open("p2", "v1", BLOCK);
     assert_eq!(
         exec.drive(f2.read(0..4096, None)).unwrap(),
         data.slice(0..4096)
@@ -136,7 +136,7 @@ fn simulated_replay_panic_releases_locks_and_panicking_timer_wakes_siblings() {
             .build()
             .unwrap();
         pollster::block_on(async {
-            let f = first.open("persisted", Some("v1".into()), BLOCK);
+            let f = first.open("persisted", "v1", BLOCK);
             assert_eq!(f.read(0..4096, None).await.unwrap(), data.slice(0..4096));
             first.shutdown().await.unwrap();
         });
@@ -170,7 +170,7 @@ fn simulated_replay_panic_releases_locks_and_panicking_timer_wakes_siblings() {
         .build()
         .expect("locks must be released when startup replay panics");
     pollster::block_on(async {
-        let f = reopened.open("persisted", Some("v1".into()), BLOCK);
+        let f = reopened.open("persisted", "v1", BLOCK);
         assert_eq!(f.read(0..4096, None).await.unwrap(), data.slice(0..4096));
         reopened.shutdown().await.unwrap();
     });
@@ -363,7 +363,7 @@ impl PanicDstWorkload {
     fn read(&self, cache: &RemoteCache, indices: Range<usize>) {
         for i in indices {
             let path = i.to_string();
-            let file = cache.open(&path, Some("v".into()), 4096);
+            let file = cache.open(&path, "v", 4096);
             assert_eq!(
                 self.exec.drive(file.read(0..4096, None)).unwrap(),
                 self.store.expected(&path, Some("v"), 0..4096)
@@ -397,15 +397,14 @@ impl PanicDstWorkload {
         Self::expect_panic(Hook::Write, || {
             drop(workload.exec.drive(cache.admit_committed(
                 "wt",
-                Some("v".into()),
+                "v",
                 [Bytes::from_static(b"abc")],
             )));
         });
-        let file = workload.exec.drive(cache.admit_committed(
-            "wt",
-            Some("v".into()),
-            [Bytes::from_static(b"abc")],
-        ));
+        let file =
+            workload
+                .exec
+                .drive(cache.admit_committed("wt", "v", [Bytes::from_static(b"abc")]));
         assert_eq!(file.try_read_memory(0..3).as_deref(), Some(&b"abc"[..]));
         workload.drain(&cache);
         workload.exec.drive(cache.shutdown()).unwrap();
@@ -524,17 +523,15 @@ impl PanicDstWorkload {
                     if hook == disk && (4..6).contains(&idx) {
                         continue;
                     }
-                    workload.exec.drive(cache.admit_committed(
-                        idx.to_string(),
-                        Some("empty".into()),
-                        [],
-                    ));
+                    workload
+                        .exec
+                        .drive(cache.admit_committed(idx.to_string(), "empty", []));
                 }
                 let files: Vec<_> = (0..32)
                     .map(|idx| {
                         workload.exec.drive(cache.admit_committed(
                             format!("reclaim_{idx}"),
-                            Some("v".into()),
+                            "v",
                             [Bytes::from_static(b"ok")],
                         ))
                     })

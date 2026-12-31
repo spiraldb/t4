@@ -24,6 +24,7 @@ use bytes::Bytes;
 use futures_util::future::join_all;
 use futures_util::stream;
 use pollster::block_on;
+use t4::ObjectVersion;
 use t4::RemoteByteStream;
 use t4::RemoteCache;
 use t4::RemoteFile;
@@ -189,7 +190,7 @@ enum PieceShape {
 #[derive(Clone, Debug)]
 struct RemoteHandleSpec {
     path: String,
-    version: Option<String>,
+    version: ObjectVersion,
     content: RemoteContent,
 }
 
@@ -201,8 +202,8 @@ enum RemotePolicyMode {
 
 #[derive(Clone, Copy, Debug)]
 enum AdmitTarget {
-    ImmutableAlpha,
-    ImmutableBeta,
+    SameSize { slot: usize },
+    ReadmitTag { slot: usize },
     VersionV3Alpha { slot: usize },
     VersionV3Beta,
 }
@@ -296,32 +297,34 @@ impl<'a> Arbitrary<'a> for RemoteScenario {
             }
         };
 
-        // Include same path with both `None` (immutable) and `Some(etag)` versions to verify
-        // distinct keys never collide and versioned slots can upgrade to `Some("v3")`.
+        // Slot 5 can receive a new tag or repeat its current tag and bytes.
         let templates = [
-            ("alpha", None),
-            ("alpha", Some("v1")),
-            ("alpha", Some("v2")),
-            ("beta", None),
-            ("beta", Some("v1")),
-            ("alpha", Some("")),
-            ("dir/\0part.parquet", None),
-            ("dir/\0part.parquet", Some("")),
+            ("alpha", ObjectVersion::Immutable),
+            ("alpha", "v1".into()),
+            ("alpha", "v2".into()),
+            ("beta", ObjectVersion::Uncached),
+            ("beta", "v1".into()),
+            ("alpha", "".into()),
+            ("dir/\0part.parquet", ObjectVersion::Immutable),
+            ("dir/\0part.parquet", "".into()),
         ];
         let mut handles = Vec::with_capacity(templates.len());
         for (idx, (path, version)) in templates.into_iter().enumerate() {
             let size = FileSize::arbitrary_within(u, 3)?.bytes();
             handles.push(RemoteHandleSpec {
                 path: path.to_owned(),
-                version: version.map(str::to_owned),
+                version,
                 content: RemoteContent::new((idx as u64) + 1, size),
             });
         }
         for len in 1023..=1025 {
             for (path, version) in [
-                ("p".repeat(len), None),
-                ("p".repeat(len), Some(String::new())),
-                ("long-version".to_owned(), Some("v".repeat(len))),
+                ("p".repeat(len), ObjectVersion::Immutable),
+                ("p".repeat(len), "".into()),
+                (
+                    "long-version".to_owned(),
+                    ObjectVersion::Tag("v".repeat(len)),
+                ),
             ] {
                 handles.push(RemoteHandleSpec {
                     path,
@@ -372,18 +375,20 @@ impl<'a> Arbitrary<'a> for RemoteScenario {
                     ],
                 },
                 7 | 8 => {
-                    let target = match u.choose_index(4)? {
-                        0 => AdmitTarget::ImmutableAlpha,
-                        1 => AdmitTarget::ImmutableBeta,
-                        2 => AdmitTarget::VersionV3Alpha {
+                    let target = match u.choose_index(6)? {
+                        index @ 0..=2 => AdmitTarget::SameSize {
+                            slot: [0, 3, 5][index],
+                        },
+                        3 => AdmitTarget::VersionV3Alpha {
                             slot: u.int_in_range(1usize..=2)?,
                         },
-                        _ => AdmitTarget::VersionV3Beta,
+                        4 => AdmitTarget::VersionV3Beta,
+                        _ => AdmitTarget::ReadmitTag { slot: 5 },
                     };
                     RemoteOp::AdmitCommitted {
                         target,
                         shape: match target {
-                            AdmitTarget::ImmutableAlpha | AdmitTarget::ImmutableBeta => {
+                            AdmitTarget::SameSize { .. } | AdmitTarget::ReadmitTag { .. } => {
                                 PieceShape::Normal
                             }
                             _ => *u.choose(&[
@@ -427,6 +432,7 @@ impl<'a> Arbitrary<'a> for RemoteScenario {
 
 struct RemoteVersion {
     content: RemoteContent,
+    can_refill: bool,
     retired: bool,
 }
 
@@ -442,9 +448,10 @@ impl VersionedRemoteSource {
             .iter()
             .map(|spec| {
                 (
-                    (spec.path.clone(), spec.version.clone()),
+                    (spec.path.clone(), spec.version.as_tag().map(str::to_owned)),
                     RemoteVersion {
                         content: spec.content,
+                        can_refill: spec.version.is_cached(),
                         retired: false,
                     },
                 )
@@ -457,20 +464,20 @@ impl VersionedRemoteSource {
         })
     }
 
-    fn register(&self, path: String, version: Option<String>, content: RemoteContent) {
+    fn register(&self, path: String, version: &ObjectVersion, content: RemoteContent) {
         let mut entries = self.entries.lock().unwrap();
-        if version.is_some() {
-            for ((key, tag), entry) in entries.iter_mut() {
-                if *key == path && tag.is_some() {
-                    entry.retired = true;
-                }
+        for ((key, _), entry) in entries.iter_mut() {
+            if *key == path {
+                entry.retired = true;
             }
         }
         entries.insert(
-            (path, version),
+            (path, version.as_tag().map(str::to_owned)),
             RemoteVersion {
                 content,
-                retired: false,
+                can_refill: version.is_cached(),
+                // An uncached write also retires the immutable key for this path.
+                retired: !version.is_cached(),
             },
         );
     }
@@ -484,7 +491,9 @@ impl VersionedRemoteSource {
             .filter(|(_, entry)| entry.retired && entry.content.size() > 0)
             .map(|((path, version), entry)| RemoteHandleSpec {
                 path: path.clone(),
-                version: version.clone(),
+                version: version
+                    .clone()
+                    .map_or(ObjectVersion::Immutable, ObjectVersion::Tag),
                 content: entry.content,
             })
             .collect()
@@ -503,7 +512,6 @@ impl VersionedRemoteSource {
             .unwrap()
     }
 
-    #[cfg(unix)]
     fn get_count(&self) -> usize {
         self.get_count.load(Ordering::Relaxed)
     }
@@ -511,6 +519,8 @@ impl VersionedRemoteSource {
     #[cfg(unix)]
     async fn check_retired(&self, cache: &RemoteCache) {
         for spec in self.retired() {
+            // This explicit probe can refill the immutable key even for an uncached handle.
+            let key = (spec.path.clone(), spec.version.as_tag().map(str::to_owned));
             let old = cache.open(spec.path, spec.version, spec.content.size());
             let before = self.get_count();
             let bytes = old.read(0..1, None).await.unwrap();
@@ -520,6 +530,7 @@ impl VersionedRemoteSource {
                 "replayed a retired block for {}",
                 old.path()
             );
+            self.entries.lock().unwrap().get_mut(&key).unwrap().retired = false;
         }
     }
 
@@ -555,7 +566,7 @@ impl RemoteStorage for VersionedRemoteSource {
             .map(|entry| {
                 // Only a fetch of this key's first block can repopulate the replay probe.
                 // This also covers concurrent reads and reads canceled after the GET.
-                if range.start == 0 {
+                if entry.can_refill && range.start == 0 {
                     entry.retired = false;
                 }
                 entry.content
@@ -748,7 +759,7 @@ impl RemoteHarness {
         let mut superseded = Vec::new();
         let mut retained: Vec<HeldSlice> = Vec::new();
         block_on(async {
-            for op in &scenario.ops {
+            for (step, op) in scenario.ops.iter().enumerate() {
                 match op {
                     RemoteOp::Read {
                         handle,
@@ -758,7 +769,11 @@ impl RemoteHarness {
                     } => {
                         let (file, content) = &files[*handle];
                         let expected = ByteRange::Bounded(range.clone()).resolve(content.size());
+                        let before = source.get_count();
                         let actual = file.read(range.clone(), *intent).await;
+                        if !file.object_version().is_cached() && expected.is_some() {
+                            assert!(source.get_count() > before);
+                        }
                         if let Some((bytes, resolved)) = Self::verify_read_outcome(
                             actual,
                             expected,
@@ -783,6 +798,7 @@ impl RemoteHarness {
                         let (file, content) = &files[*handle];
                         let expected = ByteRange::Bounded(range.clone()).resolve(content.size());
                         if let Some(bytes) = file.try_read_memory(range.clone()) {
+                            assert!(file.object_version().is_cached());
                             let resolved = expected.expect(
                                 "try_read_memory returned Some for an invalid or empty range",
                             );
@@ -831,22 +847,43 @@ impl RemoteHarness {
                         split_seed,
                     } => {
                         let (slot, path, version, content) = match *target {
-                            AdmitTarget::ImmutableAlpha => {
-                                (0usize, "alpha".to_owned(), None, active_specs[0].content)
-                            }
-                            AdmitTarget::ImmutableBeta => {
-                                (3usize, "beta".to_owned(), None, active_specs[3].content)
+                            AdmitTarget::SameSize { slot } | AdmitTarget::ReadmitTag { slot } => {
+                                let previous = &active_specs[slot];
+                                // Give the old payload a chance to reach RAM or disk before replacement.
+                                if previous.content.size() > 0 {
+                                    let old = if previous.version.is_cached() {
+                                        files[slot].0.read(0..1, None).await.unwrap()
+                                    } else {
+                                        // An uncached write must displace an old immutable block.
+                                        let immutable = cache.open(
+                                            &previous.path,
+                                            ObjectVersion::Immutable,
+                                            previous.content.size(),
+                                        );
+                                        immutable.read(0..1, None).await.unwrap()
+                                    };
+                                    assert_eq!(old.as_ref(), previous.content.bytes(0..1));
+                                }
+                                let mut version = previous.version.clone();
+                                let mut content = previous.content;
+                                if matches!(target, AdmitTarget::SameSize { .. }) {
+                                    content = RemoteContent::new(200 + step as u64, content.size());
+                                    if version.as_tag().is_some() {
+                                        version = format!("revision-{step}").into();
+                                    }
+                                }
+                                (slot, previous.path.clone(), version, content)
                             }
                             AdmitTarget::VersionV3Alpha { slot } => (
                                 slot,
                                 "alpha".to_owned(),
-                                Some("v3".to_owned()),
+                                "v3".into(),
                                 scenario.alpha_v3_content,
                             ),
                             AdmitTarget::VersionV3Beta => (
                                 4usize,
                                 "beta".to_owned(),
-                                Some("v3".to_owned()),
+                                "v3".into(),
                                 scenario.beta_v3_content,
                             ),
                         };
@@ -859,34 +896,56 @@ impl RemoteHarness {
                                     Self::split_into_pieces(full, *pieces, *split_seed),
                                 )
                             }
-                            PieceShape::Empty => (
-                                Some("empty".into()),
-                                RemoteContent::new(0, 0),
-                                vec![Bytes::new()],
-                            ),
+                            PieceShape::Empty => {
+                                ("empty".into(), RemoteContent::new(0, 0), vec![Bytes::new()])
+                            }
                             PieceShape::MetadataOnlyOverflow => (
-                                Some("overflow".into()),
+                                "overflow".into(),
                                 RemoteContent::Overflow,
                                 RemoteContent::overflow_pieces().collect(),
                             ),
                         };
-                        source.register(path.clone(), version.clone(), content);
+                        // A multi-block write can evict a hit to fill a gap in a small cache.
+                        let keep_hit = matches!(target, AdmitTarget::ReadmitTag { .. })
+                            && content.size() <= BLOCK_SIZE
+                            && files[slot].0.try_read_memory(0..1).is_some();
+                        source.register(path.clone(), &version, content);
                         superseded.push(files[slot].clone());
                         let admitted = cache
                             .admit_committed(path.clone(), version.clone(), chunk_pieces)
                             .await;
                         assert_eq!(admitted.path(), path);
-                        assert_eq!(admitted.version(), version.as_deref());
+                        assert_eq!(admitted.object_version(), &version);
+                        assert_eq!(admitted.version(), version.as_tag());
                         assert_eq!(admitted.size(), content.size());
-                        if version.is_some() {
-                            for (old, _) in files.iter().chain(&superseded) {
-                                if old.path() == path
-                                    && old.version().is_some()
-                                    && old.version() != version.as_deref()
-                                    && old.size() > 0
-                                {
-                                    assert!(old.try_read_memory(0..1).is_none());
+                        for (old, _) in files.iter().chain(&superseded) {
+                            if old.path() == path && old.object_version() != &version {
+                                assert!(old.try_read_memory(0..1).is_none());
+                            }
+                        }
+                        if keep_hit {
+                            assert_eq!(
+                                admitted.try_read_memory(0..1).unwrap().as_ref(),
+                                content.bytes(0..1)
+                            );
+                        }
+                        if matches!(
+                            target,
+                            AdmitTarget::SameSize { .. } | AdmitTarget::ReadmitTag { .. }
+                        ) {
+                            // Handles with the same key see the latest bytes. Held slices stay intact.
+                            for (old, expected) in &mut superseded {
+                                if old.path() == path && old.object_version() == &version {
+                                    *expected = content;
                                 }
+                            }
+                            let probe = 0..content.size().min(4097);
+                            if !version.is_cached() {
+                                assert!(admitted.try_read_memory(probe.clone()).is_none());
+                            }
+                            if !probe.is_empty() {
+                                let bytes = admitted.read(probe.clone(), None).await.unwrap();
+                                assert_eq!(bytes.as_ref(), content.bytes(probe));
                             }
                         }
                         active_specs[slot] = RemoteHandleSpec {
@@ -988,7 +1047,7 @@ impl RemoteHarness {
 }
 
 #[test]
-fn immutable_cache_paths_survive_version_replacement_in_both_directions() {
+fn committed_writes_retire_the_opposite_namespace_in_both_directions() {
     block_on(async {
         for path in ["alpha", "dir/\0part.parquet", &"p".repeat(1023)] {
             let source = VersionedRemoteSource::new(&[], vec![]);
@@ -997,29 +1056,66 @@ fn immutable_cache_paths_survive_version_replacement_in_both_directions() {
                 .build()
                 .unwrap();
             let immutable = cache
-                .admit_committed(path, None, [Bytes::from_static(b"I")])
+                .admit_committed(path, ObjectVersion::Immutable, [Bytes::from_static(b"I")])
                 .await;
             for version in ["", "v3"] {
                 let versioned = cache
-                    .admit_committed(path, Some(version.into()), [Bytes::from_static(b"V")])
+                    .admit_committed(path, version, [Bytes::from_static(b"V")])
                     .await;
-                assert_eq!(immutable.try_read_memory(0..1).unwrap().as_ref(), b"I");
-                cache
-                    .admit_committed(path, None, [Bytes::from_static(b"I")])
-                    .await;
+                assert!(immutable.try_read_memory(0..1).is_none());
                 assert_eq!(versioned.try_read_memory(0..1).unwrap().as_ref(), b"V");
+                cache
+                    .admit_committed(path, ObjectVersion::Immutable, [Bytes::from_static(b"I")])
+                    .await;
+                assert!(versioned.try_read_memory(0..1).is_none());
+                assert_eq!(immutable.try_read_memory(0..1).unwrap().as_ref(), b"I");
                 let metadata = cache
-                    .admit_committed(
-                        path,
-                        Some("overflow".into()),
-                        RemoteContent::overflow_pieces(),
-                    )
+                    .admit_committed(path, "overflow", RemoteContent::overflow_pieces())
                     .await;
                 assert!(metadata.try_read_memory(0..1).is_none());
                 assert!(versioned.try_read_memory(0..1).is_none());
-                assert_eq!(immutable.try_read_memory(0..1).unwrap().as_ref(), b"I");
+                assert!(immutable.try_read_memory(0..1).is_none());
             }
         }
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn uncached_reads_preserve_the_immutable_replay_probe() {
+    block_on(async {
+        let dir = tempfile::tempdir().unwrap();
+        let source = VersionedRemoteSource::new(&[], vec![]);
+        let old = RemoteContent::new(1, 64);
+        let new = RemoteContent::new(2, 64);
+        source.register("beta".into(), &ObjectVersion::Immutable, old);
+        {
+            let cache = source.open_logged_cache(&dir);
+            let file = cache.open("beta", ObjectVersion::Immutable, old.size());
+            assert_eq!(
+                file.read(0..1, None).await.unwrap().as_ref(),
+                old.bytes(0..1)
+            );
+            cache.shutdown().await.unwrap();
+        }
+        {
+            let cache = source.open_logged_cache(&dir);
+            source.register("beta".into(), &ObjectVersion::Uncached, new);
+            let bytes = Bytes::from(new.bytes(0..new.size()));
+            let direct = cache
+                .admit_committed("beta", ObjectVersion::Uncached, [bytes])
+                .await;
+            assert_eq!(
+                direct.read(0..1, None).await.unwrap().as_ref(),
+                new.bytes(0..1)
+            );
+            assert_eq!(source.retired().len(), 1);
+            cache.shutdown().await.unwrap();
+        }
+        let cache = source.open_logged_cache(&dir);
+        source.check_retired(&cache).await;
+        assert_eq!(source.get_count(), 3);
+        assert!(source.retired().is_empty());
     });
 }
 
@@ -1032,9 +1128,9 @@ fn a_canceled_beta_fetch_preserves_alphas_replay_probe_with_the_same_tag() {
         let old = RemoteContent::new(1, 64);
         let new = RemoteContent::new(2, 64);
         for path in ["alpha", "beta"] {
-            source.register(path.into(), Some("v1".into()), old);
+            source.register(path.into(), &"v1".into(), old);
         }
-        let alpha = |cache: &RemoteCache| cache.open("alpha", Some("v1".into()), old.size());
+        let alpha = |cache: &RemoteCache| cache.open("alpha", "v1", old.size());
         {
             let cache = source.open_logged_cache(&dir);
             alpha(&cache).read(0..1, None).await.unwrap();
@@ -1047,13 +1143,13 @@ fn a_canceled_beta_fetch_preserves_alphas_replay_probe_with_the_same_tag() {
             assert_eq!(bytes.as_ref(), old.bytes(0..1));
             assert_eq!(source.get_count(), 1);
             for path in ["alpha", "beta"] {
-                let version = Some("v2".to_owned());
-                source.register(path.into(), version.clone(), new);
+                let version = ObjectVersion::from("v2");
+                source.register(path.into(), &version, new);
                 let bytes = Bytes::from(new.bytes(0..new.size()));
                 cache.admit_committed(path, version, [bytes]).await;
             }
             assert_eq!(source.retired().len(), 2);
-            let beta = cache.open("beta", Some("v1".into()), old.size());
+            let beta = cache.open("beta", "v1", old.size());
             {
                 let mut read = pin!(beta.read(0..1, None));
                 assert!(
@@ -1069,7 +1165,7 @@ fn a_canceled_beta_fetch_preserves_alphas_replay_probe_with_the_same_tag() {
         let pending = source.retired();
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0].path, "alpha");
-        assert_eq!(pending[0].version.as_deref(), Some("v1"));
+        assert_eq!(pending[0].version.as_tag(), Some("v1"));
         source.check_retired(&cache).await;
         assert_eq!(source.get_count(), 3);
     });
@@ -1081,12 +1177,8 @@ fn metadata_only_commit_retires_a_logged_version_across_restart() {
     block_on(async {
         let dir = tempfile::tempdir().unwrap();
         let source = VersionedRemoteSource::new(&[], vec![0]);
-        source.register(
-            "alpha".into(),
-            Some(String::new()),
-            RemoteContent::new(42, 17),
-        );
-        let old = |cache: &RemoteCache| cache.open("alpha", Some(String::new()), 17);
+        source.register("alpha".into(), &"".into(), RemoteContent::new(42, 17));
+        let old = |cache: &RemoteCache| cache.open("alpha", String::new(), 17);
         {
             let cache = source.open_logged_cache(&dir);
             old(&cache).read(0..17, None).await.unwrap();
@@ -1099,9 +1191,7 @@ fn metadata_only_commit_retires_a_logged_version_across_restart() {
             assert_eq!(source.get_count(), 1);
             assert_eq!(expected.as_ref(), ObjectContent::new(42, 17).whole_bytes());
             let pieces = RemoteContent::overflow_pieces();
-            let new = cache
-                .admit_committed("alpha", Some("v3".into()), pieces)
-                .await;
+            let new = cache.admit_committed("alpha", "v3", pieces).await;
             assert!(new.try_read_memory(0..1).is_none());
             assert!(file.try_read_memory(0..1).is_none());
             cache.shutdown().await.unwrap();

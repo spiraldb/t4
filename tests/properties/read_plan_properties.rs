@@ -124,7 +124,7 @@ fn direct_reads_preserve_page_offsets_through_the_last_byte_of_a_max_size_file()
         .with_memory_capacity(4 * BLOCK_SIZE)
         .build()
         .unwrap();
-    let file = cache.open("large", None, content.size());
+    let file = cache.open("large", t4::ObjectVersion::Immutable, content.size());
     for length in [1, PAGE_SIZE - 1, PAGE_SIZE, PAGE_SIZE + 1] {
         let range = u64::MAX - length..u64::MAX;
         let bytes = block_on(file.read(range.clone(), None)).unwrap();
@@ -632,7 +632,7 @@ impl ReadPlanHarness {
         }
         self.placement.configure_admits(path.as_bytes(), &admits);
 
-        let file = self.cache.open(path.clone(), Some("v1".into()), file_size);
+        let file = self.cache.open(path.clone(), "v1", file_size);
 
         let outcome = block_on(async {
             self.reads.set_setup(NonZeroU8::MIN);
@@ -793,7 +793,7 @@ fn read_plan_acceptance_and_fallback_matrix() {
     let mut harness = ReadPlanHarness::new();
 
     // Zero-byte file boundary check.
-    let empty = harness.cache.open("rp-empty", Some("v0".into()), 0);
+    let empty = harness.cache.open("rp-empty", "v0", 0);
     assert!(block_on(empty.read(0..1, None)).is_err());
     assert!(empty.try_read_memory(0..1).is_none());
 
@@ -916,7 +916,7 @@ fn arbtest_fetch_runs_plans_satisfy_validated_read_plan_and_skip_bypass() {
         source.register(path.to_owned(), ObjectContent::new(0, BLOCK_SIZE));
         placement.configure_admits(path.as_bytes(), &[(0, Admit::Discard)]);
         reads.set_probe(None);
-        let file = cache.open(path.to_owned(), Some("v1".into()), BLOCK_SIZE);
+        let file = cache.open(path.to_owned(), "v1", BLOCK_SIZE);
         block_on(file.read(0..1, None)).unwrap();
         let (observed, _) = reads.take_probe_result();
         observed
@@ -972,7 +972,7 @@ fn arbtest_fetch_runs_plans_satisfy_validated_read_plan_and_skip_bypass() {
         let content = ObjectContent::new(case_id, file_size);
         source.register(path.clone(), content);
         placement.configure_admits(path.as_bytes(), &admits);
-        let file = cache.open(path.clone(), Some("v1".into()), file_size);
+        let file = cache.open(path.clone(), "v1", file_size);
 
         block_on(async {
             reads.set_setup(NonZeroU8::MIN);

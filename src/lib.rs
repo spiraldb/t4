@@ -17,6 +17,7 @@ use std::num::NonZeroU32;
 pub use cache::CacheBuilder;
 #[cfg(feature = "object-store")]
 pub use cache::FileHandle;
+pub use cache::ObjectVersion;
 pub use cache::RemoteByteStream;
 pub use cache::RemoteCache;
 pub use cache::RemoteCacheBuilder;

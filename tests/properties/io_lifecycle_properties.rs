@@ -281,7 +281,7 @@ impl RaceSource {
             .with_read_policy(LifecyclePolicy::new(&log, racers as u8, late))
             .build()
             .unwrap();
-        let file = cache.open("race", Some("v1".into()), content.size());
+        let file = cache.open("race", "v1", content.size());
         let range = 3..content.size();
         // One poll fires the ready timer. Drop all pending legs inside the catch.
         let result = catch_unwind(AssertUnwindSafe(|| {
@@ -327,11 +327,8 @@ impl RaceSource {
             [1, 0, racers - 1]
         );
         let next = ObjectContent::new(46, content.size());
-        let written = block_on(cache.admit_committed(
-            "race",
-            Some("v2".into()),
-            [Bytes::from(next.whole_bytes())],
-        ));
+        let written =
+            block_on(cache.admit_committed("race", "v2", [Bytes::from(next.whole_bytes())]));
         assert_eq!(
             written.try_read_memory(range.clone()).unwrap(),
             next.bytes(range)
@@ -451,11 +448,10 @@ impl DiskTrial {
         let path = format!("object-{}", content.id());
         self.source.register(path.clone(), content);
         self.placement.configure_admits(path.as_bytes(), plan);
-        block_on(self.cache.admit_committed(
-            path,
-            Some("v1".into()),
-            [Bytes::from(content.whole_bytes())],
-        ))
+        block_on(
+            self.cache
+                .admit_committed(path, "v1", [Bytes::from(content.whole_bytes())]),
+        )
     }
 
     fn drain(&self, admits: usize) {

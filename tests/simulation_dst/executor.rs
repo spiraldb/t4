@@ -184,7 +184,7 @@ fn self_wakes_allow_the_disk_read_and_timer_to_advance_on_successive_turns() {
         .with_simulation(&sim)
         .build()
         .unwrap();
-    let file = cache.open("key", Some("v1".into()), BLOCK);
+    let file = cache.open("key", "v1", BLOCK);
     assert_eq!(exec.drive(file.read(0..BLOCK, None)).unwrap(), data);
     sim.run_until_idle();
 

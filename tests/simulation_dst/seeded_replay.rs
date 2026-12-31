@@ -162,7 +162,7 @@ impl ReplayTranscript {
         let handles_for = |cache: &RemoteCache| {
             paths
                 .iter()
-                .map(|path| VERSIONS.map(|tag| cache.open(path, Some(tag.into()), file_len as u64)))
+                .map(|path| VERSIONS.map(|tag| cache.open(path, tag, file_len as u64)))
                 .collect::<Vec<_>>()
         };
         let build = || {
@@ -306,18 +306,14 @@ impl ReplayTranscript {
         if bounded {
             let evict_live_paths = |cache: &RemoteCache| {
                 for probe in ["probe_a", "probe_b"] {
-                    exec.drive(cache.admit_committed(
-                        probe,
-                        Some("v1".into()),
-                        [Bytes::from_static(b"x")],
-                    ));
+                    exec.drive(cache.admit_committed(probe, "v1", [Bytes::from_static(b"x")]));
                 }
                 // Free one slot so the next miss cannot displace the disk block under test.
-                exec.drive(cache.admit_committed("probe_a", Some("empty".into()), []));
+                exec.drive(cache.admit_committed("probe_a", "empty", []));
             };
             evict_live_paths(&cache);
             // The ETag matches, but the size mismatch must prevent disk adoption.
-            let shorter = cache.open(&paths[0], Some("v1".into()), file_len as u64 - 1);
+            let shorter = cache.open(&paths[0], "v1", file_len as u64 - 1);
             assert!(shorter.try_read_memory(BLOCK..BLOCK + 512).is_none());
             let before_shorter = store.gets();
             let disk_reads_before_shorter = sim.io_stats().chunk_reads();
@@ -692,7 +688,7 @@ fn seeded_replay_compaction_and_headroom_faults_preserve_exact_bytes_and_reserve
             let read = |cache: &RemoteCache, index: usize, version: usize, range: Range<u64>| {
                 let path = paths[index];
                 let tag = &tags[version];
-                let handle = cache.open(path, Some(tag.clone()), SIZE);
+                let handle = cache.open(path, tag.clone(), SIZE);
                 let expected = store.expected(path, Some(tag), range.clone());
                 let got = exec.drive(handle.read(range, None)).unwrap();
                 assert_eq!(got, expected, "seed {seed}, path {path}, version {version}");
@@ -793,7 +789,7 @@ fn seeded_replay_compaction_and_headroom_faults_preserve_exact_bytes_and_reserve
                 let split = BLOCK as usize - 13;
                 exec.drive(cache.admit_committed(
                     paths[0],
-                    Some(tags[versions[0]].clone()),
+                    tags[versions[0]].clone(),
                     [bytes.slice(..split), bytes.slice(split..)],
                 ));
                 sim.run_until_idle();
@@ -842,7 +838,7 @@ fn clock_rotates_two_warm_chunks_beside_sparse_slots_below_reserve() {
         .with_simulation(&sim)
         .build()
         .unwrap();
-    let file = cache.open("stream", Some("v1".into()), 11 * BLOCK);
+    let file = cache.open("stream", "v1", 11 * BLOCK);
     let read = |index: u64| {
         let start = index * BLOCK;
         let bytes = pollster::block_on(file.read(start..start + BLOCK, None)).unwrap();
@@ -880,7 +876,7 @@ fn clock_replaces_ram_blocks_when_only_a_disk_tail_fits_below_reserve() {
         .with_simulation(&sim)
         .build()
         .unwrap();
-    let file = cache.open("tails", Some("v1".into()), data.len() as u64);
+    let file = cache.open("tails", "v1", data.len() as u64);
     let read = |index: u64| {
         let start = index * BLOCK;
         let end = (start + BLOCK).min(data.len() as u64);
@@ -940,7 +936,7 @@ impl CompactionOutage {
         let tag = format!("v{version}");
         let expected = self.store.expected(&path, Some(&tag), 0..8);
         let gets = self.store.gets();
-        let file = cache.open(path, Some(tag), 8);
+        let file = cache.open(path, tag, 8);
         assert_eq!(self.exec.drive(file.read(0..8, None)).unwrap(), expected);
         self.exec.simulation().run_until_idle();
         self.store.gets() == gets
@@ -950,8 +946,7 @@ impl CompactionOutage {
         let path = format!("{index:0path_len$}");
         let tag = "x".repeat(tag_len);
         let bytes = Bytes::copy_from_slice(&index.to_le_bytes());
-        self.exec
-            .drive(cache.admit_committed(path, Some(tag), [bytes]));
+        self.exec.drive(cache.admit_committed(path, tag, [bytes]));
         self.exec.simulation().run_until_idle();
     }
 

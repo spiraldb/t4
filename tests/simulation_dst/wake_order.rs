@@ -30,7 +30,7 @@ fn reentrant_io_completion_waker_does_not_deadlock() {
         .unwrap();
 
     let exec = LocalExecutor::new(sim.clone());
-    let file = cache.open("r", Some("v1".into()), BLOCK);
+    let file = cache.open("r", "v1", BLOCK);
     assert_eq!(
         exec.drive(file.read(0..4096, None)).unwrap(),
         data.slice(0..4096)
@@ -86,7 +86,7 @@ fn reentrant_writer_shutdown_waker_does_not_deadlock() {
         .unwrap();
 
     let exec = LocalExecutor::new(sim.clone());
-    let file = cache.open("w", Some("v1".into()), BLOCK);
+    let file = cache.open("w", "v1", BLOCK);
     assert_eq!(
         exec.drive(file.read(0..4096, None)).unwrap(),
         data.slice(0..4096)
@@ -152,7 +152,7 @@ fn crash_process_wakes_pending_reads_in_deterministic_order() {
         let warm_futs: Vec<BoxFuture<'_, Bytes>> = files_data
             .iter()
             .map(|(path, _)| {
-                let handle = cache.open(path, Some("v1".into()), BLOCK);
+                let handle = cache.open(path, "v1", BLOCK);
                 Box::pin(async move { handle.read(0..4096, None).await.unwrap() })
                     as BoxFuture<'_, Bytes>
             })
@@ -164,7 +164,7 @@ fn crash_process_wakes_pending_reads_in_deterministic_order() {
         let mut pending_reads: Vec<BoxFuture<'_, RemoteResult<Bytes>>> = files_data
             .iter()
             .map(|(path, _)| {
-                let handle = cache.open(path, Some("v1".into()), BLOCK);
+                let handle = cache.open(path, "v1", BLOCK);
                 Box::pin(async move { handle.read(0..4096, None).await })
                     as BoxFuture<'_, RemoteResult<Bytes>>
             })
@@ -236,7 +236,7 @@ impl CrashReads {
         let exec = LocalExecutor::new(self.sim.clone());
         {
             let cache = build(ReferenceStore::new([(path.into(), None, data.clone())]));
-            let file = cache.open(path, None, BLOCK);
+            let file = cache.open(path, t4::ObjectVersion::Immutable, BLOCK);
             assert_eq!(exec.drive(file.read(0..BLOCK, None)).unwrap(), data);
             exec.drive(cache.shutdown()).unwrap();
         }
@@ -244,7 +244,7 @@ impl CrashReads {
         // With an empty store after restart, the fallback also fails.
         let cache = build(ReferenceStore::new([]));
         assert_eq!(cache.check_at_rest().unwrap().len(), 1);
-        cache.open(path, None, BLOCK)
+        cache.open(path, t4::ObjectVersion::Immutable, BLOCK)
     }
 
     fn submit<'a>(
@@ -345,7 +345,7 @@ fn reboot_host_rotates_boot_id_before_abort_wakers_reopen_cache() {
     // Persist `boot_obj` cleanly in boot 1.
     {
         let warm = build();
-        let file = warm.open("boot_obj", Some("v1".into()), BLOCK);
+        let file = warm.open("boot_obj", "v1", BLOCK);
         assert_eq!(
             exec.drive(file.read(0..4096, None)).unwrap(),
             data.slice(0..4096)
@@ -356,7 +356,7 @@ fn reboot_host_rotates_boot_id_before_abort_wakers_reopen_cache() {
     // Reopen in boot 1 (warm), start an in-flight disk read, and register the reopen waker.
     store.reset_gets();
     let live = build();
-    let file = live.open("boot_obj", Some("v1".into()), BLOCK);
+    let file = live.open("boot_obj", "v1", BLOCK);
     let mut read_fut = Box::pin(file.read(0..4096, None));
     let observed_boot_id = Arc::new(std::sync::Mutex::new(None));
     let reopened_slot = Arc::new(std::sync::Mutex::new(None));
@@ -405,7 +405,7 @@ fn reboot_host_rotates_boot_id_before_abort_wakers_reopen_cache() {
 
     // The cache reopened inside `reboot_host()` must start cold (re-fetching from remote).
     store.reset_gets();
-    let fresh_file = reopened.open("boot_obj", Some("v1".into()), BLOCK);
+    let fresh_file = reopened.open("boot_obj", "v1", BLOCK);
     assert_eq!(
         exec.drive(fresh_file.read(0..4096, None)).unwrap(),
         data.slice(0..4096)
@@ -509,8 +509,8 @@ fn global_submission_sequence_orders_fifo_and_lifo_across_caches() {
             .unwrap();
 
         let exec = LocalExecutor::new(sim.clone());
-        let fa = cache_a.open("a", Some("v1".into()), BLOCK);
-        let fb = cache_b.open("b", Some("v1".into()), BLOCK);
+        let fa = cache_a.open("a", "v1", BLOCK);
+        let fb = cache_b.open("b", "v1", BLOCK);
         assert_eq!(
             exec.drive(fa.read(0..4096, None)).unwrap(),
             data_a.slice(0..4096)
@@ -591,7 +591,7 @@ fn reentrant_shutdown_from_read_waker_in_auto_mode_does_not_spin() {
 
     // Warm block `a` onto disk in manual mode.
     let exec = LocalExecutor::new(sim.clone());
-    let fa = cache.open("a", Some("v1".into()), BLOCK);
+    let fa = cache.open("a", "v1", BLOCK);
     assert_eq!(
         exec.drive(fa.read(0..4096, None)).unwrap(),
         data_a.slice(0..4096)
@@ -631,7 +631,7 @@ fn reentrant_shutdown_from_read_waker_in_auto_mode_does_not_spin() {
     // While `DiskWriter` is checked out writing `b`, draining I/O completes `a` first (FIFO),
     // which re-entrantly polls `shutdown()` once without spinning.
     sim.set_manual_stepping(false);
-    let fb = cache.open("b", Some("v1".into()), BLOCK);
+    let fb = cache.open("b", "v1", BLOCK);
     assert_eq!(
         pollster::block_on(fb.read(0..4096, None)).unwrap(),
         data_b.slice(0..4096)
@@ -680,7 +680,7 @@ fn reentrant_full_queue_enqueue_landed_from_read_waker_in_auto_mode_does_not_spi
     );
 
     let exec = LocalExecutor::new(sim.clone());
-    let fa = cache.open("a", Some("v1".into()), BLOCK);
+    let fa = cache.open("a", "v1", BLOCK);
     assert_eq!(
         exec.drive(fa.read(0..4096, None)).unwrap(),
         data_a.slice(0..4096)
@@ -702,7 +702,7 @@ fn reentrant_full_queue_enqueue_landed_from_read_waker_in_auto_mode_does_not_spi
         // With `queue_depth == 2`, `max_batch == 2`. Enqueue two landed blocks (`c0`, `c1`)
         // while the writer is checked out so the queue is completely full.
         for name in ["c0", "c1"] {
-            let file = cache_cb.open(name, Some("v1".into()), BLOCK);
+            let file = cache_cb.open(name, "v1", BLOCK);
             let mut fut = std::pin::pin!(file.read(0..4096, None));
             let Poll::Ready(Ok(_)) = fut.as_mut().poll(&mut Context::from_waker(Waker::noop()))
             else {
@@ -712,7 +712,7 @@ fn reentrant_full_queue_enqueue_landed_from_read_waker_in_auto_mode_does_not_spi
         // Now the queue is full (2/2) AND the writer is still checked out: polling `c2`
         // enters full-queue `enqueue_landed`, must see 0 auto-steps, register its waker,
         // and return `Poll::Pending` promptly without spinning.
-        let fc2 = cache_cb.open("c2", Some("v1".into()), BLOCK);
+        let fc2 = cache_cb.open("c2", "v1", BLOCK);
         let mut fut_c2: BoxFuture<'static, RemoteResult<Bytes>> =
             Box::pin(async move { fc2.read(0..4096, None).await });
         let mut cx = Context::from_waker(&waiting_waker);
@@ -732,7 +732,7 @@ fn reentrant_full_queue_enqueue_landed_from_read_waker_in_auto_mode_does_not_spi
 
     // Re-enable automatic progress and trigger disk write `b`.
     sim.set_manual_stepping(false);
-    let fb = cache.open("b", Some("v1".into()), BLOCK);
+    let fb = cache.open("b", "v1", BLOCK);
     assert_eq!(
         pollster::block_on(fb.read(0..4096, None)).unwrap(),
         data_b.slice(0..4096)
@@ -848,7 +848,7 @@ fn custom_raw_waker_clone_and_drop_reentering_sim_never_deadlock() {
         .unwrap();
 
     let exec = LocalExecutor::new(sim.clone());
-    let file = cache.open("p", Some("v1".into()), BLOCK);
+    let file = cache.open("p", "v1", BLOCK);
     assert_eq!(
         exec.drive(file.read(0..4096, None)).unwrap(),
         data.slice(0..4096)

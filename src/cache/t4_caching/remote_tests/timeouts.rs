@@ -153,7 +153,7 @@ fn stalled_owner_reader_evicts_and_recovers_when_resumed_or_dropped() {
             .build()
             .unwrap();
 
-        let file = cache.open("stalled", Some("v1".into()), mib);
+        let file = cache.open("stalled", "v1", mib);
         let mut reader1 = Box::pin(file.read(0..mib, None));
         let mut cx = std::task::Context::from_waker(futures_util::task::noop_waker_ref());
         assert!(
@@ -237,13 +237,13 @@ fn shared_mode_remote_client_recovers_from_stalled_blocks_without_session_sleep(
         let client = build(false);
         assert!(client.inner.cache_store().owner_connection().is_some());
 
-        let owner_file = owner.open("shared-stalled", Some("v1".into()), len);
+        let owner_file = owner.open("shared-stalled", "v1", len);
         let mut stalled = Box::pin(owner_file.read(0..len, intent));
         let mut cx = std::task::Context::from_waker(futures_util::task::noop_waker_ref());
         assert!(stalled.as_mut().poll(&mut cx).is_pending());
         assert_eq!(source.get_count(), 1);
 
-        let client_file = client.open("shared-stalled", Some("v1".into()), len);
+        let client_file = client.open("shared-stalled", "v1", len);
         assert_eq!(block_on(client_file.read(0..len, intent)).unwrap(), data);
         assert_eq!(source.get_count(), 2);
 
@@ -271,7 +271,7 @@ fn stalled_owner_exhausting_network_cap_allows_peer_timeout_bypass() {
             .build()
             .unwrap();
 
-        let file = cache.open("capped", Some("v1".into()), mib);
+        let file = cache.open("capped", "v1", mib);
         let mut cx = std::task::Context::from_waker(futures_util::task::noop_waker_ref());
 
         // Reader 1 claims block 0 and holds the sole 1 MiB GetPlace permit.
@@ -344,8 +344,8 @@ fn stalled_merged_get_sender_allows_joined_peer_timeout_bypass() {
             .build()
             .unwrap();
 
-        let blocker_file = cache.open("blocker", Some("v1".into()), 2 * mib);
-        let merged_file = cache.open("merged", Some("v1".into()), 2 * mib);
+        let blocker_file = cache.open("blocker", "v1", 2 * mib);
+        let merged_file = cache.open("merged", "v1", 2 * mib);
         let mut cx = std::task::Context::from_waker(futures_util::task::noop_waker_ref());
 
         // Reader 0 occupies the full 2 MiB network cap.
@@ -659,7 +659,7 @@ fn sustained_network_congestion_never_exceeds_bytes_in_flight_cap() {
     let paths: Vec<String> = (0..8).map(|i| format!("congested-{i}")).collect();
     let files: Vec<_> = paths
         .iter()
-        .map(|path| cache.open(path.clone(), Some("v1".into()), mib))
+        .map(|path| cache.open(path.clone(), "v1", mib))
         .collect();
     let reads = futures_util::future::join_all(files.iter().map(|file| file.read(0..mib, None)));
     let results = clock.drive(reads);
@@ -701,7 +701,7 @@ fn stalled_owner_and_four_queued_peers_cap_concurrent_recovery_gets_at_one() {
             .build()
             .unwrap();
 
-        let owner_file = cache.open("stalled-owner", Some("v1".into()), mib);
+        let owner_file = cache.open("stalled-owner", "v1", mib);
         let mut stalled_owner = Box::pin(owner_file.read(0..mib, None));
         let waker = futures_util::task::noop_waker_ref();
         let mut cx = std::task::Context::from_waker(waker);
@@ -711,7 +711,7 @@ fn stalled_owner_and_four_queued_peers_cap_concurrent_recovery_gets_at_one() {
         let peer_paths: Vec<String> = (0..4).map(|i| format!("peer-{i}")).collect();
         let peer_files: Vec<_> = peer_paths
             .iter()
-            .map(|path| cache.open(path.clone(), Some("v1".into()), mib))
+            .map(|path| cache.open(path.clone(), "v1", mib))
             .collect();
         let peer_reads =
             futures_util::future::join_all(peer_files.iter().map(|file| file.read(0..mib, None)));
@@ -765,8 +765,8 @@ fn stalled_recovery_get_after_original_owner_departs_still_recovers_next_reader(
         .build()
         .unwrap();
 
-    let file_a = cache.open("file-a", Some("v1".into()), mib);
-    let file_b = cache.open("file-b", Some("v1".into()), mib);
+    let file_a = cache.open("file-a", "v1", mib);
+    let file_b = cache.open("file-b", "v1", mib);
     let mut cx = std::task::Context::from_waker(futures_util::task::noop_waker_ref());
 
     // 1. GET A takes the 1 MiB permit and stalls.
@@ -832,10 +832,10 @@ fn resumed_owner_progress_prevents_recovery_admission_on_waiter_cancellation() {
         .build()
         .unwrap();
 
-    let file_a = cache.open("file-a", Some("v1".into()), 2 * mib);
-    let file_b = cache.open("file-b", Some("v1".into()), mib);
-    let file_c = cache.open("file-c", Some("v1".into()), 2 * mib);
-    let file_d = cache.open("file-d", Some("v1".into()), mib);
+    let file_a = cache.open("file-a", "v1", 2 * mib);
+    let file_b = cache.open("file-b", "v1", mib);
+    let file_c = cache.open("file-c", "v1", 2 * mib);
+    let file_d = cache.open("file-d", "v1", mib);
     let mut cx = std::task::Context::from_waker(futures_util::task::noop_waker_ref());
 
     // 1. A (2 MiB) takes the full 2 MiB cap and stalls on chunk 1.
@@ -932,9 +932,9 @@ fn instant_replacement_timer_after_sibling_recovery_preserves_waiter_wakeup() {
         .build()
         .unwrap();
 
-    let file_a = cache.open("file-a", Some("v1".into()), mib);
-    let file_b = cache.open("file-b", Some("v1".into()), mib);
-    let file_c = cache.open("file-c", Some("v1".into()), mib);
+    let file_a = cache.open("file-a", "v1", mib);
+    let file_b = cache.open("file-b", "v1", mib);
+    let file_c = cache.open("file-c", "v1", mib);
     let mut noop_cx = std::task::Context::from_waker(futures_util::task::noop_waker_ref());
     let (c_wakes, c_waker) = CountingWaker::new();
     let mut c_cx = std::task::Context::from_waker(&c_waker);
@@ -995,9 +995,9 @@ fn resumed_owner_that_stalls_again_recovers_after_one_timeout() {
         .build()
         .unwrap();
 
-    let file_a = cache.open("file-a", Some("v1".into()), mib);
-    let file_b = cache.open("file-b", Some("v1".into()), mib);
-    let file_c = cache.open("file-c", Some("v1".into()), mib);
+    let file_a = cache.open("file-a", "v1", mib);
+    let file_b = cache.open("file-b", "v1", mib);
+    let file_c = cache.open("file-c", "v1", mib);
     let mut cx = std::task::Context::from_waker(futures_util::task::noop_waker_ref());
 
     // 1. A stalls; B recovers after 1 timeout and also stalls.

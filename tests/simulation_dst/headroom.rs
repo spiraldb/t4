@@ -24,8 +24,7 @@ fn sparse_batch_reservations_preserve_drive_headroom_reserve() {
 
         sim.set_free_space(Some(66 * BLOCK));
         exec.drive(async {
-            let [file_a, file_b, file_c] =
-                ["a", "b", "c"].map(|k| cache.open(k, Some("v1".into()), BLOCK));
+            let [file_a, file_b, file_c] = ["a", "b", "c"].map(|k| cache.open(k, "v1", BLOCK));
             let (ra, rb, rc) = futures_util::future::join3(
                 file_a.read(0..BLOCK, None),
                 file_b.read(0..BLOCK, None),
@@ -67,7 +66,7 @@ fn simulated_free_space_recovers_on_file_truncation_and_log_removal() {
 
     // Write 1 MiB block to disk -> free space drops by exactly 1 MiB.
     pollster::block_on(async {
-        let f0 = cache.open("b0", Some("v1".into()), BLOCK);
+        let f0 = cache.open("b0", "v1", BLOCK);
         assert_eq!(f0.read(0..4096, None).await.unwrap(), data0.slice(0..4096));
         assert_eq!(sim.free_space(), Some(budget - BLOCK));
         cache.shutdown().await.unwrap();
@@ -89,7 +88,7 @@ fn simulated_free_space_recovers_on_file_truncation_and_log_removal() {
         .unwrap();
     let exec = LocalExecutor::new(sim_enospc.clone());
     sim_enospc.set_free_space(Some(budget));
-    let f0 = cache_enospc.open("b0", Some("v1".into()), BLOCK);
+    let f0 = cache_enospc.open("b0", "v1", BLOCK);
     assert_eq!(
         exec.drive(f0.read(0..4096, None)).unwrap(),
         data0.slice(0..4096)
@@ -97,7 +96,7 @@ fn simulated_free_space_recovers_on_file_truncation_and_log_removal() {
     sim_enospc.run_until_idle();
     assert_eq!(sim_enospc.free_space(), Some(budget - BLOCK));
     // Submit `b1`'s 1 MiB write, then shrink remaining free space below 1 MiB -> ENOSPC leaves free space intact.
-    let f1 = cache_enospc.open("b1", Some("v1".into()), BLOCK);
+    let f1 = cache_enospc.open("b1", "v1", BLOCK);
     assert_eq!(
         exec.drive(f1.read(0..4096, None)).unwrap(),
         data1.slice(0..4096)
@@ -127,8 +126,8 @@ fn simulated_free_space_recovers_on_file_truncation_and_log_removal() {
         .build()
         .unwrap();
     pollster::block_on(async {
-        let f0 = cache_with_log.open("b0", Some("v1".into()), BLOCK);
-        let f1 = cache_with_log.open("b1", Some("v1".into()), BLOCK);
+        let f0 = cache_with_log.open("b0", "v1", BLOCK);
+        let f1 = cache_with_log.open("b1", "v1", BLOCK);
         assert_eq!(f0.read(0..4096, None).await.unwrap(), data0.slice(0..4096));
         assert_eq!(f1.read(0..4096, None).await.unwrap(), data1.slice(0..4096));
         cache_with_log.shutdown().await.unwrap();
@@ -176,7 +175,7 @@ fn reboot_retires_dead_open_handles_immediately_without_double_credit_on_drop() 
     };
 
     let dead_cache = build();
-    let f = dead_cache.open("obj", Some("v1".into()), BLOCK);
+    let f = dead_cache.open("obj", "v1", BLOCK);
     assert_eq!(
         pollster::block_on(f.read(0..4096, None)).unwrap(),
         data.slice(0..4096)
@@ -187,7 +186,7 @@ fn reboot_retires_dead_open_handles_immediately_without_double_credit_on_drop() 
     // Keep `dead_cache` alive across reboot and reopen the same files.
     sim.reboot_host();
     let reopened = build();
-    let f2 = reopened.open("obj", Some("v1".into()), BLOCK);
+    let f2 = reopened.open("obj", "v1", BLOCK);
     assert_eq!(
         pollster::block_on(f2.read(0..4096, None)).unwrap(),
         data.slice(0..4096)
@@ -259,7 +258,7 @@ fn multi_device_asymmetric_headroom_isolates_drives_and_recovers_when_freed() {
 
     // First two blocks stripe across drive 0 (chunk 0) and drive 1 (chunk 1).
     for (name, _, expected) in &entries[0..2] {
-        let f = cache.open(name.as_str(), Some("v1".into()), BLOCK);
+        let f = cache.open(name.as_str(), "v1", BLOCK);
         let got = exec.drive(f.read(0..BLOCK, None)).unwrap();
         assert_eq!(&got, expected);
         sim.run_until_idle();
@@ -273,7 +272,7 @@ fn multi_device_asymmetric_headroom_isolates_drives_and_recovers_when_freed() {
 
     let read = |index: usize| {
         let (name, _, expected) = &entries[index];
-        let file = cache.open(name.as_str(), Some("v1".into()), BLOCK);
+        let file = cache.open(name.as_str(), "v1", BLOCK);
         assert_eq!(&exec.drive(file.read(0..BLOCK, None)).unwrap(), expected);
         sim.run_until_idle();
         assert_eq!(sim.io_stats().chunk_writes(), index as u64 + 1);
@@ -344,7 +343,7 @@ fn cow_overwrites_allocate_blocks_enforces_live_headroom_and_enospc_on_populated
     // 1. Populate both 1 MiB slots while free space is comfortably above `KEEP_FREE`.
     sim.set_free_space(Some(KEEP_FREE + 4 * BLOCK));
     for (name, _, expected) in &entries[0..2] {
-        let f = cache.open(name.as_str(), Some("v1".into()), BLOCK);
+        let f = cache.open(name.as_str(), "v1", BLOCK);
         assert_eq!(&exec.drive(f.read(0..BLOCK, None)).unwrap(), expected);
         sim.run_until_idle();
     }
@@ -354,7 +353,7 @@ fn cow_overwrites_allocate_blocks_enforces_live_headroom_and_enospc_on_populated
     //    bypass live headroom even though both slots are already allocated on disk.
     let low = KEEP_FREE - PAGE_SIZE as u64;
     sim.set_free_space(Some(low));
-    let f2 = cache.open(entries[2].0.as_str(), Some("v1".into()), BLOCK);
+    let f2 = cache.open(entries[2].0.as_str(), "v1", BLOCK);
     assert_eq!(&exec.drive(f2.read(0..BLOCK, None)).unwrap(), &entries[2].2);
     sim.run_until_idle();
     assert_eq!(
@@ -368,12 +367,12 @@ fn cow_overwrites_allocate_blocks_enforces_live_headroom_and_enospc_on_populated
     //    free space drops below 1 MiB mid-flight before the queued CoW write executes, the
     //    simulated disk rejects the transient CoW block allocation with `StorageFull` (`ENOSPC`).
     sim.set_free_space(Some(KEEP_FREE + BLOCK));
-    let f3 = cache.open(entries[3].0.as_str(), Some("v1".into()), BLOCK);
+    let f3 = cache.open(entries[3].0.as_str(), "v1", BLOCK);
     assert_eq!(&exec.drive(f3.read(0..BLOCK, None)).unwrap(), &entries[3].2);
     sim.run_until_idle();
     assert_eq!(sim.io_stats().chunk_writes(), 3);
 
-    let f4 = cache.open(entries[4].0.as_str(), Some("v1".into()), BLOCK);
+    let f4 = cache.open(entries[4].0.as_str(), "v1", BLOCK);
     assert_eq!(&exec.drive(f4.read(0..BLOCK, None)).unwrap(), &entries[4].2);
     assert!(sim.step());
     assert!(sim.pending_io_count() > 0);

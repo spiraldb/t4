@@ -765,7 +765,7 @@ mod tests {
         };
 
         let cache = build();
-        let file = block_on(cache.admit_committed("a", Some("v1".into()), [data.clone()]));
+        let file = block_on(cache.admit_committed("a", "v1", [data.clone()]));
         assert!(sim.run_until_idle() > 0);
         sim.set_manual_stepping(false);
         check_hit(&file);
@@ -775,7 +775,7 @@ mod tests {
         drop(cache);
 
         let warm = build();
-        let file = warm.open("a", Some("v1".into()), data.len() as u64);
+        let file = warm.open("a", "v1", data.len() as u64);
         check_hit(&file);
 
         // A failed second page must discard the partial output and fall back to the offline source.

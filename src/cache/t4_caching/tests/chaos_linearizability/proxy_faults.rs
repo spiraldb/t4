@@ -847,7 +847,7 @@ fn oversized_merged_remote_get_retires_the_joined_prefix() {
             .with_waiting_gets_merged(2 * MIB)
             .build()
             .unwrap();
-            let file = cache.open("merged", None, 4 * MIB);
+            let file = cache.open("merged", crate::ObjectVersion::Immutable, 4 * MIB);
             // Hold the full network allowance until both adjacent reads queue.
             let mut blocker = Box::pin(file.read(2 * MIB..4 * MIB, None));
             let mut low = Box::pin(file.read(0..1, None));

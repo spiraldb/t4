@@ -75,12 +75,12 @@ fn admit_committed_serves_single_multi_block_and_empty_objects_with_zero_gets() 
         .build()
         .unwrap();
 
-    for version in [Some("v1".to_owned()), None] {
+    for version in ["v1".into(), ObjectVersion::Immutable] {
         // Single-block object.
         let file =
             block_on(cache.admit_committed("dir/single.bin", version.clone(), [single.clone()]));
         assert_eq!(file.path(), "dir/single.bin");
-        assert_eq!(file.version(), version.as_deref());
+        assert_eq!(file.version(), version.as_tag());
         assert_eq!(file.size(), single.len() as u64);
         let offset = 13u64;
         let range = offset..5000;
@@ -113,6 +113,13 @@ fn admit_committed_serves_single_multi_block_and_empty_objects_with_zero_gets() 
             (cross_offset % crate::PAGE_SIZE_U64) as usize
         );
 
+        if version.as_tag().is_some() {
+            // A repeat must skip every resident block before the policy sees the write.
+            let repeat =
+                block_on(cache.admit_committed("dir/multi.bin", version.clone(), [multi.clone()]));
+            assert_eq!(repeat.version_hint.get(), multi_file.version_hint.get());
+        }
+
         // 0-byte object: zero blocks, zero GETs, out-of-bounds on nonempty read.
         let empty = block_on(cache.admit_committed("dir/empty.bin", version, std::iter::empty()));
         assert_eq!(empty.size(), 0);
@@ -122,7 +129,7 @@ fn admit_committed_serves_single_multi_block_and_empty_objects_with_zero_gets() 
 
     assert_eq!(source.get_count(), 0);
 
-    // PlacementPolicy::on_write must observe unprefixed paths even for immutable (None) files.
+    // PlacementPolicy::on_write must observe unprefixed paths even for immutable files.
     let recorded = writes.lock().unwrap();
     let entry = |path: &[u8], file_size: u64, block_index: u32| RecordedWrite {
         path: path.to_vec(),
@@ -144,6 +151,173 @@ fn admit_committed_serves_single_multi_block_and_empty_objects_with_zero_gets() 
     );
 }
 
+#[cfg(not(feature = "shuttle"))]
+#[test]
+fn tagged_commit_fills_only_the_missing_block() {
+    let block = crate::cache::BLOCK_SIZE_U64;
+    let bytes = Bytes::from(vec![7; block as usize + 1]);
+    let source = TestStorage::bytes(bytes.clone());
+    let writes = Arc::new(Mutex::new(Vec::new()));
+    let cache = RemoteCache::builder(Arc::<TestStorage>::clone(&source))
+        .with_memory_capacity(4 * block)
+        .with_placement_policy({
+            let writes = Arc::clone(&writes);
+            move |sizes| WriteRecordingPlacement {
+                inner: FixedPlacementPolicy::new(sizes, Admit::Memory),
+                writes,
+            }
+        })
+        .build()
+        .unwrap();
+    let file = cache.open("p", "v1", block + 1);
+    assert_eq!(block_on(file.read(0..1, None)).unwrap(), bytes.slice(..1));
+    assert_eq!(file.try_read_memory(0..1), Some(bytes.slice(..1)));
+    let id = file.version_hint.get().unwrap();
+    let admitted = block_on(cache.admit_committed("p", "v1", [bytes.clone()]));
+    assert_eq!(admitted.version_hint.get(), Some(id));
+    assert_eq!(admitted.try_read_memory(0..block + 1), Some(bytes));
+    assert_eq!(source.get_count(), 1);
+    assert_eq!(
+        *writes.lock().unwrap(),
+        [RecordedWrite {
+            path: b"p".to_vec(),
+            file_size: block + 1,
+            block_index: 1,
+        }]
+    );
+}
+
+#[test]
+fn same_size_commits_replace_memory_for_immutable_paths_and_changed_tags() {
+    #[cfg(feature = "shuttle")]
+    use shuttle::future::block_on;
+
+    TestSchedule::once(|| {
+        let source = TestStorage::new(|_, _, _| panic!("unexpected remote read"));
+        let cache = RemoteCache::builder(source)
+            .with_memory_capacity(2 << 20)
+            .build()
+            .unwrap();
+        for (before, version) in [
+            ("v1".into(), "v2".into()),
+            (ObjectVersion::Immutable, ObjectVersion::Immutable),
+        ] {
+            let old = block_on(cache.admit_committed("p", before, [Bytes::from_static(b"old")]));
+            let pinned = old.try_read_memory(0..3).unwrap();
+            let new =
+                block_on(cache.admit_committed("p", version.clone(), [Bytes::from_static(b"new")]));
+            assert_ne!(
+                old.version_hint.get().unwrap(),
+                new.version_hint.get().unwrap()
+            );
+            assert_eq!(new.try_read_memory(0..3).unwrap(), "new");
+            if version == ObjectVersion::Immutable {
+                assert_eq!(block_on(old.read(0..3, None)).unwrap(), "new");
+            } else {
+                assert!(old.try_read_memory(0..3).is_none());
+            }
+            assert_eq!(pinned, "old");
+            drop(pinned);
+            #[cfg(any(feature = "shuttle", feature = "simulation", feature = "__fuzz"))]
+            assert_eq!(cache.check_at_rest().unwrap().len(), 1);
+        }
+    });
+}
+
+#[cfg(not(feature = "shuttle"))]
+#[test]
+fn committed_mode_changes_retire_both_resident_namespaces() {
+    let source = TestStorage::versioned_table();
+    let cache = source.builder().build().unwrap();
+    let local = cache.inner.local_cache().unwrap();
+    let admit = |version, bytes| {
+        block_on(cache.admit_committed("file", version, [Bytes::from_static(bytes)]))
+    };
+    let tagged = admit("".into(), b"efgh");
+    let immutable = admit(ObjectVersion::Immutable, b"abcd");
+    assert!(tagged.try_read_memory(0..4).is_none());
+    assert_eq!(immutable.try_read_memory(0..4).unwrap(), "abcd");
+    let tagged = admit("".into(), b"efgh");
+    assert!(immutable.try_read_memory(0..4).is_none());
+    assert_eq!(tagged.try_read_memory(0..4).unwrap(), "efgh");
+
+    // An independent read restores the immutable key beside the empty tag.
+    assert_eq!(block_on(immutable.read(0..4, None)).unwrap(), "abcd");
+    assert_eq!(local.tracked_paths_len(), 2);
+    let repeated = admit("".into(), b"efgh");
+    assert_eq!(repeated.version_hint.get(), tagged.version_hint.get());
+    assert!(immutable.try_read_memory(0..4).is_none());
+    assert_eq!(block_on(immutable.read(0..4, None)).unwrap(), "abcd");
+    let opened = cache.open("file", ObjectVersion::Uncached, 4);
+    assert!(opened.try_read_memory(0..4).is_none());
+    assert_eq!(block_on(opened.read(0..4, None)).unwrap(), "abcd");
+    assert_eq!(source.get_count(), 3);
+    assert_eq!(local.tracked_paths_len(), 2);
+    let direct = admit(ObjectVersion::Uncached, b"abcd");
+    assert_eq!(local.tracked_paths_len(), 0);
+    for file in [tagged, immutable, direct] {
+        assert!(file.try_read_memory(0..4).is_none());
+    }
+    assert_eq!(
+        admit(ObjectVersion::Immutable, b"next")
+            .try_read_memory(0..4)
+            .unwrap(),
+        "next"
+    );
+}
+
+#[cfg(all(unix, not(feature = "shuttle")))]
+#[test]
+fn same_size_commits_replace_disk_blocks_and_replay_only_the_new_bytes() {
+    for (before, version) in [
+        ("v1".into(), "v2".into()),
+        (ObjectVersion::Immutable, ObjectVersion::Immutable),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let source = TestStorage::new(|_, _, _| panic!("unexpected remote read"));
+        let build = || {
+            source
+                .disk_builder(&dir)
+                .with_placement_policy(|sizes| FixedPlacementPolicy::new(sizes, Admit::Disk))
+                .build()
+                .unwrap()
+        };
+        {
+            let cache = build();
+            let old = block_on(cache.admit_committed("p", before, [Bytes::from_static(b"old")]));
+            cache.inner.local_cache().unwrap().wait_for_disk_writes();
+            assert_eq!(block_on(old.read(0..3, None)).unwrap(), "old");
+            let new =
+                block_on(cache.admit_committed("p", version.clone(), [Bytes::from_static(b"new")]));
+            assert_ne!(
+                old.version_hint.get().unwrap(),
+                new.version_hint.get().unwrap()
+            );
+            assert_eq!(block_on(new.read(0..3, None)).unwrap(), "new");
+            if version == ObjectVersion::Immutable {
+                assert_eq!(block_on(old.read(0..3, None)).unwrap(), "new");
+            } else {
+                assert!(old.try_read_memory(0..3).is_none());
+            }
+            #[cfg(any(feature = "simulation", feature = "__fuzz"))]
+            assert_eq!(cache.check_at_rest().unwrap().len(), 1);
+            block_on(cache.shutdown()).unwrap();
+        }
+        #[cfg(feature = "object-store")]
+        {
+            let log =
+                ObjectCache::replay_log(&dir.path().join("log"), &dir.path().join("cache"), 8)
+                    .unwrap();
+            assert_eq!(log.versions().len(), 1);
+            assert_eq!(log.versions()[0].blocks().len(), 1);
+        }
+        let reopened = build();
+        let file = reopened.open("p", version, 3);
+        assert_eq!(block_on(file.read(0..3, None)).unwrap(), "new");
+        assert_eq!(source.get_count(), 0);
+    }
+}
+
 #[test]
 fn warm_remote_hint_tracks_rollback_and_fifo_eviction() {
     #[cfg(feature = "shuttle")]
@@ -156,7 +330,7 @@ fn warm_remote_hint_tracks_rollback_and_fifo_eviction() {
             .build()
             .unwrap();
         let admit = |path: &str, tag: &str, byte| {
-            block_on(cache.admit_committed(path, Some(tag.into()), [Bytes::from(vec![byte])]))
+            block_on(cache.admit_committed(path, tag, [Bytes::from(vec![byte])]))
         };
         let original = admit("p", "a", 1);
         assert_eq!(original.try_read_memory(0..1).unwrap()[0], 1);
@@ -182,11 +356,7 @@ fn admit_committed_replaces_prior_version_including_with_empty_object() {
         .build()
         .unwrap();
 
-    let v1 = block_on(cache.admit_committed(
-        "mutable",
-        Some("v1".into()),
-        [Bytes::from_static(b"version-one")],
-    ));
+    let v1 = block_on(cache.admit_committed("mutable", "v1", [Bytes::from_static(b"version-one")]));
     assert_eq!(
         v1.try_read_memory(0..11),
         Some(Bytes::from_static(b"version-one"))
@@ -194,7 +364,7 @@ fn admit_committed_replaces_prior_version_including_with_empty_object() {
 
     let v2 = block_on(cache.admit_committed(
         "mutable",
-        Some("v2".into()),
+        "v2",
         [Bytes::from_static(b"version-two-longer")],
     ));
     assert_eq!(v1.try_read_memory(0..11), None);
@@ -208,8 +378,7 @@ fn admit_committed_replaces_prior_version_including_with_empty_object() {
     );
 
     // Replacing with a 0-byte v3 displaces v2 in PathTable without issuing any GET.
-    let v3 =
-        block_on(cache.admit_committed("mutable", Some("v3".into()), [Bytes::new(), Bytes::new()]));
+    let v3 = block_on(cache.admit_committed("mutable", "v3", [Bytes::new(), Bytes::new()]));
     assert_eq!(v3.size(), 0);
     assert_eq!(v2.try_read_memory(0..18), None);
     assert_eq!(source.get_count(), 0);
@@ -228,8 +397,11 @@ fn admit_committed_falls_back_gracefully_for_uncacheable_long_paths() {
 
     // 1024-byte immutable path exceeds the 1023-byte limit (1 byte reserved for 0xff prefix).
     let path_1024 = "p".repeat(1024);
-    let uncacheable_immutable =
-        block_on(cache.admit_committed(path_1024.clone(), None, pieces.clone()));
+    let uncacheable_immutable = block_on(cache.admit_committed(
+        path_1024.clone(),
+        ObjectVersion::Immutable,
+        pieces.clone(),
+    ));
     assert_eq!(uncacheable_immutable.size(), payload.len() as u64);
     assert_eq!(
         uncacheable_immutable.try_read_memory(0..payload.len() as u64),
@@ -242,8 +414,7 @@ fn admit_committed_falls_back_gracefully_for_uncacheable_long_paths() {
     assert_eq!(source.get_count(), 1);
 
     // 1024-byte versioned path IS cacheable and hits with zero additional GETs.
-    let cacheable_versioned =
-        block_on(cache.admit_committed(path_1024, Some("v1".into()), [payload.clone()]));
+    let cacheable_versioned = block_on(cache.admit_committed(path_1024, "v1", [payload.clone()]));
     assert_eq!(
         cacheable_versioned.try_read_memory(0..payload.len() as u64),
         Some(payload.clone())
@@ -251,8 +422,7 @@ fn admit_committed_falls_back_gracefully_for_uncacheable_long_paths() {
     assert_eq!(source.get_count(), 1);
 
     // 1025-byte versioned path exceeds the 1024-byte PathTable limit and falls back.
-    let uncacheable_versioned =
-        block_on(cache.admit_committed("q".repeat(1025), Some("v1".into()), pieces));
+    let uncacheable_versioned = block_on(cache.admit_committed("q".repeat(1025), "v1", pieces));
     assert_eq!(uncacheable_versioned.size(), payload.len() as u64);
     assert_eq!(
         uncacheable_versioned.try_read_memory(0..payload.len() as u64),
@@ -292,14 +462,14 @@ fn admit_committed_multi_piece_preserves_alignment_across_blocks_and_ignores_emp
         .build()
         .unwrap();
 
-    for version in [Some("v1".to_owned()), None] {
+    for version in ["v1".into(), ObjectVersion::Immutable] {
         let file = block_on(cache.admit_committed(
             "dir/chunked.bin",
             version.clone(),
             pieces.iter().cloned(),
         ));
         assert_eq!(file.path(), "dir/chunked.bin");
-        assert_eq!(file.version(), version.as_deref());
+        assert_eq!(file.version(), version.as_tag());
         assert_eq!(file.size(), expected.len() as u64);
 
         for range in [
@@ -322,7 +492,7 @@ fn admit_committed_multi_piece_preserves_alignment_across_blocks_and_ignores_emp
 }
 
 #[test]
-fn empty_payload_and_piece_overflow_both_replace_resident_bytes() {
+fn metadata_only_admission_keeps_matching_blocks_and_retires_other_versions() {
     #[cfg(feature = "shuttle")]
     use shuttle::future::block_on;
 
@@ -332,15 +502,24 @@ fn empty_payload_and_piece_overflow_both_replace_resident_bytes() {
             .with_memory_capacity(4 << 20)
             .build()
             .unwrap();
-        for count in [0, 16_385] {
-            let old = block_on(cache.admit_committed(
-                "file",
-                Some("old".into()),
-                [Bytes::from_static(b"old")],
-            ));
-            assert_eq!(old.try_read_memory(0..3), Some(Bytes::from_static(b"old")));
-            let pieces = std::iter::repeat_n(Bytes::from_static(b"x"), count);
-            let new = block_on(cache.admit_committed("file", Some("new".into()), pieces));
+        for count in [0usize, 16_385] {
+            let original = Bytes::from(vec![b'x'; count.max(3)]);
+            let old = block_on(cache.admit_committed("file", "v1", [original.clone()]));
+            assert_eq!(old.try_read_memory(0..3), Some(original.slice(..3)));
+            let pieces = || std::iter::repeat_n(Bytes::from_static(b"x"), count);
+            let tag = if count == 0 {
+                "v1"
+            } else {
+                let repeat = block_on(cache.admit_committed("file", "v1", pieces()));
+                assert_eq!(repeat.version_hint.get(), old.version_hint.get());
+                assert_eq!(repeat.try_read_memory(0..count as u64), Some(original));
+                "v2"
+            };
+            let new = block_on(cache.admit_committed("file", tag, pieces()));
+            assert_ne!(
+                old.version_hint.get().unwrap(),
+                new.version_hint.get().unwrap()
+            );
             assert_eq!(new.size(), count as u64);
             assert_eq!(old.try_read_memory(0..3), None);
             assert_eq!(new.try_read_memory(0..1), None);
@@ -390,7 +569,7 @@ fn admit_committed_caps_retained_pieces_and_falls_back_cleanly() {
 
     // Exactly MAX_ADMITTED_PIECES non-empty pieces (plus empties) admits to memory with zero GETs.
     let exact_iter = (0..cap).flat_map(|i| [Bytes::new(), expected.slice(i..i + 1)]);
-    let v1 = block_on(cache.admit_committed("capped-pieces", Some("v1".into()), exact_iter));
+    let v1 = block_on(cache.admit_committed("capped-pieces", "v1", exact_iter));
     assert_eq!(v1.size(), cap as u64);
     assert_eq!(
         v1.try_read_memory(0..cap as u64),
@@ -425,7 +604,7 @@ fn admit_committed_caps_retained_pieces_and_falls_back_cleanly() {
         }
     });
 
-    let v2 = block_on(cache.admit_committed("capped-pieces", Some("v2".into()), tracked));
+    let v2 = block_on(cache.admit_committed("capped-pieces", "v2", tracked));
     assert_eq!(live.load(Ordering::Acquire), 0);
     assert_eq!(peak_live.load(Ordering::Acquire), cap + 1);
     assert_eq!(live_after_cap.load(Ordering::Acquire), 0);
@@ -460,7 +639,7 @@ fn shared_client_releases_each_committed_piece_before_the_next() {
         assert!(piece.is_unique());
         piece.clone()
     });
-    let file = block_on(client.admit_committed("file", Some("v1".into()), pieces));
+    let file = block_on(client.admit_committed("file", "v1", pieces));
     assert_eq!(file.size(), 3 * 4096);
     assert!(piece.is_unique());
     assert_eq!(source.get_count(), 0);
@@ -478,8 +657,7 @@ fn admit_committed_respects_bypass_and_discard_policies() {
             .build()
             .unwrap();
 
-        let file =
-            block_on(cache.admit_committed("ephemeral", Some("v1".into()), [payload.clone()]));
+        let file = block_on(cache.admit_committed("ephemeral", "v1", [payload.clone()]));
         assert_eq!(source.get_count(), 0);
         assert_eq!(file.try_read_memory(0..payload.len() as u64), None);
         assert_eq!(
@@ -516,11 +694,8 @@ fn admit_committed_to_disk_and_spillover_persist_across_restart() {
         };
         {
             let cache = build();
-            let file = block_on(cache.admit_committed(
-                "persisted-disk",
-                Some("v1".into()),
-                [disk_payload.clone()],
-            ));
+            let file =
+                block_on(cache.admit_committed("persisted-disk", "v1", [disk_payload.clone()]));
             assert_eq!(file.try_read_memory(0..disk_payload.len() as u64), None);
             cache
                 .inner
@@ -530,11 +705,7 @@ fn admit_committed_to_disk_and_spillover_persist_across_restart() {
                 .wait_for_disk_writes();
         }
         let reopened = build();
-        let file = reopened.open(
-            "persisted-disk",
-            Some("v1".into()),
-            disk_payload.len() as u64,
-        );
+        let file = reopened.open("persisted-disk", "v1", disk_payload.len() as u64);
         let bytes = block_on(file.read(17..5000, None)).unwrap();
         assert_eq!(bytes, disk_payload.slice(17..5000));
         assert_eq!(bytes.as_ptr() as usize % crate::PAGE_SIZE, 17);
@@ -556,8 +727,11 @@ fn admit_committed_to_disk_and_spillover_persist_across_restart() {
         {
             let cache = build();
             // 3 blocks into 1 MiB memory forces eviction/spillover to disk under ClockPolicy.
-            let file =
-                block_on(cache.admit_committed("persisted-spill", None, [spill_payload.clone()]));
+            let file = block_on(cache.admit_committed(
+                "persisted-spill",
+                ObjectVersion::Immutable,
+                [spill_payload.clone()],
+            ));
             // Wait for background disk writes to flush all evicted/spilled blocks.
             cache
                 .inner
@@ -573,7 +747,7 @@ fn admit_committed_to_disk_and_spillover_persist_across_restart() {
             // to disk before restart (dropping `cache` drains queued disk writes only).
             let _evict = block_on(cache.admit_committed(
                 "evictor",
-                Some("v1".into()),
+                "v1",
                 [Bytes::from(vec![0xFFu8; mib as usize])],
             ));
             cache
@@ -584,7 +758,11 @@ fn admit_committed_to_disk_and_spillover_persist_across_restart() {
                 .wait_for_disk_writes();
         }
         let reopened = build();
-        let file = reopened.open("persisted-spill", None, spill_payload.len() as u64);
+        let file = reopened.open(
+            "persisted-spill",
+            ObjectVersion::Immutable,
+            spill_payload.len() as u64,
+        );
         let bytes = block_on(file.read(0..spill_payload.len() as u64, None)).unwrap();
         assert_eq!(bytes, spill_payload);
         assert_eq!(source.get_count(), 0);
@@ -615,7 +793,7 @@ fn admit_committed_to_disk_and_spillover_persist_across_restart() {
             let cache = build(Admit::Disk);
             drop(block_on(cache.admit_committed(
                 "target",
-                Some("v1".into()),
+                "v1",
                 [admitted_v1.clone()],
             )));
             cache
@@ -629,17 +807,15 @@ fn admit_committed_to_disk_and_spillover_persist_across_restart() {
         // Confirm `v1` genuinely persisted to `<log>` and serves warm with zero remote GETs.
         {
             let warm = build(Admit::Memory);
-            let file_v1 = warm.open("target", Some("v1".into()), admitted_v1.len() as u64);
+            let file_v1 = warm.open("target", "v1", admitted_v1.len() as u64);
             assert_eq!(
                 block_on(file_v1.read(0..admitted_v1.len() as u64, None)).unwrap(),
                 admitted_v1
             );
             assert_eq!(source.get_count(), 0, "persisted v1 must replay warm");
 
-            // Read `v2` into memory (committing `v2` into `PathTable` without flushing `<log>`),
-            // then call matching `admit_committed("target", Some("v2"))`: `resolve_for_write`
-            // must still retire `v1` from `<log>` and flush its `Free` immediately.
-            let file_v2 = warm.open("target", Some("v2".into()), admitted_v2.len() as u64);
+            // The read puts v2 in memory. The next write must flush the Free record for v1.
+            let file_v2 = warm.open("target", "v2", admitted_v2.len() as u64);
             assert_eq!(
                 block_on(file_v2.read(0..admitted_v2.len() as u64, None)).unwrap(),
                 admitted_v2
@@ -647,7 +823,7 @@ fn admit_committed_to_disk_and_spillover_persist_across_restart() {
             assert_eq!(source.get_count(), 1);
             drop(block_on(warm.admit_committed(
                 "target",
-                Some("v2".into()),
+                "v2",
                 [admitted_v2],
             )));
             // Overflow `max_tracked_paths = 2` and drop without `shutdown()` so only the eager
@@ -655,7 +831,7 @@ fn admit_committed_to_disk_and_spillover_persist_across_restart() {
             for filler in ["filler-a", "filler-b", "filler-c"] {
                 drop(block_on(warm.admit_committed(
                     filler,
-                    Some("v1".into()),
+                    "v1",
                     [Bytes::from_static(b"filler")],
                 )));
             }
@@ -669,13 +845,142 @@ fn admit_committed_to_disk_and_spillover_persist_across_restart() {
             .with_placement_policy(|sizes| FixedPlacementPolicy::new(sizes, Admit::Disk))
             .build()
             .unwrap();
-        let reopened_v1 = reopened.open("target", Some("v1".into()), admitted_v1.len() as u64);
+        let reopened_v1 = reopened.open("target", "v1", admitted_v1.len() as u64);
         assert_eq!(
             block_on(reopened_v1.read(0..fallback_v1.len() as u64, None)).unwrap(),
             fallback_v1,
             "retired v1 disk blocks must not resurrect after matching admit_committed + FIFO eviction"
         );
         assert_eq!(fallback_source.get_count(), 1);
+    }
+}
+
+#[cfg(feature = "shuttle")]
+#[test]
+fn uncached_commit_retires_both_keys_before_a_reader_can_refill_either() {
+    use shuttle::future::block_on;
+
+    use crate::io::sync::thread;
+
+    TestSchedule::iterations(64, || {
+        let data = Arc::new(Mutex::new(Bytes::from_static(b"old")));
+        let remote = Arc::clone(&data);
+        let source = TestStorage::new(move |_, _, _| {
+            let bytes = remote.lock().unwrap().clone();
+            Ok(Box::pin(stream::iter([Ok(bytes)])))
+        });
+        let cache = RemoteCache::builder(source)
+            .with_memory_capacity(4 << 20)
+            .build()
+            .unwrap();
+        for version in ["".into(), ObjectVersion::Immutable] {
+            let file = cache.open("p", version, 3);
+            assert_eq!(block_on(file.read(0..3, None)).unwrap(), "old");
+            assert_eq!(file.try_read_memory(0..3).unwrap(), "old");
+        }
+        *data.lock().unwrap() = Bytes::from_static(b"new");
+        let tagged = cache.open("p", "", 3);
+        let immutable = cache.open("p", ObjectVersion::Immutable, 3);
+        let reader = thread::spawn(move || {
+            // A refill must stage a read under the same lock as the two removals.
+            for (first, second) in [(&immutable, &tagged), (&tagged, &immutable)] {
+                if block_on(first.read(0..3, None)).unwrap() == "new" {
+                    assert_eq!(block_on(second.read(0..3, None)).unwrap(), "new");
+                }
+            }
+            (tagged, immutable)
+        });
+        block_on(cache.admit_committed("p", ObjectVersion::Uncached, [Bytes::from_static(b"new")]));
+        let (tagged, immutable) = reader.join().unwrap();
+        for file in [&tagged, &immutable] {
+            assert_eq!(block_on(file.read(0..3, None)).unwrap(), "new");
+        }
+        assert_eq!(cache.check_at_rest().unwrap().len(), 2);
+    });
+}
+
+#[cfg(feature = "shuttle")]
+#[test]
+fn uncached_commit_retires_resident_and_in_flight_reads_in_both_namespaces() {
+    use shuttle::future::block_on;
+
+    use crate::io::sync::Barrier;
+    use crate::io::sync::thread;
+
+    TestSchedule::iterations(32, || {
+        // Both misses must stage a version before the commit can race their publication.
+        let staged = Arc::new(Barrier::new(3));
+        let ready = Arc::clone(&staged);
+        let source = TestStorage::new(move |_, _, range| {
+            let bytes = if range.end == 4 {
+                ready.wait();
+                Bytes::from_static(b"late")
+            } else {
+                Bytes::from_static(b"old")
+            };
+            Ok(Box::pin(stream::iter([Ok(bytes)])))
+        });
+        let cache = RemoteCache::builder(source)
+            .with_memory_capacity(4 << 20)
+            .build()
+            .unwrap();
+        let readers = ["".into(), ObjectVersion::Immutable].map(|version| {
+            let resident = cache.open("p", version.clone(), 3);
+            assert_eq!(block_on(resident.read(0..3, None)).unwrap(), "old");
+            assert_eq!(resident.try_read_memory(0..3).unwrap(), "old");
+            let miss = cache.open("p", version, 4);
+            thread::spawn(move || {
+                assert_eq!(block_on(miss.read(0..4, None)).unwrap(), "late");
+                (resident, miss)
+            })
+        });
+        staged.wait();
+        block_on(cache.admit_committed("p", ObjectVersion::Uncached, [Bytes::from_static(b"new")]));
+        for reader in readers {
+            let (resident, miss) = reader.join().unwrap();
+            assert!(resident.try_read_memory(0..3).is_none());
+            assert!(miss.try_read_memory(0..4).is_none());
+        }
+        assert!(cache.check_at_rest().unwrap().is_empty());
+    });
+}
+
+#[cfg(feature = "shuttle")]
+#[test]
+fn concurrent_commits_leave_only_the_last_cached_write_resident() {
+    use shuttle::future::block_on;
+
+    use crate::io::sync::thread;
+
+    for (first, second) in [
+        ("".into(), ObjectVersion::Immutable),
+        ("".into(), ObjectVersion::Uncached),
+        (ObjectVersion::Immutable, ObjectVersion::Uncached),
+    ] {
+        TestSchedule::iterations(32, move || {
+            let source = TestStorage::new(|_, _, _| panic!("unexpected remote read"));
+            let cache = RemoteCache::builder(source)
+                .with_memory_capacity(2 << 20)
+                .build()
+                .unwrap();
+            let old = block_on(cache.admit_committed("p", "old", [Bytes::from_static(b"old")]));
+            let writer = cache.clone();
+            let version = first.clone();
+            let left = thread::spawn(move || {
+                block_on(writer.admit_committed("p", version, [Bytes::from_static(b"one")]))
+            });
+            let right =
+                block_on(cache.admit_committed("p", second.clone(), [Bytes::from_static(b"two")]));
+            let left = left.join().unwrap();
+            assert!(old.try_read_memory(0..3).is_none());
+            let expected = match (left.try_read_memory(0..3), right.try_read_memory(0..3)) {
+                (Some(bytes), None) if bytes == "one" => 1,
+                (None, Some(bytes)) if second.is_cached() && bytes == "two" => 1,
+                (None, None) if !second.is_cached() => 0,
+                hits => panic!("unexpected resident writes: {hits:?}"),
+            };
+            assert_eq!(cache.check_at_rest().unwrap().len(), expected);
+        });
     }
 }
 
@@ -704,6 +1009,13 @@ fn concurrent_admit_committed_races_remote_file_read_safely() {
             .build()
             .unwrap();
 
+        let (staged, lease) = cache
+            .inner
+            .local_cache()
+            .unwrap()
+            .resolve_provisional(b"raced/object", Some("v1"), len)
+            .unwrap();
+        assert!(lease.is_some());
         let writer_cache = cache.clone();
         let writer_pieces = [
             Bytes::new(),
@@ -713,13 +1025,13 @@ fn concurrent_admit_committed_races_remote_file_read_safely() {
             payload.slice(mib as usize + 19..),
         ];
         let writer = thread::spawn(move || {
-            block_on(writer_cache.admit_committed("raced/object", Some("v1".into()), writer_pieces))
+            block_on(writer_cache.admit_committed("raced/object", "v1", writer_pieces))
         });
 
         let reader_cache = cache;
         let expected_read = expected.clone();
         let reader = thread::spawn(move || {
-            let file = reader_cache.open("raced/object", Some("v1".into()), len);
+            let file = reader_cache.open("raced/object", "v1", len);
             let bytes = block_on(file.read(read_start..len, None)).unwrap();
             assert_eq!(bytes, expected_read);
             assert_eq!(
@@ -731,6 +1043,8 @@ fn concurrent_admit_committed_races_remote_file_read_safely() {
         let admitted = writer.join().unwrap();
         reader.join().unwrap();
         assert_eq!(admitted.size(), len);
+        assert_eq!(admitted.version_hint.get(), Some(staged.version().id()));
+        drop(lease);
         assert_eq!(admitted.try_read_memory(0..len), Some(payload.clone()));
     });
 }

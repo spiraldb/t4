@@ -498,10 +498,14 @@ impl StalledPeerHarness {
 
         #[cfg(feature = "simulation")]
         if merged && scenario.read_policy == PeerPolicy::RaceStragglers {
-            let sample = cache.open("sample", Some("v1".into()), BLOCK_SIZE);
+            let sample = cache.open("sample", "v1", BLOCK_SIZE);
             block_on(sample.read(0..BLOCK_SIZE, None)).unwrap();
         }
-        let version = (!scenario.immutable).then(|| "v1".to_owned());
+        let version = if scenario.immutable {
+            t4::ObjectVersion::Immutable
+        } else {
+            "v1".into()
+        };
         let file = cache.open("stalled-obj", version, scenario.file_size);
 
         let mut noop_cx = Context::from_waker(Waker::noop());
@@ -716,7 +720,7 @@ fn shared_stalled_peer_admission_at_the_open_read_limit() {
     };
     let _owner = shared();
     let client = shared();
-    let file = client.open("shared", Some("v1".into()), PAGE_SIZE);
+    let file = client.open("shared", "v1", PAGE_SIZE);
     let signal = Arc::new(PeerWakeSignal::default());
     let waker = Waker::from(Arc::clone(&signal));
     let mut cx = Context::from_waker(&waker);
