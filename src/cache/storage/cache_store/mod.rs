@@ -311,7 +311,6 @@ impl ObjectCache {
         }
     }
 
-    #[cfg(any(unix, feature = "object-store"))]
     pub(in crate::cache) fn known_size(&self, path: &[u8]) -> Option<u64> {
         self.tiers.paths.known_size(path)
     }

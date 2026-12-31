@@ -96,7 +96,6 @@ impl CacheStore {
         }
     }
 
-    #[cfg(feature = "object-store")]
     pub(super) async fn known_size(&self, path: &[u8]) -> Option<u64> {
         if let Some(cache) = self.local_cache() {
             return cache.known_size(path);

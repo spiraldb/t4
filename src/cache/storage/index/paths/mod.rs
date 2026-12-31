@@ -1053,7 +1053,6 @@ impl PathTable {
         (version.unwrap(), retired)
     }
 
-    #[cfg(any(unix, feature = "object-store"))]
     pub(in crate::cache::storage) fn known_size(&self, path: &[u8]) -> Option<u64> {
         self.paths.peek(path, |size, _| *size)
     }
