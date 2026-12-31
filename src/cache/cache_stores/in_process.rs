@@ -63,6 +63,7 @@ pub(in crate::cache) struct TierSettings {
     max_tracked_paths: Option<NonZeroUsize>,
     file_system: FileSystem,
     memory_chunks: NonZeroU32,
+    zero_copy_min_bytes: usize,
     disk_files: Vec<DiskFile>,
     log_file: Option<PathBuf>,
     queue_depth: NonZeroU32,
@@ -78,6 +79,7 @@ impl TierSettings {
     pub(in crate::cache) fn new(
         file_system: FileSystem,
         memory_chunks: NonZeroU32,
+        zero_copy_min_bytes: usize,
         disk_files: Vec<DiskFile>,
         log_file: Option<PathBuf>,
         max_log_bytes: NonZeroU64,
@@ -100,6 +102,7 @@ impl TierSettings {
             max_tracked_paths,
             file_system,
             memory_chunks,
+            zero_copy_min_bytes,
             disk_files,
             log_file,
             queue_depth,
@@ -121,6 +124,7 @@ impl TierSettings {
         Self::new(
             file_system,
             memory_chunks,
+            0,
             disk_files,
             log_file,
             NonZeroU64::new(CacheFiles::DEFAULT_MAX_LOG_BYTES).expect("nonzero log limit"),
@@ -134,6 +138,11 @@ impl TierSettings {
             #[cfg(feature = "simulation")]
             None,
         )
+    }
+
+    #[cfg(unix)]
+    pub(super) fn zero_copy_min_bytes(&self) -> usize {
+        self.zero_copy_min_bytes
     }
 
     #[cfg(unix)]
@@ -247,7 +256,9 @@ impl TierSettings {
             #[cfg(feature = "simulation")]
             open_epoch,
         ) {
-            Ok(cache) => cache.with_in_flight_wait_timeout(self.in_flight_wait_timeout),
+            Ok(cache) => cache
+                .with_in_flight_wait_timeout(self.in_flight_wait_timeout)
+                .with_zero_copy_min_bytes(self.zero_copy_min_bytes),
             Err(error) => {
                 self.restore_placement(placement);
                 return Err(error);

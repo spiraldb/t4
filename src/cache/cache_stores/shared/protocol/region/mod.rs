@@ -227,6 +227,7 @@ pub(in crate::cache::cache_stores::shared) struct ClientRegion {
     // The allocator publishes a hint for output retention under the same lock.
     free_pages: AtomicU64,
     reserve_pages: u64,
+    zero_copy_min_bytes: usize,
 }
 
 #[cfg(all(
@@ -267,7 +268,21 @@ impl ClientRegion {
             free: Mutex::new(FreeSpans::new(pages)),
             free_pages: AtomicU64::new(pages),
             reserve_pages: (pages / 8).max(1),
+            zero_copy_min_bytes: 0,
         })
+    }
+
+    #[expect(
+        clippy::expect_used,
+        reason = "Only the new connection owns the region."
+    )]
+    pub(in crate::cache::cache_stores::shared) fn set_zero_copy_min_bytes(
+        self: &mut Arc<Self>,
+        min_bytes: usize,
+    ) {
+        Arc::get_mut(self)
+            .expect("the new connection owns the region")
+            .zero_copy_min_bytes = min_bytes;
     }
 
     #[cfg_attr(
@@ -531,7 +546,12 @@ impl RegionSpan {
         if within.end > self.name().len() as usize {
             return None;
         }
-        if self.region.free_pages.load(Ordering::Relaxed) >= self.region.reserve_pages {
+        if len == 0 {
+            return Some(Bytes::new());
+        }
+        if len >= self.region.zero_copy_min_bytes
+            && self.region.free_pages.load(Ordering::Relaxed) >= self.region.reserve_pages
+        {
             return Some(self.into_shared_bytes(within));
         }
         let Ok(mut out) = ReadOutput::new(asked.clone()) else {

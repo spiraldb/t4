@@ -447,6 +447,60 @@ fn overlapping_active_spans_across_reads_close_the_connection() {
     });
 }
 
+#[test]
+fn zero_copy_minimum_follows_the_client_from_shared_spans_to_local_hits() {
+    use crate::PAGE_SIZE_U64 as PAGE;
+
+    TestSchedule::check(|| {
+        let dir = TestDirectory::new();
+        let inner = Arc::new(InMemory::new());
+        let (data, meta) = put_file(&inner, &Path::from("warm"), MIB);
+        let owner = shared(&inner, &dir).build().unwrap();
+        assert_eq!(read_listed(&owner, &meta, 0..MIB).unwrap(), data);
+        let client = shared(&inner, &dir)
+            .with_zero_copy_min_bytes(16 * 1024)
+            .build()
+            .unwrap();
+        let store = client.cache_store();
+        let connection = store.owner_connection().unwrap();
+        let region = connection.region().unwrap();
+        let total = ClientRegion::BYTES / PAGE;
+        let before = connection.socket_bytes().1;
+        let small = read_listed(&client, &meta, 137..4233).unwrap();
+        assert!(connection.socket_bytes().1 - before < small.len() as u64);
+        assert_eq!(small.as_ptr() as u64 % PAGE, 137);
+        #[cfg(feature = "shuttle")]
+        assert!(!region.holds(&small));
+        // The reply to this call follows Ended on the same connection.
+        assert_eq!(block_on(connection.known_size(b"warm")).unwrap(), Some(MIB));
+        assert_eq!(region.free_pages(), total);
+        let large = read_listed(&client, &meta, 0..16384).unwrap();
+        assert_eq!(block_on(connection.known_size(b"warm")).unwrap(), Some(MIB));
+        assert_eq!(region.free_pages(), total - 4);
+        #[cfg(feature = "shuttle")]
+        assert!(region.holds(&large));
+        assert_eq!(large, data[..16384]);
+        assert_eq!(small, data[137..4233]);
+        drop(large);
+        assert_eq!(region.free_pages(), total);
+        drop(connection);
+
+        drop(owner);
+        wait_until(|| owner_gone(&client));
+        let (data, meta) = put_file(&inner, &Path::from("local"), MIB);
+        assert_eq!(read_listed(&client, &meta, 0..MIB).unwrap(), data);
+        assert!(store.local_cache().is_some());
+        let file = client.open_listed(meta);
+        let large = file.try_read_memory(0..16384).unwrap();
+        let again = file.try_read_memory(0..16384).unwrap();
+        assert_eq!(large.as_ptr(), again.as_ptr());
+        let small = file.try_read_memory(4090..4110).unwrap();
+        assert_ne!(small.as_ptr(), large[4090..].as_ptr());
+        assert_eq!(small.as_ptr() as u64 % PAGE, 4090);
+        assert_eq!(small, data[4090..4110]);
+    });
+}
+
 #[cfg(feature = "shuttle")]
 #[test]
 fn retained_warm_hits_reuse_the_transport_reserve_after_ended() {

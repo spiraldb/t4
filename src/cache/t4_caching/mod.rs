@@ -89,6 +89,7 @@ pub struct CacheBuilder<T> {
     builder_name: &'static str,
     finish: Box<dyn FnOnce(CacheResources) -> T + Send>,
     memory_capacity: Option<u64>,
+    zero_copy_min_bytes: usize,
     disk_files: Vec<DiskFile>,
     log_file: Option<PathBuf>,
     max_log_bytes: u64,
@@ -121,6 +122,7 @@ impl<T> CacheBuilder<T> {
             builder_name,
             finish: Box::new(finish),
             memory_capacity: None,
+            zero_copy_min_bytes: Self::DEFAULT_ZERO_COPY_MIN_BYTES,
             disk_files: Vec::new(),
             log_file: None,
             max_log_bytes: Self::DEFAULT_MAX_LOG_BYTES,
@@ -170,6 +172,8 @@ impl<T> CacheBuilder<T> {
         self
     }
 
+    /// By default, even a one-byte read can use zero-copy output.
+    pub const DEFAULT_ZERO_COPY_MIN_BYTES: usize = 0;
     /// The NIC's rate t4 assumes unless told, in bytes a second: 50 Gbit/s.
     pub const DEFAULT_NETWORK_RATE: u64 = 50_000_000_000 / 8;
     pub const DEFAULT_UNLOADED_GET_TIME: Duration = Duration::from_millis(32);
@@ -186,6 +190,34 @@ impl<T> CacheBuilder<T> {
     /// The memory capacity must be at least 1 MiB. The cache uses whole 1 MiB blocks.
     pub fn with_memory_capacity(mut self, bytes: u64) -> Self {
         self.memory_capacity = Some(bytes);
+        self
+    }
+
+    /// The cache copies results shorter than `min_bytes` into a page-aligned `ReadOutput` buffer.
+    /// This applies to shared client spans (`ServedInSpan`) and single-block memory hits from these methods.
+    ///
+    /// - `try_read_memory`
+    /// - `FileHandle::read`
+    /// - `RemoteFile::read`
+    /// - `T4Caching::get_range`
+    ///
+    /// The copy uses only the 4 KiB pages that cover the result. Even a short result
+    /// can cross a page boundary. The address satisfies
+    /// `bytes.as_ptr() as u64 % 4096 == offset % 4096`.
+    ///
+    /// The copy immediately releases the caller's pin on the 1 MiB pool chunk or shared span.
+    /// The protocol retains its own span until `Ended`. If the client cannot allocate
+    /// the copy, it returns the shared span.
+    ///
+    /// The default is [`Self::DEFAULT_ZERO_COPY_MIN_BYTES`] (zero). Results at or above
+    /// the threshold use zero-copy `Bytes` when the pool or region reserve permits it.
+    /// Retained slices can pin about 7/8 of the memory pool or fragment the 1 GiB client region.
+    /// They can also keep the `mmap` alive after the cache drops.
+    ///
+    /// If you retain raw Parquet or Vortex footer slices, try `16 * 1024` or `32 * 1024`.
+    /// To copy every such result, use `usize::MAX`.
+    pub fn with_zero_copy_min_bytes(mut self, min_bytes: usize) -> Self {
+        self.zero_copy_min_bytes = min_bytes;
         self
     }
 
@@ -435,6 +467,7 @@ impl<T> CacheBuilder<T> {
         let mut tiers = TierSettings::new(
             self.file_system,
             memory_chunks,
+            self.zero_copy_min_bytes,
             self.disk_files,
             self.log_file,
             max_log_bytes,
@@ -504,6 +537,7 @@ impl<T> fmt::Debug for CacheBuilder<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut s = f.debug_struct(self.builder_name);
         s.field("memory_capacity", &self.memory_capacity)
+            .field("zero_copy_min_bytes", &self.zero_copy_min_bytes)
             .field("disk_files", &self.disk_files)
             .field("log_file", &self.log_file)
             .field("max_log_bytes", &self.max_log_bytes)

@@ -8,6 +8,8 @@ use std::any::Any;
 use std::num::NonZeroU32;
 use std::ops::Range;
 use std::ptr::NonNull;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
 
 use bytes::Bytes;
 #[cfg(all(unix, not(any(miri, loom))))]
@@ -56,9 +58,15 @@ struct PoolInner {
     memory: PoolMemory,
     table: ChunkTable,
     caller_pins: CallerPins,
+    // The builder sets this once before publication. Reads need no synchronization.
+    zero_copy_min_bytes: AtomicUsize,
 }
 
 impl PoolInner {
+    fn zero_copy_min_bytes(&self) -> usize {
+        self.zero_copy_min_bytes.load(Ordering::Relaxed)
+    }
+
     // Only the last drain token releases the shared table hold and its pool share.
     #[inline]
     fn release_striped_chunk(self: &Arc<Self>, chunk: ChunkId) {
@@ -83,8 +91,15 @@ impl MemoryPool {
             memory: PoolMemory::map(chunk_count)?,
             table: ChunkTable::new(count),
             caller_pins: CallerPins::new(count),
+            zero_copy_min_bytes: AtomicUsize::new(0),
         });
         Ok(Self { inner })
+    }
+
+    pub(in crate::cache::storage) fn set_zero_copy_min_bytes(&self, min_bytes: usize) {
+        self.inner
+            .zero_copy_min_bytes
+            .store(min_bytes, Ordering::Relaxed);
     }
 
     pub(in crate::cache) fn chunk_count(&self) -> u32 {
@@ -426,8 +441,7 @@ impl MemoryChunkReader<'_> {
         unsafe { std::slice::from_raw_parts(start.as_ptr(), BLOCK_SIZE) }
     }
 
-    /// Returns a zero-copy `Bytes` slice over `range` within this chunk when the pool's
-    /// caller-pin budget allows; otherwise gives `self` back so the caller can copy.
+    /// Returns the reader for a copy if the slice is too short or the pin budget is full.
     #[inline]
     pub(in crate::cache) fn try_into_bytes(
         self,
@@ -489,6 +503,9 @@ impl PinnedMemorySlice {
         );
         if range.is_empty() {
             return Ok(Bytes::new());
+        }
+        if range.len() < reader.inner.zero_copy_min_bytes() {
+            return Err(reader);
         }
         let raw = Arc::as_ptr(reader.inner);
         let chunk = reader.chunk();
@@ -816,6 +833,48 @@ mod tests {
                 .ok()
                 .expect("stripe setup must succeed"),
         );
+    }
+
+    #[cfg(not(loom))]
+    #[test]
+    fn zero_copy_minimum_applies_even_when_the_chunk_already_has_a_caller_pin() {
+        TestSchedule::once(|| {
+            let limited = pool(2);
+            let key = BlockKey::new(FileVersionId::new(1), 0);
+            let min = 16 * 1024;
+            limited.set_zero_copy_min_bytes(min);
+            let chunk = publish(&limited, key);
+            let read = |range| limited.read(chunk, key).unwrap().try_into_bytes(range);
+            assert!(read(BLOCK_SIZE..BLOCK_SIZE).is_ok_and(|bytes| bytes.is_empty()));
+            let first = read(0..min).ok().unwrap();
+            let second = read(1..min + 2).ok().unwrap();
+            assert_eq!(first.as_ptr() as usize, limited.chunk_addr(chunk));
+            assert_eq!(second.as_ptr(), first.as_ptr().wrapping_add(1));
+            assert_eq!(limited.caller_pinned_chunks(), 1);
+            assert!(read(1..min).is_err());
+            drop((first, second));
+            assert_eq!(limited.caller_pinned_chunks(), 0);
+
+            let always_copy = pool(2);
+            always_copy.set_zero_copy_min_bytes(usize::MAX);
+            let chunk = publish(&always_copy, key);
+            let reader = always_copy.read(chunk, key).unwrap();
+            assert!(reader.try_into_bytes(0..BLOCK_SIZE).is_err());
+            assert_eq!(always_copy.caller_pinned_chunks(), 0);
+        });
+    }
+
+    #[cfg(not(loom))]
+    #[test]
+    fn zero_copy_minimum_does_not_bypass_chunk_bounds() {
+        TestSchedule::once_panics("lies within a chunk", || {
+            let pool = pool(2);
+            pool.set_zero_copy_min_bytes(usize::MAX);
+            let key = BlockKey::new(FileVersionId::new(1), 0);
+            let chunk = publish(&pool, key);
+            let reader = pool.read(chunk, key).unwrap();
+            drop(reader.try_into_bytes(BLOCK_SIZE..BLOCK_SIZE + 1));
+        });
     }
 
     #[cfg(not(loom))]
