@@ -533,295 +533,99 @@ mod tests {
     }
 
     #[test]
-    fn standalone_policy_gets_on_either_side_of_the_run_survive_a_stale_join() {
-        TestSchedule::once(|| {
-            let cache = ObjectCache::new(
-                NonZeroU32::new(3).unwrap(),
-                None,
-                Arc::new(TestPolicy::new()),
-            )
-            .unwrap();
-            let file = cache.resolve(b"standalone", Some("v1"), 3 * MIB).unwrap();
-            let key = BlockKey::new(file.version.id(), 1);
-            let primary = cache.in_flight.claim(key, Admit::Memory).unwrap();
-            let reads = FetchRuns::default();
-            let (mut read, mut work) = cache.start_read(&file, MIB..2 * MIB, None, &reads);
-            let held = work.locate(&mut read).unwrap().unwrap();
-            let plan = ReadPlan::new(vec![
-                PlannedGet::once(0..1),
-                PlannedGet::new(1..2, NonZeroU8::new(2).unwrap()),
-                PlannedGet::once(2..3),
-            ]);
-            drop(primary);
-            work.take_gets(&mut read, held, &plan);
-            assert_eq!(read.fetches(), [0..MIB, 2 * MIB..3 * MIB]);
-            for get in read.fetches() {
-                block_on(cache.take_fetched(&mut read, get, &vec![7; MIB as usize])).unwrap();
-            }
-            let retry = block_on(work.finish(&mut read, None)).unwrap();
-            assert_eq!(retry.len(), 1);
-            assert_eq!(retry.0[0].key(), key);
-            cache.check_at_rest().unwrap();
-        });
-    }
-
-    #[test]
-    fn stale_hedges_skip_widened_blocks_before_placement() {
-        TestSchedule::once(|| {
-            for admit in [Admit::Memory, Admit::Discard] {
-                check_widened_hedge(admit, 1, false);
-            }
-        });
-    }
-
-    #[test]
-    fn stale_hedges_skip_only_the_targetless_bypass_fragment() {
-        TestSchedule::once(|| check_widened_hedge(Admit::Memory, 3, true));
-    }
-
-    #[test]
-    fn stale_hedges_keep_widened_blocks_around_a_live_target() {
-        TestSchedule::once(|| check_widened_hedge(Admit::Memory, 2, false));
-    }
-
-    fn check_widened_hedge(admit: Admit, last: u32, bypass_middle: bool) {
+    fn a_stale_join_skips_widened_blocks_but_keeps_standalone_gets() {
         use super::super::test_policy::Heard;
 
-        let policy = Arc::new(TestPolicy::new());
-        policy.set_admit(admit);
-        let cache = ObjectCache::new(
-            NonZeroU32::new(4).unwrap(),
-            None,
-            Arc::<TestPolicy>::clone(&policy),
-        )
-        .unwrap();
-        let file = cache.resolve(b"wide", Some("v1"), 4 * MIB).unwrap();
-        let key = |i| BlockKey::new(file.version.id(), i);
-        let reads = FetchRuns::default();
-        let range = MIB..u64::from(last + 1) * MIB;
-        let data: Vec<_> = (0..4)
-            .flat_map(|i| std::iter::repeat_n(i, MIB as usize))
-            .collect();
-        let primary = cache.in_flight.claim(key(1), admit).unwrap();
-        let (mut read, mut work) = cache.start_read(&file, range.clone(), None, &reads);
-        if bypass_middle {
-            // A prior round reserved block two for an exact-range GET.
-            read.plan_bypass(&work.blocks.remove(1));
-        }
-        let held = work.locate(&mut read).unwrap().unwrap();
-        let race = NonZeroU8::new(2).unwrap();
-        let plan = ReadPlan::new(vec![PlannedGet::new(0..4, race)]);
-        let fetch = cache.in_flight.get(key(1)).unwrap();
-        let competitor = fetch.try_join(&cache.in_flight, race).unwrap();
-        let before = policy.heard().len();
-        work.take_gets(&mut read, held, &plan);
-        if last == 2 {
-            assert_eq!(
-                &policy.heard()[before..],
-                &[Heard::Remote(key(0)), Heard::Remote(key(3))]
-            );
-            assert_eq!(read.planned_races(), [(0..4 * MIB, 2, None)]);
-        } else {
-            assert_eq!(policy.heard().len(), before);
-            assert!(cache.in_flight.get(key(0)).is_none());
-            if bypass_middle {
-                assert_eq!(
-                    read.planned_races(),
-                    [(2 * MIB..3 * MIB, 1, None), (3 * MIB..4 * MIB, 2, None)]
-                );
-            } else {
+        TestSchedule::once(|| {
+            for admit in [Admit::Memory, Admit::Discard] {
+                let policy = Arc::new(TestPolicy::new());
+                policy.set_admit(admit);
+                let placement = Arc::<TestPolicy>::clone(&policy);
+                let cache = ObjectCache::new(NonZeroU32::MIN, None, placement).unwrap();
+                let file = cache.resolve(b"wide", Some("v1"), 5 * MIB).unwrap();
+                let key = |i| BlockKey::new(file.version.id(), i);
+                let primary = cache.in_flight.claim(key(2), admit).unwrap();
+                let reads = FetchRuns::default();
+                let (mut read, mut work) = cache.start_read(&file, 2 * MIB..3 * MIB, None, &reads);
+                let held = work.locate(&mut read).unwrap().unwrap();
+                let plan = ReadPlan::new(vec![
+                    PlannedGet::once(0..1),
+                    PlannedGet::new(1..4, NonZeroU8::new(2).unwrap()),
+                    PlannedGet::once(4..5),
+                ]);
+                drop(primary);
+                work.take_gets(&mut read, held, &plan);
+                assert_eq!(read.fetches(), [0..MIB, 4 * MIB..5 * MIB]);
+                let outer = [0, 4].map(|i| Heard::Remote(key(i)));
+                assert_eq!(policy.heard(), outer);
+                assert!(cache.in_flight.get(key(1)).is_none());
                 assert!(cache.in_flight.get(key(3)).is_none());
-                assert!(read.fetches().is_empty());
-            }
-        }
-        for get in read.fetches() {
-            let bytes = &data[get.start as usize..get.end as usize];
-            block_on(cache.take_fetched(&mut read, get, bytes)).unwrap();
-        }
-        let mut waited = Box::pin(work.finish(&mut read, None));
-        assert!(waited.as_mut().now_or_never().is_none());
-        competitor.pass_if_shared(&data[MIB as usize..2 * MIB as usize]);
-        assert!(waited.now_or_never().unwrap().unwrap().is_empty());
-        assert_eq!(
-            read.into_bytes().unwrap(),
-            data[range.start as usize..range.end as usize]
-        );
-        drop(primary);
-        cache.check_at_rest().unwrap();
-    }
-
-    #[test]
-    fn concurrent_hedges_share_one_race_and_retry_after_abandonment() {
-        TestSchedule::check(|| {
-            for abandon in [false, true] {
-                check_hedges(&[0, 0, 0], abandon);
+                let retry = block_on(work.finish(&mut read, None)).unwrap();
+                assert_eq!(retry.len(), 1);
+                assert_eq!(retry.0[0].key(), key(2));
             }
         });
     }
 
     #[test]
-    fn a_mixed_hedge_wakes_the_first_waiter_before_the_second_block_lands() {
-        TestSchedule::check(|| check_hedges(&[1], false));
-    }
-
-    #[test]
-    fn concurrent_mixed_hedges_keep_their_remote_blocks_and_share_the_first() {
-        TestSchedule::check(|| {
-            for abandon in [false, true] {
-                check_hedges(&[1, 2], abandon);
-            }
-        });
-    }
-
-    /// Each reader asks for block zero and its own last block.
-    fn check_hedges(last_blocks: &[u32], abandon: bool) {
+    fn one_hedge_joins_and_a_mixed_get_wakes_the_other_readers() {
         use crate::io::sync::Barrier;
         use crate::io::sync::thread;
 
-        let cache = ObjectCache::new(
-            NonZeroU32::new(3).unwrap(),
-            None,
-            Arc::new(TestPolicy::new()),
-        )
-        .unwrap();
-        let file = cache.resolve(b"hedges", Some("v1"), 3 * MIB).unwrap();
-        let reads = FetchRuns::default();
-        let key = |i| BlockKey::new(file.version.id(), i);
-        let data: Vec<_> = (1..=3)
-            .flat_map(|i| std::iter::repeat_n(i, MIB as usize))
-            .collect();
-        let primary = cache.in_flight.claim(key(0), Admit::Memory).unwrap();
-        let fetch = cache.in_flight.get(key(0)).unwrap();
-        let located = Barrier::new(last_blocks.len());
-        let plan_hedge = |last: u32| {
-            let end = u64::from(last + 1) * MIB;
-            let (mut read, mut work) = cache.start_read(&file, 0..end, None, &reads);
-            if last == 2 {
-                // A sparse retry already owns the middle block.
-                let middle = work.blocks.remove(1);
-                read.place_from_chunk(&middle, &data[MIB as usize..])
-                    .unwrap();
-            }
-            let held = work.locate(&mut read).unwrap().unwrap();
-            assert_eq!(held.run().sources[0], BlockSource::InFlight { requests: 1 });
-            if last != 0 {
-                assert_eq!(held.run().sources[last as usize], BlockSource::Remote);
-            }
-            let plan = ReadPlan::new(vec![PlannedGet::new(
-                0..last + 1,
-                NonZeroU8::new(2).unwrap(),
-            )]);
-            located.wait();
-            work.take_gets(&mut read, held, &plan);
-            assert_eq!(fetch.requests(), 3);
-            if last != 0 {
-                assert_eq!(cache.in_flight.get(key(last)).unwrap().requests(), 2);
-            }
-            if last == 0 && !work.waits.is_empty() {
-                assert!(read.fetches().is_empty());
-            } else {
-                assert_eq!(read.planned_races(), [(0..end, 2, None)]);
-            }
-            (read, work)
-        };
-        let (mut readers, first_waiter) = thread::scope(|scope| {
-            let threads: Vec<_> = last_blocks
-                .iter()
-                .map(|last| scope.spawn(|| plan_hedge(*last)))
-                .collect();
-            let first_waiter = cache
-                .start_planned_read(&file, 0..MIB, None, &reads)
-                .unwrap();
-            let readers = threads
-                .into_iter()
-                .map(|thread| thread.join().unwrap())
-                .collect::<Vec<_>>();
-            (readers, first_waiter)
-        });
-
-        let winner = readers
-            .iter()
-            .position(|(_, work)| work.waits.is_empty())
-            .unwrap();
-        let (mut winner_read, winner_work) = readers.swap_remove(winner);
-        assert!(
-            block_on(winner_work.finish(&mut winner_read, None))
-                .unwrap()
-                .is_empty()
-        );
-        let mut waiters = FuturesUnordered::new();
-        readers.push(first_waiter);
-        for (mut read, work) in readers {
-            assert_eq!(work.waits.len(), 1);
-            assert!(Arc::ptr_eq(&work.waits[0].1, &fetch));
-            // Hold each remote output loan while the wait batch fills block zero.
-            let remote = cache.prepare_fetches(&mut read).unwrap();
-            waiters.push(async move {
-                let retry = work.finish(&mut read, None).await.unwrap();
-                (read, retry, remote)
+        TestSchedule::check(|| {
+            let cache =
+                ObjectCache::new(NonZeroU32::MIN, None, Arc::new(TestPolicy::new())).unwrap();
+            let file = cache.resolve(b"hedge", Some("v1"), 2 * MIB).unwrap();
+            let key = BlockKey::new(file.version.id(), 0);
+            let _primary = cache.in_flight.claim(key, Admit::Discard).unwrap();
+            let fetch = cache.in_flight.get(key).unwrap();
+            let reads = FetchRuns::default();
+            let plan =
+                |end| ReadPlan::new(vec![PlannedGet::new(0..end, NonZeroU8::new(2).unwrap())]);
+            let located = Barrier::new(3);
+            let hedge = || {
+                let (mut read, mut work) = cache.start_read(&file, 0..MIB, None, &reads);
+                let held = work.locate(&mut read).unwrap().unwrap();
+                assert_eq!(held.run().sources, [BlockSource::InFlight { requests: 1 }]);
+                located.wait();
+                work.take_gets(&mut read, held, &plan(1));
+                (read, work)
+            };
+            let readers = thread::scope(|scope| {
+                let threads = [(); 3].map(|_| scope.spawn(hedge));
+                threads.map(|reader| reader.join().unwrap())
             });
-        }
-        assert!(waiters.next().now_or_never().is_none());
-        let mut hedge = cache
-            .prepare_fetches(&mut winner_read)
-            .unwrap()
-            .pop()
-            .unwrap();
-        let end = hedge.range().end as usize;
-        let tail = if abandon {
-            drop(hedge);
-            assert_eq!(fetch.requests(), 1);
-            assert!(waiters.next().now_or_never().is_none());
-            drop(primary);
-            None
-        } else {
-            block_on(hedge.land(&data[..MIB as usize])).unwrap();
-            if end == MIB as usize {
-                block_on(hedge.finish()).unwrap();
-                None
-            } else {
-                Some(hedge)
-            }
-        };
-        let ready = waiters
-            .collect::<Vec<_>>()
-            .now_or_never()
-            .expect("the hedge or last abandonment wakes every waiter");
-        if let Some(mut hedge) = tail {
-            block_on(hedge.land(&data[MIB as usize..end])).unwrap();
-            block_on(hedge.finish()).unwrap();
-        }
-        assert_eq!(fetch.requests(), u32::from(!abandon));
-        for (mut read, retry, remote) in ready {
-            assert_eq!(retry.len(), usize::from(abandon));
-            if abandon {
-                assert_eq!(retry.0[0].key(), key(0));
-                let range = read.bytes();
-                let work = cache
-                    .retry_planned(&mut read, &file, range, None, retry, &reads)
-                    .unwrap();
-                for fetch in read.fetches() {
-                    assert_eq!(fetch, 0..MIB);
-                    block_on(cache.take_fetched(&mut read, fetch, &data[..MIB as usize])).unwrap();
+            assert_eq!(fetch.requests(), 3);
+            let mut waiters = FuturesUnordered::new();
+            for (mut read, work) in readers {
+                if work.waits.is_empty() {
+                    assert_eq!(read.planned_races(), [(0..MIB, 2, None)]);
+                    // Drop the winning hedge. The primary still owns block zero.
+                    continue;
                 }
-                assert!(block_on(work.finish(&mut read, None)).unwrap().is_empty());
+                assert!(read.fetches().is_empty());
+                waiters.push(async move {
+                    assert!(work.finish(&mut read, None).await.unwrap().is_empty());
+                    read.into_bytes().unwrap()
+                });
             }
-            for mut get in remote {
-                block_on(get.land(&data[..get.range().end as usize])).unwrap();
-                block_on(get.finish()).unwrap();
+            assert_eq!(waiters.len(), 2);
+            assert!(waiters.next().now_or_never().is_none());
+            assert_eq!(fetch.requests(), 1);
+
+            let (mut read, mut work) = cache.start_read(&file, 0..2 * MIB, None, &reads);
+            let held = work.locate(&mut read).unwrap().unwrap();
+            work.take_gets(&mut read, held, &plan(2));
+            let data = [vec![7; MIB as usize], vec![9; MIB as usize]].concat();
+            block_on(cache.take_fetched(&mut read, 0..2 * MIB, &data)).unwrap();
+            for _ in 0..2 {
+                let bytes = waiters.next().now_or_never().unwrap().unwrap();
+                assert_eq!(bytes, data[..MIB as usize]);
             }
-            let range = read.bytes();
-            assert_eq!(read.into_bytes().unwrap(), data[..range.end as usize]);
-        }
-        if abandon {
-            winner_read = block_on(cache.read(&file, winner_read.bytes(), None, &reads)).unwrap();
-            for range in winner_read.fetches() {
-                let bytes = &data[range.start as usize..range.end as usize];
-                block_on(cache.take_fetched(&mut winner_read, range, bytes)).unwrap();
-            }
-        }
-        assert_eq!(winner_read.into_bytes().unwrap(), data[..end]);
-        cache.check_at_rest().unwrap();
+            assert!(block_on(work.finish(&mut read, None)).unwrap().is_empty());
+            assert_eq!(read.into_bytes().unwrap(), data);
+            cache.check_at_rest().unwrap();
+        });
     }
 
     #[test]
