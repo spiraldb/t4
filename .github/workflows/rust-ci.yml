@@ -122,6 +122,9 @@ jobs:
       - name: Run Clippy (simulation)
         if: matrix.suite == 'tests'
         run: cargo clippy --locked -p t4 --no-default-features --features simulation --tests -- -D warnings
+      - name: Run Clippy (simulation with default features)
+        if: matrix.suite == 'tests'
+        run: cargo clippy --locked -p t4 --features simulation --tests -- -D warnings
       - name: Run Clippy (simulation + __fuzz)
         if: matrix.suite == 'tests'
         run: cargo clippy --locked -p t4 --features simulation,__fuzz --all-targets -- -D warnings

@@ -355,6 +355,7 @@
                     deslop-please --allow .deslop-please.allow --target x86_64-pc-windows-msvc
                     deslop-please --allow .deslop-please.allow --no-default-features
                     deslop-please --allow .deslop-please.allow --no-default-features --features simulation
+                    deslop-please --allow .deslop-please.allow --features simulation
                     deslop-please --allow .deslop-please.allow --no-default-features --features shuttle
                     deslop-please --allow .deslop-please.allow --all-features
                     deslop-please --allow .deslop-please.allow --target x86_64-pc-windows-msvc --all-features
