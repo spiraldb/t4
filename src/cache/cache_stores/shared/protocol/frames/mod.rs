@@ -234,10 +234,6 @@ impl ClientFrame {
     }
 
     /// A FIFO round trip independent of any read or fetch.
-    #[cfg(any(
-        feature = "object-store",
-        not(all(feature = "shuttle", any(test, t4_simulated)))
-    ))]
     pub(in crate::cache::cache_stores::shared) fn sync_barrier(call: u64) -> Self {
         Self::KnownSize {
             call,

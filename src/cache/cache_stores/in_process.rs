@@ -25,7 +25,7 @@ use crate::cache::storage::FetchedBlocks;
 use crate::cache::storage::HeldRun;
 use crate::cache::storage::ObjectCache;
 use crate::cache::storage::PartialRead;
-#[cfg(all(unix, feature = "object-store"))]
+#[cfg(unix)]
 use crate::cache::storage::PathTable;
 use crate::cache::storage::ProvisionalRead;
 use crate::cache::storage::TierWork;
@@ -157,7 +157,7 @@ impl TierSettings {
         (&self.file_system, self.disk_files[0].path())
     }
 
-    #[cfg(all(unix, feature = "object-store"))]
+    #[cfg(unix)]
     pub(super) fn client_retirement_capacity(&self) -> usize {
         self.max_tracked_paths
             .map_or(PathTable::DEFAULT_MIN_CAPACITY, NonZeroUsize::get)

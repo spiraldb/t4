@@ -308,7 +308,6 @@ impl OwnerConnection {
         }
     }
 
-    #[cfg(feature = "object-store")]
     pub(in crate::cache::cache_stores::shared) fn try_flush_retirement(
         &self,
         pending: &mut ClientRetirements,
@@ -317,7 +316,6 @@ impl OwnerConnection {
         pending.try_flush_eager(self.number, || self.try_tell_uncongested(frame));
     }
 
-    #[cfg(feature = "object-store")]
     fn try_tell_uncongested(&self, frame: &ClientFrame) -> bool {
         let encoded = frame.encode();
         #[cfg(test)]
@@ -380,7 +378,6 @@ impl OwnerConnection {
         .await
     }
 
-    #[cfg(feature = "object-store")]
     pub(in crate::cache::cache_stores::shared) async fn sync_barrier(&self) -> Result<()> {
         self.size_request(ClientFrame::sync_barrier)
             .await

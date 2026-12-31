@@ -120,6 +120,23 @@ impl ReadNumber {
     /// The owner acknowledges retirement before the caller can retry this read. An owner
     /// that leaves first can keep the blocks it settled, so its successor retires `path`.
     pub(super) async fn abort_oversized(&self, path: &[u8]) {
+        struct PendingAbort<'a> {
+            owner: &'a OwnerConnection,
+            path: Option<&'a [u8]>,
+        }
+
+        impl Drop for PendingAbort<'_> {
+            fn drop(&mut self) {
+                if let Some(path) = self.path {
+                    self.owner.retire_unacknowledged(path);
+                }
+            }
+        }
+
+        let mut pending = PendingAbort {
+            owner: &self.owner,
+            path: Some(path),
+        };
         let reply = self
             .owner
             .call(|call| ClientFrame::Oversized {
@@ -127,8 +144,8 @@ impl ReadNumber {
                 read: self.number,
             })
             .await;
-        if !matches!(reply, Ok(OwnerFrame::Failed { .. })) {
-            self.owner.retire_unacknowledged(path);
+        if matches!(reply, Ok(OwnerFrame::Failed { .. })) {
+            pending.path = None;
         }
     }
 

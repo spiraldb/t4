@@ -423,7 +423,6 @@ impl FrameSender {
     /// Sends `frame` immediately only when the sender queue is below its bulk congestion
     /// watermark, returning `false` without closing the socket if congested so bursty metadata
     /// observations coalesce in `ClientRetirements` instead of overflowing `MAX_QUEUED_FRAMES`.
-    #[cfg(feature = "object-store")]
     pub(in crate::cache::cache_stores::shared) fn try_send_uncongested(
         &self,
         frame: Vec<u8>,
