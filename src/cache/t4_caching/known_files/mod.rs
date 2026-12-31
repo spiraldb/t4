@@ -34,6 +34,8 @@ use crate::cache::bounded_path_map::ObservedPathMap;
 #[cfg(target_pointer_width = "64")]
 use crate::cache::bounded_path_map::Slot;
 use crate::cache::cache_stores::CacheStore;
+use crate::cache::network::BodyBounds;
+use crate::cache::network::BodyError;
 use crate::cache::storage::AdmissionGate;
 use crate::cache::storage::AdmissionTickets;
 use crate::cache::storage::FileVersion;
@@ -1031,49 +1033,38 @@ impl KnownFiles {
     }
 
     fn checked_answer(mut answer: GetResult, source: StreamSource<'static>) -> GetResult {
-        use crate::cache::network::BodyProgress;
-
-        // The caller already checked the range against the request.
-        let remaining = answer.range.end - answer.range.start;
-        // Convert file payloads too when object_store enables its fs feature.
-        let stream = GetResult {
-            payload: answer.payload,
-            meta: answer.meta.clone(),
-            range: answer.range.clone(),
-            attributes: Default::default(),
-            extensions: Default::default(),
-        }
-        .into_stream();
+        let bounds = BodyBounds::new(&answer.range);
+        #[allow(
+            unreachable_patterns,
+            reason = "A downstream crate can enable object_store's fs feature."
+        )]
+        let stream = match answer.payload {
+            GetResultPayload::Stream(stream) => stream,
+            payload => GetResult {
+                payload,
+                meta: answer.meta.clone(),
+                range: answer.range.clone(),
+                attributes: Default::default(),
+                extensions: Default::default(),
+            }
+            .into_stream(),
+        };
         let observed = ObservedFileStream {
             stream,
             source,
             syncing: None,
         };
-        let state = (observed, remaining, BodyProgress::default());
-        let checked = stream::try_unfold(state, |(mut body, remaining, mut progress)| async move {
-            let mismatch = |message: String| object_store::Error::Generic {
+        let checked = stream::try_unfold((observed, bounds), |(mut body, mut bounds)| async move {
+            let mismatch = |error: BodyError| object_store::Error::Generic {
                 store: "t4",
-                source: message.into(),
+                source: error.to_string().into(),
             };
             let Some(piece) = body.next().await.transpose()? else {
-                return if remaining == 0 {
-                    Ok(None)
-                } else {
-                    Err(mismatch(format!(
-                        "the response ended {remaining} bytes short"
-                    )))
-                };
+                bounds.finish().map_err(mismatch)?;
+                return Ok(None);
             };
-            progress
-                .check(&piece)
-                .map_err(|message| mismatch(message.into()))?;
-            let left = remaining.checked_sub(piece.len() as u64).ok_or_else(|| {
-                mismatch(format!(
-                    "the response supplied {} bytes with only {remaining} left",
-                    piece.len()
-                ))
-            })?;
-            Ok(Some((piece, (body, left, progress))))
+            bounds.step(piece.len()).map_err(mismatch)?;
+            Ok(Some((piece, (body, bounds))))
         });
         answer.payload = GetResultPayload::Stream(checked.boxed());
         answer

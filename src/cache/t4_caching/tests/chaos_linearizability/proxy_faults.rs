@@ -837,7 +837,7 @@ impl RemoteStorage for MergedOrigin {
 #[test]
 fn oversized_merged_remote_get_retires_the_joined_prefix() {
     TestSchedule::once(|| {
-        for settle_before_excess in [false, true] {
+        for poll_before_excess in [false, true] {
             let excess = Arc::new(ManualGate::default());
             let cache = RemoteCache::builder(Arc::new(MergedOrigin {
                 excess: Arc::clone(&excess),
@@ -857,14 +857,12 @@ fn oversized_merged_remote_get_retires_the_joined_prefix() {
             assert!(high.as_mut().now_or_never().is_none());
             drop(blocker);
             assert!(high.as_mut().now_or_never().is_none());
-            if settle_before_excess {
-                assert_eq!(block_on(&mut low).unwrap(), &[9][..]);
+            if poll_before_excess {
+                assert!(low.as_mut().now_or_never().is_none());
             }
             excess.open();
             assert!(block_on(high).is_err());
-            if !settle_before_excess {
-                drop(block_on(low));
-            }
+            assert_eq!(block_on(low).unwrap(), &[7][..]);
             assert_eq!(block_on(file.read(0..1, None)).unwrap(), &[7][..]);
         }
     });

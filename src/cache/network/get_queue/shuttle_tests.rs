@@ -69,6 +69,7 @@ async fn fetch(queue: &Arc<GetQueue>, block: u64) -> Bytes {
                 assert_eq!(late_race, trigger(from));
                 let mut body = blocks(from, block + 1);
                 joined.take_front(&mut body);
+                joined.hand_all();
                 drop(place);
                 return body;
             }
@@ -154,6 +155,7 @@ fn shuttle_timed_out_turns_and_joined_waits_never_leak_in_flight() {
                                     let mut body = blocks(from, block + 1);
                                     place.note_progress();
                                     joined.take_front(&mut body);
+                                    joined.hand_all();
                                     drop(place);
                                     return body;
                                 }
@@ -183,5 +185,46 @@ fn shuttle_timed_out_turns_and_joined_waits_never_leak_in_flight() {
             ),
             (0, 0, 0)
         );
+    });
+}
+
+#[test]
+fn oversized_sender_abandons_a_full_prefix_before_or_after_the_waiter_polls() {
+    use super::tests::at_once;
+    use crate::cache::network::BodyBounds;
+
+    TestSchedule::check(|| {
+        let queue = Arc::new(GetQueue::new(
+            NonZeroU64::new(MOST).unwrap(),
+            MOST,
+            false,
+            true,
+        ));
+        let busy = at_once(&queue, file(), 0..MOST);
+        let mut low = queue
+            .turn(file(), 0..BLOCK, NonZeroU8::MIN, true, None)
+            .boxed();
+        let mut high = queue
+            .turn(file(), BLOCK..MOST, NonZeroU8::MIN, true, None)
+            .boxed();
+        assert!(low.as_mut().now_or_never().is_none());
+        assert!(high.as_mut().now_or_never().is_none());
+        drop(busy);
+        let GetTurn::Send {
+            mut joined, place, ..
+        } = block_on(high)
+        else {
+            panic!("the highest range must send");
+        };
+        let mut bounds = BodyBounds::new(&(0..MOST));
+        let mut piece = blocks(0, 2);
+        bounds.step(piece.len()).unwrap();
+        joined.take_front(&mut piece);
+        let get = super::tests::joined(block_on(low));
+        let waiter = thread::spawn(move || block_on(get.bytes()));
+        assert!(bounds.step(1).is_err());
+        drop((joined, place));
+        assert!(waiter.join().unwrap().is_none());
+        assert_eq!(queue.in_flight(), 0);
     });
 }

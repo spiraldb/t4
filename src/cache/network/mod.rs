@@ -10,6 +10,7 @@ use futures_util::Stream;
 use futures_util::TryStreamExt;
 
 use super::Sleep;
+use super::page_align::PageAlign;
 use super::policy::ReadPolicy;
 use super::read_output::ReadOutput;
 use crate::io::error as io_error;
@@ -90,24 +91,70 @@ pub(super) trait RangeReader: Sync {
     fn wrong_length(message: String) -> Self::Error;
 }
 
-/// A ready stream of empty pieces must return control to the executor.
-#[derive(Default)]
-pub(super) struct BodyProgress {
+pub(super) struct BodyBounds {
+    remaining: u64,
     empty: u8,
 }
 
-impl BodyProgress {
+#[derive(Debug)]
+pub(super) enum BodyError {
+    Stalled,
+    Oversized { len: usize, remaining: u64 },
+    Short(u64),
+}
+
+impl std::fmt::Display for BodyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Stalled => {
+                f.write_str("the inner store returned too many consecutive empty pieces")
+            }
+            Self::Oversized { len, remaining } => {
+                write!(
+                    f,
+                    "the response supplied {len} bytes with only {remaining} left"
+                )
+            }
+            Self::Short(remaining) => write!(f, "the response ended {remaining} bytes short"),
+        }
+    }
+}
+
+impl BodyBounds {
+    // A ready stream of empty pieces must return control to the executor.
     const MAX_CONSECUTIVE_EMPTY_PIECES: u8 = 64;
 
-    pub(super) fn check(&mut self, piece: &Bytes) -> Result<(), &'static str> {
-        if !piece.is_empty() {
+    pub(super) fn new(range: &Range<u64>) -> Self {
+        Self {
+            remaining: range.end - range.start,
+            empty: 0,
+        }
+    }
+
+    pub(super) fn step(&mut self, len: usize) -> Result<(), BodyError> {
+        if len != 0 {
+            self.remaining =
+                self.remaining
+                    .checked_sub(len as u64)
+                    .ok_or(BodyError::Oversized {
+                        len,
+                        remaining: self.remaining,
+                    })?;
             self.empty = 0;
         } else if self.empty == Self::MAX_CONSECUTIVE_EMPTY_PIECES {
-            return Err("the inner store returned too many consecutive empty pieces");
+            return Err(BodyError::Stalled);
         } else {
             self.empty += 1;
         }
         Ok(())
+    }
+
+    pub(super) fn finish(&self) -> Result<(), BodyError> {
+        if self.remaining == 0 {
+            Ok(())
+        } else {
+            Err(BodyError::Short(self.remaining))
+        }
     }
 }
 
@@ -124,30 +171,21 @@ impl RangeCollector {
         place: &get_queue::GetPlace,
         mut copy: impl FnMut(&mut ReadOutput, u64, &[u8]) + Send,
     ) -> Result<Bytes, R::Error> {
-        let mut output = ReadOutput::new(range.clone()).map_err(R::cache_error)?;
-        let mut at = range.start;
-        let wrong_length = || {
-            R::wrong_length(format!(
-                "the inner store's body for {range:?} held other bytes"
-            ))
-        };
-        let mut progress = BodyProgress::default();
+        // Preserve the file offset within the page. Only the local end needs page padding.
+        let base = PageAlign::down(range.start);
+        let mut at = range.start - base;
+        let mut output = ReadOutput::new(at..range.end - base).map_err(R::cache_error)?;
+        let mut bounds = BodyBounds::new(&range);
+        let mismatch = |error: BodyError| R::wrong_length(error.to_string());
         while let Some(piece) = body.try_next().await? {
-            progress
-                .check(&piece)
-                .map_err(|reason| R::wrong_length(reason.into()))?;
-            if piece.len() as u64 > range.end - at {
-                return Err(wrong_length());
-            }
+            bounds.step(piece.len()).map_err(mismatch)?;
             if !piece.is_empty() {
                 place.note_progress();
                 copy(&mut output, at, &piece);
                 at += piece.len() as u64;
             }
         }
-        if at != range.end {
-            return Err(wrong_length());
-        }
+        bounds.finish().map_err(mismatch)?;
         Ok(output
             .into_bytes()
             .expect("an output that lent no buffer is its caller's once filled"))
