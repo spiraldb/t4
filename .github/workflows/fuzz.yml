@@ -44,6 +44,8 @@ jobs:
 
       - name: Install Nix
         uses: DeterminateSystems/nix-installer-action@3138316df39ed29be04236d7ffc686fa525866aa  # v23
+        with:
+          source-tag: v3.24.5
 
       - name: Prepare corpus directory
         run: mkdir -p fuzz/corpus/${{ matrix.target }}
@@ -122,6 +124,8 @@ jobs:
 
       - name: Install Nix
         uses: DeterminateSystems/nix-installer-action@3138316df39ed29be04236d7ffc686fa525866aa  # v23
+        with:
+          source-tag: v3.24.5
 
       - name: Build DST, property, and chaos harnesses
         run: |
@@ -172,6 +176,8 @@ jobs:
 
       - name: Install Nix
         uses: DeterminateSystems/nix-installer-action@3138316df39ed29be04236d7ffc686fa525866aa  # v23
+        with:
+          source-tag: v3.24.5
 
       - name: Build
         run: nix develop -c cargo test --locked --release -p t4 --features shuttle --lib --no-run
@@ -207,6 +213,8 @@ jobs:
 
       - name: Install Nix
         uses: DeterminateSystems/nix-installer-action@3138316df39ed29be04236d7ffc686fa525866aa  # v23
+        with:
+          source-tag: v3.24.5
 
       - name: Build
         run: nix develop -c cargo test --locked --release -p t4-ephyra --no-run
@@ -240,6 +248,7 @@ jobs:
       - ephyra-fresh-seed
     if: >-
       !cancelled() &&
+      (github.event_name == 'schedule' || github.ref == 'refs/heads/main') &&
       (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled'))
     runs-on: ubuntu-latest
     timeout-minutes: 5

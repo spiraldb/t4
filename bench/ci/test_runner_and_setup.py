@@ -390,6 +390,33 @@ print("╰─ lookup  100 ns │ 100 ns │ 100 ns │ 100 ns │ 2 │ 4")
                 self.assertIn(f"baseline CLI lacks `{flag}`", report)
             binaries.binary_help_text.cache_clear()
 
+    def test_tier_workload_keep_files_respects_legacy_help(self) -> None:
+        for allow_missing, keep, advertised, expected in (
+            (True, True, False, False),
+            (True, True, True, True),
+            (True, False, True, False),
+            (False, True, False, True),
+        ):
+            with (
+                self.subTest(allow_missing=allow_missing, keep=keep, advertised=advertised),
+                tempfile.TemporaryDirectory() as tmp,
+                mock.patch.object(runner, "has_enough_free_space", return_value=True),
+                mock.patch.object(runner, "run_cmd") as run,
+                mock.patch.object(
+                    runner, "parse_tier_workload_json", return_value=make_full_v2_records(suite="workloads")
+                ),
+            ):
+                flags = "--keep-files" if advertised else ""
+                write_executable(
+                    Path(tmp) / "tier_workload", f"#!{sys.executable}\nprint('Usage: tier_workload {flags}')\n"
+                )
+                dirs = ["--target-dir", tmp, "--nvme-dirs", tmp, "--out-dir", tmp]
+                args = run_suite.build_parser().parse_args(["run", *dirs, "--suite", "workloads", "--keep-page-cache"])
+                args.allow_missing = allow_missing
+                args.keep_temp_dirs = keep
+                self.assertEqual(runner.cmd_run(args), 0)
+                self.assertEqual("--keep-files" in run.call_args.args[0], expected)
+
     def test_keep_temp_dirs_retention_rollback_and_three_way_anchor_headroom(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)

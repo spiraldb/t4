@@ -170,6 +170,7 @@ def cmd_run(args: argparse.Namespace) -> int:
                 skipped_targets.append("workloads/tier_workload")
                 wl_exe = None
             if wl_exe is not None:
+                wl_help = binary_help_text(wl_exe) if args.allow_missing else None
                 if not args.keep_page_cache:
                     prepare_host_memory()
                 wl_json, wl_csv = out_dir / "tier_workload.json", out_dir / "tier_workload.csv"
@@ -180,7 +181,7 @@ def cmd_run(args: argparse.Namespace) -> int:
                         cmd.append("--smoke")
                     if args.keep_page_cache:
                         cmd.append("--keep-page-cache")
-                    if keep_temp_dirs:
+                    if keep_temp_dirs and (wl_help is None or "--keep-files" in wl_help):
                         cmd.append("--keep-files")
                     cmd += ["--out-csv", str(wl_csv), "--out-json", str(wl_json)]
                     run_cmd(
