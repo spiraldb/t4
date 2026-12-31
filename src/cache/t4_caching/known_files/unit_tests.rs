@@ -2,8 +2,24 @@
     clippy::cast_possible_truncation,
     reason = "The test fixtures use bounded ranges and low bytes for data patterns."
 )]
+use std::time::Duration;
+
+use async_trait::async_trait;
+use object_store::CopyOptions;
+use object_store::ListResult;
+use object_store::MultipartUpload;
+use object_store::ObjectStoreExt;
+use object_store::PutMultipartOptions;
+use object_store::PutOptions;
+use object_store::PutPayload;
+#[cfg(not(feature = "shuttle"))]
+use pollster::block_on;
+#[cfg(feature = "shuttle")]
+use shuttle::future::block_on;
+
 use super::*;
 use crate::cache::storage::PathTable;
+use crate::cache::t4_caching::T4Caching;
 use crate::io::sync::thread;
 use crate::io::test_schedule::TestSchedule;
 
@@ -235,11 +251,6 @@ fn in_flight_deletes_bound_memory_and_clear_only_on_overflowed_error_or_drop() {
 
 #[test]
 fn verification_of_a_listed_hint_retires_old_bytes() {
-    #[cfg(not(feature = "shuttle"))]
-    use pollster::block_on;
-    #[cfg(feature = "shuttle")]
-    use shuttle::future::block_on;
-
     TestSchedule::once(|| {
         let store = test_store();
         let known = KnownFiles::new(NonZeroUsize::MIN, Arc::downgrade(&store));
@@ -275,7 +286,7 @@ fn compatible_snapshots_share_one_observation_until_displacement() {
             let mut snapshots = vec![listed];
             for generation in 1..=3 {
                 meta.last_modified =
-                    (std::time::UNIX_EPOCH + std::time::Duration::from_secs(generation)).into();
+                    (std::time::UNIX_EPOCH + Duration::from_secs(generation)).into();
                 snapshots.push(known.remember_list_result(&meta, &known.before_listing()));
                 let obs = known.metas.observation_of(KnownFiles::key(path)).unwrap();
                 for snapshot in &snapshots {
@@ -742,15 +753,258 @@ fn a_late_delete_error_or_drop_forgets_a_refill_after_an_earlier_error() {
     });
 }
 
+/// A single object with content-based tags on PUT, HEAD and GET. LIST omits the tag.
+#[derive(Debug)]
+struct ListingStore {
+    current: Mutex<Option<(ObjectMeta, Bytes)>>,
+    overwrite_delay: Duration,
+    heads: Mutex<Vec<Option<String>>>,
+}
+
+impl ListingStore {
+    fn new(overwrite_delay: Duration) -> Self {
+        Self {
+            current: Mutex::new(None),
+            overwrite_delay,
+            heads: Mutex::default(),
+        }
+    }
+
+    fn take_heads(&self) -> Vec<Option<String>> {
+        std::mem::take(&mut *self.heads.lock().unwrap())
+    }
+
+    fn object(&self) -> (ObjectMeta, Bytes) {
+        self.current.lock().unwrap().clone().unwrap()
+    }
+}
+
+impl fmt::Display for ListingStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("untagged LIST")
+    }
+}
+
+#[async_trait]
+impl ObjectStore for ListingStore {
+    async fn put_opts(
+        &self,
+        path: &Path,
+        payload: PutPayload,
+        _: PutOptions,
+    ) -> object_store::Result<PutResult> {
+        let bytes = Bytes::from(payload);
+        let (tag, elapsed) = match bytes.as_ref() {
+            [1, ..] => ("\"md5-a\"", Duration::ZERO),
+            [2, ..] => ("\"md5-b\"", self.overwrite_delay),
+            _ => unreachable!(),
+        };
+        let meta = ObjectMeta {
+            location: path.clone(),
+            last_modified: (std::time::UNIX_EPOCH + elapsed).into(),
+            size: bytes.len() as u64,
+            e_tag: Some(tag.into()),
+            version: None,
+        };
+        *self.current.lock().unwrap() = Some((meta, bytes));
+        Ok(PutResult {
+            e_tag: Some(tag.into()),
+            version: None,
+            extensions: Extensions::default(),
+        })
+    }
+
+    async fn get_opts(&self, path: &Path, opts: GetOptions) -> object_store::Result<GetResult> {
+        let (meta, bytes) = self.object();
+        assert_eq!(path, &meta.location);
+        opts.check_preconditions(&meta)?;
+        if opts.head {
+            self.heads.lock().unwrap().push(meta.e_tag.clone());
+        }
+        let range = 0..meta.size;
+        if let Some(request) = opts.range {
+            assert!(request.as_range(meta.size).is_ok_and(|span| span == range));
+        }
+        Ok(GetResult {
+            payload: GetResultPayload::Stream(stream::once(async move { Ok(bytes) }).boxed()),
+            meta,
+            range,
+            attributes: Attributes::default(),
+            extensions: Extensions::default(),
+        })
+    }
+
+    fn list(&self, _: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+        let (mut meta, _) = self.object();
+        meta.e_tag = None;
+        stream::once(async move { Ok(meta) }).boxed()
+    }
+
+    async fn put_multipart_opts(
+        &self,
+        _: &Path,
+        _: PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn MultipartUpload>> {
+        unreachable!()
+    }
+
+    fn delete_stream(
+        &self,
+        _: BoxStream<'static, object_store::Result<Path>>,
+    ) -> BoxStream<'static, object_store::Result<Path>> {
+        unreachable!()
+    }
+
+    async fn list_with_delimiter(&self, _: Option<&Path>) -> object_store::Result<ListResult> {
+        unreachable!()
+    }
+
+    async fn copy_opts(&self, _: &Path, _: &Path, _: CopyOptions) -> object_store::Result<()> {
+        unreachable!()
+    }
+}
+
+#[test]
+fn a_later_untagged_list_refreshes_head_and_get_after_a_same_size_overwrite() {
+    TestSchedule::once(|| {
+        block_on(async {
+            let delay = Duration::from_secs(5);
+            let origin = Arc::new(ListingStore::new(delay));
+            let store = T4Caching::builder(Arc::clone(&origin) as Arc<dyn ObjectStore>)
+                .with_memory_capacity(4 << 20)
+                .build()
+                .unwrap();
+            let path = Path::from("overwrite");
+            let old = Bytes::from(vec![1; 128]);
+            let new = Bytes::from(vec![2; 128]);
+            origin.put(&path, old.clone().into()).await.unwrap();
+            let first = store.get(&path).await.unwrap();
+            let start = first.meta.last_modified;
+            assert_eq!(first.meta.e_tag.as_deref(), Some("\"md5-a\""));
+            assert_eq!(first.bytes().await.unwrap(), old);
+
+            let put = origin.put(&path, new.clone().into()).await.unwrap();
+            let mut listed = store.list(None).next().await.unwrap().unwrap();
+            assert_eq!(listed.e_tag, None);
+            assert_eq!(listed.last_modified, start + delay);
+            listed.e_tag = put.e_tag;
+            assert_eq!(store.head(&path).await.unwrap(), listed);
+            let answer = store.get(&path).await.unwrap();
+            assert_eq!(answer.meta, listed);
+            assert_eq!(answer.bytes().await.unwrap(), new);
+        });
+    });
+}
+
+#[test]
+fn an_untagged_list_preserves_verified_bytes_only_within_the_same_second() {
+    TestSchedule::once(|| {
+        let store = test_store();
+        let known = KnownFiles::new(NonZeroUsize::MIN, Arc::downgrade(&store));
+        let mut head = verified("clock");
+        head.last_modified += Duration::from_secs(10 * 3600);
+        let path = &head.location;
+        let live = known.remember(
+            path,
+            &head,
+            Some(&Attributes::default()),
+            &known.before(path),
+        );
+        let cache = store.local_cache().unwrap();
+        let bytes = Bytes::from(vec![1; head.size as usize]);
+        block_on(cache.admit_written(b"clock", "v1", head.size, std::slice::from_ref(&bytes)));
+        let cached = || cache.try_read_memory(b"clock", "v1", head.size, 0..head.size, None);
+
+        let mut listed = head.clone();
+        listed.e_tag = None;
+        listed.last_modified += Duration::from_millis(750);
+        assert!(live.covers(&listed, None));
+        known.remember_list_result(&listed, &known.before_listing());
+        assert!(Arc::ptr_eq(&known.get(path).unwrap(), &live));
+        assert_eq!(cached(), Some(bytes));
+
+        listed.last_modified = head.last_modified - Duration::from_millis(1);
+        assert!(!live.covers(&listed, None));
+        listed.last_modified = head.last_modified + Duration::from_secs(1);
+        assert!(!live.covers(&listed, None));
+
+        listed.last_modified = head.last_modified + Duration::from_secs(300);
+        assert!(!live.covers(&listed, None));
+        known.remember_list_result(&listed, &known.before_listing());
+        assert!(!live.is_live_verified());
+        assert_eq!(known.get(path).unwrap().meta(), &listed);
+        assert_eq!(cached(), None);
+    });
+}
+
+#[test]
+fn an_untagged_list_requires_head_even_when_a_rewrite_reuses_the_tag() {
+    TestSchedule::once(|| {
+        let store = test_store();
+        let known = KnownFiles::new(NonZeroUsize::MIN, Arc::downgrade(&store));
+        let origin = ListingStore::new(Duration::from_millis(750));
+        let path = Path::from("rewrite");
+        let original = Bytes::from(vec![1; 128]);
+        let tag = "\"md5-a\"";
+        block_on(origin.put(&path, original.clone().into())).unwrap();
+        let head = block_on(origin.head(&path)).unwrap();
+        assert_eq!(origin.take_heads(), [Some(tag.into())]);
+
+        let live = known.remember_meta(&head, &known.before(&path));
+        let write = known.reserve_write(&path, staged(&path));
+        let put = block_on(origin.put(&path, original.into())).unwrap();
+        assert_eq!(put.e_tag.as_deref(), Some(tag));
+        block_on(origin.put(&path, Bytes::from(vec![2; 128]).into())).unwrap();
+        let listed = block_on(origin.list(None).next()).unwrap().unwrap();
+        assert_eq!(listed.e_tag, None);
+        known.remember_list_result(&listed, &known.before_listing());
+        assert!(Arc::ptr_eq(&known.get(&path).unwrap(), &live));
+
+        block_on(write.complete(Ok(put), None, &origin, Extensions::default())).unwrap();
+        assert_eq!(origin.take_heads(), [Some("\"md5-b\"".into())]);
+        let cache = store.local_cache().unwrap();
+        assert_eq!(
+            cache.try_read_memory(b"rewrite", tag, 128, 0..128, None),
+            None
+        );
+    });
+}
+
+#[test]
+fn a_tagged_duplicate_cannot_clear_an_untagged_list_fence() {
+    TestSchedule::check(|| {
+        let store = test_store();
+        let known = Arc::new(KnownFiles::new(NonZeroUsize::MIN, Arc::downgrade(&store)));
+        let tag = "\"md5-a\"";
+        let head = ObjectMeta {
+            e_tag: Some(tag.into()),
+            size: 128,
+            ..verified("rewrite")
+        };
+        let path = &head.location;
+        for omit_tag in [false, true] {
+            known.remember_meta(&head, &known.before(path));
+            let write = known.reserve_write(path, staged(path));
+            let reader = Arc::clone(&known);
+            let duplicate = head.clone();
+            let answer = thread::spawn(move || {
+                reader.remember_list_result(&duplicate, &reader.before_listing());
+            });
+            let mut listed = head.clone();
+            if omit_tag {
+                listed.e_tag = None;
+                listed.last_modified += Duration::from_millis(750);
+            }
+            known.remember_list_result(&listed, &known.before_listing());
+            answer.join().unwrap();
+            assert_eq!(write.recheck_size(tag), omit_tag.then_some(128));
+        }
+    });
+}
+
 #[test]
 fn an_untagged_list_after_an_external_revert_prevents_stale_admission() {
-    use object_store::ObjectStoreExt;
     use object_store::memory::InMemory;
-    #[cfg(not(feature = "shuttle"))]
-    use pollster::block_on;
-    #[cfg(feature = "shuttle")]
-    use shuttle::future::block_on;
-
     TestSchedule::once(|| {
         let store = test_store();
         let known = KnownFiles::new(NonZeroUsize::MIN, Arc::downgrade(&store));
@@ -758,7 +1012,8 @@ fn an_untagged_list_after_an_external_revert_prevents_stale_admission() {
         let path = Path::from("revert");
         let old = Bytes::from(vec![2; 16]);
         block_on(origin.put(&path, old.clone().into())).unwrap();
-        let initial = block_on(origin.head(&path)).unwrap();
+        let mut initial = block_on(origin.head(&path)).unwrap();
+        initial.last_modified = std::time::UNIX_EPOCH.into();
         let live = known.remember_meta(&initial, &known.before(&path));
         let write = known.reserve_write(&path, staged(&path));
         let committed = block_on(origin.put(&path, Bytes::from(vec![1; 128]).into())).unwrap();
@@ -766,6 +1021,7 @@ fn an_untagged_list_after_an_external_revert_prevents_stale_admission() {
         block_on(origin.put(&path, old.into())).unwrap();
         let mut listed = block_on(origin.head(&path)).unwrap();
         listed.e_tag = None;
+        listed.last_modified = initial.last_modified + Duration::from_millis(750);
         known.remember_list_result(&listed, &known.before_listing());
         assert!(live.is_live_verified());
         block_on(write.complete(Ok(committed), None, &origin, Extensions::default())).unwrap();
