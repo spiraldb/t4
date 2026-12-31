@@ -139,10 +139,14 @@ and cache chunk.
 `FetchedBlocks` (`src/cache/storage/cache_store/fill.rs`) now streams response
 pieces as they arrive. While each piece stays hot in CPU cache, `t4` copies the
 requested slice into lent `ReadOutput` pages. It also copies block bytes into a
-lent cache chunk allocated on the block's first byte. `t4` caches each block
-when its final byte lands and leaves incomplete blocks uncached
-(`13-persistence.md`, decision 9). Two cache-hot copies replace three cold
-memory copies.
+lent cache chunk allocated on the block's first byte. `t4` settles complete
+interior blocks (`block_end < self.range.end`) when their final byte lands,
+holds the final block (`block_end == self.range.end`) until
+`FetchedBlocks::finish()` confirms EOF (`remaining_bytes() == 0`), and leaves
+incomplete blocks uncached (`13-persistence.md`, decision 9). If an oversized
+trailing chunk arrives after earlier blocks were settled,
+`FetchedBlocks::abort_oversized` retires that settled prefix. Two cache-hot
+copies replace three cold memory copies.
 
 | Through `t4` | Before | With huge pages | With huge pages + streaming |
 |---|---|---|---|
@@ -268,9 +272,11 @@ learning and cross-links the transport-level items below:
 
 | Path | Responsibility |
 |---|---|
-| `src/cache/network/mod.rs` | `Network`, `RangeReader`, and `ReadOutput::collect_range` |
-| `src/cache/network/get.rs` | `BodyLanding`, parallel and late-raced `GET` execution, and streaming piece handoff |
-| `src/cache/network/get_queue/mod.rs` | `GetQueue`: bytes-in-flight cap, waiting `GET` merging, and stall recovery (`06-read-modes.md`) |
+| `src/cache/network/mod.rs` | `Network` (`Network::stats`), `RangeReader`, `BodyBounds`/`BodyError` (exact-length validation; accepts up to 64 consecutive empty pieces and rejects the 65th), and `RangeCollector::collect` (`PageAlign::down` rebasing near `u64::MAX`) |
+| `src/cache/network/get.rs` | `BodyLanding` (`BodyBounds` stream validation, parallel and late-raced `GET` execution, post-commit merged-GET handoff via `JoinedParts::hand_all()`, active `late` hedge fallback on recoverable primary error or short EOF, and `Either::Right` duration reset) |
+| `src/cache/network/get_queue/mod.rs` | `GetQueue`: bytes-in-flight cap, waiting `GET` merging with deferred post-commit `JoinedParts` handoff, stall recovery (`06-read-modes.md`), and lock-free remote GET/byte telemetry (`NetworkStats`) |
+| `src/cache/stats.rs` | `CacheStats`, `CacheMode`, and `NetworkStats` (`network_bytes_in_flight()`, `network_gets_waiting()`, `remote_gets()`, `remote_bytes_read()`) |
+| `src/cache/io_report.rs` | `IoReport` lifecycle reporting (`Started`/`Answered`/`Finished`/`Landed`/`Failed`/`Cancelled`) with unwind-safe `Drop` |
 | `src/cache/storage/cache_store/fill.rs` | `FetchedBlocks`: streams response pieces into `ReadOutput` and cache chunks as they arrive |
 | `src/cache/storage/memory/mod.rs` | `MemoryPool` aligned to `2 MiB` with `MADV_HUGEPAGE` on Linux |
 | `bench/src/table_store.rs` | `s3://` benchmark store wiring `--io-threads` and `--requests-in-flight` (`--features query-bench`) |

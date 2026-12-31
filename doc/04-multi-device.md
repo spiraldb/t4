@@ -80,45 +80,93 @@ Array of Independent Disks).
    Other devices can still allocate space.
 
 4. **One `IoWorker` drives all cache files.** A single thread (`t4-io-worker`,
-   `src/io/io_worker.rs`) owns the I/O driver. On Linux with the `io-uring` feature,
-   `LinuxIoDriver` selects `UringDriver` if ring setup succeeds. If setup returns
-   `EPERM` or `ENOSYS`, it selects `GenericIoDriver` and its blocking thread pool.
-   Other setup errors propagate to the caller. Every I/O request names its target file and
-   offset via `FilePosition`. On Linux (`src/io/io_uring.rs`), `UringDriver`
-   configures the ring for a single dedicated issuer:
-   - **Ring flags:** `UringDriver` tries `SINGLE_ISSUER | DEFER_TASKRUN |
-     TASKRUN_FLAG | NO_SQARRAY | SUBMIT_ALL` first. On `EINVAL`, it falls back
-     to `SINGLE_ISSUER | DEFER_TASKRUN | TASKRUN_FLAG | SUBMIT_ALL`, then
+   `src/io/io_worker.rs`) owns the I/O driver. `IoWorker::new` rejects empty
+   file lists and inspects every supplied file to reject mixed OS and simulated
+   descriptors (`Error::InvalidArgument("cannot mix simulated and OS files")`);
+   in simulation mode, `SimCore::start_io_worker` also checks that every file
+   belongs to one host and live process epoch. On Linux with the `io-uring`
+   feature, `LinuxIoDriver` selects `UringDriver` if ring setup succeeds. If
+   setup returns `EPERM` or `ENOSYS`, it selects `GenericIoDriver` and its
+   blocking thread pool. `IoWorker::new` returns any other setup error to the
+   caller. Every I/O request names its target file and offset via
+   `FilePosition`. On Linux (`src/io/io_uring.rs`), `UringDriver` configures
+   the ring for a single dedicated issuer:
+   - **Ring flags and clamped queue depth:** `UringDriver` tries
+     `SINGLE_ISSUER | DEFER_TASKRUN | TASKRUN_FLAG | NO_SQARRAY | SUBMIT_ALL`
+     first. On `EINVAL`, it falls back to
+     `SINGLE_ISSUER | DEFER_TASKRUN | TASKRUN_FLAG | SUBMIT_ALL`, then
      `COOP_TASKRUN | TASKRUN_FLAG | SUBMIT_ALL`, and finally `IoUring::new`.
      Because `t4-io-worker` builds, submits to, reaps from, and drops the ring
      on one thread, `SINGLE_ISSUER | DEFER_TASKRUN` fits without a dedicated
      polling core. In Linux NVMe benchmarks on an AWS `i7i.16xlarge` (PR #128,
      Dec 2026), those flags eliminated over 99.9% of cross-CPU `task_work`
-     reschedule IPIs (inter-processor interrupts).
+     reschedule IPIs (inter-processor interrupts). `UringDriver` reserves 1
+     SQE/CQE for the `eventfd` wake poll up to `MAX_IORING_ENTRIES = 32_768`,
+     clamps effective user depth to `min(requested, sq_capacity - 1)` (at most
+     `32_767`), and reports that clamped depth from `IoWorker::queue_depth()`
+     up to `CacheFiles` and `PendingDisk` to prevent ring-overcommit deadlocks.
    - **Independent write batches:** `UringDriver` submits batched writes as
      independent SQEs (submission queue entries) without `IOSQE_IO_LINK`. Up to
      16 `1 MiB` writes therefore stripe across drives at once. In the same Linux NVMe
      benchmarks (PR #128, Dec 2026), dropping `IOSQE_IO_LINK` raised 4-NVMe
      spillover throughput by 2.8× (`5.21` to `14.59 GB/s`).
-   - **Submission and completion.** At `QD = 1`, `UringDriver` can submit
-     a fresh batch and wait for one completion in one `submit_and_wait(1)` call.
-     This applies when direct I/O fills the queue or the worker arms
-     the `eventfd` poll and finds no new requests.
-     A separate completion wait uses `min_complete = 1` with `IORING_ENTER_GETEVENTS`.
-     It can submit the wake poll but never submits leftover user operations
-     after a failed submission.
-   - **Idle waits.** When no request is pending or in flight, `BackendLoop`
-     waits for the next request through `parked_messages`. The `WakerRelay`
-     thread uses the same helper for its first message in each batch.
-     Each thread reuses its own Crossbeam `Select`. It checks the channel
-     once before it registers a waiter. This avoids the spin and yield
-     loop in `Receiver::recv`. Shuttle uses channel iterators instead.
+   - **Submission, completion, and fatal-error latching.** At `QD = 1`,
+     `UringDriver` can submit a fresh batch and wait for one completion in one
+     `submit_and_wait(1)` call. This applies when direct I/O fills the queue or
+     the worker arms the `eventfd` poll and finds no new requests. A separate
+     completion wait uses `min_complete = 1` with `IORING_ENTER_GETEVENTS`. It
+     can submit the wake poll but never submits leftover user operations after
+     a failed submission. On any fatal submit/enter error, `UringDriver`
+     latches `failed = true` and rejects later driver calls with
+     `Error::worker_disconnected()`, guaranteeing abandoned unsubmitted SQEs
+     are never pushed to the kernel. `GenericIoDriver` likewise returns
+     `Error::worker_disconnected()` if its thread-pool completion channel
+     closes while `inflight > 0`. In simulation mode, dropping an `IoWorker`
+     during a live process epoch drains pending ops in configured order, while
+     host crashes or reboots abort pending ops with `BrokenPipe`.
+   - **Disk-read chunk holds, eviction pinning, and `IoReport` cleanup:**
+     - `CacheFiles::lend_for_read` pairs the destination `AlignedBuf` with an
+       `OwnedChunkHold<DiskChunks>` (`DiskChunkReader::hold_for_read(&self.chunks)`)
+       inside `AlignedBuf::lent`. Both `read_into` (direct-to-output reads) and
+       `read_chunk_start` (promotions) keep the disk chunk pinned across
+       cancelled read futures until the kernel CQE completes.
+       `read_chunk_start` drops the hold before handing the filled buffer to
+       `Tiers::promote`.
+     - When a multi-block `locate_run` fails on a later block after earlier
+       blocks submit `page_reads`, `TierWork::locate` clears queued fetches,
+       advances the cursor, and records `locate_error`. `TierWork::finish` then
+       awaits `page_reads_done` so failed or short disk chunks evict and every
+       `IoReport` finishes cleanly.
+     - Before calling `DriveHeadroom` (`headroom.can_write(...)`),
+       `Tiers::evict_for_write` deduplicates `pick_disk_victims` and pins each
+       candidate upfront via `pin_chunk_for_eviction`. This keeps in-place
+       extent metadata and chunk ownership stable during headroom checks.
+     - `IoReport::drop` catches foreign `ReadPolicy::on_io` panics to isolate
+       unwinds. `queue_page_read` allocates the output buffer before
+       `IoReport::start` and emits `IoPhase::Failed` on synchronous submission
+       failures.
+     - Dropping a `FileReadTask` marks it `Cancelled`.
+       `BackendLoop::submit_requests` skips cancelled `WorkerRequest::Read`
+       operations before driver submission and releases lent buffers and chunk
+       holds immediately. Queued writes always execute.
+   - **Idle waits and `WakerRelay`.** A dedicated `t4-io-waker` thread
+     (`WakerRelay`) offloads read-completion wakes off `t4-io-worker`. When no
+     request is pending or in flight, `BackendLoop` waits for the next request
+     through `parked_messages`, and `WakerRelay` uses the same helper for its
+     first message in each batch. Each thread reuses its own Crossbeam `Select`.
+     It checks the channel once before it registers a waiter. This avoids the
+     spin and yield loop in `Receiver::recv`. Shuttle uses channel iterators
+     instead.
    - **Safe DMA drain and `flock` teardown:** On worker shutdown or unwind,
      `BackendLoop::drop` drains all kernel-submitted operations before dropping
-     any `AlignedBuf` or `ReadOutput` pages. After `t4-io-worker` joins, the
-     last `IoWorker` drop unlocks open-file-description `flock`s so a
-     subsequent build on the same cache files can acquire the lock without
-     delay.
+     any `AlignedBuf` or `ReadOutput` pages. If a fatal drain error leaves
+     kernel-submitted operations unreaped, `BackendLoop::fail_remaining_with`
+     intentionally leaks (`std::mem::forget`) those unreaped buffers—and, for
+     unreaped writes, the `UnlockOnDrop` `flock` guard—until process exit so
+     the kernel can never DMA into freed memory or write after `flock` release.
+     After `t4-io-worker` joins, the last `IoWorker` drop unlocks
+     open-file-description `flock`s so a subsequent build on the same cache
+     files can acquire the lock without delay.
 
 ## Measurements
 
@@ -199,9 +247,11 @@ and its copy. Two factors govern performance on that path.
   worker faults and zeroes every page alone, saturating one core and dropping
   throughput to 8.5 GiB/s. Pre-faulting disk-read pages on the calling task via
   `MADV_POPULATE_WRITE` (`OutputMemory::prepare_for_disk_read`, called from
-  `ReadOutput::lend_to_disk_read`) raised throughput to 10.4 GiB/s. This
-  `madvise` call runs only on Linux builds with the `io-uring` feature enabled
-  and is a no-op on non-`io_uring` builds.
+  `ReadOutput::lend_to_disk_read`) raised throughput to 10.4 GiB/s.
+  `ReadOutput::lend_to_disk_read` invokes `prepare_for_disk_read` only when
+  `lent.len() > 64 * 1024` (skipping the syscall for small reads up to 64 KiB)
+  and only on Linux builds with the `io-uring` feature enabled (and not Shuttle
+  simulated builds); otherwise it is a no-op.
 - **The allocator.** glibc frequently returns unmapped pages that must fault
   again. `mimalloc` keeps freed pages mapped and reuses them. The benchmark
   binaries use `mimalloc` as `#[global_allocator]` by default
@@ -391,8 +441,12 @@ striping matters mainly for wide scans.
 | `src/io/io_worker.rs` | `IoWorker`, `t4-io-worker` thread lifecycle, and synchronous `flock` unlock on final drop | 4 |
 | `src/io/linux_driver.rs` | `LinuxIoDriver` selects `GenericIoDriver` if ring setup returns `EPERM` or `ENOSYS`. | 4 |
 | `src/io/io_uring.rs` | `UringDriver`: `SINGLE_ISSUER \| DEFER_TASKRUN` ring setup, independent write batches, `IORING_ENTER_GETEVENTS` flushing | 4 |
-| `src/io/backend_loop.rs` | `BackendLoop`: submission/completion loop, idle channel parking, and DMA-safe teardown drain | 4 |
+| `src/io/backend_loop/` | `BackendLoop` (`mod.rs` and test submodules): submission/completion loop, cancelled-read skip, idle channel parking, and DMA-safe teardown drain | 4 |
+| `src/io/io_task.rs` | `FileReadTask`, `TaskCompletion`, `PendingCompletion`, and read cancellation | 4 |
+| `src/io/waker_relay.rs` | `WakerRelay` (`t4-io-waker` thread offloading read-completion wakes) | 4 |
 | `src/io/` | Fallback thread-pool driver, simulated driver, `FilePosition`, and `AlignedBuf` | 4 |
+| `src/cache/io_report.rs` | `IoReport`: unwind-safe I/O lifecycle reporting | 4 |
+| `src/cache/storage/cache_store/tier_work.rs` | `TierWork`: page-read submission, `IoReport` failures, and mid-batch `locate_run` cleanup | 4 |
 | `src/cache/storage/disk/cache_files.rs` | `CacheFiles`: uniform file sizing, startup pathname/owner verification, and `IoWorker` ownership | 2, 3 |
 | `src/cache/storage/disk/disk_chunks.rs` | `DiskChunks`: chunk striping (`c mod n`, offset `CacheFileOwner::PAGE + (c / n) MiB`) | 2 |
 | `src/cache/storage/disk/headroom.rs` | `DriveHeadroom`: deduplicated per-filesystem `64 MiB + 2 MiB` best-effort free-space reserve with amortized probes and atomic batch reservations | 2 |
