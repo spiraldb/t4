@@ -2,6 +2,7 @@
 name = "t4"
 version = "0.4.0"
 edition = "2024"
+rust-version = "1.95"
 description = "A cache for object stores, in memory and optionally on local NVMe drives, over io_uring on Linux."
 license = "Apache-2.0"
 repository = "https://github.com/spiraldb/t4"
@@ -9,6 +10,7 @@ readme = "README.md"
 keywords = ["cache", "object-store", "io-uring", "nvme"]
 categories = ["caching", "filesystem"]
 exclude = [
+    "/.deslop-please.allow",
     "/.envrc",
     "/.github",
     "/.yamllint.yaml",
