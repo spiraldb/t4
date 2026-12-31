@@ -1,5 +1,6 @@
 use super::*;
 use crate::io::error as io_error;
+use crate::io::sync::thread;
 use crate::io::test_schedule::TestSchedule;
 
 #[test]
@@ -290,11 +291,16 @@ fn bypass_fetches_exact_range_and_leaves_cache_empty() {
     });
 }
 
+fn cold_bypass_cache() -> ObjectCache {
+    let one = NonZeroU32::new(1).unwrap();
+    let policy = ClockPolicy::new(one, one).with_bypass_below(4);
+    cache_with_policy(1, 1, Arc::new(policy))
+}
+
 #[test]
 fn cold_bypass_skips_the_log_and_joins_only_a_matching_fill() {
     TestSchedule::check(|| {
-        let (cache, policy) = cache(1, 1);
-        let cache = cache.with_bypass_below(4);
+        let cache = cold_bypass_cache();
         let reads = FetchRuns::default();
         let small = |tag| {
             cache
@@ -311,7 +317,6 @@ fn cold_bypass_skips_the_log_and_joins_only_a_matching_fill() {
         let mut fill = block_on(cache.read(&file, 0..8, None, &reads))
             .unwrap()
             .with_provisional(lease);
-        policy.set_admit(Admit::Bypass);
         assert!(small("v2").is_none());
         let (joined, lease) = small("v1").unwrap();
         assert!(lease.is_some());
@@ -330,15 +335,37 @@ fn cold_bypass_skips_the_log_and_joins_only_a_matching_fill() {
 }
 
 #[test]
+fn cold_bypass_resolves_the_same_version_across_commit() {
+    TestSchedule::check(|| {
+        let cache = Arc::new(cold_bypass_cache());
+        let (file, lease) = cache.resolve_provisional(b"a", Some("v1"), 8).unwrap();
+        let mut fill = block_on(cache.read(&file, 0..8, None, &FetchRuns::default()))
+            .unwrap()
+            .with_provisional(lease);
+        let mut blocks = cache.receive(&mut fill, 0..8).unwrap();
+        block_on(blocks.land(&b"abcdefgh"[..])).unwrap();
+
+        let reader = Arc::clone(&cache);
+        let lookup = thread::spawn(move || {
+            reader
+                .resolve_for_read(b"a", Some("v1"), 8, &(6..8), None)
+                .unwrap()
+                .map(|(joined, _)| joined.version())
+        });
+        block_on(blocks.finish()).unwrap();
+        assert_eq!(lookup.join().unwrap(), Some(file.version()));
+        cache.check_at_rest().unwrap();
+    });
+}
+
+#[test]
 fn a_cold_bypass_can_finish_a_canceled_fill() {
     TestSchedule::check(|| {
-        let (cache, policy) = cache(1, 1);
-        let cache = cache.with_bypass_below(4);
+        let cache = cold_bypass_cache();
         let (file, lease) = cache.resolve_provisional(b"a", Some("v1"), 8).unwrap();
         let fill = block_on(cache.read(&file, 0..8, None, &RacesInFlight))
             .unwrap()
             .with_provisional(lease);
-        policy.set_admit(Admit::Bypass);
         let (joined, lease) = cache
             .resolve_for_read(b"a", Some("v1"), 8, &(6..8), None)
             .unwrap()
@@ -358,10 +385,14 @@ fn a_cold_bypass_can_finish_a_canceled_fill() {
 #[test]
 fn oversized_bypass_revokes_the_version_of_a_concurrent_fill() {
     // A custom policy can bypass a read even without a threshold.
-    for (threshold, merged) in [(0, false), (0, true), (4, false)] {
+    for (cold, merged) in [(false, false), (false, true), (true, false)] {
         TestSchedule::check(move || {
-            let (cache, policy) = cache(1, 1);
-            let cache = cache.with_bypass_below(threshold);
+            let (cache, custom) = if cold {
+                (cold_bypass_cache(), None)
+            } else {
+                let (cache, policy) = cache(1, 1);
+                (cache, Some(policy))
+            };
             let reads = FetchRuns::default();
             let size = MIB + 1;
             let (file, fill_lease) = cache.resolve_provisional(b"a", Some("v1"), size).unwrap();
@@ -371,14 +402,18 @@ fn oversized_bypass_revokes_the_version_of_a_concurrent_fill() {
                 .unwrap()
                 .unwrap();
             assert_eq!(file.version(), joined.version());
-            policy.set_admit(Admit::Bypass);
+            if let Some(policy) = &custom {
+                policy.set_admit(Admit::Bypass);
+            }
             let mut bypass = block_on(cache.read(&joined, range.clone(), None, &reads))
                 .unwrap()
                 .with_provisional(lease);
             let mut blocks = cache.receive(&mut bypass, range).unwrap();
 
-            policy.set_admit(Admit::Memory);
-            let mut fill = block_on(cache.read(&file, MIB..size, None, &reads))
+            if let Some(policy) = &custom {
+                policy.set_admit(Admit::Memory);
+            }
+            let mut fill = block_on(cache.read(&file, MIB..size, Some(ReadIntent::Warm), &reads))
                 .unwrap()
                 .with_provisional(fill_lease);
             if merged {
@@ -438,15 +473,13 @@ fn oversized_merged_cold_bypass_revokes_the_fill() {
     }
 
     TestSchedule::check(|| {
-        let (cache, policy) = cache(1, 1);
-        let cache = cache.with_bypass_below(4);
+        let cache = cold_bypass_cache();
         let reads = FetchRuns::default();
         let size = MIB + 1;
         let (file, lease) = cache.resolve_provisional(b"a", Some("v1"), size).unwrap();
-        let mut fill = block_on(cache.read(&file, MIB..size, None, &reads))
+        let mut fill = block_on(cache.read(&file, MIB..size, Some(ReadIntent::Warm), &reads))
             .unwrap()
             .with_provisional(lease);
-        policy.set_admit(Admit::Bypass);
         let bypass = |range: Range<u64>| {
             let (joined, lease) = cache
                 .resolve_for_read(b"a", Some("v1"), size, &range, None)

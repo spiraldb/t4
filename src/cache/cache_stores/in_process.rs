@@ -258,10 +258,6 @@ impl TierSettings {
         let disk_chunks = disk.as_ref().map(|files| {
             NonZeroU32::new(files.chunk_count()).expect("a disk file holds at least one chunk")
         });
-        let bypass_below = match self.placement {
-            PlacementSource::Clock { bypass_below } => bypass_below,
-            _ => 0,
-        };
         let placement = self.take_placement(disk_chunks)?;
         let cache = match ObjectCache::open(
             self.memory_chunks,
@@ -273,7 +269,6 @@ impl TierSettings {
             open_epoch,
         ) {
             Ok(cache) => cache
-                .with_bypass_below(bypass_below)
                 .with_in_flight_wait_timeout(self.in_flight_wait_timeout)
                 .with_zero_copy_min_bytes(self.zero_copy_min_bytes),
             Err(error) => {

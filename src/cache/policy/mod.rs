@@ -36,6 +36,15 @@ pub trait PlacementPolicy: Send + Sync {
     /// Asked before the read, so a move reads the chunk straight into memory in one I/O.
     fn on_disk_hit(&self, chunk: ChunkId, read: &BlockRead<'_>) -> DiskHit;
 
+    /// Returns `true` if the entire cold read bypasses admission without per-block state.
+    /// The cache supplies a nonempty range with `read.start < read.end <= file_size`.
+    ///
+    /// The default returns `false` so [`Self::on_remote_read`] decides for each block.
+    fn bypasses_cold_read(&self, read: Range<u64>, intent: Option<ReadIntent>) -> bool {
+        let _ = (read, intent);
+        false
+    }
+
     /// Also asked of blocks a GET fetches past the read ([`BlockRead::asked`]).
     fn on_remote_read(&self, read: &BlockRead<'_>) -> Admit;
 

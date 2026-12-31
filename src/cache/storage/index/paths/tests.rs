@@ -318,7 +318,10 @@ fn provisional_stage_preserves_committed_coalesces_misses_and_honors_forget() {
         );
         assert_ne!(v1_a.id(), v2.id());
         assert_eq!(table.find(b"a", "v2", 200), Some(v2));
-        assert_eq!(table.join_provisional(b"a", "v2", 200), Some((v2, false)));
+        assert_eq!(
+            table.join_provisional(b"a", "v2", 200, true),
+            Some((v2, false))
+        );
         #[cfg(any(unix, feature = "object-store"))]
         assert_eq!(table.known_size(b"a", None), Some(200));
 
@@ -435,19 +438,38 @@ fn provisional_stage_preserves_committed_coalesces_misses_and_honors_forget() {
     });
 }
 
+#[test]
+fn a_bypass_finds_the_last_staged_path_after_a_write_publishes_it() {
+    TestSchedule::once(|| {
+        let table = PathTable::new();
+        let (version, _) = table.stage_read(b"a", "v1", 8).unwrap();
+        let had_provisional = table.has_provisional();
+        assert_eq!(table.find(b"a", "v1", 8), None);
+        assert_eq!(table.name(b"a", "v1", 8).0, version);
+        assert!(!table.has_provisional());
+        assert_eq!(
+            table.join_provisional(b"a", "v1", 8, had_provisional),
+            Some((version, false))
+        );
+    });
+}
+
 #[cfg(feature = "shuttle")]
 #[test]
 fn empty_provisional_lookup_skips_the_mutex_after_release() {
     TestSchedule::once(|| {
         let table = PathTable::new();
         let (version, _) = table.stage_read(b"a", "v1", 8).unwrap();
-        assert_eq!(table.join_provisional(b"a", "v1", 8), Some((version, true)));
-        assert_eq!(table.join_provisional(b"a", "v1", 9), None);
+        assert_eq!(
+            table.join_provisional(b"a", "v1", 8, false),
+            Some((version, true))
+        );
+        assert_eq!(table.join_provisional(b"a", "v1", 9, true), None);
         table.release_provisional(b"a", "v1", version);
         assert_eq!(table.provisional_paths.load(Ordering::Acquire), 1);
         table.release_provisional(b"a", "v1", version);
         let _guard = table.lock_provisional();
-        assert_eq!(table.join_provisional(b"a", "v1", 8), None);
+        assert_eq!(table.join_provisional(b"a", "v1", 8, false), None);
     });
 }
 

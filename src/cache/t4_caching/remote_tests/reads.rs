@@ -134,6 +134,41 @@ fn admit_committed_primes_the_hint_and_overwrites_retire_it() {
     assert_eq!(source.get_count(), 0);
 }
 
+#[cfg(unix)]
+#[test]
+fn custom_placement_bypasses_cold_reads_without_a_version_id() {
+    use crate::cache::cache_stores::ReadFallback;
+    use crate::cache::policy::ClockPolicy;
+
+    let source = TestStorage::new(|_, _, _| Err("unexpected GET".into()));
+    let clock = source.builder().with_placement_policy(|sizes| {
+        ClockPolicy::new(sizes.memory_chunks(), sizes.disk_chunks()).with_bypass_below(64 << 10)
+    });
+    let fixed = source
+        .builder()
+        .with_placement_policy(|sizes| FixedPlacementPolicy::new(sizes, Admit::Bypass));
+    for (builder, bypass_warm) in [(clock, false), (fixed, true)] {
+        let cache = builder.build().unwrap();
+        let store = cache.inner.cache_store();
+        let local = store.local_cache().unwrap();
+        let next = local.next_version_id();
+        let reads = FetchRuns::default();
+        for intent in [None, Some(ReadIntent::Warm)] {
+            let range = 137..137 + 4096;
+            let start =
+                block_on(store.start_read(b"file", "v1", 1 << 20, range.clone(), intent, &reads))
+                    .unwrap();
+            if intent.is_none() || bypass_warm {
+                assert!(matches!(start, Err(ReadFallback::Bypass(r)) if r == range));
+                assert_eq!(local.next_version_id(), next);
+            } else {
+                assert!(start.is_ok());
+                assert_eq!(local.next_version_id(), next + 1);
+            }
+        }
+    }
+}
+
 #[test]
 fn bypassed_scan_preserves_hot_paths_in_a_bounded_cache() {
     let data = Bytes::from(vec![0x31; 1 << 20]);

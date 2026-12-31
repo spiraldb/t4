@@ -314,9 +314,9 @@ Spiral's `ManagedStore`), and an idle-exiting daemon drops warm cache state
      The `Hello` and `Welcome` formats stay stable across protocol versions.
      Peers with different versions fail with `Error::Busy` at the handshake.
 
-     Version 11 adds `Bypass` for cold reads below the bypass threshold.
-     If no fill matches, the client fetches the bytes directly and the owner
-     skips provisional admission. Warm reads still request admission.
+     Version 11 adds the `Bypass` reply. The owner sends it when
+     `PlacementPolicy::bypasses_cold_read` returns `true` and no fill matches
+     the cold read. The client fetches the bytes directly.
 
      Version 10 adds an optional ETag to `KnownSize` queries.
      If the ETag differs, the `KnownSize` reply omits the cached object size.

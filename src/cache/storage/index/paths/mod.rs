@@ -1,5 +1,7 @@
 use std::collections::HashMap;
 use std::num::NonZeroUsize;
+use std::ops::Deref;
+use std::ops::DerefMut;
 use std::sync::Arc;
 use std::sync::PoisonError;
 use std::sync::atomic::AtomicBool;
@@ -419,7 +421,6 @@ struct ProvisionalEntry {
 /// Active in-flight cold misses and owner write-through tickets.
 struct ProvisionalVersions {
     entries: HashMap<Box<[u8]>, Vec<ProvisionalEntry>>,
-    path_count: Arc<AtomicUsize>,
     max_paths: usize,
     #[cfg(feature = "object-store")]
     admissions: AdmissionTickets,
@@ -429,14 +430,17 @@ impl ProvisionalVersions {
     const MIN_CAP: usize = 4096;
     const MAX_VERSIONS_PER_PATH: usize = 64;
 
-    fn with_capacity(max_tracked_paths: usize, path_count: Arc<AtomicUsize>) -> Self {
+    fn with_capacity(max_tracked_paths: usize) -> Self {
         Self {
             entries: HashMap::new(),
-            path_count,
             max_paths: max_tracked_paths.saturating_mul(2).max(Self::MIN_CAP),
             #[cfg(feature = "object-store")]
             admissions: AdmissionTickets::default(),
         }
+    }
+
+    fn path_count(&self) -> usize {
+        self.entries.len()
     }
 
     #[cfg(all(test, feature = "object-store"))]
@@ -483,7 +487,6 @@ impl ProvisionalVersions {
         let out = f(list);
         if list.is_empty() {
             self.entries.remove(path);
-            self.path_count.store(self.entries.len(), Ordering::Release);
         }
         Some(out)
     }
@@ -497,14 +500,6 @@ impl ProvisionalVersions {
         let version = FileVersion::named(staged.entry.id, size)?;
         staged.refs += 1;
         Some(version)
-    }
-
-    #[cfg(any(test, feature = "__fuzz", feature = "simulation"))]
-    fn check_path_count(&self) -> Result<(), String> {
-        if self.path_count.load(Ordering::Acquire) != self.entries.len() {
-            return Err("provisional path count differs from the staged paths".into());
-        }
-        Ok(())
     }
 
     fn stage(
@@ -529,7 +524,7 @@ impl ProvisionalVersions {
             });
             return Ok(id);
         }
-        if self.entries.len() >= self.max_paths {
+        if self.path_count() >= self.max_paths {
             return Err(UncacheableObject::ProvisionalTableFull);
         }
         let id = mint_id().ok_or(UncacheableObject::VersionIdsExhausted)?;
@@ -540,7 +535,6 @@ impl ProvisionalVersions {
                 refs: 1,
             }],
         );
-        self.path_count.store(self.entries.len(), Ordering::Release);
         Ok(id)
     }
 
@@ -611,7 +605,37 @@ impl ProvisionalVersions {
         for (_, entries) in self.entries.drain() {
             retired.extend(entries.into_iter().map(|staged| staged.entry.id));
         }
-        self.path_count.store(0, Ordering::Release);
+    }
+}
+
+/// A commit takes the entry before it publishes the path. Keep the count
+/// nonzero until the path is visible so a bypass cannot miss both tables.
+struct ProvisionalGuard<'a> {
+    guard: MutexGuard<'a, ProvisionalVersions>,
+    provisional_paths: &'a AtomicUsize,
+    initial_len: usize,
+}
+
+impl Deref for ProvisionalGuard<'_> {
+    type Target = ProvisionalVersions;
+
+    fn deref(&self) -> &Self::Target {
+        &self.guard
+    }
+}
+
+impl DerefMut for ProvisionalGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.guard
+    }
+}
+
+impl Drop for ProvisionalGuard<'_> {
+    fn drop(&mut self) {
+        let len = self.guard.path_count();
+        if len != self.initial_len {
+            self.provisional_paths.store(len, Ordering::Release);
+        }
     }
 }
 
@@ -621,7 +645,7 @@ impl ProvisionalVersions {
 pub(in crate::cache) struct PathTable {
     paths: BoundedPathMap<Arc<FileEntry>, LiveVersionIds>,
     provisional: Mutex<ProvisionalVersions>,
-    provisional_paths: Arc<AtomicUsize>,
+    provisional_paths: AtomicUsize,
     next_id: AtomicU64,
 }
 
@@ -640,7 +664,6 @@ impl PathTable {
     }
 
     pub(in crate::cache::storage) fn with_capacity(max_paths: NonZeroUsize) -> Self {
-        let provisional_paths = Arc::new(AtomicUsize::new(0));
         Self {
             paths: BoundedPathMap::with_index(
                 max_paths,
@@ -650,11 +673,8 @@ impl PathTable {
                     has_evicted: AtomicBool::new(false),
                 },
             ),
-            provisional: Mutex::new(ProvisionalVersions::with_capacity(
-                max_paths.get(),
-                Arc::clone(&provisional_paths),
-            )),
-            provisional_paths,
+            provisional: Mutex::new(ProvisionalVersions::with_capacity(max_paths.get())),
+            provisional_paths: AtomicUsize::new(0),
             next_id: AtomicU64::new(0),
         }
     }
@@ -771,7 +791,9 @@ impl PathTable {
 
     #[cfg(any(test, feature = "__fuzz", feature = "simulation"))]
     pub(in crate::cache::storage) fn check_at_rest(&self) -> Result<(), String> {
-        self.lock_provisional().check_path_count()?;
+        if self.lock_provisional().path_count() != self.provisional_paths.load(Ordering::Acquire) {
+            return Err("provisional path count differs from the staged paths".into());
+        }
         let mut expected = Vec::new();
         self.paths.for_each_slot(|size, entry| {
             expected.push((entry.id.get(), *size, Arc::clone(entry)));
@@ -800,14 +822,19 @@ impl PathTable {
         self.paths.index().has_evicted.load(Ordering::Acquire)
     }
 
+    pub(in crate::cache::storage) fn has_provisional(&self) -> bool {
+        self.provisional_paths.load(Ordering::Acquire) != 0
+    }
+
     /// A bypass can lease an existing fill but cannot stage a new version.
     pub(in crate::cache::storage) fn join_provisional(
         &self,
         path: &[u8],
         e_tag: &str,
         size: u64,
+        had_provisional: bool,
     ) -> Option<(FileVersion, bool)> {
-        if self.provisional_paths.load(Ordering::Acquire) == 0 {
+        if !had_provisional && !self.has_provisional() {
             return None;
         }
         let mut provisional = self.lock_provisional();
@@ -1081,10 +1108,16 @@ impl PathTable {
         retired
     }
 
-    fn lock_provisional(&self) -> MutexGuard<'_, ProvisionalVersions> {
-        self.provisional
+    fn lock_provisional(&self) -> ProvisionalGuard<'_> {
+        let guard = self
+            .provisional
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+            .unwrap_or_else(PoisonError::into_inner);
+        ProvisionalGuard {
+            initial_len: guard.path_count(),
+            guard,
+            provisional_paths: &self.provisional_paths,
+        }
     }
 
     /// Resolves a test path without a persistence log.

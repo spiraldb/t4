@@ -49,6 +49,20 @@ mod victims;
 const MIB: u64 = BLOCK_SIZE_U64;
 
 fn cache(memory_chunks: u32, disk_chunks: u32) -> (ObjectCache, Arc<TestPolicy>) {
+    let policy = Arc::new(TestPolicy::new());
+    let cache = cache_with_policy(
+        memory_chunks,
+        disk_chunks,
+        Arc::clone(&policy) as Arc<dyn PlacementPolicy>,
+    );
+    (cache, policy)
+}
+
+fn cache_with_policy(
+    memory_chunks: u32,
+    disk_chunks: u32,
+    policy: Arc<dyn PlacementPolicy>,
+) -> ObjectCache {
     let file = DiskFile::new("cache".into(), u64::from(disk_chunks) * MIB);
     let disk = CacheFiles::open(
         &FileSystem::default(),
@@ -58,15 +72,7 @@ fn cache(memory_chunks: u32, disk_chunks: u32) -> (ObjectCache, Arc<TestPolicy>)
         true,
     )
     .unwrap();
-    let policy = Arc::new(TestPolicy::new());
-    let memory = NonZeroU32::new(memory_chunks).unwrap();
-    let cache = ObjectCache::new(
-        memory,
-        disk,
-        Arc::clone(&policy) as Arc<dyn PlacementPolicy>,
-    )
-    .unwrap();
-    (cache, policy)
+    ObjectCache::new(NonZeroU32::new(memory_chunks).unwrap(), disk, policy).unwrap()
 }
 
 fn file_bytes(size: u64) -> Vec<u8> {
