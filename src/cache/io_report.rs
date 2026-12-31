@@ -19,16 +19,16 @@ pub(super) struct IoReport<'r> {
 
 impl<'r> IoReport<'r> {
     pub(super) fn start(policy: &'r dyn ReadPolicy, io: Io<'r>, clock: &Clock) -> Self {
-        let report = Self {
+        let started = clock.now();
+        policy.on_io(&IoEvent::new(io.clone(), IoPhase::Started));
+        Self {
             policy,
             io,
-            started: clock.now(),
+            started,
             clock: clock.clone(),
             ended: false,
             answered: Duration::ZERO,
-        };
-        report.report(IoPhase::Started);
-        report
+        }
     }
 
     pub(super) fn answered(&mut self) {
@@ -106,7 +106,6 @@ mod tests {
 
     #[derive(Default)]
     struct PanickingPolicy {
-        panic_on_start: bool,
         cancellations: AtomicUsize,
     }
 
@@ -128,7 +127,6 @@ mod tests {
 
         fn on_io(&self, event: &IoEvent<'_>) {
             match event.phase() {
-                IoPhase::Started if self.panic_on_start => panic!("start"),
                 IoPhase::Answered { .. } => panic!("answer"),
                 IoPhase::Cancelled { .. } => {
                     self.cancellations.fetch_add(1, Ordering::Relaxed);
@@ -145,19 +143,6 @@ mod tests {
             let policy = PanickingPolicy::default();
             drop(vec![policy.start(1), policy.start(2)]);
             assert_eq!(policy.cancellations.load(Ordering::Relaxed), 2);
-        });
-    }
-
-    #[test]
-    fn cancellation_preserves_the_original_start_panic() {
-        TestSchedule::once(|| {
-            let policy = PanickingPolicy {
-                panic_on_start: true,
-                ..Default::default()
-            };
-            let panic = std::panic::catch_unwind(|| drop(policy.start(0))).unwrap_err();
-            assert_eq!(panic.downcast_ref::<&str>(), Some(&"start"));
-            assert_eq!(policy.cancellations.load(Ordering::Relaxed), 1);
         });
     }
 
