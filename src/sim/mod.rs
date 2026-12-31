@@ -980,6 +980,7 @@ mod tests {
     mod cache_seams {
         use std::ops::Range;
         use std::sync::Arc;
+        use std::sync::atomic::AtomicBool;
         use std::sync::atomic::AtomicUsize;
         use std::sync::atomic::Ordering;
         use std::task::Context;
@@ -994,6 +995,7 @@ mod tests {
         use crate::RemoteCache;
         use crate::RemoteResult;
         use crate::RemoteStorage;
+        use crate::policy::RaceStragglers;
         use crate::sim::Simulation;
 
         const BLOCK: u64 = 1 << 20;
@@ -1001,6 +1003,7 @@ mod tests {
         struct MemoryRemote {
             data: Bytes,
             gets: AtomicUsize,
+            stall_next: AtomicBool,
         }
 
         impl MemoryRemote {
@@ -1015,6 +1018,7 @@ mod tests {
                 Arc::new(Self {
                     data: Bytes::from(bytes),
                     gets: AtomicUsize::new(0),
+                    stall_next: AtomicBool::new(false),
                 })
             }
 
@@ -1036,8 +1040,52 @@ mod tests {
                 range: Range<u64>,
             ) -> RemoteResult<RemoteByteStream> {
                 self.gets.fetch_add(1, Ordering::AcqRel);
+                if self.stall_next.swap(false, Ordering::Relaxed) {
+                    return Ok(Box::pin(stream::pending()));
+                }
                 let slice = self.data.slice(range.start as usize..range.end as usize);
                 Ok(Box::pin(stream::iter([Ok(slice)])))
+            }
+        }
+
+        #[test]
+        fn simulation_supplies_a_timer_without_enabling_late_races() {
+            for (explicit_sleep, explicit_policy) in [(false, false), (true, false), (false, true)]
+            {
+                let sim = Simulation::new(7);
+                let store = MemoryRemote::new(4096);
+                let mut builder = RemoteCache::builder(Arc::<MemoryRemote>::clone(&store))
+                    .with_memory_capacity(BLOCK)
+                    .with_simulation(&sim);
+                if explicit_sleep {
+                    let clock = sim.clone();
+                    builder = builder.with_sleep(move |delay| clock.sleep(delay));
+                }
+                if explicit_policy {
+                    builder = builder.with_read_policy(RaceStragglers::default());
+                }
+                let cache = builder.build().unwrap();
+                for i in 0..RaceStragglers::HEARD {
+                    let file = cache.open(format!("sample-{i}"), "v1", 4096);
+                    pollster::block_on(file.read(0..4096, None)).unwrap();
+                }
+                assert_eq!(store.gets(), RaceStragglers::HEARD);
+
+                store.stall_next.store(true, Ordering::Relaxed);
+                let file = cache.open("stalled", "v1", 4096);
+                let mut read = std::pin::pin!(file.read(0..4096, None));
+                let mut cx = Context::from_waker(Waker::noop());
+                assert!(read.as_mut().poll(&mut cx).is_pending());
+                assert_eq!(store.gets(), RaceStragglers::HEARD + 1);
+                sim.advance_time(RaceStragglers::START);
+                let result = read.as_mut().poll(&mut cx);
+                if explicit_sleep || explicit_policy {
+                    assert_eq!(store.gets(), RaceStragglers::HEARD + 2);
+                    assert!(matches!(result, Poll::Ready(Ok(data)) if data == store.data));
+                } else {
+                    assert_eq!(store.gets(), RaceStragglers::HEARD + 1);
+                    assert!(result.is_pending());
+                }
             }
         }
 

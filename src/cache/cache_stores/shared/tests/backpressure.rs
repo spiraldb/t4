@@ -89,7 +89,20 @@ fn slow_shared_fetch_survives_recheck_without_disconnecting() {
 #[cfg(not(feature = "shuttle"))]
 #[test]
 fn inline_land_past_sender_cap_chunks_and_backpressures_without_disconnecting_sibling_reads() {
+    use crate::cache::policy::IoEvent;
+    use crate::cache::policy::LocatedRead;
     use crate::cache::policy::ReadIntent;
+    use crate::cache::policy::ReadPolicy;
+
+    struct OneGet;
+
+    impl ReadPolicy for OneGet {
+        fn plan(&self, read: &LocatedRead<'_>) -> ReadPlan {
+            ReadPlan::new(vec![PlannedGet::once(read.blocks())])
+        }
+
+        fn on_io(&self, _: &IoEvent<'_>) {}
+    }
 
     let dir = TestDirectory::new();
     let inner = Arc::new(InMemory::new());
@@ -121,7 +134,7 @@ fn inline_land_past_sender_cap_chunks_and_backpressures_without_disconnecting_si
         size,
         0..size,
         Some(ReadIntent::Throughput),
-        &policy,
+        &OneGet,
     ))
     .unwrap()
     .unwrap();
