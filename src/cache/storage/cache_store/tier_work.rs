@@ -80,6 +80,7 @@ pub(in crate::cache) struct TierWork<'c> {
     /// A cursor keeps sparse runs in order without repeated copies of the tail.
     blocks: Vec<PlannedBlock>,
     next: usize,
+    locate_error: Option<crate::Error>,
     page_reads: Vec<(DiskChunkReader<'c>, BoxFuture<'c, Result<()>>)>,
     promotions: Vec<(DiskChunkReader<'c>, PlannedBlock)>,
     waits: Vec<(PlannedBlock, Arc<BlockFetch>)>,
@@ -105,6 +106,7 @@ impl ObjectCache {
             intent,
             blocks: unlocated,
             next: 0,
+            locate_error: None,
             page_reads: Vec::new(),
             promotions: Vec::new(),
             waits: Vec::new(),
@@ -135,8 +137,15 @@ impl<'c> TierWork<'c> {
     /// Skip runs that need no policy decision. A bypass-only read needs no plan exchange.
     pub(in crate::cache) fn locate(&mut self, read: &mut PartialRead) -> Result<Option<HeldRun>> {
         while let Some(blocks) = self.next_run() {
-            if let Some(held) = self.locate_run(read, blocks)? {
-                return Ok(Some(held));
+            match self.locate_run(read, blocks) {
+                Ok(None) => continue,
+                Err(error) if !self.page_reads.is_empty() => {
+                    // A synchronous error skips finish. Stop the plan and drain submitted reads there.
+                    read.clear_fetches();
+                    self.locate_error = Some(error);
+                    return Ok(None);
+                }
+                result => return result,
             }
         }
         Ok(None)
@@ -237,11 +246,18 @@ impl<'c> TierWork<'c> {
         read.plan_gets(gets, left..right, &run, |index, race| {
             match located.source(index) {
                 Some(BlockSource::Memory | BlockSource::Disk) => FetchBlockPlan::dropped(),
-                Some(BlockSource::Remote | BlockSource::InFlight { .. }) => remote
-                    [(index - first) as usize]
-                    .take()
-                    .expect("a plan fetches a block in one GET at most")
-                    .fetched_by(self.in_flight, race),
+                Some(BlockSource::Remote | BlockSource::InFlight { .. }) => {
+                    let slot = &mut remote[(index - first) as usize];
+                    let block = slot
+                        .as_mut()
+                        .expect("a plan fetches a block in one GET at most");
+                    // Leave a capped fetch for the ordered wait pass below.
+                    let Some(plan) = block.fetched_by(self.in_flight, race) else {
+                        return FetchBlockPlan::dropped();
+                    };
+                    *slot = None;
+                    plan
+                }
                 None => {
                     let key = BlockKey::new(self.file.version.id(), index);
                     self.tiers
@@ -333,6 +349,10 @@ impl<'c> TierWork<'c> {
         read: &mut PartialRead,
         wait_timer: Option<WaitTimer<'_>>,
     ) -> Result<BlocksToFetch> {
+        if let Some(error) = self.locate_error {
+            Self::page_reads_done(self.tiers, self.page_reads).await?;
+            return Err(error);
+        }
         if self.waits.is_empty() && self.page_reads.is_empty() && self.promotions.is_empty() {
             return Ok(BlocksToFetch(self.blocks[self.next..].to_vec()));
         }
@@ -457,20 +477,17 @@ enum RemoteBlock {
 }
 
 impl RemoteBlock {
-    fn fetched_by(self, in_flight: &Arc<InFlight>, race: NonZeroU8) -> FetchBlockPlan {
-        match self {
+    fn fetched_by(&mut self, in_flight: &Arc<InFlight>, race: NonZeroU8) -> Option<FetchBlockPlan> {
+        let (admit, claim) = match self {
             Self::Fetched { admit, claim } => {
-                let claim = claim.map(|mut claim| {
+                if let Some(claim) = claim {
                     claim.fetched_by(race);
-                    claim
-                });
-                FetchBlockPlan::new(BlockFate::Asked(admit), claim)
+                }
+                (*admit, claim.take())
             }
-            Self::InFlight(fetch) => {
-                let racer = fetch.join(in_flight, u32::from(race.get()));
-                FetchBlockPlan::new(BlockFate::Asked(fetch.admit()), Some(racer))
-            }
-        }
+            Self::InFlight(fetch) => (fetch.admit(), Some(fetch.join_up_to(in_flight, race)?)),
+        };
+        Some(FetchBlockPlan::new(BlockFate::Asked(admit), claim))
     }
 }
 
@@ -636,6 +653,136 @@ mod tests {
         });
     }
 
+    #[test]
+    fn concurrent_hedgers_share_one_remaining_request() {
+        use crate::cache::storage::cache_store::test_policy::RacesInFlight;
+        use crate::io::sync::Barrier;
+        use crate::io::sync::thread;
+
+        TestSchedule::check(|| {
+            let cache = Arc::new(
+                ObjectCache::new(NonZeroU32::MIN, None, Arc::new(TestPolicy::new())).unwrap(),
+            );
+            let file = cache.resolve(b"race", Some("v1"), 7).unwrap();
+            let mut first = block_on(cache.read(&file, 0..7, None, &RacesInFlight)).unwrap();
+            let fetch = cache
+                .in_flight
+                .get(BlockKey::new(file.version.id(), 0))
+                .unwrap();
+            let barrier = Arc::new(Barrier::new(4));
+            let readers = std::array::from_fn::<_, 3, _>(|_| {
+                let cache = Arc::clone(&cache);
+                let barrier = Arc::clone(&barrier);
+                thread::spawn(move || {
+                    let (mut read, mut work) = cache.start_read(&file, 0..7, None, &RacesInFlight);
+                    let held = work.locate(&mut read).unwrap().unwrap();
+                    assert_eq!(held.run().sources, [BlockSource::InFlight { requests: 1 }]);
+                    let plan = held.run().planned_by(&RacesInFlight, &file, None);
+                    assert_eq!(plan.gets()[0].race().get(), 2);
+                    barrier.wait();
+                    work.take_gets(&mut read, held, &plan);
+                    barrier.wait();
+                    barrier.wait();
+                    let mut added = 0;
+                    for (range, race, _) in read.planned_races() {
+                        added += race;
+                        block_on(cache.take_fetched(&mut read, range, b"payload")).unwrap();
+                    }
+                    assert!(block_on(work.finish(&mut read, None)).unwrap().is_empty());
+                    assert_eq!(read.into_bytes().unwrap(), &b"payload"[..]);
+                    added
+                })
+            });
+            barrier.wait();
+            barrier.wait();
+            assert_eq!(fetch.requests(), 2);
+            barrier.wait();
+            let added: u8 = readers
+                .into_iter()
+                .map(|reader| reader.join().unwrap())
+                .sum();
+            assert_eq!(added, 1);
+            assert_eq!(fetch.requests(), 1);
+            block_on(cache.take_fetched(&mut first, 0..7, b"payload")).unwrap();
+            assert_eq!(first.into_bytes().unwrap(), &b"payload"[..]);
+            assert_eq!(fetch.requests(), 0);
+            cache.check_at_rest().unwrap();
+        });
+    }
+
+    #[test]
+    fn one_get_reserves_only_whole_races_across_different_sources() {
+        TestSchedule::once(|| {
+            for mixed in [false, true] {
+                let cache =
+                    ObjectCache::new(NonZeroU32::MIN, None, Arc::new(TestPolicy::new())).unwrap();
+                let file = cache.resolve(b"mixed", Some("v1"), MIB + 1).unwrap();
+                let key = |i| BlockKey::new(file.version.id(), i);
+                let mut first = cache.in_flight.claim(key(0), Admit::Discard).unwrap();
+                first.fetched_by(NonZeroU8::new(2).unwrap());
+                let second =
+                    (!mixed).then(|| cache.in_flight.claim(key(1), Admit::Discard).unwrap());
+                let reads = FetchRuns::default();
+                let (mut read, mut work) = cache.start_read(&file, MIB - 1..MIB + 1, None, &reads);
+                let held = work.locate(&mut read).unwrap().unwrap();
+                let plan = ReadPlan::new(vec![PlannedGet::new(0..2, NonZeroU8::new(3).unwrap())]);
+                work.take_gets(&mut read, held, &plan);
+                let race = if mixed { 3 } else { 2 };
+                assert_eq!(read.planned_races(), [(0..MIB + 1, race, None)]);
+                let a = cache.in_flight.get(key(0)).unwrap();
+                let b = cache.in_flight.get(key(1)).unwrap();
+                assert_eq!((a.requests(), b.requests()), (2, 3));
+                drop((first, second));
+                assert_eq!((a.requests(), b.requests()), (0, u32::from(race)));
+                let bytes = vec![37; (MIB + 1) as usize];
+                block_on(cache.take_fetched(&mut read, 0..MIB + 1, &bytes)).unwrap();
+                assert_eq!(b.requests(), 0);
+                assert!(block_on(work.finish(&mut read, None)).unwrap().is_empty());
+                assert_eq!(read.into_bytes().unwrap(), &[37, 37][..]);
+                cache.check_at_rest().unwrap();
+            }
+        });
+    }
+
+    #[test]
+    fn locate_error_drains_and_evicts_an_earlier_short_read() {
+        use crate::cache::storage::index::Location;
+
+        TestSchedule::check(|| {
+            let disk = CacheFiles::in_memory(NonZeroU32::MIN, NonZeroU32::MIN, 2).unwrap();
+            let cache =
+                ObjectCache::new(NonZeroU32::MIN, disk, Arc::new(TestPolicy::new())).unwrap();
+            let file = cache.resolve(b"short", Some("v1"), MIB + 1).unwrap();
+            let key = |i| BlockKey::new(file.version.id(), i);
+            for i in 0..2 {
+                let writer = cache.tiers.disk().files.allocate_chunk().unwrap();
+                let reader = writer.publish(key(i));
+                cache
+                    .tiers
+                    .blocks
+                    .insert(key(i), Location::Disk(reader.chunk()));
+            }
+            let reads = DiskReads::default();
+            let (mut read, mut work) = cache.start_read(&file, MIB - 1..MIB + 1, None, &reads);
+            // Split the run so allocation can fail after the first submission.
+            assert!(work.locate_run(&mut read, 0..1).unwrap().is_none());
+            work.next = 1;
+            read.fail_output_allocation();
+            assert!(work.locate(&mut read).unwrap().is_none());
+            assert!(read.prepare_fetches().unwrap().is_empty());
+            let error = block_on(work.finish(&mut read, None)).unwrap_err();
+            assert!(
+                matches!(error, crate::Error::Io(err) if err.kind() == std::io::ErrorKind::UnexpectedEof)
+            );
+            assert_eq!(cache.tiers.blocks.get(key(0)), None);
+            assert!(cache.tiers.blocks.get(key(1)).is_some());
+            assert!(matches!(
+                reads.0.lock().unwrap().as_slice(),
+                [IoPhase::Started, IoPhase::Failed { .. }]
+            ));
+        });
+    }
+
     struct Bridge;
 
     impl ReadPolicy for Bridge {
@@ -696,13 +843,18 @@ mod tests {
                 work.take_gets(&mut read, held, &gets);
                 let planned = read.planned_races();
                 let late = Some(Duration::from_millis(25));
+                let existing = u8::from(!retry);
                 assert_eq!(
                     planned,
                     [
-                        (5 * MIB..6 * MIB, 3, None),
-                        (MIB..2 * MIB, 2, late),
-                        (3 * MIB..4 * MIB, 2, late),
-                        (4 * MIB..5 * MIB, 4, Some(Duration::from_millis(10))),
+                        (5 * MIB..6 * MIB, 3 - existing, None),
+                        (MIB..2 * MIB, 2 - existing, late),
+                        (3 * MIB..4 * MIB, 2 - existing, late),
+                        (
+                            4 * MIB..5 * MIB,
+                            4 - existing,
+                            Some(Duration::from_millis(10))
+                        ),
                     ]
                 );
                 for fetch in read.fetches() {
@@ -1073,10 +1225,15 @@ mod tests {
                     let planned = read.planned_races();
                     let gets = &planned[before..];
                     assert!(!gets.is_empty());
+                    // A widened or cold target needs the full race. Each held block
+                    // already has one request. The bypass policy drops all extra blocks.
+                    let only_held = run_bypassed
+                        || (left == first && right == last + 1 && run.clone().all(is_claimed));
+                    let expected_race = reads.race.get() - u8::from(only_held);
                     for (range, race, late) in gets {
                         assert!(range.start >= end && range.start >= u64::from(left) * MIB);
                         assert!(range.end <= u64::from(right) * MIB);
-                        assert_eq!((*race, *late), (reads.race.get(), reads.late));
+                        assert_eq!((*race, *late), (expected_race, reads.late));
                         end = range.end;
                     }
                     if !run_bypassed {

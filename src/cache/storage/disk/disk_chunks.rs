@@ -287,6 +287,10 @@ pub(in crate::cache::storage) struct DiskChunkReader<'chunks> {
 }
 
 impl DiskChunkReader<'_> {
+    pub(super) fn hold_for_read(&self, chunks: &Arc<DiskChunks>) -> impl Any + Send + Sync + use<> {
+        self.pin.hold_owned(chunks)
+    }
+
     #[cfg(any(
         all(test, feature = "shuttle"),
         feature = "__fuzz",

@@ -158,7 +158,7 @@ impl PartialRead {
         }
     }
 
-    /// A bypass reservation lasts across retries. Each piece keeps the original GET's race settings.
+    /// Each piece reserves its own racers after the split at bypass blocks.
     fn plan_get(
         &mut self,
         get: &PlannedGet,
@@ -181,12 +181,14 @@ impl PartialRead {
                 continue;
             }
             // Keep standalone policy GETs. Discard a cut fragment if it lost all its targets.
-            if part != blocks && !run.has_target(part.clone()) {
+            let has_target = run.has_target(part.clone());
+            if part != blocks && !has_target {
                 continue;
             }
             let fetched = part.clone().map(&mut plan_block).collect();
-            self.fetches
-                .push(PlannedFetch::new(&self.version, get, part, fetched));
+            if let Some(fetch) = PlannedFetch::new(&self.version, get, part, fetched, has_target) {
+                self.fetches.push(fetch);
+            }
         }
     }
 
@@ -248,7 +250,6 @@ impl PartialRead {
         }
     }
 
-    #[cfg(all(test, feature = "shuttle"))]
     pub(in crate::cache) fn clear_fetches(&mut self) {
         self.fetches.clear();
     }
@@ -390,15 +391,36 @@ impl PlannedFetch {
         version: &FileVersion,
         get: &PlannedGet,
         range: Range<u32>,
-        blocks: Vec<FetchBlockPlan>,
-    ) -> Self {
-        Self {
+        mut blocks: Vec<FetchBlockPlan>,
+        has_target: bool,
+    ) -> Option<Self> {
+        // A standalone policy GET can have no targets. A hedge with no slots must wait.
+        let race = if has_target {
+            blocks
+                .iter()
+                .filter_map(|block| block.claim.as_ref().map(FetchClaim::race))
+                .max()?
+        } else {
+            get.race()
+        };
+        // One GET spans the whole range. A smaller reservation cannot cover all its
+        // requests. Use the bytes for this read without a claim on that block.
+        for block in &mut blocks {
+            if block
+                .claim
+                .as_ref()
+                .is_some_and(|claim| claim.race() < race)
+            {
+                block.claim = None;
+            }
+        }
+        Some(Self {
             bytes: version.block_range(range.start).start..version.block_range(range.end - 1).end,
-            race: get.race(),
+            race,
             late: get.late_race(),
             first: range.start,
             blocks,
-        }
+        })
     }
 
     fn bypass(first: u32, bytes: Range<u64>) -> Self {

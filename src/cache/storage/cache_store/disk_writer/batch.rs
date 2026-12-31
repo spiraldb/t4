@@ -186,22 +186,21 @@ impl Tiers {
             Self::eviction_batch(files.chunk_count())
         };
         for _ in 0..Self::EVICTION_ROUNDS {
-            let mut victims = self.placement.pick_disk_victims(batch);
+            let victims = self.placement.pick_disk_victims(batch);
             if victims.is_empty() {
                 break;
             }
-            for chunk in victims.extract_if(.., |chunk| !headroom.can_write(*chunk, len)) {
-                if let Some(reader) = files.pin_chunk_for_eviction(chunk) {
-                    skipped.pending.push_back(reader);
-                }
-            }
+            let mut victims: Vec<_> = victims
+                .into_iter()
+                .filter_map(|chunk| files.pin_chunk_for_eviction(chunk))
+                .collect();
+            skipped
+                .pending
+                .extend(victims.extract_if(.., |reader| !headroom.can_write(reader.chunk(), len)));
             let mut spent_free = false;
             if !victims.is_empty() {
                 let mut changes = self.changes_guard();
-                for chunk in victims {
-                    let Some(victim) = files.pin_chunk_for_eviction(chunk) else {
-                        continue;
-                    };
+                for victim in victims {
                     if spent_free || !self.replace_disk_victim(&victim, &mut changes) {
                         skipped.pending.push_back(victim);
                     } else {

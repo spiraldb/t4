@@ -1141,7 +1141,7 @@ fn concurrent_same_block_fills_racing_memory_eviction_cache_once() {
                 .get(BlockKey::new(b.version().id(), 0))
                 .unwrap()
                 .requests(),
-            3,
+            2,
             "two competing claims on b before either fills"
         );
 

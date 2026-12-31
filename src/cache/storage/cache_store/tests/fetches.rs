@@ -232,7 +232,7 @@ fn a_racing_read_joins_a_fetch_in_flight() {
         let mut racing = block_on(cache.read(&file, 0..MIB, None, &RacesInFlight)).unwrap();
         assert_eq!(racing.fetches(), [0..MIB], "raced, not waited for");
         let fetch = cache.in_flight.get(key(&file, 0)).unwrap();
-        assert_eq!(fetch.requests(), 3, "one in flight, two racing it");
+        assert_eq!(fetch.requests(), 2, "one in flight and one new racer");
 
         block_on(cache.take_fetched(&mut racing, 0..MIB, &data)).unwrap();
         assert!(

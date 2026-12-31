@@ -175,8 +175,6 @@ pub(super) enum Promotion<'cache> {
 mod tests {
     use std::num::NonZeroU32;
     use std::path::Path;
-    use std::sync::atomic::AtomicUsize;
-    use std::sync::atomic::Ordering;
 
     #[cfg(not(feature = "shuttle"))]
     use pollster::block_on;
@@ -200,6 +198,8 @@ mod tests {
     use crate::cache::storage::index::Location;
     use crate::io::file_system::FileSystem;
     use crate::io::sync::Arc;
+    use crate::io::sync::atomic::AtomicUsize;
+    use crate::io::sync::atomic::Ordering;
     use crate::io::sync::mpsc;
     use crate::io::sync::thread;
     use crate::io::test_schedule::TestSchedule;

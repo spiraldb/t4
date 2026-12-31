@@ -308,17 +308,23 @@ impl BlockFetch {
         self.state().requests
     }
 
-    pub(in crate::cache) fn join(
+    /// The policy saw a snapshot. Reserve only the slots that remain at this instant.
+    pub(super) fn join_up_to(
         self: &Arc<Self>,
         in_flight: &Arc<InFlight>,
-        requests: u32,
-    ) -> FetchClaim {
-        self.state().requests += requests;
-        FetchClaim {
+        limit: NonZeroU8,
+    ) -> Option<FetchClaim> {
+        let mut state = self.state();
+        let requests = u32::from(limit.get()).saturating_sub(state.requests);
+        if requests == 0 || state.ended.is_some() || state.landed.is_some() {
+            return None;
+        }
+        state.requests += requests;
+        Some(FetchClaim {
             in_flight: Arc::clone(in_flight),
             fetch: Arc::clone(self),
             requests,
-        }
+        })
     }
 
     pub(in crate::cache) fn landed(&self) -> Option<Bytes> {
@@ -651,6 +657,17 @@ impl FetchClaim {
     #[cfg(test)]
     fn fetch(&self) -> &Arc<BlockFetch> {
         &self.fetch
+    }
+
+    #[expect(
+        clippy::expect_used,
+        reason = "A live claim reserves one to 255 requests."
+    )]
+    pub(super) fn race(&self) -> NonZeroU8 {
+        u8::try_from(self.requests)
+            .ok()
+            .and_then(NonZeroU8::new)
+            .expect("a live claim fits the policy race")
     }
 
     pub(in crate::cache) fn fetched_by(&mut self, race: NonZeroU8) {
