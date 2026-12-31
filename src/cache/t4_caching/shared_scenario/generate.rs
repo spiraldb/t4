@@ -20,7 +20,16 @@ impl SharedScenario {
 
 impl<'a> Arbitrary<'a> for SharedScenario {
     fn arbitrary(u: &mut Unstructured<'a>) -> arbitrary::Result<Self> {
-        Self::decode(u, 55)
+        // The low two bits select the compact script. Reuse the next three for the threshold.
+        let selector = u.peek_bytes(1).map_or(0, |bytes| bytes[0]);
+        let mut scenario = Self::decode(u, 55)?;
+        scenario.settings.zero_copy_min_bytes = match (selector >> 2) % 8 {
+            5 => 16 << 10,
+            6 => 64 << 10,
+            7 => usize::MAX,
+            _ => 0,
+        };
+        Ok(scenario)
     }
 }
 

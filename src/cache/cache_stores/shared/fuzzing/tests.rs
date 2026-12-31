@@ -11,13 +11,13 @@ use crate::io::sync::thread;
 use crate::io::test_schedule::TestSchedule;
 
 impl MisbehavingClient {
-    fn check_prefix(steps: &[FuzzedStep<u16>], retained: usize) {
+    fn check_prefix(steps: &[FuzzedStep], retained: usize) {
         Self::check_beside(steps, retained, false);
     }
 
     /// With `peer`, a well-behaved client reads the first shared file's first page while the
     /// script plays, which the owner then retains.
-    fn check_beside(steps: &[FuzzedStep<u16>], retained: usize, peer: bool) {
+    fn check_beside(steps: &[FuzzedStep], retained: usize, peer: bool) {
         let files = Arc::new(SharedFiles::put());
         let fs = FileSystem::default();
         let transport = TestTransport::default().coalescing_frames();
@@ -147,16 +147,7 @@ fn a_burst_after_a_joined_rounds_finish_ends_the_session_beside_a_peer() {
 fn a_session_opens_256_reads_and_no_more() {
     TestSchedule::once(|| {
         let mut steps = (0..=256)
-            .map(|read| FuzzedStep::StartRead {
-                call: 0,
-                read,
-                path: FuzzedPath::Picked(0),
-                e_tag: None,
-                size: None,
-                range: 0..1,
-                intent: None,
-                output: None,
-            })
+            .map(|read| FuzzedStep::start_read(0, read))
             .collect::<Vec<_>>();
         steps.insert(256, FuzzedStep::ExpectConnected(true));
         steps.push(FuzzedStep::ExpectConnected(false));

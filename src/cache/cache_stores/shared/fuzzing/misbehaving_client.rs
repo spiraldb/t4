@@ -24,6 +24,7 @@ use crate::cache::cache_stores::shared::protocol::ClientRegion;
 use crate::cache::cache_stores::shared::protocol::FrameReceiver;
 use crate::cache::cache_stores::shared::protocol::FrameSocket;
 use crate::cache::cache_stores::shared::protocol::Hello;
+use crate::cache::cache_stores::shared::protocol::MAX_OPEN_READS;
 use crate::cache::cache_stores::shared::protocol::NextStep;
 use crate::cache::cache_stores::shared::protocol::OwnedPathRetirement;
 use crate::cache::cache_stores::shared::protocol::OwnerAddress;
@@ -78,14 +79,14 @@ impl MisbehavingClient {
     pub(in crate::cache) const CACHE_FILE: &str = "cache";
 
     /// The caller checks that the owner releases the region after the session ends.
-    pub(in crate::cache) fn play<Read: Copy + Into<u64>>(
+    pub(in crate::cache) fn play(
         file_system: &FileSystem,
         transport: &Transport,
         hello: &FuzzedHello,
-        steps: &[FuzzedStep<Read>],
+        steps: &[FuzzedStep],
         files: &SharedFiles,
         fence_before_close: bool,
-    ) -> impl Fn() -> bool + use<Read> {
+    ) -> impl Fn() -> bool + use<> {
         let mut client = Self::connect(file_system, transport, hello);
         for step in steps {
             client.take(step, files);
@@ -155,11 +156,11 @@ impl MisbehavingClient {
         client
     }
 
-    fn take<Read: Copy + Into<u64>>(&mut self, step: &FuzzedStep<Read>, files: &SharedFiles) {
+    fn take(&mut self, step: &FuzzedStep, files: &SharedFiles) {
         self.take_heard();
         match step {
             FuzzedStep::Batch(steps) => {
-                assert!((2..=4).contains(&steps.len()));
+                assert!((2..=MAX_OPEN_READS + 1).contains(&steps.len()));
                 self.batch = Some(Vec::new());
                 for step in steps {
                     assert!(!matches!(
