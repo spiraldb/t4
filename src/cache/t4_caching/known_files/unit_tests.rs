@@ -4,6 +4,7 @@
 )]
 use super::*;
 use crate::cache::storage::PathTable;
+use crate::io::sync::thread;
 use crate::io::test_schedule::TestSchedule;
 
 pub(super) fn verified(path: &str) -> ObjectMeta {
@@ -798,5 +799,32 @@ fn a_fenced_answer_after_the_recheck_decision_prevents_admission() {
                     .is_none()
             );
         }
+    });
+}
+
+#[test]
+fn a_cold_head_observes_the_eviction_that_removed_its_slot() {
+    TestSchedule::check(|| {
+        let known = Arc::new(KnownFiles::with_capacity(NonZeroUsize::MIN));
+        let meta = verified("first");
+        let path = &meta.location;
+        known.remember_meta(&meta, &known.before(path));
+        let observed = known.metas.observation_of(KnownFiles::key(path)).unwrap();
+        let writer = Arc::clone(&known);
+        let evict = thread::spawn(move || {
+            for name in ["second", "third"] {
+                let next = verified(name);
+                writer.remember_meta(&next, &writer.before(&next.location));
+            }
+        });
+        let (before, generation) = known.before_head(path);
+        if generation.slot.is_none() {
+            assert!(generation.evicted >= observed);
+            assert!(generation.evicted <= before.observation);
+        }
+        evict.join().unwrap();
+        let (_, after) = known.before_head(path);
+        assert_eq!(after.slot, None);
+        assert!(after.evicted > observed);
     });
 }

@@ -320,6 +320,13 @@ pub(super) struct KnownBeforeSnapshot {
     observation: u64,
 }
 
+#[derive(Clone, Eq, Hash, PartialEq)]
+pub(super) struct HeadGeneration {
+    epoch: u64,
+    slot: Option<u64>,
+    evicted: u64,
+}
+
 #[cfg_attr(verus_only, verus_verify)]
 impl KnownBeforeSnapshot {
     #[cfg_attr(verus_only, verus_spec(b =>
@@ -672,6 +679,32 @@ impl KnownFiles {
     /// An early counter read can only reject more responses.
     pub(super) fn before(&self, location: &Path) -> KnownBeforeSnapshot {
         self.before_path(location, || self.metas.observation_of(Self::key(location)))
+    }
+
+    // A compatible conditional error advances the slot observation without a new stripe epoch.
+    // If eviction removes that slot, the eviction watermark separates the two cold probes.
+    pub(super) fn before_head(&self, location: &Path) -> (KnownBeforeSnapshot, HeadGeneration) {
+        loop {
+            let before = self.before(location);
+            let BeforeSlot::Probed(slot) = before.slot else {
+                unreachable!("HEAD requires a path snapshot")
+            };
+            // The leaf latch publishes the eviction before a lookup can see an absent slot.
+            let evicted = if slot.is_none() {
+                self.metas.max_evicted_observation()
+            } else {
+                0
+            };
+            if evicted > before.observation {
+                continue;
+            }
+            let generation = HeadGeneration {
+                epoch: before.epoch,
+                slot,
+                evicted,
+            };
+            return (before, generation);
+        }
     }
 
     pub(super) fn before_for_file(&self, file: &KnownFile) -> KnownBeforeSnapshot {

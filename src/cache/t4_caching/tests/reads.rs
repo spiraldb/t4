@@ -973,3 +973,22 @@ fn large_ranges_and_listed_if_match_fetch_one_window_per_poll() {
         }
     });
 }
+
+#[test]
+fn tagged_ranges_skip_a_whole_block_at_the_default_gap_limit() {
+    TestSchedule::check(|| {
+        let (_dir, store, inner) = t4_caching();
+        let path = Path::from("sparse");
+        let data = file_bytes(2 * MIB + 48, 5);
+        put(inner.as_ref(), &path, &data);
+        let ranges = [2 * MIB..2 * MIB + 48, MIB - 76..MIB, MIB - 10..MIB];
+        let read = block_on(store.get_ranges(&path, &ranges)).unwrap();
+        for (range, bytes) in ranges.iter().zip(read) {
+            assert_eq!(bytes, data.slice(range.start as usize..range.end as usize));
+        }
+        assert_eq!(
+            inner.take_asked(),
+            [Asked::Head, bounded(0..MIB), bounded(2 * MIB..2 * MIB + 48),]
+        );
+    });
+}

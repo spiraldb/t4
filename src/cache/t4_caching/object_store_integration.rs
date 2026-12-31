@@ -1,6 +1,14 @@
+use std::collections::HashMap;
 use std::fmt;
+use std::future::poll_fn;
 use std::ops::Range;
 use std::sync::OnceLock;
+use std::sync::PoisonError;
+use std::sync::Weak;
+use std::task::Context;
+use std::task::Poll;
+use std::task::Wake;
+use std::task::Waker;
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -9,6 +17,7 @@ use futures_util::future::ready;
 use futures_util::stream::BoxStream;
 use futures_util::stream::StreamExt;
 use futures_util::stream::{self};
+use futures_util::task::AtomicWaker;
 use object_store::CopyOptions;
 use object_store::Extensions;
 use object_store::GetOptions;
@@ -34,7 +43,9 @@ use super::Cache;
 use super::CacheBuilder;
 use super::known_files::EntityTag;
 use super::known_files::ForgetOnDrop;
+use super::known_files::HeadGeneration;
 use super::known_files::InFlightDeletes;
+use super::known_files::KnownBeforeSnapshot;
 use super::known_files::KnownFile;
 use super::known_files::KnownFiles;
 use super::known_files::ObservedFileStream;
@@ -56,12 +67,199 @@ use crate::cache::storage::PathTable;
 use crate::cache::storage::VersionBytes;
 use crate::io::error as io_error;
 use crate::io::sync::Arc;
+use crate::io::sync::Mutex;
+use crate::io::sync::MutexGuard;
+use crate::io::waker_relay::WakerRelay;
 
 pub(super) struct ObjectBackend {
     inner: Arc<dyn ObjectStore>,
     known: Arc<KnownFiles>,
+    heads: Arc<HeadFlights>,
     staging: WriteStagingBudget,
     cache: Cache,
+}
+
+type HeadResult = object_store::Result<Arc<KnownFile>>;
+type HeadKey = (Path, HeadGeneration);
+
+#[derive(Default)]
+struct HeadFlights(Mutex<HashMap<HeadKey, HeadFlight>>);
+
+// A store can retain its waker after cancellation. It must not retain the registry
+// or notify a later request for the same key.
+struct FlightWaker {
+    flights: Weak<HeadFlights>,
+    key: HeadKey,
+}
+
+impl Wake for FlightWaker {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        let Some(registry) = self.flights.upgrade() else {
+            return;
+        };
+        let waiters = {
+            let mut flights = registry.lock();
+            let Some(flight) = flights.get_mut(&self.key) else {
+                return;
+            };
+            if !Arc::ptr_eq(self, &flight.signal) {
+                return;
+            }
+            flight.notified = true;
+            flight.waiters.clone()
+        };
+        HeadFlight::wake_all(waiters);
+    }
+}
+
+struct HeadFlight {
+    signal: Arc<FlightWaker>,
+    notified: bool,
+    request: Option<BoxFuture<'static, HeadResult>>,
+    waiters: Vec<Arc<AtomicWaker>>,
+    // Only the caller that polls the error can return it. The others retry.
+    answer: Arc<OnceLock<Option<Arc<KnownFile>>>>,
+}
+
+impl HeadFlight {
+    fn wake_all(waiters: Vec<Arc<AtomicWaker>>) {
+        WakerRelay::wake_inline(waiters.into_iter().filter_map(|w| w.take()));
+    }
+}
+
+struct HeadWaiter<'a> {
+    flights: &'a HeadFlights,
+    signal: Arc<FlightWaker>,
+    waker: Arc<AtomicWaker>,
+    answer: Arc<OnceLock<Option<Arc<KnownFile>>>>,
+    driving: bool,
+}
+
+impl HeadFlights {
+    fn lock(&self) -> MutexGuard<'_, HashMap<HeadKey, HeadFlight>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn join(
+        self: &Arc<Self>,
+        key: HeadKey,
+        start: impl FnOnce() -> BoxFuture<'static, HeadResult>,
+    ) -> HeadWaiter<'_> {
+        let mut flights = self.lock();
+        let flight = flights.entry(key.clone()).or_insert_with(|| HeadFlight {
+            signal: Arc::new(FlightWaker {
+                flights: Arc::downgrade(self),
+                key,
+            }),
+            notified: true,
+            request: Some(start()),
+            waiters: Vec::new(),
+            answer: Arc::default(),
+        });
+        let waker = Arc::new(AtomicWaker::new());
+        flight.waiters.push(Arc::clone(&waker));
+        HeadWaiter {
+            flights: self,
+            signal: Arc::clone(&flight.signal),
+            waker,
+            answer: Arc::clone(&flight.answer),
+            driving: false,
+        }
+    }
+}
+
+impl HeadWaiter<'_> {
+    fn poll(&mut self, cx: &mut Context<'_>) -> Poll<Option<HeadResult>> {
+        self.waker.register(cx.waker());
+        let mut request = {
+            let mut flights = self.flights.lock();
+            if let Some(answer) = self.answer.get() {
+                return Poll::Ready(answer.clone().map(Ok));
+            }
+            let Some(flight) = flights.get_mut(&self.signal.key) else {
+                unreachable!("a live waiter owns a flight")
+            };
+            if !flight.notified {
+                return Poll::Pending;
+            }
+            let Some(request) = flight.request.take() else {
+                return Poll::Pending;
+            };
+            flight.notified = false;
+            self.driving = true;
+            request
+        };
+
+        // The store can call arbitrary code. No lock spans its poll or the drop of its future.
+        let waker = Waker::from(Arc::clone(&self.signal));
+        match request.as_mut().poll(&mut Context::from_waker(&waker)) {
+            Poll::Pending => {
+                let mut flights = self.flights.lock();
+                let Some(flight) = flights.get_mut(&self.signal.key) else {
+                    unreachable!("the driver owns a flight")
+                };
+                flight.request = Some(request);
+                self.driving = false;
+                // A peer can consume its wake while the request is still out for this poll.
+                if flight.notified {
+                    let waiters = flight.waiters.clone();
+                    drop(flights);
+                    HeadFlight::wake_all(waiters);
+                }
+                Poll::Pending
+            }
+            Poll::Ready(result) => {
+                self.finish(result.as_ref().ok().cloned());
+                Poll::Ready(Some(result))
+            }
+        }
+    }
+
+    fn finish(&self, answer: Option<Arc<KnownFile>>) {
+        let flight = {
+            let mut flights = self.flights.lock();
+            assert!(self.answer.set(answer).is_ok());
+            flights.remove(&self.signal.key)
+        };
+        if let Some(mut flight) = flight {
+            flight.waiters.retain(|w| !Arc::ptr_eq(w, &self.waker));
+            HeadFlight::wake_all(flight.waiters);
+        }
+    }
+}
+
+impl Drop for HeadWaiter<'_> {
+    fn drop(&mut self) {
+        if self.answer.get().is_some() {
+            return;
+        }
+        if self.driving {
+            // The store panicked inside poll. Other callers need a fresh request.
+            self.finish(None);
+            return;
+        }
+        let mut flights = self.flights.lock();
+        let Some(flight) = flights.get_mut(&self.signal.key) else {
+            return;
+        };
+        if !Arc::ptr_eq(&flight.signal, &self.signal) {
+            return;
+        }
+        flight.waiters.retain(|w| !Arc::ptr_eq(w, &self.waker));
+        if flight.waiters.is_empty() {
+            let cancelled = flights.remove(&self.signal.key);
+            drop(flights);
+            drop(cancelled);
+        } else if flight.notified {
+            let waiters = flight.waiters.clone();
+            drop(flights);
+            HeadFlight::wake_all(waiters);
+        }
+    }
 }
 
 /// A cache of an [`ObjectStore`]'s reads, in memory and optionally on disk, and an [`ObjectStore`]
@@ -153,11 +351,16 @@ impl T4Caching {
     /// can pin a different ETag and size without a metadata request.
     pub fn builder(inner: Arc<dyn ObjectStore>) -> T4CachingBuilder {
         CacheBuilder::new("T4CachingBuilder", |resources| {
-            let known = Arc::new(resources.cache.known_files(resources.known_files_capacity));
+            let capacity = resources
+                .cache
+                .local_cache()
+                .map_or(resources.known_files_capacity, ObjectCache::paths_capacity);
+            let known = Arc::new(resources.cache.known_files(capacity));
             Self {
                 backend: Arc::new(ObjectBackend {
                     inner,
                     known,
+                    heads: Arc::default(),
                     staging: WriteStagingBudget::new(resources.write_through_limit),
                     cache: resources.cache,
                 }),
@@ -410,24 +613,59 @@ impl T4Caching {
         location: &Path,
         extensions: &Extensions,
     ) -> object_store::Result<Arc<KnownFile>> {
-        let known = &self.backend.known;
-        let before = known.before(location);
+        let backend = &self.backend;
+        let result = if extensions.is_empty() {
+            loop {
+                let (before, generation) = backend.known.before_head(location);
+                let key = (location.clone(), generation);
+                let mut waiter = backend.heads.join(key, || {
+                    let inner = Arc::clone(&backend.inner);
+                    let known = Arc::clone(&backend.known);
+                    let path = location.clone();
+                    Box::pin(async move {
+                        Self::probe(inner.as_ref(), &known, &path, Extensions::new(), before).await
+                    })
+                });
+                if let Some(result) = poll_fn(|cx| waiter.poll(cx)).await {
+                    break result;
+                }
+            }
+        } else {
+            let before = backend.known.before(location);
+            Self::probe(
+                backend.inner.as_ref(),
+                &backend.known,
+                location,
+                extensions.clone(),
+                before,
+            )
+            .await
+        };
+        if result.is_ok() || matches!(result, Err(object_store::Error::NotFound { .. })) {
+            backend.known.sync_forgets().await;
+        }
+        result
+    }
+
+    async fn probe(
+        inner: &dyn ObjectStore,
+        known: &KnownFiles,
+        location: &Path,
+        extensions: Extensions,
+        before: KnownBeforeSnapshot,
+    ) -> HeadResult {
         let options = GetOptions::new()
             .with_head(true)
-            .with_extensions(extensions.clone());
-        let head = match self.backend.inner.get_opts(location, options).await {
-            Ok(head) => head,
+            .with_extensions(extensions);
+        match inner.get_opts(location, options).await {
+            Ok(head) => Ok(known.remember_answer(location, &head, &before)),
             Err(error) => {
                 if matches!(error, object_store::Error::NotFound { .. }) {
                     known.forget_path(location);
-                    known.sync_forgets().await;
                 }
-                return Err(error);
+                Err(error)
             }
-        };
-        let file = known.remember_answer(location, &head, &before);
-        known.sync_forgets().await;
-        Ok(file)
+        }
     }
 
     /// `file` once its attributes are known, with a HEAD if nothing told them yet. The store may
@@ -853,12 +1091,8 @@ impl ObjectStore for T4Caching {
             let result = if tagged {
                 let extensions = Extensions::new();
                 let reader = ObjectRead::new(&self.backend, &file, &extensions, None);
-                coalesce_ranges(
-                    &clamped,
-                    |merged| reader.read_pinned(merged),
-                    OBJECT_STORE_COALESCE_DEFAULT,
-                )
-                .await
+                // The cache combines block requests. Only merge overlapping or adjacent spans here.
+                coalesce_ranges(&clamped, |merged| reader.read_pinned(merged), 0).await
             } else {
                 let observed_version = OnceLock::new();
                 coalesce_ranges(
