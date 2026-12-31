@@ -251,20 +251,24 @@ fn waiting_gets_of_adjacent_bytes_go_as_one() {
         let mut piece = body.slice(..(3 * MIB / 2) as usize);
         parts.take_front(&mut piece);
         assert!(piece.is_empty(), "the joined GETs' bytes");
-        let low = polled(&mut low).expect("all in").expect("handed");
-        assert_eq!(concatenated(low), body.slice(..MIB as usize));
+        assert!(polled(&mut low).is_none(), "the sender still awaits EOF");
         assert!(polled(&mut middle).is_none(), "half in");
 
         let mut piece = body.slice((3 * MIB / 2) as usize..);
         parts.take_front(&mut piece);
         assert_eq!(piece, body.slice(2 * MIB as usize..), "the sender's own");
+        assert!(polled(&mut low).is_none());
+        assert!(polled(&mut middle).is_none());
+        parts.hand_all();
+        let low = polled(&mut low).expect("all in").expect("handed");
+        assert_eq!(concatenated(low), body.slice(..MIB as usize));
         let middle = polled(&mut middle).expect("all in").expect("handed");
         assert_eq!(
             concatenated(middle),
             body.slice(MIB as usize..2 * MIB as usize)
         );
 
-        drop((place, parts));
+        drop(place);
         assert_eq!(queue.in_flight(), MIB, "the merged GET's place, whole");
         drop(other_file);
     });
@@ -285,6 +289,7 @@ mod late_race {
     use crate::cache::policy::LocatedRead;
     use crate::cache::policy::PlannedGet;
     use crate::cache::policy::RaceStragglers;
+    use crate::cache::policy::ReadPlan;
     use crate::cache::policy::ReadPolicy;
     use crate::io::test_schedule::TestSchedule;
     use crate::io::time::Clock;
@@ -338,6 +343,255 @@ mod late_race {
         }
         async fn finish(self) -> crate::Result<()> {
             Ok(())
+        }
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum PrimaryEnd {
+        HeaderError,
+        BodyError,
+        Empty,
+        Short,
+        Oversized,
+        Pending,
+    }
+
+    struct FetchScenario {
+        end: PrimaryEnd,
+        primary: TaskCompletion<()>,
+        hedge: TaskCompletion<()>,
+        requests: AtomicUsize,
+        events: Mutex<[Vec<IoPhase>; 2]>,
+        received: Mutex<Vec<u8>>,
+        clock: Clock,
+    }
+
+    impl RangeReader for FetchScenario {
+        type Error = String;
+        type Body<'a> = futures_util::stream::BoxStream<'a, Result<Bytes, String>>;
+
+        fn path(&self) -> &str {
+            "scenario"
+        }
+
+        async fn get(&self, range: Range<u64>) -> Result<Self::Body<'_>, String> {
+            use futures_util::StreamExt;
+            use futures_util::stream;
+
+            if self.requests.fetch_add(1, Ordering::Relaxed) != 0 {
+                let rest = match self.end {
+                    PrimaryEnd::HeaderError | PrimaryEnd::Empty => "abcd",
+                    _ => "cd",
+                };
+                assert_eq!(range, (4 - rest.len() as u64)..4);
+                poll_fn(|cx| self.hedge.poll_result(cx))
+                    .await
+                    .map_err(Self::cache_error)?;
+                return Ok(stream::iter([Ok(Bytes::from_static(rest.as_bytes()))]).boxed());
+            }
+            assert_eq!(range, 0..4);
+            if matches!(self.end, PrimaryEnd::HeaderError) {
+                poll_fn(|cx| self.primary.poll_result(cx)).await.unwrap();
+                return Err("primary".into());
+            }
+            let prefix =
+                (!matches!(self.end, PrimaryEnd::Empty)).then_some(Ok(Bytes::from_static(b"ab")));
+            let tail = stream::poll_fn(|cx| {
+                self.primary.poll_result(cx).map(|done| {
+                    done.unwrap();
+                    match self.end {
+                        PrimaryEnd::BodyError => Some(Err("primary".into())),
+                        PrimaryEnd::Oversized => Some(Ok(Bytes::from_static(b"cde"))),
+                        PrimaryEnd::Short | PrimaryEnd::Empty => None,
+                        _ => unreachable!(),
+                    }
+                })
+            });
+            Ok(stream::iter(prefix).chain(tail).boxed())
+        }
+
+        fn cache_error(error: crate::Error) -> String {
+            error.to_string()
+        }
+
+        fn wrong_length(message: String) -> String {
+            message
+        }
+    }
+
+    impl ReadPolicy for FetchScenario {
+        fn plan(&self, _: &LocatedRead<'_>) -> ReadPlan {
+            unreachable!()
+        }
+
+        fn on_io(&self, event: &IoEvent<'_>) {
+            let Io::Get { racer, .. } = event.io() else {
+                unreachable!()
+            };
+            self.events.lock().unwrap()[usize::from(*racer)].push(event.phase());
+        }
+    }
+
+    impl CacheStoreFetch for &FetchScenario {
+        fn range(&self) -> Range<u64> {
+            0..4
+        }
+        fn file(&self) -> FileVersionKey {
+            file(1)
+        }
+        fn race(&self) -> NonZeroU8 {
+            ONE
+        }
+        fn late_race(&self) -> Option<Duration> {
+            Some(Duration::MAX)
+        }
+
+        async fn land(&mut self, bytes: Bytes) -> crate::Result<()> {
+            #[cfg(all(unix, feature = "shuttle"))]
+            self.clock.advance(Duration::from_millis(
+                if self.received.lock().unwrap().is_empty() {
+                    10
+                } else {
+                    2
+                },
+            ));
+            self.received.lock().unwrap().extend_from_slice(&bytes);
+            Ok(())
+        }
+
+        // As for a disconnected owner, finish alone cannot detect a short response.
+        async fn finish(self) -> crate::Result<()> {
+            #[cfg(all(unix, feature = "shuttle"))]
+            self.clock.advance(Duration::from_millis(1));
+            Ok(())
+        }
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum Hedge {
+        Asleep,
+        FailedFirst,
+        FailedLast,
+        Healthy,
+    }
+
+    #[test]
+    fn only_a_dispatched_hedge_can_rescue_a_failed_primary() {
+        use Hedge::*;
+        use PrimaryEnd::*;
+        TestSchedule::once(|| {
+            for end in [HeaderError, BodyError, Empty, Short] {
+                for hedge in [Asleep, FailedFirst, FailedLast, Healthy] {
+                    FetchScenario::check(end, hedge);
+                }
+            }
+            FetchScenario::check(Oversized, Healthy);
+            FetchScenario::check(Pending, Healthy);
+        });
+    }
+
+    impl FetchScenario {
+        fn check(end: PrimaryEnd, hedge: Hedge) {
+            let scenario = Arc::new(Self {
+                end,
+                primary: TaskCompletion::new(),
+                hedge: TaskCompletion::new(),
+                requests: AtomicUsize::new(0),
+                events: Mutex::default(),
+                received: Mutex::default(),
+                clock: Clock::default(),
+            });
+            let sleep: Sleep = Arc::new(move |_| {
+                if matches!(hedge, Hedge::Asleep) {
+                    pending().boxed()
+                } else {
+                    std::future::ready(()).boxed()
+                }
+            });
+            let network = Network::new(
+                Arc::<Self>::clone(&scenario),
+                NonZeroU64::new(4).unwrap(),
+                0,
+                Some(sleep),
+                None,
+                scenario.clock.clone(),
+            );
+            let busy = at_once(&network.gets, file(2), 0..4);
+            let mut fetch = network.fetch(&*scenario, &*scenario).boxed();
+            assert!(polled(&mut fetch).is_none());
+            #[cfg(all(unix, feature = "shuttle"))]
+            scenario.clock.advance(Duration::from_millis(20));
+            drop(busy);
+            if matches!(hedge, Hedge::FailedFirst) {
+                scenario.hedge.complete(Err(crate::Error::Busy));
+            }
+            assert!(polled(&mut fetch).is_none());
+            let asleep = matches!(hedge, Hedge::Asleep);
+            assert_eq!(
+                scenario.requests.load(Ordering::Relaxed),
+                if asleep { 1 } else { 2 }
+            );
+            if !matches!(end, PrimaryEnd::Pending) {
+                scenario.primary.complete(Ok(()));
+            }
+            if !matches!(end, PrimaryEnd::Oversized)
+                && matches!(hedge, Hedge::Healthy | Hedge::FailedLast)
+            {
+                assert!(polled(&mut fetch).is_none(), "{end:?} lost the hedge");
+                scenario.hedge.complete(if matches!(hedge, Hedge::Healthy) {
+                    Ok(())
+                } else {
+                    Err(crate::Error::Busy)
+                });
+            }
+            let result = polled(&mut fetch).expect("the fetch must terminate");
+            scenario.check_outcome(hedge, result);
+        }
+
+        fn check_outcome(&self, hedge: Hedge, result: Result<(), String>) {
+            let end = self.end;
+            let events = self.events.lock().unwrap();
+            let [primary, late] = &*events;
+            if matches!(end, PrimaryEnd::Pending) {
+                assert!(matches!(primary.last(), Some(IoPhase::Cancelled { .. })));
+            } else {
+                assert!(matches!(primary.last(), Some(IoPhase::Failed { .. })));
+            }
+            if matches!(hedge, Hedge::Healthy) && !matches!(end, PrimaryEnd::Oversized) {
+                result.unwrap();
+                assert_eq!(*self.received.lock().unwrap(), b"abcd");
+                let Some(IoPhase::Landed {
+                    after,
+                    landing,
+                    waited,
+                    ..
+                }) = late.last()
+                else {
+                    panic!("{events:?}")
+                };
+                assert_eq!(*waited, Duration::ZERO);
+                assert!(landing <= after);
+                #[cfg(all(unix, feature = "shuttle"))]
+                if matches!(
+                    end,
+                    PrimaryEnd::Pending | PrimaryEnd::BodyError | PrimaryEnd::Short
+                ) {
+                    assert_eq!(*landing, Duration::from_millis(3));
+                }
+            } else {
+                let error = result.unwrap_err();
+                match end {
+                    PrimaryEnd::Empty | PrimaryEnd::Short => {
+                        assert!(error.ends_with("bytes short"))
+                    }
+                    PrimaryEnd::Oversized => assert!(error.contains("only 2 left")),
+                    _ => assert_eq!(error, "primary"),
+                }
+                assert!(!events.iter().flatten().any(|phase| matches!(
+                    phase,
+                    IoPhase::Finished { .. } | IoPhase::Landed { .. }
+                )));
+            }
         }
     }
 
@@ -604,6 +858,7 @@ fn canceling_a_duplicate_keeps_both_adjacent_merges() {
             assert_eq!(parts.start(), Some(2));
             let mut data = Bytes::from_static(b"abc");
             parts.take_front(&mut data);
+            parts.hand_all();
             assert_eq!(
                 low.bytes().now_or_never().unwrap().unwrap(),
                 [b"a".as_slice()]
@@ -872,7 +1127,8 @@ fn waiting_turn_and_joined_get_require_zero_progress_and_bound_recovery() {
         // Late sender completion drops handoff bytes cleanly and frees cap.
         let mut rest = body(5 * MIB / 2);
         parts.take_front(&mut rest);
-        drop((place, parts));
+        parts.hand_all();
+        drop(place);
         assert_eq!(
             (
                 merged.in_flight(),
@@ -1080,7 +1336,7 @@ fn panicking_waker_is_isolated_in_turn_completion_and_handoff() {
         drop((first, second));
         assert_eq!(capped.in_flight(), 0);
 
-        // Handoff::end isolates a panicking joined waker during take_front and Drop.
+        // Handoff::end isolates a panicking joined waker during hand_all and Drop.
         let merged = queue(3 * MIB, 3 * MIB);
         let blocker = at_once(&merged, file(9), 0..3 * MIB);
         let mut p0 = merged.turn(file(1), 0..MIB, ONE, true, None).boxed();
@@ -1111,11 +1367,12 @@ fn panicking_waker_is_isolated_in_turn_completion_and_handoff() {
 
         let mut all = body(3 * MIB);
         parts.take_front(&mut all);
+        parts.hand_all();
         woke.recv_timeout(Duration::from_secs(2))
             .expect("second joined part must still be woken after first joined waker panics");
         assert!(polled(&mut j0).unwrap().is_some());
         assert!(polled(&mut j1).unwrap().is_some());
-        drop((place, parts));
+        drop(place);
         assert_eq!(merged.in_flight(), 0);
     });
 }
@@ -1520,8 +1777,10 @@ mod joined_wakes {
             );
             if deliver {
                 parts.take_front(&mut body(1));
+                parts.hand_all();
+            } else {
+                drop(parts);
             }
-            drop(parts);
             assert_ne!(
                 rx.recv_timeout(Duration::from_secs(2)).unwrap(),
                 thread::current().id()
@@ -1545,6 +1804,7 @@ mod joined_wakes {
         drop(waker);
         assert_eq!(rx.try_recv(), Err(mpsc::TryRecvError::Disconnected));
         parts.take_front(&mut body(1));
+        parts.hand_all();
     }
 
     #[test]
@@ -1690,7 +1950,7 @@ fn tiny_fragments_switch_to_one_contiguous_buffer() {
         let expected = body(904);
         for i in 0..898 {
             parts.take_front(&mut expected.slice(i..i + 1));
-            if let Some(part) = parts.parts.front() {
+            if let Some(part) = parts.parts.first() {
                 assert!(part.pieces.len() < 256);
                 if i == 254 {
                     assert_eq!(part.pieces[0].as_ptr(), expected.as_ptr());
@@ -1699,6 +1959,7 @@ fn tiny_fragments_switch_to_one_contiguous_buffer() {
         }
         let mut straddling = expected.slice(898..904);
         parts.take_front(&mut straddling);
+        parts.hand_all();
         assert_eq!(straddling, expected.slice(900..904));
         let received = joined(polled(&mut low).unwrap())
             .bytes()

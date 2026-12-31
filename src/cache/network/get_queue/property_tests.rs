@@ -217,6 +217,7 @@ fn arbtest_queue_admission_and_delivery() {
                         remainder.extend_from_slice(&piece);
                     }
                     assert_eq!(remainder, payload[(sender.bytes.start - start) as usize..]);
+                    parts.hand_all();
                     for (bytes, delivery) in deliveries {
                         let pieces = delivery.finish().unwrap();
                         let range = (bytes.start - start) as usize..(bytes.end - start) as usize;
@@ -429,7 +430,13 @@ fn arbtest_queue_bidirectional_merge_coalesce_and_stalls() {
                             break;
                         }
                     }
-                    drop((parts, place));
+                    let validated = !(first && abandon);
+                    if validated {
+                        parts.hand_all();
+                    } else {
+                        drop(parts);
+                    }
+                    drop(place);
                     if first && cancel_admitted {
                         // The next sender owns a full permit before it polls its stored turn.
                         assert_eq!(queue.in_flight(), CAP);
@@ -442,7 +449,7 @@ fn arbtest_queue_bidirectional_merge_coalesce_and_stalls() {
                         let range =
                             (req.bytes.start - start) as usize..(req.bytes.end - start) as usize;
                         let delivered = get.finish();
-                        if range.end > sent {
+                        if !validated {
                             assert!(delivered.is_none());
                         } else {
                             let bytes = delivered.unwrap();

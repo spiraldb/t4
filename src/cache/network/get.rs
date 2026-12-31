@@ -13,7 +13,8 @@ use futures_util::future::select;
 use futures_util::future::select_ok;
 use futures_util::stream::TryStreamExt;
 
-use super::BodyProgress;
+use super::BodyBounds;
+use super::BodyError;
 use super::Network;
 use super::RangeCollector;
 use super::RangeReader;
@@ -25,9 +26,16 @@ use super::get_queue::JoinedParts;
 use crate::cache::cache_stores::CacheStoreFetch;
 use crate::cache::io_report::IoReport;
 use crate::cache::policy::Io;
+use crate::io::sync::atomic::AtomicBool;
 use crate::io::sync::atomic::AtomicU64;
 use crate::io::sync::atomic::Ordering;
 use crate::io::time::Clock;
+
+enum PrimaryFailure<E> {
+    // Only a transport error or short EOF permits an in-flight hedge to supply the rest.
+    Recoverable(E),
+    Fatal(E),
+}
 
 struct BodyLanding<'f, F> {
     place: &'f GetPlace,
@@ -57,8 +65,47 @@ impl<'f, F: CacheStoreFetch> BodyLanding<'f, F> {
         }
     }
 
-    fn into_parts(self) -> (F, Duration) {
-        (self.blocks, self.landing)
+    fn into_parts(self) -> (F, JoinedParts, Duration) {
+        (self.blocks, self.joined, self.landing)
+    }
+
+    async fn race<'a, R: RangeReader + 'a>(
+        &mut self,
+        bytes: &Range<u64>,
+        first: impl Future<Output = Result<(R::Body<'a>, IoReport<'a>), R::Error>>,
+        late: impl Future<Output = Option<(Bytes, IoReport<'a>)>>,
+        dispatched: &AtomicBool,
+        waited: Duration,
+    ) -> Result<(IoReport<'a>, Duration), R::Error> {
+        let mut late = pin!(late);
+        // A failed hedge cannot win the race. Stop tracking it before the primary resumes.
+        let winner = {
+            let success = async {
+                if let Some(answer) = late.as_mut().await {
+                    return answer;
+                }
+                dispatched.store(false, Ordering::Relaxed);
+                pending().await
+            };
+            self.land_first::<R, _>(bytes, first, pin!(success)).await
+        };
+        let (rest, report) = match winner {
+            Ok(Either::Left(report)) => return Ok((report, waited)),
+            Ok(Either::Right(answer)) => answer,
+            Err(PrimaryFailure::Recoverable(error)) if dispatched.load(Ordering::Relaxed) => {
+                late.await.ok_or(error)?
+            }
+            Err(PrimaryFailure::Recoverable(error) | PrimaryFailure::Fatal(error)) => {
+                return Err(error);
+            }
+        };
+        // The hedge bypasses the queue and pays only for its own suffix and commit.
+        self.landing = Duration::ZERO;
+        if let Err(error) = self.land::<R>(rest).await {
+            report.failed();
+            return Err(error);
+        }
+        Ok((report, Duration::ZERO))
     }
 
     /// Only the waits race the late request: a piece dropped half landed would leave `landed`
@@ -68,48 +115,40 @@ impl<'f, F: CacheStoreFetch> BodyLanding<'f, F> {
         bytes: &Range<u64>,
         first: impl Future<Output = Result<(R::Body<'a>, IoReport<'a>), R::Error>>,
         mut late: Pin<&mut impl Future<Output = Late>>,
-    ) -> Result<Either<IoReport<'a>, Late>, R::Error> {
-        let (answer, report) = match select(pin!(first), late.as_mut()).await {
-            Either::Left((first, _)) => first?,
+    ) -> Result<Either<IoReport<'a>, Late>, PrimaryFailure<R::Error>> {
+        let (mut pieces, report) = match select(pin!(first), late.as_mut()).await {
+            Either::Left((first, _)) => first.map_err(PrimaryFailure::Recoverable)?,
             Either::Right((late, _)) => return Ok(Either::Right(late)),
         };
-        let mut pieces = answer;
-        let mut remaining = bytes.end - bytes.start;
-        let mut progress = BodyProgress::default();
-        let received = async {
-            loop {
-                match select(pieces.try_next(), late.as_mut()).await {
-                    Either::Left((Ok(Some(piece)), _)) => {
-                        progress
-                            .check(&piece)
-                            .map_err(|reason| R::wrong_length(reason.into()))?;
-                        let len = piece.len() as u64;
-                        if len > remaining {
-                            let merged = bytes.start != self.blocks.range().start;
-                            self.blocks.abort_oversized(merged).await;
-                            return Err(R::wrong_length(format!(
-                                "the response exceeded {bytes:?}"
-                            )));
-                        }
-                        if len != 0 {
-                            self.land::<R>(piece).await?;
-                            remaining -= len;
-                        }
+        let mut bounds = BodyBounds::new(bytes);
+        let failure = loop {
+            let piece = match select(pieces.try_next(), late.as_mut()).await {
+                Either::Left((Ok(Some(piece)), _)) => piece,
+                Either::Left((Ok(None), _)) => match bounds.finish() {
+                    Ok(()) => return Ok(Either::Left(report)),
+                    Err(error) => {
+                        break PrimaryFailure::Recoverable(R::wrong_length(error.to_string()));
                     }
-                    Either::Left((Ok(None), _)) => return Ok(None),
-                    Either::Left((Err(error), _)) => return Err(error),
-                    Either::Right((late, _)) => return Ok(Some(late)),
+                },
+                Either::Left((Err(error), _)) => break PrimaryFailure::Recoverable(error),
+                Either::Right((late, _)) => return Ok(Either::Right(late)),
+            };
+            if let Err(error) = bounds.step(piece.len()) {
+                if matches!(error, BodyError::Oversized { .. }) {
+                    self.blocks
+                        .abort_oversized(self.joined.start().is_some())
+                        .await;
                 }
+                break PrimaryFailure::Fatal(R::wrong_length(error.to_string()));
+            }
+            if !piece.is_empty()
+                && let Err(error) = self.land::<R>(piece).await
+            {
+                break PrimaryFailure::Fatal(error);
             }
         };
-        match received.await {
-            Ok(None) => Ok(Either::Left(report)),
-            Ok(Some(late)) => Ok(Either::Right(late)),
-            Err(error) => {
-                report.failed();
-                Err(error)
-            }
-        }
+        report.failed();
+        Err(failure)
     }
 
     async fn land<R: RangeReader>(&mut self, mut piece: Bytes) -> Result<(), R::Error> {
@@ -184,44 +223,36 @@ impl Network {
         let racers = blocks.race();
         let landed = AtomicU64::new(0);
         let mut body = BodyLanding::new(&place, joined, blocks, &self.clock, &landed);
-        // Never answers if there is no late request or it fails: the first goes on alone.
+        let dispatched = AtomicBool::new(false);
         let late = async {
-            let Some((after, sleep)) = late_race.zip(self.sleep.as_ref()) else {
-                return pending().await;
-            };
+            let (after, sleep) = late_race.zip(self.sleep.as_ref())?;
             let elapsed = self.clock.now().saturating_sub(primary_start);
             if elapsed < after {
                 sleep(after - elapsed).await;
             }
             let before = landed.load(Ordering::Relaxed);
             let rest = (bytes.start + before)..bytes.end;
-            let Some((body, report)) = self
+            if rest.is_empty() {
+                return None;
+            }
+            dispatched.store(true, Ordering::Relaxed);
+            let (body, report) = self
                 .late_answer(reader, path, rest, racers.get(), &place)
-                .await
-            else {
-                return pending().await;
-            };
+                .await?;
             // Only complete primary pieces advance the count. The collector checked the
             // entire suffix, so the overlap fits in its buffer even if the primary finished.
             let overlap = landed.load(Ordering::Relaxed) - before;
             let Ok(skip) = usize::try_from(overlap) else {
                 report.failed();
-                return pending().await;
+                return None;
             };
-            (body.slice(skip..), report)
+            Some((body.slice(skip..), report))
         };
         let first = self.first_answer(reader, path, &bytes, racers);
-        let report = match body.land_first::<R, _>(&bytes, first, pin!(late)).await? {
-            Either::Left(report) => report,
-            Either::Right((rest, report)) => {
-                if let Err(error) = body.land::<R>(rest).await {
-                    report.failed();
-                    return Err(error);
-                }
-                report
-            }
-        };
-        let (blocks, mut landing) = body.into_parts();
+        let (report, waited) = body
+            .race::<R>(&bytes, first, late, &dispatched, waited)
+            .await?;
+        let (blocks, joined, mut landing) = body.into_parts();
         let received_at = self.clock.now();
         // The cap is on bytes in flight: give the place back before caching the blocks.
         drop(place);
@@ -231,6 +262,7 @@ impl Network {
             return Err(error);
         }
         landing += self.clock.now().saturating_sub(finish_started);
+        joined.hand_all();
         report.landed(received_at, landing, waited);
         Ok(())
     }
@@ -322,7 +354,6 @@ impl Network {
         Ok(first)
     }
 
-    /// Never answers if no bytes are left or the request fails, so the first request wins.
     async fn late_answer<'a, R: RangeReader>(
         &'a self,
         reader: &'a R,
@@ -331,9 +362,6 @@ impl Network {
         racer: u8,
         place: &GetPlace,
     ) -> Option<(Bytes, IoReport<'a>)> {
-        if rest.is_empty() {
-            return None;
-        }
         let (answer, report) = self.start_racer(reader, path, &rest, racer).await.ok()?;
         match RangeCollector::collect::<R>(answer, rest, place, ReadOutput::copy_in).await {
             Ok(body) => Some((body, report)),

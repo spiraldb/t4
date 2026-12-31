@@ -115,6 +115,24 @@ impl RemoteStorage for GateableSource {
     }
 }
 
+#[test]
+fn direct_reads_preserve_page_offsets_through_the_last_byte_of_a_max_size_file() {
+    let source = GateableSource::new();
+    let content = ObjectContent::new(42, u64::MAX);
+    source.register("large".into(), content);
+    let cache = RemoteCache::builder(source)
+        .with_memory_capacity(4 * BLOCK_SIZE)
+        .build()
+        .unwrap();
+    let file = cache.open("large", None, content.size());
+    for length in [1, PAGE_SIZE - 1, PAGE_SIZE, PAGE_SIZE + 1] {
+        let range = u64::MAX - length..u64::MAX;
+        let bytes = block_on(file.read(range.clone(), None)).unwrap();
+        PageAlignment::assert_offset(&bytes, range.start, "direct read");
+        assert_eq!(bytes, content.bytes(range));
+    }
+}
+
 #[derive(Default)]
 struct PlacementState {
     admits: HashMap<(Vec<u8>, u32), Admit>,

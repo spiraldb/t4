@@ -331,7 +331,7 @@ impl GetQueue {
         let sender = members.next_back().expect("one GET at least");
         let mut late_race = sender.late_race;
         let mut turns = Vec::with_capacity(members.len() + 1);
-        let mut parts = VecDeque::with_capacity(members.len());
+        let mut parts = Vec::with_capacity(members.len());
         for member in members {
             // All members agree on whether to race. The earliest trigger wins.
             late_race = late_race.min(member.late_race);
@@ -340,7 +340,7 @@ impl GetQueue {
                 Arc::clone(&self.wakers),
             ));
             let bytes = member.merged_bytes().expect("merged").clone();
-            parts.push_back(JoinedPart::new(bytes, Arc::clone(&handoff)));
+            parts.push(JoinedPart::new(bytes, Arc::clone(&handoff)));
             turns.push((
                 member.turn,
                 GetTurn::Joined(JoinedGet {
@@ -349,7 +349,7 @@ impl GetQueue {
                 }),
             ));
         }
-        let joined = JoinedParts { parts };
+        let joined = JoinedParts { parts, filled: 0 };
         turns.push((
             sender.turn,
             GetTurn::Send {
@@ -794,30 +794,36 @@ impl Drop for GetPlace {
 }
 
 pub(super) struct JoinedParts {
-    parts: VecDeque<JoinedPart>,
+    // A complete prefix stays armed until the sender validates the entire response.
+    parts: Vec<JoinedPart>,
+    filled: usize,
 }
 
 impl JoinedParts {
     fn none() -> Self {
         Self {
-            parts: VecDeque::new(),
+            parts: Vec::new(),
+            filled: 0,
         }
     }
 
     pub(super) fn start(&self) -> Option<u64> {
-        self.parts.front().map(|part| part.bytes.start)
+        self.parts.first().map(|part| part.bytes.start)
     }
 
-    #[expect(
-        clippy::expect_used,
-        reason = "The previous check found a part at the front."
-    )]
     pub(super) fn take_front(&mut self, piece: &mut Bytes) {
-        while let Some(part) = self.parts.front_mut() {
+        while let Some(part) = self.parts.get_mut(self.filled) {
             if !part.take_front(piece) {
                 return;
             }
-            self.parts.pop_front().expect("found at the front").hand();
+            self.filled += 1;
+        }
+    }
+
+    pub(super) fn hand_all(self) {
+        debug_assert_eq!(self.filled, self.parts.len());
+        for part in self.parts {
+            part.hand();
         }
     }
 }
