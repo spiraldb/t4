@@ -79,7 +79,7 @@ impl PathRetirement<'_> {
     }
 }
 
-#[cfg(all(unix, feature = "object-store"))]
+#[cfg(unix)]
 impl PathRetirementScope<Box<str>> {
     pub(in crate::cache) fn from_retirement(scope: PathRetirement<'_>) -> Option<Self> {
         if !scope.within_bounds() {

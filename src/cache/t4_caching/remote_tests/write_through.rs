@@ -1169,3 +1169,147 @@ fn known_size_queries_the_shared_owner_for_the_requested_version() {
     assert_eq!(connection.socket_bytes().0, before);
     block_on(source.verify_known_size(&owner, &client));
 }
+
+#[cfg(all(unix, not(feature = "shuttle")))]
+#[test]
+fn shared_immutable_commit_replaces_old_disk_bytes_across_takeover() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = TestStorage::bytes(Bytes::from_static(b"NEW!"));
+    let build = || {
+        source
+            .disk_builder(&dir)
+            .with_multiprocess_sharing()
+            .with_placement_policy(|sizes| FixedPlacementPolicy::new(sizes, Admit::Disk))
+            .build()
+            .unwrap()
+    };
+    let owner = build();
+    let client = build();
+    let connection = client.inner.cache_store.owner_connection().unwrap();
+    let version = ObjectVersion::Immutable;
+    block_on(owner.admit_committed("file", version.clone(), [Bytes::from_static(b"OLD!")]));
+    let local = owner.inner.local_cache().unwrap();
+    local.wait_for_disk_writes();
+    assert_eq!(block_on(owner.known_size("file", &version)), Some(4));
+
+    let file =
+        block_on(client.admit_committed("file", version.clone(), [Bytes::from_static(b"NEW!")]));
+    assert_eq!(block_on(owner.known_size("file", &version)), None);
+    assert_eq!(block_on(file.read(0..4, None)).unwrap(), "NEW!");
+    local.wait_for_disk_writes();
+    block_on(owner.shutdown()).unwrap();
+    drop(owner);
+    while !connection.owner_gone() {
+        std::thread::yield_now();
+    }
+    assert_eq!(block_on(client.known_size("file", &version)), Some(4));
+    assert!(client.inner.local_cache().is_some());
+    assert_eq!(block_on(file.read(0..4, None)).unwrap(), "NEW!");
+    assert_eq!(source.get_count(), 1);
+}
+
+#[cfg(all(unix, not(feature = "shuttle")))]
+#[test]
+fn shared_commits_keep_only_matching_tagged_blocks() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = Bytes::from_static(b"NEW!");
+    let source = TestStorage::bytes(data.clone());
+    let build = || {
+        source
+            .disk_builder(&dir)
+            .with_multiprocess_sharing()
+            .with_placement_policy(|sizes| FixedPlacementPolicy::new(sizes, Admit::Memory))
+            .build()
+            .unwrap()
+    };
+    let owner = build();
+    let client = build();
+    assert!(client.inner.local_cache().is_none());
+    let v1 = ObjectVersion::from("v1");
+    let immutable = ObjectVersion::Immutable;
+    let limit = "p".repeat(PathTable::MAX_PATH_LEN);
+    let long_tag = "t".repeat(PathTable::MAX_ETAG_LEN + 1);
+    for (path, version, bytes) in [
+        ("same", v1.clone(), data.clone()),
+        ("changed", "v2".into(), data.clone()),
+        ("empty", v1.clone(), Bytes::new()),
+        ("uncached", ObjectVersion::Uncached, data.clone()),
+        ("immutable", immutable.clone(), data.clone()),
+        (&limit, immutable.clone(), data.clone()),
+        ("long-tag", long_tag.into(), data.clone()),
+    ] {
+        let keep = version == v1 && bytes.len() == 4;
+        let old = if keep {
+            data.clone()
+        } else {
+            Bytes::from_static(b"OLD!")
+        };
+        block_on(owner.admit_committed(path, v1.clone(), [old]));
+        if path.len() < PathTable::MAX_PATH_LEN {
+            let other = owner.open(path, immutable.clone(), 4);
+            assert_eq!(block_on(other.read(0..4, None)).unwrap(), data);
+            assert_eq!(block_on(owner.known_size(path, &immutable)), Some(4));
+        }
+        assert_eq!(block_on(owner.known_size(path, &v1)), Some(4));
+        let before = source.get_count();
+        let file = block_on(client.admit_committed(path, version, [bytes.clone()]));
+        assert_eq!(file.size(), bytes.len() as u64);
+        assert_eq!(
+            block_on(owner.known_size(path, &v1)),
+            keep.then_some(4),
+            "{path}"
+        );
+        assert_eq!(block_on(owner.known_size(path, &immutable)), None, "{path}");
+        if !bytes.is_empty() {
+            assert_eq!(block_on(file.read(0..4, None)).unwrap(), bytes);
+        }
+        assert_eq!(
+            source.get_count() - before,
+            usize::from(!keep && !bytes.is_empty()),
+            "{path}"
+        );
+    }
+}
+
+#[cfg(all(unix, not(feature = "shuttle")))]
+#[test]
+fn remote_shutdown_flushes_a_lost_oversized_abort_to_the_successor() {
+    use crate::cache::cache_stores::CacheStoreFetch;
+
+    let dir = tempfile::tempdir().unwrap();
+    let source = TestStorage::bytes(Bytes::new());
+    let build = || {
+        source
+            .disk_builder(&dir)
+            .with_multiprocess_sharing()
+            .build()
+            .unwrap()
+    };
+    let owner = build();
+    let client = build();
+    let store = &client.inner.cache_store;
+    let connection = store.owner_connection().unwrap();
+    let policy = FetchRuns::default();
+    let round = block_on(store.start_read(b"file", "v1", 4, 0..4, None, &policy))
+        .unwrap()
+        .unwrap();
+    let mut work = block_on(round.plan_gets()).unwrap();
+    let mut fetch = work.fetches.pop().unwrap();
+    drop(owner);
+    while !connection.owner_gone() {
+        std::thread::yield_now();
+    }
+    block_on(fetch.abort_oversized(true));
+    drop(fetch);
+    drop(work);
+    let role = store.shared_role().unwrap();
+    assert!(role.unconfirmed_generation().is_some());
+
+    let successor = build();
+    let version = ObjectVersion::from("v1");
+    block_on(successor.admit_committed("file", version.clone(), [Bytes::from_static(b"OLD!")]));
+    assert_eq!(block_on(successor.known_size("file", &version)), Some(4));
+    block_on(client.shutdown()).unwrap();
+    assert!(role.unconfirmed_generation().is_none());
+    assert_eq!(block_on(successor.known_size("file", &version)), None);
+}

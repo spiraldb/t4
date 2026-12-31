@@ -69,7 +69,7 @@ impl<'c> ClientRead<'c> {
             return Ok(None);
         };
         match started.for_read(number.number(), reads).await? {
-            OwnerFrame::Started { version, next, .. } => {
+            OwnerFrame::Started { version, next, .. } if version.size() == size => {
                 // The owner serves the part of the range that the file holds.
                 let end = range.end.min(size);
                 let read = Self {
@@ -177,14 +177,14 @@ impl ClientOutput {
                 let start = self.asked.start;
                 let end = start
                     .checked_add(served.len() as u64)
-                    .filter(|&end| end <= self.asked.end)?;
+                    .filter(|&end| end == self.asked.end)?;
                 let mut output = ReadOutput::new(start..end).ok()?;
                 output.copy_in(start, &served);
                 output.into_bytes()
             }
             Served::InSpan(asked) => {
                 // The span holds the bytes from the start the client asked at.
-                if asked.start != self.asked.start || asked.end > self.asked.end {
+                if asked != self.asked {
                     return None;
                 }
                 self.number.clone_output()?.into_output_bytes(asked)

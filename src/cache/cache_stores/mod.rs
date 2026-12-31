@@ -11,7 +11,7 @@ use super::policy::ReadPolicy;
 use super::storage::FetchedBlocks;
 use super::storage::ObjectCache;
 use super::storage::PartialRead;
-#[cfg(feature = "object-store")]
+#[cfg(any(unix, feature = "object-store"))]
 use crate::cache::storage::PathRetirement;
 use crate::io::error::Result;
 use crate::io::sync::Arc;
@@ -107,7 +107,7 @@ impl CacheStore {
         None
     }
 
-    #[cfg(feature = "object-store")]
+    #[cfg(any(unix, feature = "object-store"))]
     pub(super) fn forget_path(&self, path: &[u8], scope: PathRetirement<'_>) -> u64 {
         match self {
             Self::InProcess(store) => {
@@ -132,7 +132,7 @@ impl CacheStore {
     }
 
     /// Waits for the shared owner to apply queued client retirements.
-    #[cfg(feature = "object-store")]
+    #[cfg(any(unix, feature = "object-store"))]
     pub(super) async fn sync_forgets(&self) {
         match self {
             Self::InProcess(_) => (),
