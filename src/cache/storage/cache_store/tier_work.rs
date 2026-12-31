@@ -247,11 +247,19 @@ impl<'c> TierWork<'c> {
         read.plan_gets(gets, left..right, &run, |index, race| {
             match located.source(index) {
                 Some(BlockSource::Memory | BlockSource::Disk) => FetchBlockPlan::dropped(),
-                Some(BlockSource::Remote | BlockSource::InFlight { .. }) => remote
-                    [(index - first) as usize]
-                    .take()
-                    .expect("a plan fetches a block in one GET at most")
-                    .fetched_by(self.in_flight, race),
+                Some(BlockSource::Remote | BlockSource::InFlight { .. }) => {
+                    let slot = &mut remote[(index - first) as usize];
+                    // A failed join leaves the fetch here for the wait batch below.
+                    let Some(plan) = slot
+                        .as_mut()
+                        .expect("a plan fetches a block in one GET at most")
+                        .fetched_by(self.in_flight, race)
+                    else {
+                        return FetchBlockPlan::dropped();
+                    };
+                    *slot = None;
+                    plan
+                }
                 None => {
                     let key = BlockKey::new(self.file.version.id(), index);
                     self.tiers
@@ -471,20 +479,17 @@ enum RemoteBlock {
 }
 
 impl RemoteBlock {
-    fn fetched_by(self, in_flight: &Arc<InFlight>, race: NonZeroU8) -> FetchBlockPlan {
-        match self {
+    fn fetched_by(&mut self, in_flight: &Arc<InFlight>, race: NonZeroU8) -> Option<FetchBlockPlan> {
+        let (admit, claim) = match self {
             Self::Fetched { admit, claim } => {
-                let claim = claim.map(|mut claim| {
+                if let Some(claim) = claim {
                     claim.fetched_by(race);
-                    claim
-                });
-                FetchBlockPlan::new(BlockFate::Asked(admit), claim)
+                }
+                (*admit, claim.take())
             }
-            Self::InFlight(fetch) => {
-                let racer = fetch.join(in_flight, u32::from(race.get()));
-                FetchBlockPlan::new(BlockFate::Asked(fetch.admit()), Some(racer))
-            }
-        }
+            Self::InFlight(fetch) => (fetch.admit(), Some(fetch.try_join(in_flight, race)?)),
+        };
+        Some(FetchBlockPlan::new(BlockFate::Asked(admit), claim))
     }
 }
 
@@ -525,6 +530,102 @@ mod tests {
             assert!(matches!(event.io(), Io::DiskRead { .. }));
             self.0.lock().unwrap().push(event.phase());
         }
+    }
+
+    #[test]
+    fn a_stale_join_skips_widened_blocks_but_keeps_standalone_gets() {
+        use super::super::test_policy::Heard;
+
+        TestSchedule::once(|| {
+            for admit in [Admit::Memory, Admit::Discard] {
+                let policy = Arc::new(TestPolicy::new());
+                policy.set_admit(admit);
+                let placement = Arc::<TestPolicy>::clone(&policy);
+                let cache = ObjectCache::new(NonZeroU32::MIN, None, placement).unwrap();
+                let file = cache.resolve(b"wide", Some("v1"), 5 * MIB).unwrap();
+                let key = |i| BlockKey::new(file.version.id(), i);
+                let primary = cache.in_flight.claim(key(2), admit).unwrap();
+                let reads = FetchRuns::default();
+                let (mut read, mut work) = cache.start_read(&file, 2 * MIB..3 * MIB, None, &reads);
+                let held = work.locate(&mut read).unwrap().unwrap();
+                let plan = ReadPlan::new(vec![
+                    PlannedGet::once(0..1),
+                    PlannedGet::new(1..4, NonZeroU8::new(2).unwrap()),
+                    PlannedGet::once(4..5),
+                ]);
+                drop(primary);
+                work.take_gets(&mut read, held, &plan);
+                assert_eq!(read.fetches(), [0..MIB, 4 * MIB..5 * MIB]);
+                let outer = [0, 4].map(|i| Heard::Remote(key(i)));
+                assert_eq!(policy.heard(), outer);
+                assert!(cache.in_flight.get(key(1)).is_none());
+                assert!(cache.in_flight.get(key(3)).is_none());
+                let retry = block_on(work.finish(&mut read, None)).unwrap();
+                assert_eq!(retry.len(), 1);
+                assert_eq!(retry.0[0].key(), key(2));
+            }
+        });
+    }
+
+    #[test]
+    fn one_hedge_joins_and_a_mixed_get_wakes_the_other_readers() {
+        use crate::io::sync::Barrier;
+        use crate::io::sync::thread;
+
+        TestSchedule::check(|| {
+            let cache =
+                ObjectCache::new(NonZeroU32::MIN, None, Arc::new(TestPolicy::new())).unwrap();
+            let file = cache.resolve(b"hedge", Some("v1"), 2 * MIB).unwrap();
+            let key = BlockKey::new(file.version.id(), 0);
+            let _primary = cache.in_flight.claim(key, Admit::Discard).unwrap();
+            let fetch = cache.in_flight.get(key).unwrap();
+            let reads = FetchRuns::default();
+            let plan =
+                |end| ReadPlan::new(vec![PlannedGet::new(0..end, NonZeroU8::new(2).unwrap())]);
+            let located = Barrier::new(3);
+            let hedge = || {
+                let (mut read, mut work) = cache.start_read(&file, 0..MIB, None, &reads);
+                let held = work.locate(&mut read).unwrap().unwrap();
+                assert_eq!(held.run().sources, [BlockSource::InFlight { requests: 1 }]);
+                located.wait();
+                work.take_gets(&mut read, held, &plan(1));
+                (read, work)
+            };
+            let readers = thread::scope(|scope| {
+                let threads = [(); 3].map(|_| scope.spawn(hedge));
+                threads.map(|reader| reader.join().unwrap())
+            });
+            assert_eq!(fetch.requests(), 3);
+            let mut waiters = FuturesUnordered::new();
+            for (mut read, work) in readers {
+                if work.waits.is_empty() {
+                    assert_eq!(read.planned_races(), [(0..MIB, 2, None)]);
+                    // Drop the winning hedge. The primary still owns block zero.
+                    continue;
+                }
+                assert!(read.fetches().is_empty());
+                waiters.push(async move {
+                    assert!(work.finish(&mut read, None).await.unwrap().is_empty());
+                    read.into_bytes().unwrap()
+                });
+            }
+            assert_eq!(waiters.len(), 2);
+            assert!(waiters.next().now_or_never().is_none());
+            assert_eq!(fetch.requests(), 1);
+
+            let (mut read, mut work) = cache.start_read(&file, 0..2 * MIB, None, &reads);
+            let held = work.locate(&mut read).unwrap().unwrap();
+            work.take_gets(&mut read, held, &plan(2));
+            let data = [vec![7; MIB as usize], vec![9; MIB as usize]].concat();
+            block_on(cache.take_fetched(&mut read, 0..2 * MIB, &data)).unwrap();
+            for _ in 0..2 {
+                let bytes = waiters.next().now_or_never().unwrap().unwrap();
+                assert_eq!(bytes, data[..MIB as usize]);
+            }
+            assert!(block_on(work.finish(&mut read, None)).unwrap().is_empty());
+            assert_eq!(read.into_bytes().unwrap(), data);
+            cache.check_at_rest().unwrap();
+        });
     }
 
     #[test]
@@ -1027,6 +1128,7 @@ mod tests {
             let claims = u.arbitrary::<u16>()?;
             let bypass = u.arbitrary::<u16>()?;
             let wait = u.arbitrary::<u16>()?;
+            let competing = u.arbitrary::<u16>()?;
             let fail = u.choose_index(4)? == 0;
             let reads = Widen {
                 extra: u.int_in_range(1..=8)?,
@@ -1054,7 +1156,7 @@ mod tests {
                     })
                     .collect();
                 let is_claimed = |pos: usize| claims & (1u16 << (pos % 16)) != 0;
-                let holders: Vec<_> = indices
+                let mut holders: Vec<_> = indices
                     .iter()
                     .enumerate()
                     .filter(|&(n, _)| is_claimed(n))
@@ -1110,6 +1212,14 @@ mod tests {
                     }
                     let before = read.planned_races().len();
                     let plan = held.run().planned_by(&reads, &file, None);
+                    // Another reader can join any subset of the in-flight blocks after the snapshot.
+                    let stale = |n: usize| is_claimed(n) && competing & (1u16 << (n % 16)) != 0;
+                    for n in run.clone().filter(|&n| stale(n)) {
+                        let key = BlockKey::new(file.version.id(), indices[n]);
+                        let fetch = cache.in_flight.get(key).unwrap();
+                        holders.push(fetch.try_join(&cache.in_flight, reads.race).unwrap());
+                        retry.push(indices[n]);
+                    }
                     work.take_gets(&mut read, held, &plan);
                     let left = if run.start == 0 {
                         first.saturating_sub(reads.extra)
@@ -1125,39 +1235,35 @@ mod tests {
                         };
                     let planned = read.planned_races();
                     let gets = &planned[before..];
-                    assert!(!gets.is_empty());
                     for (range, race, late) in gets {
                         assert!(range.start >= end && range.start >= u64::from(left) * MIB);
                         assert!(range.end <= u64::from(right) * MIB);
                         assert_eq!((*race, *late), (reads.race.get(), reads.late));
                         end = range.end;
                     }
-                    if !run_bypassed {
-                        assert_eq!(gets[0].0, u64::from(left) * MIB..u64::from(right) * MIB);
-                    } else {
-                        // Unclaimed blocks in `run` were bypassed in `locate_run`, and widened
-                        // blocks also receive `Admit::Bypass`, so carving `[left, right)` on
-                        // `bypassed_blocks` retains iff a split fragment covers a claimed block.
-                        let bypassed_blocks: std::collections::BTreeSet<u32> = run
-                            .clone()
-                            .filter(|&n| !is_claimed(n))
-                            .map(|n| indices[n])
-                            .collect();
-                        let claimed_blocks: std::collections::BTreeSet<u32> =
-                            run.filter(|&n| is_claimed(n)).map(|n| indices[n]).collect();
-                        let wide: Vec<u32> = (left..right).collect();
-                        let expected: Vec<_> = wide
-                            .split(|b| bypassed_blocks.contains(b))
-                            .filter_map(|part| {
-                                let (&s, &e) = part.first().zip(part.last())?;
-                                part.iter()
-                                    .any(|b| claimed_blocks.contains(b))
-                                    .then(|| u64::from(s) * MIB..u64::from(e + 1) * MIB)
-                            })
-                            .collect();
-                        let actual: Vec<_> = gets.iter().map(|(r, ..)| r.clone()).collect();
-                        assert_eq!(actual, expected);
-                    }
+                    // Only requested blocks can keep a fragment alive, even if the policy admits extra blocks.
+                    let bypassed = |n| run_bypassed && !is_claimed(n);
+                    let bypassed_blocks: std::collections::BTreeSet<u32> = run
+                        .clone()
+                        .filter(|&n| bypassed(n))
+                        .map(|n| indices[n])
+                        .collect();
+                    let live_targets: std::collections::BTreeSet<u32> = run
+                        .filter(|&n| !bypassed(n) && !stale(n))
+                        .map(|n| indices[n])
+                        .collect();
+                    let wide: Vec<u32> = (left..right).collect();
+                    let expected: Vec<_> = wide
+                        .split(|b| bypassed_blocks.contains(b))
+                        .filter_map(|part| {
+                            let (&s, &e) = part.first().zip(part.last())?;
+                            part.iter()
+                                .any(|b| live_targets.contains(b))
+                                .then(|| u64::from(s) * MIB..u64::from(e + 1) * MIB)
+                        })
+                        .collect();
+                    let actual: Vec<_> = gets.iter().map(|(r, ..)| r.clone()).collect();
+                    assert_eq!(actual, expected);
                 }
                 retry.extend_from_slice(&indices[consumed_end..]);
                 drop(holders);
