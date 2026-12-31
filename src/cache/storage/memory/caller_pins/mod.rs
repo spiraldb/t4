@@ -88,6 +88,8 @@ impl StripeWord {
             w == (STRIPE_DRAINING | 1) ==> Self::owes_drain(w) && n == 0,
     ))]
     fn release(w: u32) -> u32 {
+        assert!(w & STRIPE_COUNT_MASK != 0);
+        assert!(w & STRIPE_DRAINING == 0 || w & STRIPE_ENABLED == 0);
         #[cfg(verus_only)]
         proof! { Self::release_step(w); }
         if w == (STRIPE_DRAINING | 1) { 0 } else { w - 1 }
@@ -100,6 +102,7 @@ impl StripeWord {
             Self::owes_drain(n) == (Self::count(w) > 0),
     ))]
     fn begin_drain_stripe(w: u32) -> u32 {
+        assert!(w & STRIPE_ENABLED != 0 && w & STRIPE_DRAINING == 0);
         let count = w & STRIPE_COUNT_MASK;
         let next = if count == 0 {
             0
@@ -493,7 +496,6 @@ impl CallerPins {
         let word: *const AtomicU32 = unsafe { (*this).stripe_word(stripe as usize, chunk) };
         let prev =
             unsafe { &*word }.update(Ordering::AcqRel, Ordering::Relaxed, StripeWord::release);
-        debug_assert_ne!(prev & STRIPE_COUNT_MASK, 0);
         if prev == (STRIPE_DRAINING | 1) {
             // SAFETY: Winning `STRIPE_DRAINING | 1 -> 0` transfers one `pending_drains` token to
             // this caller, keeping `PoolInner` alive until `pending_drains.fetch_sub` below.
@@ -730,7 +732,6 @@ impl CallerPins {
                 Ordering::Relaxed,
                 StripeWord::begin_drain_stripe,
             );
-            debug_assert_ne!(prev & STRIPE_ENABLED, 0);
             if prev & STRIPE_COUNT_MASK == 0 {
                 unused += 1;
             }
@@ -902,6 +903,39 @@ impl CallerPins {
 
 const _: () = assert!(CallerPins::STRIPE_COUNT <= u64::BITS as usize);
 const _: () = assert!(CallerPins::STRIPE_COUNT < CallerPins::UNSTRIPED_SLICE as usize);
+
+#[cfg(test)]
+mod stripe_word_tests {
+    use std::sync::atomic::AtomicU32;
+    use std::sync::atomic::Ordering;
+
+    use super::*;
+
+    #[test]
+    fn invalid_updates_leave_the_word_unchanged() {
+        let check = |initial, update: fn(u32) -> u32| {
+            let word = AtomicU32::new(initial);
+            let result = std::panic::catch_unwind(|| {
+                word.update(Ordering::AcqRel, Ordering::Relaxed, update)
+            });
+            assert!(result.is_err(), "accepted stripe word {initial:#x}");
+            assert_eq!(word.load(Ordering::Relaxed), initial);
+        };
+        for flags in [
+            0,
+            STRIPE_ENABLED,
+            STRIPE_DRAINING,
+            STRIPE_ENABLED | STRIPE_DRAINING,
+        ] {
+            check(flags, StripeWord::release);
+            if flags != STRIPE_ENABLED {
+                check(flags, StripeWord::begin_drain_stripe);
+                check(flags | 1, StripeWord::begin_drain_stripe);
+            }
+        }
+        check(STRIPE_ENABLED | STRIPE_DRAINING | 1, StripeWord::release);
+    }
+}
 
 #[cfg(test)]
 #[cfg(all(loom, not(feature = "shuttle")))]

@@ -283,25 +283,24 @@ pub(super) struct KnownBeforeSnapshot {
 #[cfg_attr(verus_only, verus_verify)]
 impl KnownBeforeSnapshot {
     #[cfg_attr(verus_only, verus_spec(b =>
-        ensures b.slot == BeforeSlot::Listing, b.epoch == epoch, b.observation == observation,
+        requires read_slot.requires(()),
+        ensures
+            b.epoch == epoch, b.observation == observation, call_ensures(read_slot, (), b.slot),
+            forall|f: ObservationFence| #[trigger] f.captures(b) ==> f.past(b),
     ))]
-    fn capture_before_listing(epoch: u64, observation: u64) -> Self {
-        Self {
-            slot: BeforeSlot::Listing,
+    fn capture(epoch: u64, observation: u64, read_slot: impl FnOnce() -> BeforeSlot) -> Self {
+        let before = Self {
+            slot: read_slot(),
             epoch,
             observation,
+        };
+        #[cfg(verus_only)]
+        proof! {
+            assert forall|f: ObservationFence| #[trigger] f.captures(before) implies f.past(before) by {
+                f.lemma_capture(before);
+            }
         }
-    }
-
-    #[cfg_attr(verus_only, verus_spec(b =>
-        ensures b.slot == BeforeSlot::Probed(slot), b.epoch == self.epoch,
-            b.observation == self.observation,
-    ))]
-    fn capture_before_probe(self, slot: Option<u64>) -> Self {
-        Self {
-            slot: BeforeSlot::Probed(slot),
-            ..self
-        }
+        before
     }
 }
 
@@ -323,6 +322,7 @@ enum MetasMutation {
 impl MetasMutation {
     // Only a live verified slot can fence both cold probes and late LIST results.
     // FIFO eviction on another stripe can remove it before the bump.
+    #[cfg_attr(verus_only, verifier::when_used_as_spec(changes_epoch))]
     #[cfg_attr(verus_only, verus_spec(advance =>
         ensures advance == self.changes_epoch(slot_present),
     ))]
@@ -338,23 +338,54 @@ impl MetasMutation {
     }
 }
 
-/// One path under the path's stripe lock. The map assigns fresh observations and records
-/// the largest observation that FIFO eviction removes.
+/// The stripe lock excludes writers to this path. FIFO eviction can still remove the slot.
 #[cfg_attr(verus_only, verus_verify)]
-struct ObservationFence {
+struct FenceSample {
     kind: SlotKind,
     slot_obs: u64,
     epoch: u64,
-    current_obs: u64,
     max_evicted_obs: u64,
 }
 
 #[cfg_attr(verus_only, verus_verify)]
-impl ObservationFence {
+impl FenceSample {
+    #[cfg_attr(verus_only, verus_spec(sample =>
+        requires read_max_evicted.requires(()),
+        ensures
+            sample.kind == kind, sample.slot_obs == slot_obs, sample.epoch == epoch,
+            call_ensures(read_max_evicted, (), sample.max_evicted_obs),
+    ))]
+    fn capture(
+        kind: SlotKind,
+        slot_obs: u64,
+        epoch: u64,
+        read_max_evicted: impl FnOnce() -> u64,
+    ) -> Self {
+        Self {
+            kind,
+            slot_obs,
+            epoch,
+            max_evicted_obs: read_max_evicted(),
+        }
+    }
+
     #[cfg_attr(verus_only, verus_spec(keep =>
-        ensures keep == self.keeps(*before),
+        ensures
+            keep == self.keeps(*before),
+            forall|p: ObservationFence, f: ObservationFence|
+                p.wf() && p.past(*before) && #[trigger] p.step(f) && self.samples(f) && keep
+                    ==> !p.contradicts(f) && p.sample.keeps(*before),
     ))]
     fn decides_to_keep(&self, before: &KnownBeforeSnapshot) -> bool {
+        #[cfg(verus_only)]
+        proof! {
+            assert forall|p: ObservationFence, f: ObservationFence|
+                p.wf() && p.past(*before) && #[trigger] p.step(f)
+                    && self.samples(f) && self.keeps(*before)
+                implies !p.contradicts(f) && p.sample.keeps(*before) by {
+                p.lemma_fence(f, *before);
+            }
+        }
         match before.slot {
             BeforeSlot::Probed(Some(obs)) => {
                 !matches!(self.kind, SlotKind::Absent) && self.slot_obs == obs
@@ -373,10 +404,11 @@ impl ObservationFence {
 
     #[cfg(verus_only)]
     verus_impl! {
-        spec fn wf(self) -> bool {
-            &&& self.max_evicted_obs <= self.current_obs
-            &&& self.slot_obs <= self.current_obs
-            &&& (self.kind == SlotKind::Absent <==> self.slot_obs == 0)
+        // The eviction maximum can advance between the slot read and the counter read.
+        spec fn samples(self, f: ObservationFence) -> bool {
+            &&& self.kind == f.sample.kind && self.slot_obs == f.sample.slot_obs
+            &&& self.epoch == f.sample.epoch
+            &&& self.max_evicted_obs >= f.sample.max_evicted_obs
         }
 
         spec fn keeps(self, b: KnownBeforeSnapshot) -> bool {
@@ -388,42 +420,60 @@ impl ObservationFence {
                     else { self.slot_obs <= b.observation },
             }
         }
+    }
+}
+
+#[cfg(verus_only)]
+verus! {
+    // The eviction lock assigns this generation. The published counter can lag the leaf.
+    ghost struct ObservationFence {
+        sample: FenceSample,
+        current_obs: nat,
+    }
+
+    impl ObservationFence {
+        spec fn wf(self) -> bool {
+            &&& self.sample.max_evicted_obs <= self.current_obs
+            &&& self.sample.slot_obs <= self.current_obs
+            &&& (self.sample.kind == SlotKind::Absent <==> self.sample.slot_obs == 0)
+        }
 
         // Only successful installations change the slot. A rejected or duplicate
         // answer leaves it unchanged. Other paths can also advance the global counters.
         spec fn fresh_slot(self, n: Self) -> bool {
-            n.slot_obs == n.current_obs && n.current_obs > self.current_obs
+            n.sample.slot_obs == n.current_obs && n.current_obs > self.current_obs
         }
 
         spec fn apply_remember(self, n: Self) -> bool {
-            n.kind == SlotKind::Verified && self.fresh_slot(n)
+            n.sample.kind == SlotKind::Verified && self.fresh_slot(n)
         }
 
         spec fn apply_remember_listed(self, n: Self) -> bool {
-            self.kind != SlotKind::Verified && n.kind == SlotKind::Listed
+            self.sample.kind != SlotKind::Verified && n.sample.kind == SlotKind::Listed
                 && self.fresh_slot(n)
         }
 
         spec fn apply_bump_compatible(self, n: Self) -> bool {
-            let slot_present = self.kind != SlotKind::Absent;
+            let slot_present = self.sample.kind != SlotKind::Absent;
             // After eviction, cover the case where the earlier lookup saw a verified slot.
             let action = MetasMutation::BumpCompatibleObservation {
-                verified: self.kind != SlotKind::Listed,
+                verified: self.sample.kind != SlotKind::Listed,
             };
-            &&& n.kind == self.kind
-            &&& (if slot_present { self.fresh_slot(n) } else { n.slot_obs == 0 })
-            &&& (action.changes_epoch(slot_present) ==> n.epoch > self.epoch)
+            &&& n.sample.kind == self.sample.kind
+            &&& (if slot_present { self.fresh_slot(n) } else { n.sample.slot_obs == 0 })
+            &&& (action.advances_epoch(slot_present) ==> n.sample.epoch > self.sample.epoch)
         }
 
         spec fn apply_remove(self, n: Self) -> bool {
-            &&& n.kind == SlotKind::Absent && n.slot_obs == 0
-            &&& (MetasMutation::Remove.changes_epoch(self.kind != SlotKind::Absent) ==> n.epoch > self.epoch)
+            &&& n.sample.kind == SlotKind::Absent && n.sample.slot_obs == 0
+            &&& (MetasMutation::Remove.advances_epoch(self.sample.kind != SlotKind::Absent)
+                ==> n.sample.epoch > self.sample.epoch)
         }
 
         spec fn apply_fifo_evict(self, n: Self) -> bool {
-            &&& self.kind != SlotKind::Absent
-            &&& n.kind == SlotKind::Absent && n.slot_obs == 0
-            &&& n.max_evicted_obs >= self.slot_obs
+            &&& self.sample.kind != SlotKind::Absent
+            &&& n.sample.kind == SlotKind::Absent && n.sample.slot_obs == 0
+            &&& n.sample.max_evicted_obs >= self.sample.slot_obs
         }
 
         spec fn contradicts(self, n: Self) -> bool {
@@ -433,34 +483,39 @@ impl ObservationFence {
         // The map publishes the new generation after each insert or bump.
         // As with the map's FIFO identity, generations must not wrap.
         spec fn step(self, n: Self) -> bool {
-            &&& n.epoch >= self.epoch
+            &&& n.sample.epoch >= self.sample.epoch
             &&& n.current_obs >= self.current_obs
-            &&& n.max_evicted_obs >= self.max_evicted_obs
-            &&& n.max_evicted_obs <= self.current_obs
+            &&& n.sample.max_evicted_obs >= self.sample.max_evicted_obs
+            &&& n.sample.max_evicted_obs <= self.current_obs
             &&& self.contradicts(n) || self.apply_remember_listed(n) || self.apply_fifo_evict(n)
-                || (self.kind == n.kind && self.slot_obs == n.slot_obs)
+                || (self.sample.kind == n.sample.kind && self.sample.slot_obs == n.sample.slot_obs)
         }
 
         spec fn past(self, b: KnownBeforeSnapshot) -> bool {
-            &&& b.epoch <= self.epoch
+            &&& b.epoch <= self.sample.epoch
             &&& b.observation <= self.current_obs
             &&& match b.slot {
                 BeforeSlot::Probed(Some(obs)) => obs <= self.current_obs,
-                BeforeSlot::Probed(None) => self.kind == SlotKind::Verified ==> self.slot_obs > b.observation,
+                BeforeSlot::Probed(None) => self.sample.kind == SlotKind::Verified
+                    ==> self.sample.slot_obs > b.observation,
                 BeforeSlot::Listing => true,
             }
         }
 
-        // The two global loads can precede the path lookup.
+        // Both counters can precede the slot read. The leaf can precede counter publication.
+        spec fn captures(self, b: KnownBeforeSnapshot) -> bool {
+            &&& self.wf()
+            &&& b.epoch <= self.sample.epoch && b.observation <= self.current_obs
+            &&& b.slot == BeforeSlot::Listing || b.slot == BeforeSlot::Probed(
+                if self.sample.kind == SlotKind::Absent { None } else { Some(self.sample.slot_obs) }
+            )
+        }
+
         proof fn lemma_capture(self, b: KnownBeforeSnapshot)
-            requires
-                self.wf(), b.epoch <= self.epoch, b.observation <= self.current_obs,
-                b.slot == BeforeSlot::Listing || b.slot == BeforeSlot::Probed(
-                    if self.kind == SlotKind::Absent { None } else { Some(self.slot_obs) }
-                ),
+            requires self.captures(b),
             ensures
                 self.past(b),
-                b.epoch == self.epoch && b.observation == self.current_obs ==> self.keeps(b),
+                b.epoch == self.sample.epoch && b.observation == self.current_obs ==> self.sample.keeps(b),
         {}
 
         // The induction step covers an arbitrary outstanding request, including a LIST.
@@ -468,7 +523,7 @@ impl ObservationFence {
             requires self.wf(), self.past(b), self.step(n),
             ensures
                 n.wf(), n.past(b),
-                self.contradicts(n) || !self.keeps(b) ==> !n.keeps(b),
+                self.contradicts(n) || !self.sample.keeps(b) ==> !n.sample.keeps(b),
         {}
     }
 }
@@ -490,9 +545,10 @@ pub(super) struct ListingSnapshot {
 
 impl ListingSnapshot {
     fn for_path(&self, location: &Path) -> KnownBeforeSnapshot {
-        KnownBeforeSnapshot::capture_before_listing(
+        KnownBeforeSnapshot::capture(
             self.epochs[KnownFiles::stripe(KnownFiles::key(location))],
             self.observation,
+            || BeforeSlot::Listing,
         )
     }
 }
@@ -575,19 +631,18 @@ impl KnownFiles {
     /// Capture the stripe epoch and observation before the path lookup.
     /// An early counter read can only reject more responses.
     pub(super) fn before(&self, location: &Path) -> KnownBeforeSnapshot {
-        self.before_path(location)
-            .capture_before_probe(self.metas.observation_of(Self::key(location)))
+        self.before_path(location, || self.metas.observation_of(Self::key(location)))
     }
 
     pub(super) fn before_for_file(&self, file: &KnownFile) -> KnownBeforeSnapshot {
-        let before = self.before_path(&file.meta.location);
-        let live_obs = file.live_observation();
-        let kept_observation = if live_obs != 0 {
-            Some(live_obs)
-        } else {
-            self.metas.observation_of(Self::key(&file.meta.location))
-        };
-        before.capture_before_probe(kept_observation)
+        self.before_path(&file.meta.location, || {
+            let live_obs = file.live_observation();
+            if live_obs != 0 {
+                Some(live_obs)
+            } else {
+                self.metas.observation_of(Self::key(&file.meta.location))
+            }
+        })
     }
 
     #[expect(
@@ -622,12 +677,17 @@ impl KnownFiles {
         }
     }
 
-    fn before_path(&self, location: &Path) -> KnownBeforeSnapshot {
-        KnownBeforeSnapshot::capture_before_listing(
+    fn before_path(
+        &self,
+        location: &Path,
+        probe: impl FnOnce() -> Option<u64>,
+    ) -> KnownBeforeSnapshot {
+        KnownBeforeSnapshot::capture(
             self.stripe_for(Self::key(location))
                 .epoch
                 .load(Ordering::Acquire),
             self.current_observation(),
+            || BeforeSlot::Probed(probe()),
         )
     }
 
@@ -685,14 +745,10 @@ impl KnownFiles {
             Some((obs, _)) => (*obs, SlotKind::Listed),
             None => (0, SlotKind::Absent),
         };
-        let fence = ObservationFence {
-            kind,
-            slot_obs,
-            epoch: stripe.epoch.load(Ordering::Acquire),
-            current_obs: self.current_observation(),
-            max_evicted_obs: self.metas.max_evicted_observation(),
-        };
-        debug_assert!(fence.slot_obs <= fence.current_obs);
+        let epoch = stripe.epoch.load(Ordering::Acquire);
+        let fence = FenceSample::capture(kind, slot_obs, epoch, || {
+            self.metas.max_evicted_observation()
+        });
         if !fence.decides_to_keep(before) {
             return KnownFile::snapshot(location, meta, attributes, None, 0);
         }
