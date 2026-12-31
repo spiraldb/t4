@@ -415,7 +415,7 @@ fn zero_background_threads_across_full_lifecycle_auto_mode() {
     ThreadInspector::assert_no_t4_background_threads();
 
     pollster::block_on(async {
-        let file = cache.open("alpha", Some("v1".into()), data.len() as u64);
+        let file = cache.open("alpha", "v1", data.len() as u64);
         // Fill block 0 into memory, then block 1 spills block 0 to disk, then block 2 spills block 1.
         for block_idx in 0..3u64 {
             let range = block_idx * BLOCK + 19..block_idx * BLOCK + 4096 + 19;
@@ -477,7 +477,7 @@ fn manual_stepping_reorders_concurrent_disk_io_lifo_and_seeded_random() {
         let warm_futs: Vec<BoxFuture<'_, Bytes>> = files_data
             .iter()
             .flat_map(|(path, bytes)| {
-                let f = cache.open(path, Some("v1".into()), bytes.len() as u64);
+                let f = cache.open(path, "v1", bytes.len() as u64);
                 (0..2u64).map(move |b| {
                     let file = f.clone();
                     Box::pin(
@@ -497,7 +497,7 @@ fn manual_stepping_reorders_concurrent_disk_io_lifo_and_seeded_random() {
         let mut pending_reads: Vec<BoxFuture<'_, (String, Range<u64>, Bytes)>> = files_data
             .iter()
             .flat_map(|(path, bytes)| {
-                let f = cache.open(path, Some("v1".into()), bytes.len() as u64);
+                let f = cache.open(path, "v1", bytes.len() as u64);
                 (0..2u64).map(move |b| {
                     let file = f.clone();
                     let name = path.clone();
@@ -570,7 +570,7 @@ fn virtual_clock_drives_race_stragglers_late_racer_without_wall_clock_wait() {
 
     // Warm up 64 GETs of 10ms virtual duration each so RaceStragglers learns trigger == 10ms.
     for i in 0..RaceStragglers::HEARD {
-        let file = cache.open(format!("warm_{i}"), Some("v1".into()), data.len() as u64);
+        let file = cache.open(format!("warm_{i}"), "v1", data.len() as u64);
         let got = pollster::block_on(file.read(0..4096, Some(ReadIntent::Latency))).unwrap();
         assert_eq!(got, data.slice(0..4096));
     }
@@ -581,7 +581,7 @@ fn virtual_clock_drives_race_stragglers_late_racer_without_wall_clock_wait() {
     source.gets_started.store(0, Ordering::Release);
 
     // Issue read on stalled_path: primary GET stalls, late racer must trigger ONLY at +10ms.
-    let slow_file = cache.open("slow_object", Some("v1".into()), data.len() as u64);
+    let slow_file = cache.open("slow_object", "v1", data.len() as u64);
     let mut read_fut = std::pin::pin!(slow_file.read(0..8192, Some(ReadIntent::Latency)));
     let (woken, waker) = TestWaker::flag();
     let mut cx = Context::from_waker(&waker);

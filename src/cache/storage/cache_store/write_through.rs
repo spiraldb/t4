@@ -50,7 +50,7 @@ impl ObjectCache {
         e_tag: &str,
         size: u64,
     ) -> Option<VersionHint> {
-        let (_, _, hint) = self.tiers.resolve_write_with_hint(path, e_tag, size).ok()?;
+        let (_, hint) = self.tiers.replace_committed(path, e_tag, size).ok()?;
         Some(hint)
     }
 
@@ -65,9 +65,8 @@ impl ObjectCache {
         if !Self::pieces_match_size(pieces, size) {
             return None;
         }
-        let (version, fresh_version, hint) =
-            self.tiers.resolve_write_with_hint(path, e_tag, size).ok()?;
-        self.admit_written_version_checked(path, version, pieces, fresh_version)
+        let (version, hint) = self.tiers.replace_committed(path, e_tag, size).ok()?;
+        self.admit_written_version_checked(path, version, pieces)
             .await;
         Some(hint)
     }
@@ -84,7 +83,7 @@ impl ObjectCache {
         if !Self::pieces_match_size(pieces, version.size()) {
             return;
         }
-        self.admit_written_version_checked(path, version, pieces, true)
+        self.admit_written_version_checked(path, version, pieces)
             .await;
     }
 
@@ -93,12 +92,8 @@ impl ObjectCache {
         path: &[u8],
         version: FileVersion,
         index: u32,
-        fresh_version: bool,
     ) -> Option<(Admit, FetchClaim)> {
         let key = BlockKey::new(version.id(), index);
-        if !fresh_version && self.tiers.blocks.get(key).is_some() {
-            return None;
-        }
         let admit = self
             .tiers
             .placement
@@ -124,7 +119,6 @@ impl ObjectCache {
         path: &[u8],
         version: FileVersion,
         pieces: &[Bytes],
-        fresh_version: bool,
     ) {
         const WRITE_WINDOW_BLOCKS: u32 = 64;
 
@@ -135,8 +129,7 @@ impl ObjectCache {
             return;
         }
         if block_count == 1 {
-            let Some((admit, claim)) = self.claim_write_block(path, version, 0, fresh_version)
-            else {
+            let Some((admit, claim)) = self.claim_write_block(path, version, 0) else {
                 return;
             };
             let fallback = if matches!(admit, Admit::Memory) {
@@ -189,7 +182,7 @@ impl ObjectCache {
             let mut scheduled = Vec::with_capacity((end_block - first) as usize);
             let mut any_due = false;
             for index in first..end_block {
-                let claimed = self.claim_write_block(path, version, index, fresh_version);
+                let claimed = self.claim_write_block(path, version, index);
                 any_due |= claimed.is_some();
                 scheduled.push(claimed);
             }
@@ -437,14 +430,20 @@ mod shuttle_tests {
                     } else {
                         cache.resolve(path, Some("v"), 64).unwrap().version().id()
                     };
-                    assert_eq!(next == disk_key.file_version(), path == b"disk");
+                    assert_eq!(next == disk_key.file_version(), path == b"disk" && !write);
                     assert!(!cache.tiers.paths.contains_id(id));
                     assert_eq!(cache.tiers.blocks.get(key), None);
-                    assert!(matches!(
-                        cache.tiers.blocks.get(disk_key),
-                        Some(Location::Disk(_))
-                    ));
-                    assert_eq!(cache.check_at_rest().unwrap().len(), 1);
+                    if path == b"disk" && write {
+                        assert!(!files.log_retains_version(disk_key.file_version()));
+                        assert_eq!(cache.tiers.blocks.get(disk_key), None);
+                        assert!(cache.check_at_rest().unwrap().is_empty());
+                    } else {
+                        assert!(matches!(
+                            cache.tiers.blocks.get(disk_key),
+                            Some(Location::Disk(_))
+                        ));
+                        assert_eq!(cache.check_at_rest().unwrap().len(), 1);
+                    }
                 }
             }
         });

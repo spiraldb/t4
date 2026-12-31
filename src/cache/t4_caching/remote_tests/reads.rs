@@ -12,16 +12,16 @@ fn immutable_and_versioned_reads_use_distinct_keys() {
     assert!(format!("{builder:?}").starts_with("RemoteCacheBuilder"));
     let cache = builder.build().unwrap();
     assert!(format!("{cache:?}").starts_with("RemoteCache"));
-    let immutable = cache.open("file", None, 4);
+    let immutable = cache.open("file", ObjectVersion::Immutable, 4);
     assert_eq!(immutable.path(), "file");
     assert_eq!(immutable.version(), None);
     assert_eq!(immutable.size(), 4);
     assert!(format!("{immutable:?}").contains("RemoteFile"));
-    let empty = cache.open("file", Some(String::new()), 4);
-    let nul = cache.open("file", Some("\0".into()), 4);
-    let v1 = cache.open("file", Some("v1".into()), 4);
-    let empty_path_immutable = cache.open("", None, 4);
-    let empty_path_versioned = cache.open("", Some(String::new()), 4);
+    let empty = cache.open("file", String::new(), 4);
+    let nul = cache.open("file", "\0", 4);
+    let v1 = cache.open("file", "v1", 4);
+    let empty_path_immutable = cache.open("", ObjectVersion::Immutable, 4);
+    let empty_path_versioned = cache.open("", String::new(), 4);
     assert_eq!(source.get_count(), 0);
     assert!(block_on(immutable.read(4..5, None)).is_err());
     for (file, expected) in [
@@ -49,14 +49,49 @@ fn immutable_and_versioned_reads_use_distinct_keys() {
             (String::new(), Some(String::new())),
         ]
     );
-    assert!(
-        block_on(
-            cache
-                .open("file", Some("unknown".into()), 4)
-                .read(0..4, None)
-        )
-        .is_err()
-    );
+    assert!(block_on(cache.open("file", "unknown", 4).read(0..4, None)).is_err());
+}
+
+#[test]
+fn uncached_reads_fetch_each_bounded_range_without_a_tag() {
+    let next = AtomicUsize::new(1);
+    let source = TestStorage::new(move |path, version, range| {
+        assert_eq!(path, "live");
+        assert_eq!(version, None);
+        assert_eq!(range, 13..5000);
+        let byte = next.fetch_add(1, Ordering::Relaxed) as u8;
+        Ok(Box::pin(stream::iter([Ok(Bytes::from(vec![
+            byte;
+            5000 - 13
+        ]))])))
+    });
+    let cache = source.builder().build().unwrap();
+    let opened = cache.open("live", ObjectVersion::Uncached, 5000);
+    let admitted = block_on(cache.admit_committed(
+        "live",
+        ObjectVersion::Uncached,
+        [
+            Bytes::from(vec![0; 13]),
+            Bytes::new(),
+            Bytes::from(vec![0; 4987]),
+        ],
+    ));
+    assert_eq!(source.get_count(), 0);
+    for file in [opened, admitted] {
+        assert_eq!(file.size(), 5000);
+        assert_eq!(file.object_version(), &ObjectVersion::Uncached);
+        assert_eq!(file.version(), None);
+        assert!(block_on(file.read(5000..5001, None)).is_err());
+        for intent in [None, Some(ReadIntent::Warm)] {
+            assert!(file.try_read_memory(13..5000).is_none());
+            let expected = (source.get_count() + 1) as u8;
+            let bytes = block_on(file.read(13..6000, intent)).unwrap();
+            assert_eq!(bytes.as_ref(), vec![expected; 4987]);
+            assert_eq!(bytes.as_ptr() as usize % crate::PAGE_SIZE, 13);
+        }
+    }
+    assert_eq!(source.get_count(), 4);
+    assert_eq!(cache.inner.local_cache().unwrap().tracked_paths_len(), 0);
 }
 
 #[test]
@@ -64,7 +99,7 @@ fn admit_committed_primes_the_hint_and_overwrites_retire_it() {
     let source = TestStorage::new(|_, _, _| Err("unexpected GET".into()));
     let cache = source.builder().build().unwrap();
     let admit = |tag: &str, bytes: &'static [u8]| {
-        block_on(cache.admit_committed("file", Some(tag.into()), [Bytes::from_static(bytes)]))
+        block_on(cache.admit_committed("file", tag, [Bytes::from_static(bytes)]))
     };
     let unread_payload = admit("v0", b"pre");
     assert!(unread_payload.version_hint.get().is_some());
@@ -88,7 +123,7 @@ fn admit_committed_primes_the_hint_and_overwrites_retire_it() {
         Bytes::from_static(b"x"),
         AdmittedPieces::MAX_ADMITTED_PIECES + 1,
     );
-    let metadata = block_on(cache.admit_committed("file", Some("v3".into()), pieces));
+    let metadata = block_on(cache.admit_committed("file", "v3", pieces));
     assert!(metadata.version_hint.get().is_some());
     assert_eq!(second.try_read_memory(0..3), None);
 
@@ -115,11 +150,11 @@ fn failed_stale_read_preserves_warm_newer_version() {
         .build()
         .unwrap();
 
-    let rf_v2 = cache.open("obj", Some("v2".into()), 200);
+    let rf_v2 = cache.open("obj", "v2", 200);
     assert_eq!(block_on(rf_v2.read(0..200, None)).unwrap(), v2);
     assert_eq!(source.get_count(), 1);
 
-    let rf_v1 = cache.open("obj", Some("v1".into()), 100);
+    let rf_v1 = cache.open("obj", "v1", 100);
     assert!(block_on(rf_v1.read(0..50, None)).is_err());
     assert_eq!(source.get_count(), 2);
 
@@ -142,12 +177,12 @@ fn shared_cache_preserves_immutable_keys_across_restart() {
             .unwrap()
     };
     let cases = [
-        ("file", None, "abcd"),
-        ("file", Some(String::new()), "efgh"),
-        ("other", None, "1234"),
-        ("other", Some("\0".into()), "5678"),
-        ("", None, "qrst"),
-        ("", Some(String::new()), "uvwx"),
+        ("file", ObjectVersion::Immutable, "abcd"),
+        ("file", "".into(), "efgh"),
+        ("other", ObjectVersion::Immutable, "1234"),
+        ("other", "\0".into(), "5678"),
+        ("", ObjectVersion::Immutable, "qrst"),
+        ("", "".into(), "uvwx"),
     ];
     {
         let owner = build();
@@ -173,6 +208,22 @@ fn shared_cache_preserves_immutable_keys_across_restart() {
         );
     }
     assert_eq!(source.get_count(), cases.len());
+
+    // An uncached commit on the owner retires only this path in both namespaces.
+    block_on(again.admit_committed(
+        "file",
+        ObjectVersion::Uncached,
+        [Bytes::from_static(b"abcd")],
+    ));
+    block_on(again.shutdown()).unwrap();
+    drop(again);
+    let reopened = build();
+    for (path, version, expected) in cases {
+        let file = reopened.open(path, version, 4);
+        let before = source.get_count();
+        assert_eq!(block_on(file.read(0..4, None)).unwrap(), expected);
+        assert_eq!(source.get_count() - before, usize::from(path == "file"));
+    }
 }
 
 #[test]
@@ -188,7 +239,7 @@ fn reads_preserve_page_offset_alignment_on_cached_and_fallback_paths() {
     let expected = data.slice(range.start as usize..range.end as usize);
 
     // Cached immutable path: cold miss, warm hit, and try_read_memory.
-    let cached = cache.open("aligned", None, data.len() as u64);
+    let cached = cache.open("aligned", ObjectVersion::Immutable, data.len() as u64);
     let cold = block_on(cached.read(range.clone(), None)).unwrap();
     assert_eq!(cold, expected);
     assert_eq!(cold.as_ptr() as usize % crate::PAGE_SIZE, offset as usize);
@@ -202,7 +253,11 @@ fn reads_preserve_page_offset_alignment_on_cached_and_fallback_paths() {
 
     // 1024-byte immutable path exceeds the 1023-byte limit and falls back cleanly.
     let long_path = "a".repeat(1024);
-    let uncacheable = cache.open(long_path.clone(), None, data.len() as u64);
+    let uncacheable = cache.open(
+        long_path.clone(),
+        ObjectVersion::Immutable,
+        data.len() as u64,
+    );
     let fallback = block_on(uncacheable.read(range.clone(), None)).unwrap();
     assert_eq!(fallback, expected);
     assert_eq!(
@@ -213,7 +268,7 @@ fn reads_preserve_page_offset_alignment_on_cached_and_fallback_paths() {
     assert_eq!(source.get_count(), 2);
 
     // Same 1024-byte path WITH a version still caches.
-    let versioned_long = cache.open(long_path, Some("v1".into()), data.len() as u64);
+    let versioned_long = cache.open(long_path, "v1", data.len() as u64);
     let first = block_on(versioned_long.read(range.clone(), None)).unwrap();
     assert_eq!(first, expected);
     assert_eq!(first.as_ptr() as usize % crate::PAGE_SIZE, offset as usize);
@@ -229,7 +284,7 @@ fn reads_preserve_page_offset_alignment_on_cached_and_fallback_paths() {
         .with_placement_policy(|sizes| FixedPlacementPolicy::new(sizes, Admit::Bypass))
         .build()
         .unwrap();
-    let bypassed = bypass_cache.open("bypassed", None, data.len() as u64);
+    let bypassed = bypass_cache.open("bypassed", ObjectVersion::Immutable, data.len() as u64);
     let bytes = block_on(bypassed.read(range, None)).unwrap();
     assert_eq!(bytes, expected);
     assert_eq!(bytes.as_ptr() as usize % crate::PAGE_SIZE, offset as usize);
@@ -246,7 +301,7 @@ fn short_and_oversized_remote_bodies_fail_fast() {
         .build()
         .unwrap();
     // An immutable path over 1023 bytes forces a direct GET.
-    let file = cache.open("x".repeat(1024), None, 4);
+    let file = cache.open("x".repeat(1024), ObjectVersion::Immutable, 4);
     assert!(block_on(file.read(0..4, None)).is_err());
     assert_eq!(polls.load(Ordering::Relaxed), 1);
 
@@ -338,7 +393,11 @@ fn policies_observe_unprefixed_path_for_immutable_files() {
         .build()
         .unwrap();
 
-    let file = cache.open("dir/file.parquet", None, data.len() as u64);
+    let file = cache.open(
+        "dir/file.parquet",
+        ObjectVersion::Immutable,
+        data.len() as u64,
+    );
     assert_eq!(
         block_on(file.read(0..data.len() as u64, None)).unwrap(),
         data
@@ -374,14 +433,14 @@ fn discarded_multi_piece_waiter_receives_aligned_bytes_from_single_get() {
         .build()
         .unwrap();
 
-    let first_file = cache.open("discarded", Some("v1".into()), mib);
+    let first_file = cache.open("discarded", "v1", mib);
     let first_handle = std::thread::spawn(move || block_on(first_file.read(0..10, None)));
 
     // Piece 1 has landed into Landing::Passing; now join a waiter needing bytes across all pieces.
     first_landed_rx.recv().unwrap();
     let waiter_offset = 4109u64;
     let waiter_range = waiter_offset..mib;
-    let waiter_file = cache.open("discarded", Some("v1".into()), mib);
+    let waiter_file = cache.open("discarded", "v1", mib);
     let waiter_range_for_thread = waiter_range.clone();
     let waiter_handle =
         std::thread::spawn(move || block_on(waiter_file.read(waiter_range_for_thread, None)));
@@ -413,7 +472,7 @@ fn discarded_multi_piece_waiter_receives_aligned_bytes_from_single_get() {
     assert_eq!(source.get_count(), 1);
 
     // Discarded blocks are never cached: a subsequent read issues a new GET.
-    let again = cache.open("discarded", Some("v1".into()), mib);
+    let again = cache.open("discarded", "v1", mib);
     assert_eq!(
         block_on(again.read(0..10, None)).unwrap(),
         data.slice(0..10)
@@ -461,7 +520,7 @@ fn bounded_remote_cache_validates_zero_and_caps_tracked_paths() {
     assert_eq!(owned.tracked_paths_capacity(), 3);
 
     for i in 0..20 {
-        let file = cache.open(format!("obj-{i}"), Some("v1".into()), data.len() as u64);
+        let file = cache.open(format!("obj-{i}"), "v1", data.len() as u64);
         assert_eq!(block_on(file.read(0..16, None)).unwrap(), data);
         assert!(owned.tracked_paths_len() <= 3);
     }
@@ -492,7 +551,7 @@ fn shared_client_shutdown_disconnects_cleanly_while_owner_flushes_log() {
     let owner = build();
     let client = build();
 
-    let cf = client.open("shared-obj", Some("v1".into()), mib);
+    let cf = client.open("shared-obj", "v1", mib);
     assert_eq!(
         block_on(cf.read(0..4096, None)).unwrap(),
         data.slice(0..4096)
@@ -565,7 +624,7 @@ fn direct_reads_hold_the_byte_budget_until_the_body_ends() {
         .with_network_rate(4, Duration::from_secs(1))
         .build()
         .unwrap();
-    let file = cache.open("x".repeat(1025), None, 16);
+    let file = cache.open("x".repeat(1025), ObjectVersion::Immutable, 16);
     let mut first = Box::pin(file.read(0..4, None));
     let mut second = Box::pin(file.read(4..8, None));
     let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
@@ -636,7 +695,7 @@ fn a_direct_get_needs_a_full_window_without_progress_to_free_its_budget() {
         .with_read_policy(events.clone())
         .build()
         .unwrap();
-    let file = cache.open("x".repeat(1025), None, 4);
+    let file = cache.open("x".repeat(1025), ObjectVersion::Immutable, 4);
     let mut first = std::pin::pin!(file.read(0..2, None));
     let mut next = std::pin::pin!(file.read(2..4, None));
     let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
@@ -718,7 +777,7 @@ fn a_late_winner_reports_the_outcome_of_its_block_writes() {
             .with_sleep(|_| panic!("the deadline already passed"))
             .build()
             .unwrap();
-        let file = cache.open("f", None, 4);
+        let file = cache.open("f", ObjectVersion::Immutable, 4);
         let mut fetch = Box::pin(cache.inner.network.fetch(&file, stop));
         let mut cx = std::task::Context::from_waker(futures_util::task::noop_waker_ref());
         let result = fetch.as_mut().poll(&mut cx);
@@ -776,8 +835,8 @@ fn healthy_large_gets_survive_a_footer_burst_and_both_sizes_race_on_stalls() {
         .with_placement_policy(|sizes| FixedPlacementPolicy::new(sizes, Admit::Discard))
         .build()
         .unwrap();
-    let footer = cache.open("footer", None, small);
-    let body = cache.open("body", None, large as u64);
+    let footer = cache.open("footer", ObjectVersion::Immutable, small);
+    let body = cache.open("body", ObjectVersion::Immutable, large as u64);
     let mut cx = std::task::Context::from_waker(futures_util::task::noop_waker_ref());
     let healthy = |cx: &mut std::task::Context<'_>| {
         let mut read = std::pin::pin!(body.read(0..body.size(), None));
@@ -883,8 +942,8 @@ fn streaming_late_racer_keeps_hung_primary_place_unfrozen() {
         .build()
         .unwrap();
 
-    let file_a = cache.open("a", Some("v1".into()), mib);
-    let file_b = cache.open("b", Some("v1".into()), mib);
+    let file_a = cache.open("a", "v1", mib);
+    let file_b = cache.open("b", "v1", mib);
     let mut cx = std::task::Context::from_waker(futures_util::task::noop_waker_ref());
 
     // t = 0 ms: `a` starts racer 0 (1 MiB in flight) and schedules its 10 ms late-race timer.

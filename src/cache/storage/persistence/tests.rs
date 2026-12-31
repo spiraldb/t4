@@ -1324,7 +1324,7 @@ fn warm_rebase_invalidates_an_offline_hard_link_before_chunk_reuse() {
             .unwrap()
     };
     let read = |cache: &RemoteCache, path: &str, gets| {
-        let file = cache.open(path, Some("v1".into()), MIB);
+        let file = cache.open(path, "v1", MIB);
         let bytes = pollster::block_on(file.read(0..MIB, None)).unwrap();
         assert_eq!(bytes.len(), MIB as usize);
         assert!(

@@ -65,7 +65,7 @@ fn remote_cache_memory_only_reuses_its_single_block() {
             .with_memory_capacity(BLOCK)
             .build()
             .unwrap();
-        let file = cache.open("frames", Some("v1".into()), BLOCK + 4);
+        let file = cache.open("frames", "v1", BLOCK + 4);
         let first = 17..23;
         let last = BLOCK..BLOCK + 4;
         assert_eq!(file.read(first.clone(), None).await.unwrap(), &[1; 6][..]);
@@ -92,7 +92,7 @@ fn remote_cache_disk_admission_without_disk_serves_uncached() {
             })
             .build()
             .unwrap();
-        let file = cache.open("frames", None, 4);
+        let file = cache.open("frames", t4::ObjectVersion::Immutable, 4);
         assert_eq!(file.read(0..4, None).await.unwrap(), "data");
         assert!(file.try_read_memory(0..4).is_none());
     });
@@ -109,7 +109,7 @@ fn memory_only_multi_block_uses_zero_copy_aligned_slices() {
             .with_memory_capacity(2 * BLOCK)
             .build()
             .unwrap();
-        let file = cache.open("frames", Some("v1".into()), len as u64);
+        let file = cache.open("frames", "v1", len as u64);
 
         // Two-chunk pool allows zero-copy PinnedMemorySlice (limit = 1 chunk) over mmap/VirtualAlloc.
         let offset_a = 137u64;

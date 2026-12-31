@@ -18,7 +18,7 @@ fn fault_injection_chunk_read_eio_and_short_read_fall_back_to_remote() {
         .build()
         .unwrap();
 
-    let file = cache.open("obj", Some("v1".into()), data.len() as u64);
+    let file = cache.open("obj", "v1", data.len() as u64);
     let range = 4096..12288;
     let expected = store.expected("obj", Some("v1"), range.clone());
     let check_read = |attempts, disk_bytes, remote_gets| {
@@ -79,7 +79,7 @@ fn fault_injection_chunk_write_eio_and_enospc_preserve_correctness() {
     pollster::block_on(async {
         // Inject EIO on chunk write for `a`: read still returns true bytes, block stays uncached.
         sim.fail_next_chunk_write(io::ErrorKind::Other);
-        let fa = cache.open("a", Some("v1".into()), BLOCK);
+        let fa = cache.open("a", "v1", BLOCK);
         assert_eq!(fa.read(0..8192, None).await.unwrap(), data_a.slice(0..8192));
         assert_eq!(store.gets(), 1);
         // Because write failed, next read fetches again (never serves stale/zero chunk).
@@ -92,7 +92,7 @@ fn fault_injection_chunk_write_eio_and_enospc_preserve_correctness() {
         // Below the reserve, b can overwrite the only materialized chunk.
         sim.set_free_space(Some(BLOCK));
         let writes = sim.io_stats().chunk_writes();
-        let fb = cache.open("b", Some("v1".into()), BLOCK);
+        let fb = cache.open("b", "v1", BLOCK);
         assert_eq!(fb.read(0..4096, None).await.unwrap(), data_b.slice(0..4096));
         assert_eq!(fb.read(0..4096, None).await.unwrap(), data_b.slice(0..4096));
         assert_eq!(store.gets(), 3);
@@ -101,7 +101,7 @@ fn fault_injection_chunk_write_eio_and_enospc_preserve_correctness() {
 
         // After space returns, c can use a sparse slot. The overwrite displaced a.
         sim.set_free_space(None);
-        let fc = cache.open("c", Some("v1".into()), BLOCK);
+        let fc = cache.open("c", "v1", BLOCK);
         assert_eq!(fc.read(0..4096, None).await.unwrap(), data_c.slice(0..4096));
         assert_eq!(fc.read(0..4096, None).await.unwrap(), data_c.slice(0..4096));
         assert_eq!(fb.read(0..4096, None).await.unwrap(), data_b.slice(0..4096));
@@ -134,7 +134,7 @@ fn fault_injection_chunk_write_eio_and_enospc_preserve_correctness() {
         };
         let cache = build_race();
         let exec = LocalExecutor::new(sim_race.clone());
-        let fr_v1 = cache.open("r", Some("v1".into()), BLOCK);
+        let fr_v1 = cache.open("r", "v1", BLOCK);
         assert_eq!(
             exec.drive(fr_v1.read(0..4096, None)).unwrap(),
             data_a.slice(0..4096)
@@ -147,7 +147,7 @@ fn fault_injection_chunk_write_eio_and_enospc_preserve_correctness() {
         );
         // Settle v2 from synchronous ReferenceStore (0 sim steps), committing v2 and retiring v1
         // while v1's PageWrite is still in flight in SimDriver.
-        let fr_v2 = cache.open("r", Some("v2".into()), BLOCK);
+        let fr_v2 = cache.open("r", "v2", BLOCK);
         assert_eq!(
             exec.drive(fr_v2.read(0..4096, None)).unwrap(),
             data_v2.slice(0..4096)
@@ -165,7 +165,7 @@ fn fault_injection_chunk_write_eio_and_enospc_preserve_correctness() {
 
         let reopened = build_race();
         let exec_reopened = LocalExecutor::new(sim_race.clone());
-        let reopened_v2 = reopened.open("r", Some("v2".into()), BLOCK);
+        let reopened_v2 = reopened.open("r", "v2", BLOCK);
         assert_eq!(
             exec_reopened
                 .drive(reopened_v2.read(0..4096, None))
@@ -173,7 +173,7 @@ fn fault_injection_chunk_write_eio_and_enospc_preserve_correctness() {
             data_v2.slice(0..4096)
         );
         assert_eq!(store_race.gets(), 2, "v2 must recover warm from <log>");
-        let reopened_v1 = reopened.open("r", Some("v1".into()), BLOCK);
+        let reopened_v1 = reopened.open("r", "v1", BLOCK);
         assert_eq!(
             exec_reopened
                 .drive(reopened_v1.read(0..4096, None))
@@ -201,7 +201,7 @@ fn fault_injection_chunk_write_eio_and_enospc_preserve_correctness() {
         .build()
         .unwrap();
     let exec = LocalExecutor::new(sim_enospc.clone());
-    let fd = cache.open("d", Some("v1".into()), BLOCK);
+    let fd = cache.open("d", "v1", BLOCK);
     assert_eq!(
         exec.drive(fd.read(0..4096, None)).unwrap(),
         data_a.slice(0..4096)
@@ -240,7 +240,7 @@ fn truncate_file_and_read_file_inspect_simulated_disk() {
 
     let cache = build();
     pollster::block_on(async {
-        let file = cache.open("k", Some("v1".into()), BLOCK);
+        let file = cache.open("k", "v1", BLOCK);
         assert_eq!(file.read(0..4096, None).await.unwrap(), data.slice(0..4096));
         cache.shutdown().await.unwrap();
     });
@@ -256,7 +256,7 @@ fn truncate_file_and_read_file_inspect_simulated_disk() {
     assert_eq!(sim.file_size("t4.log").unwrap(), 4);
     store.reset_gets();
     let cache = build();
-    let file = cache.open("k", Some("v1".into()), BLOCK);
+    let file = cache.open("k", "v1", BLOCK);
     assert_eq!(pollster::block_on(file.read(0..BLOCK, None)).unwrap(), data);
     assert_eq!(store.gets(), 1);
 }
@@ -287,7 +287,7 @@ fn positive_short_chunk_writes_resume_tail_pages_and_write_zero_recovers() {
         // 1. Chain two positive partial writes (4 KiB, then 64 KiB) before the final 956 KiB tail.
         sim.short_write_next_chunk(PAGE_SIZE);
         sim.short_write_next_chunk(16 * PAGE_SIZE);
-        let f_ok = cache.open("short-ok", Some("v1".into()), BLOCK);
+        let f_ok = cache.open("short-ok", "v1", BLOCK);
         assert_eq!(exec.drive(f_ok.read(0..BLOCK, None)).unwrap(), data_ok);
         sim.run_until_idle();
         assert_eq!(
@@ -300,7 +300,7 @@ fn positive_short_chunk_writes_resume_tail_pages_and_write_zero_recovers() {
         // 2. Inject `short_write_next_chunk(0)` (`WriteZero`) on a second object: disk landing fails
         // cleanly without corrupting the cache or the already-persisted `short-ok` block!
         sim.short_write_next_chunk(0);
-        let f_zero = cache.open("short-zero", Some("v1".into()), BLOCK);
+        let f_zero = cache.open("short-zero", "v1", BLOCK);
         assert_eq!(exec.drive(f_zero.read(0..BLOCK, None)).unwrap(), data_zero);
         sim.run_until_idle();
 

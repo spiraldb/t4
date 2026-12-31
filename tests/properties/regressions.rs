@@ -117,7 +117,7 @@ fn regression_zero_byte_object() {
     // RemoteCache (memory-only & disk-backed).
     let source = SingleObjectSource::new(ObjectContent::new(1, 0));
     for (_dir, cache) in RegressionRunner::build_remote_caches(source, 1) {
-        let file = cache.open("empty", Some("v0".into()), 0);
+        let file = cache.open("empty", "v0", 0);
         assert!(file.try_read_memory(0..0).is_none());
         assert!(file.try_read_memory(0..1).is_none());
         block_on(async {
@@ -188,7 +188,7 @@ fn regression_exact_1mib_block_boundaries() {
         ];
 
         for (_dir, cache) in RegressionRunner::build_remote_caches(source, 2) {
-            let file = cache.open("boundary", Some("v1".into()), size);
+            let file = cache.open("boundary", "v1", size);
             block_on(async {
                 for range in &probe_ranges {
                     let expected = ByteRange::Bounded(range.clone()).resolve(size);
@@ -234,7 +234,7 @@ fn regression_caller_pins_exhaustion_and_interleaved_reads() {
             Arc::<SingleObjectSource>::clone(&source),
             memory_blocks,
         ) {
-            let file = cache.open("pins", Some("v1".into()), size);
+            let file = cache.open("pins", "v1", size);
             block_on(async {
                 let r0 = 137..(PAGE_SIZE + 513);
                 let r1 = (BLOCK_SIZE + 509)..(BLOCK_SIZE + PAGE_SIZE + 1001);

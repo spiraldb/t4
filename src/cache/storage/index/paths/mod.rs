@@ -24,41 +24,26 @@ use crate::io::sync::atomic::Ordering;
 use crate::io::sync::cooperative_yield;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(in crate::cache::storage) enum WriteNaming {
-    Existing,
-    PromotedProvisional,
-    Fresh,
-}
-
-impl WriteNaming {
-    #[cfg(test)]
-    pub(in crate::cache::storage) fn published_now(self) -> bool {
-        !matches!(self, Self::Existing)
-    }
-
-    #[inline]
-    pub(in crate::cache::storage) fn has_fresh_id(self) -> bool {
-        matches!(self, Self::Fresh)
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(in crate::cache) enum PathRetirementScope<S> {
+pub(in crate::cache) enum PathRetirementScope<#[cfg(any(unix, test, feature = "object-store"))] S> {
     All,
     #[cfg(any(unix, test, feature = "object-store"))]
     OnlyETag(S),
     #[cfg(any(unix, test, feature = "object-store"))]
     ExceptETag(S),
+    #[cfg(any(unix, test, feature = "object-store"))]
     ExceptVersion {
         e_tag: S,
         size: u64,
     },
 }
 
+#[cfg(not(any(unix, test, feature = "object-store")))]
+pub(in crate::cache) type PathRetirement<'a> = PathRetirementScope;
+#[cfg(any(unix, test, feature = "object-store"))]
 pub(in crate::cache) type PathRetirement<'a> = PathRetirementScope<&'a str>;
 
+#[cfg(unix)]
 impl<S: AsRef<str>> PathRetirementScope<S> {
-    #[cfg(unix)]
     pub(in crate::cache) fn as_ref(&self) -> PathRetirement<'_> {
         match self {
             Self::All => PathRetirementScope::All,
@@ -71,7 +56,6 @@ impl<S: AsRef<str>> PathRetirementScope<S> {
         }
     }
 
-    #[cfg(unix)]
     pub(in crate::cache) fn within_bounds(&self) -> bool {
         match self {
             Self::All => true,
@@ -80,19 +64,24 @@ impl<S: AsRef<str>> PathRetirementScope<S> {
             }
         }
     }
+}
 
+impl PathRetirement<'_> {
     fn matches(&self, entry: &FileEntry) -> bool {
         self.matches_meta(entry.e_tag(), entry.size)
     }
 
     pub(in crate::cache) fn matches_meta(&self, tag: &str, bytes: u64) -> bool {
+        #[cfg(not(any(unix, test, feature = "object-store")))]
+        let _ = (tag, bytes);
         match self {
             Self::All => true,
             #[cfg(any(unix, test, feature = "object-store"))]
-            Self::OnlyETag(e_tag) => tag == e_tag.as_ref(),
+            Self::OnlyETag(e_tag) => tag == *e_tag,
             #[cfg(any(unix, test, feature = "object-store"))]
-            Self::ExceptETag(e_tag) => tag != e_tag.as_ref(),
-            Self::ExceptVersion { e_tag, size } => tag != e_tag.as_ref() || bytes != *size,
+            Self::ExceptETag(e_tag) => tag != *e_tag,
+            #[cfg(any(unix, test, feature = "object-store"))]
+            Self::ExceptVersion { e_tag, size } => tag != *e_tag || bytes != *size,
         }
     }
 }
@@ -467,13 +456,8 @@ impl ProvisionalVersions {
     }
 
     #[cfg(feature = "object-store")]
-    fn complete_write(&mut self, path: &[u8], ticket: u64) -> Option<RetiredVersions> {
-        if !self.admissions.complete(path, ticket) {
-            return None;
-        }
-        let mut retired = RetiredVersions::default();
-        self.forget_with(path, PathRetirement::All, |id| retired.push(id));
-        Some(retired)
+    fn complete_write(&mut self, path: &[u8], ticket: u64) -> bool {
+        self.admissions.complete(path, ticket)
     }
 
     #[cfg_attr(not(feature = "object-store"), allow(unused_variables))]
@@ -808,75 +792,6 @@ impl PathTable {
         FileVersion::named(entry.id, size)
     }
 
-    /// Names `path` at `(e_tag, size)` for a committed write, coalescing with any matching
-    /// in-flight provisional read while returning superseded committed and provisional
-    /// `FileVersionId`s so their blocks and disk log entries can be retired immediately
-    /// (including when `FileVersionId`s are exhausted).
-    #[expect(
-        clippy::expect_used,
-        reason = "The lock serializes version allocation for a cacheable path."
-    )]
-    pub(in crate::cache::storage) fn name_for_write(
-        &self,
-        path: &[u8],
-        e_tag: &str,
-        size: u64,
-    ) -> (
-        Result<(FileVersion, WriteNaming), UncacheableObject>,
-        RetiredVersions,
-    ) {
-        assert!(
-            size <= FileVersion::MAX_SIZE,
-            "size {size} exceeds FileVersion::MAX_SIZE; check PathTable::cacheable first"
-        );
-        let mut provisional = self.lock_provisional();
-        let mut retired = RetiredVersions::default();
-        let mut reused = provisional.take(path, |e| e.is_version(e_tag, size));
-        provisional.forget_with(path, PathRetirement::ExceptVersion { e_tag, size }, |id| {
-            retired.push(id);
-        });
-        if reused.is_none() && self.next_id() >= FileVersionId::LIMIT {
-            if let Some(version) = self.find(path, e_tag, size) {
-                return (Ok((version, WriteNaming::Existing)), retired);
-            }
-            if let Some(previous) = self.paths.remove(path) {
-                retired.push(previous.id);
-            }
-            return (Err(UncacheableObject::VersionIdsExhausted), retired);
-        }
-
-        let mut published = None;
-        let existing = retired.record(self.paths.mutate(
-            path,
-            |stored_size, stored| Self::match_version(*stored_size, stored, e_tag, size),
-            |_| {
-                let (entry, naming) = match reused.take() {
-                    Some(entry) => (entry, WriteNaming::PromotedProvisional),
-                    None => {
-                        let id = self
-                            .mint_id()
-                            .expect("the provisional lock serializes ID allocation");
-                        (FileEntry::new(id, path, e_tag, size), WriteNaming::Fresh)
-                    }
-                };
-                entry.touch();
-                published = Some((entry.id, naming));
-                entry
-            },
-        ));
-        drop(provisional);
-        if let Some(version) = existing {
-            if let Some(unused) = reused {
-                retired.push(unused.id);
-            }
-            return (Ok((version, WriteNaming::Existing)), retired);
-        }
-        let (id, naming) = published.expect("a path mutation publishes or reuses a version");
-        let version =
-            FileVersion::named(id, size).expect("size checked against FileVersion::MAX_SIZE");
-        (Ok((version, naming)), retired)
-    }
-
     #[cfg(all(test, feature = "object-store"))]
     pub(in crate::cache::storage) fn write_admission_tracks(&self) -> usize {
         self.lock_provisional().write_admission_tracks()
@@ -904,12 +819,43 @@ impl PathTable {
         size: u64,
         ticket: u64,
     ) -> Option<(Option<FileVersion>, RetiredVersions)> {
-        assert!(
-            size <= FileVersion::MAX_SIZE,
-            "size {size} exceeds FileVersion::MAX_SIZE; check PathTable::cacheable first"
-        );
         let mut provisional = self.lock_provisional();
-        let mut retired = provisional.complete_write(path, ticket)?;
+        if !provisional.complete_write(path, ticket) {
+            return None;
+        }
+        Some(self.replace_locked(&mut provisional, path, e_tag, size, None))
+    }
+
+    /// A committed write supersedes even a read with the same tag and size.
+    pub(in crate::cache::storage) fn replace_committed(
+        &self,
+        path: &[u8],
+        e_tag: &str,
+        size: u64,
+        other_key: Option<&[u8]>,
+    ) -> (Result<FileVersion, UncacheableObject>, RetiredVersions) {
+        let (version, retired) =
+            self.replace_locked(&mut self.lock_provisional(), path, e_tag, size, other_key);
+        (
+            version.ok_or(UncacheableObject::VersionIdsExhausted),
+            retired,
+        )
+    }
+
+    fn replace_locked(
+        &self,
+        provisional: &mut ProvisionalVersions,
+        path: &[u8],
+        e_tag: &str,
+        size: u64,
+        other_key: Option<&[u8]>,
+    ) -> (Option<FileVersion>, RetiredVersions) {
+        assert!(size <= FileVersion::MAX_SIZE);
+        let mut retired = RetiredVersions::default();
+        if let Some(key) = other_key {
+            self.forget_locked(provisional, key, PathRetirement::All, &mut retired);
+        }
+        provisional.forget_with(path, PathRetirement::All, |id| retired.push(id));
         let version = match self.mint_id() {
             Some(id) => {
                 let entry = FileEntry::new(id, path, e_tag, size);
@@ -924,8 +870,7 @@ impl PathTable {
                 None
             }
         };
-        drop(provisional);
-        Some((version, retired))
+        (version, retired)
     }
 
     /// Resolves a read without replacing an existing committed version in `paths`: if `(e_tag,
@@ -999,6 +944,20 @@ impl PathTable {
         self.lock_provisional().release(path, e_tag, version);
     }
 
+    /// An uncached write invalidates both keys before any new read can stage a version.
+    pub(in crate::cache::storage) fn forget_committed(
+        &self,
+        path: &[u8],
+        other: Option<&[u8]>,
+    ) -> RetiredVersions {
+        let mut retired = RetiredVersions::default();
+        let mut provisional = self.lock_provisional();
+        for key in other.into_iter().chain([path]) {
+            self.forget_locked(&mut provisional, key, PathRetirement::All, &mut retired);
+        }
+        retired
+    }
+
     /// Retires matching committed and in-flight provisional entries for `path`, returning their
     /// `FileVersionId`s so callers can reclaim any cached blocks and log disk chunk frees.
     #[cfg(any(unix, test, feature = "object-store"))]
@@ -1008,17 +967,26 @@ impl PathTable {
         scope: PathRetirement<'_>,
     ) -> RetiredVersions {
         let mut retired = RetiredVersions::default();
-        let mut provisional = self.lock_provisional();
+        self.forget_locked(&mut self.lock_provisional(), path, scope, &mut retired);
+        retired
+    }
+
+    fn forget_locked(
+        &self,
+        provisional: &mut ProvisionalVersions,
+        path: &[u8],
+        scope: PathRetirement<'_>,
+        retired: &mut RetiredVersions,
+    ) {
         let removed = match scope {
             PathRetirement::All => self.paths.remove(path),
+            #[cfg(any(unix, test, feature = "object-store"))]
             _ => self.paths.remove_if(path, |entry| scope.matches(entry)),
         };
         provisional.forget_with(path, scope, |id| retired.push(id));
-        drop(provisional);
         if let Some(removed) = removed {
             retired.push(removed.id);
         }
-        retired
     }
 
     /// Retires every committed and provisional path mapping, returning all retired `FileVersionId`s.
@@ -1050,10 +1018,11 @@ impl PathTable {
         size: u64,
     ) -> Result<FileVersion, UncacheableObject> {
         let e_tag = Self::cacheable(path, e_tag, size)?;
-        Ok(match self.find(path, e_tag, size) {
-            Some(version) => version,
-            None => self.name(path, e_tag, size).0,
-        })
+        let (version, staged) = self.stage_read(path, e_tag, size)?;
+        if staged {
+            self.commit_provisional(path, e_tag, version);
+        }
+        Ok(version)
     }
 
     #[cfg(test)]
@@ -1062,10 +1031,9 @@ impl PathTable {
         path: &[u8],
         e_tag: &str,
         size: u64,
-    ) -> (FileVersion, bool) {
-        let (outcome, _) = self.name_for_write(path, e_tag, size);
-        let (version, naming) = outcome.unwrap();
-        (version, naming.published_now())
+    ) -> (FileVersion, RetiredVersions) {
+        let (version, retired) = self.replace_committed(path, e_tag, size, None);
+        (version.unwrap(), retired)
     }
 
     #[cfg(any(unix, feature = "object-store"))]

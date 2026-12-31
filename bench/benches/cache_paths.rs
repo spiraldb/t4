@@ -310,8 +310,8 @@ impl RemoteWarmFixture {
             .with_disk_file(dir.path().join("t4.cache"), POOLED_FIXTURE_CAPACITY_BYTES)
             .build()
             .unwrap();
-        let versioned = cache.open("hot", Some("v1".into()), FILE_BYTES);
-        let immutable = cache.open("hot", None, FILE_BYTES);
+        let versioned = cache.open("hot", "v1", FILE_BYTES);
+        let immutable = cache.open("hot", t4::ObjectVersion::Immutable, FILE_BYTES);
         block_on(versioned.read(0..FILE_BYTES, None)).unwrap();
         block_on(immutable.read(0..FILE_BYTES, None)).unwrap();
         assert!(
@@ -934,11 +934,10 @@ impl RemoteWriteThroughFixture {
 
     fn admit_and_try_read(&self, version: String) {
         let len = self.payload.len() as u64;
-        let file = block_on(self.cache.admit_committed(
-            "wt",
-            Some(version),
-            [self.payload.clone()],
-        ));
+        let file = block_on(
+            self.cache
+                .admit_committed("wt", version, [self.payload.clone()]),
+        );
         let bytes = file.try_read_memory(0..len).unwrap();
         WarmFixture::assert_aligned(&bytes, 0, len);
         divan::black_box(bytes);

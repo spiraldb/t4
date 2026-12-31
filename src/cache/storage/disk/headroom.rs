@@ -657,7 +657,7 @@ mod tests {
                 }
                 let constrained = DriveHeadroom::KEEP_FREE - BLOCK_SIZE_U64;
                 for path in ["a", "b", "b"] {
-                    let file = cache.open(path, Some("v1".into()), BLOCK_SIZE_U64);
+                    let file = cache.open(path, "v1", BLOCK_SIZE_U64);
                     let bytes = file.read(0..BLOCK_SIZE_U64, None).await.unwrap();
                     assert!(bytes.iter().all(|&byte| byte == path.as_bytes()[0]));
                     if fail_first && path == "a" {

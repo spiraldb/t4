@@ -758,7 +758,7 @@ fn disk_failure_cancels_a_stalled_client_get_and_keeps_the_session_usable() {
             .configure(RemoteCache::builder(Arc::<StalledGet>::clone(&remote)))
             .build()
             .unwrap();
-        let file = client.open("mixed", meta.e_tag.clone(), meta.size);
+        let file = client.open("mixed", meta.e_tag.as_deref().unwrap(), meta.size);
         let (done, result) = mpsc::channel();
         let reader = thread::spawn(move || {
             done.send(block_on(file.read(0..2 * MIB, None))).unwrap();

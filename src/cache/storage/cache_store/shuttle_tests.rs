@@ -145,7 +145,7 @@ fn spawn_retire(cache: &Arc<ObjectCache>) -> thread::JoinHandle<()> {
         thread::yield_now();
         cache
             .tiers
-            .resolve_for_write(b"a", "v2", FILE_SIZE)
+            .replace_committed(b"a", "v2", FILE_SIZE)
             .unwrap();
     })
 }
@@ -211,7 +211,7 @@ fn retirement_rejects_late_memory_and_unlogged_disk_publications() {
         block_on(cache.take_fetched(&mut read, 0..FILE_SIZE, &contents(old.path))).unwrap();
         pause.wait_until_started();
         let tiers = &cache.tiers;
-        tiers.resolve_for_write(b"a", "v2", FILE_SIZE).unwrap();
+        tiers.replace_committed(b"a", "v2", FILE_SIZE).unwrap();
         pause.resume();
         cache.wait_for_disk_writes();
         assert_eq!(location(&cache, &old), None);

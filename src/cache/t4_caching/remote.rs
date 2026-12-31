@@ -7,6 +7,7 @@ use futures_util::future::BoxFuture;
 
 use super::Cache;
 use super::CacheBuilder;
+use crate::ObjectVersion;
 use crate::cache::CachePath;
 use crate::cache::network::RangeReader;
 use crate::cache::network::RemoteByteStream;
@@ -30,7 +31,7 @@ use crate::io::sync::Arc;
 #[async_trait]
 pub trait RemoteStorage: Send + Sync {
     /// Return exactly the requested bytes in order. If the version differs,
-    /// return an error. For immutable paths, T4 passes `None`.
+    /// return an error. For immutable and uncached reads, T4 passes `None`.
     ///
     /// Returned streams must produce pieces independently without blocking on
     /// earlier `Bytes` pieces being dropped: T4 may retain received chunks
@@ -82,19 +83,18 @@ impl RemoteCache {
         })
     }
 
-    /// This call sends no HEAD request. With `None`, the caller promises that
-    /// the path always names the same bytes, even after a restart.
-    /// The `ObjectStore` adapter bypasses the cache for objects that lack an ETag.
-    ///
-    /// Paths up to 1024 bytes are cached when versioned, or 1023 bytes when
-    /// `version` is `None` (one byte is reserved for the immutable key prefix),
-    /// and versions up to 1024 bytes are cached. Longer paths or versions
-    /// bypass the cache and read straight from [`RemoteStorage`].
-    pub fn open(&self, path: impl Into<String>, version: Option<String>, size: u64) -> RemoteFile {
+    /// Open a file with caller-supplied metadata. This call sends no HEAD request.
+    /// [`ObjectVersion`] defines the tag and path limits and the contract for untagged files.
+    pub fn open(
+        &self,
+        path: impl Into<String>,
+        version: impl Into<ObjectVersion>,
+        size: u64,
+    ) -> RemoteFile {
         let path = path.into();
-        let immutable_key = version
-            .is_none()
-            .then(|| CachePath::encode_immutable(&path));
+        let version = version.into();
+        let immutable_key =
+            matches!(version, ObjectVersion::Immutable).then(|| CachePath::encode_immutable(&path));
         RemoteFile {
             direct_local_cache: self.inner.direct_local_cache(),
             cache: self.clone(),
@@ -134,38 +134,29 @@ impl RemoteCache {
         self.inner.wait_until_at_rest(timeout)
     }
 
-    /// Admits an object's bytes to the cache after the caller writes them to remote storage.
+    /// Admit the bytes of a committed write. Call this method only after remote storage
+    /// confirms the write. Pass the exact bytes in offset order.
     ///
-    /// Call this method only after remote storage confirms the write. Pass exactly the bytes
-    /// that the write committed under `version`. T4 serves these bytes as the object's
-    /// contents and does not check them against [`RemoteStorage`]. With `None`, the caller
-    /// makes the same promise as for [`open`](Self::open): the path always names the same bytes.
+    /// This call skips empty pieces and returns a file with the total size of the pieces.
+    /// It sends no request to [`RemoteStorage`]. The contract for [`ObjectVersion`] also
+    /// applies to this file.
     ///
-    /// `pieces` yields the object's bytes in offset order. This call skips empty pieces. It
-    /// returns the same [`RemoteFile`] as [`open`](Self::open), with the total length of the
-    /// pieces as the size. It sends no request to [`RemoteStorage`].
+    /// On the owner, a cacheable write replaces prior versions even if the tag and size match.
+    /// [`ObjectVersion::Uncached`] retires both keys and admits no blocks.
+    /// A shared client only calculates the file size.
     ///
-    /// A read of an admitted block does not call [`RemoteStorage::get`] until the cache evicts
-    /// the block or another version of `path` replaces this one.
-    /// [`RemoteFile::try_read_memory`] returns bytes only while every block in its range is in
-    /// memory. The placement policy or memory pressure can put a block on disk instead.
-    ///
-    /// Admission is best-effort. This call can admit only some blocks, or none, and it still
-    /// returns the file. For a cacheable `(path, Some(version), size)` on the owner, it also
-    /// replaces any other cached version of `path`. A later read fetches each missing block
-    /// from [`RemoteStorage`]. Causes include:
+    /// Admission is best-effort. A later read fetches missing blocks from [`RemoteStorage`].
+    /// The cache can skip blocks for these reasons.
     ///
     /// - The [`PlacementPolicy`](crate::policy::PlacementPolicy) bypasses or discards a block.
     /// - A read of the same block is already in flight.
     /// - `pieces` yields more than 16,384 non-empty pieces.
-    /// - The path, version, or total byte length exceeds the limits that [`open`](Self::open)
-    ///   caches (path > 1,024 bytes, or > 1,023 bytes when `version` is `None`; version > 1,024
-    ///   bytes; size > `FileVersion::MAX_SIZE`).
-    /// - This process is a client of a multiprocess shared cache. Only the owner admits blocks.
+    /// - The path or tag exceeds the limit for [`ObjectVersion`].
+    /// - The total size exceeds `FileVersion::MAX_SIZE`.
     pub async fn admit_committed(
         &self,
         path: impl Into<String>,
-        version: Option<String>,
+        version: impl Into<ObjectVersion>,
         pieces: impl IntoIterator<Item = Bytes>,
     ) -> RemoteFile {
         let mut file = self.open(path, version, 0);
@@ -173,9 +164,11 @@ impl RemoteCache {
             file.size = AdmittedPieces::sum_remaining(0, pieces.into_iter());
             return file;
         };
-        let (total_bytes, admitted) = {
+        let (total_bytes, admitted) = if file.version.is_cached() {
             let (key_path, tag) = file.key();
             AdmittedPieces::collect(key_path, tag, pieces)
+        } else {
+            (AdmittedPieces::sum_remaining(0, pieces.into_iter()), None)
         };
         file.size = total_bytes;
         if let Some(admitted) = admitted {
@@ -193,6 +186,8 @@ impl RemoteCache {
             if let Some(hint) = hint {
                 file.version_hint = hint;
             }
+        } else {
+            cache.forget_committed(file.path.as_bytes());
         }
         file
     }
@@ -288,7 +283,7 @@ pub struct RemoteFile {
     direct_local_cache: Option<Arc<ObjectCache>>,
     cache: RemoteCache,
     path: String,
-    version: Option<String>,
+    version: ObjectVersion,
     size: u64,
     immutable_key: Option<Vec<u8>>,
     version_hint: VersionHint,
@@ -320,8 +315,14 @@ impl RemoteFile {
         &self.path
     }
 
+    /// Return the version policy that the caller supplied for this file.
+    pub fn object_version(&self) -> &ObjectVersion {
+        &self.version
+    }
+
+    /// Return the explicit tag, or `None` for immutable and uncached files.
     pub fn version(&self) -> Option<&str> {
-        self.version.as_deref()
+        self.version.as_tag()
     }
 
     pub fn size(&self) -> u64 {
@@ -334,7 +335,7 @@ impl RemoteFile {
             self.immutable_key
                 .as_deref()
                 .unwrap_or(self.path.as_bytes()),
-            self.version.as_deref().unwrap_or_default(),
+            self.version().unwrap_or_default(),
         )
     }
 
@@ -350,6 +351,9 @@ impl RemoteFile {
     /// Read from local memory only. A miss or invalid range returns `None`.
     /// When `Some(bytes)` is returned, the bytes' address agrees with their file offset mod 4 KiB.
     pub fn try_read_memory(&self, range: Range<u64>) -> Option<Bytes> {
+        if !self.version.is_cached() {
+            return None;
+        }
         let range = self.bounded(range).ok()?;
         let cache = self.local_cache()?;
         let (path, tag) = self.key();
@@ -360,7 +364,9 @@ impl RemoteFile {
     /// offset mod 4 KiB.
     pub async fn read(&self, range: Range<u64>, intent: Option<ReadIntent>) -> RemoteResult<Bytes> {
         let range = self.bounded(range)?;
-        if let Some(cache) = self.local_cache() {
+        if self.version.is_cached()
+            && let Some(cache) = self.local_cache()
+        {
             let (path, tag) = self.key();
             if let Some(bytes) = cache.try_read_resident_block(
                 path,
@@ -390,6 +396,9 @@ impl RemoteFile {
         range: Range<u64>,
         intent: Option<ReadIntent>,
     ) -> RemoteResult<Bytes> {
+        if !self.version.is_cached() {
+            return self.cache.inner.fetch_direct(self, range).await;
+        }
         let (path, tag) = self.key();
         match self
             .cache
@@ -415,7 +424,7 @@ impl RangeReader for RemoteFile {
         self.cache
             .inner
             .storage
-            .get(&self.path, self.version.as_deref(), range)
+            .get(&self.path, self.version(), range)
             .await
     }
 

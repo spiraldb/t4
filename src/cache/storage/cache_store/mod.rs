@@ -29,6 +29,7 @@ use super::memory::MemoryPool;
 use super::persistence::LogBase;
 use super::persistence::VersionOnDisk;
 use crate::cache::BlockKey;
+use crate::cache::CachePath;
 use crate::cache::FileVersionId;
 use crate::cache::policy::PlacementPolicy;
 use crate::cache::policy::ReadIntent;
@@ -403,6 +404,10 @@ impl ObjectCache {
         self.tiers.retire_oversized_fetch(id, Some(path));
     }
 
+    pub(in crate::cache) fn forget_committed(&self, logical_path: &[u8]) {
+        self.tiers.forget_committed(logical_path);
+    }
+
     #[cfg(any(unix, feature = "object-store"))]
     pub(in crate::cache) fn forget_path(&self, path: &[u8], scope: PathRetirement<'_>) {
         self.tiers.forget_path(path, scope);
@@ -656,37 +661,47 @@ impl Tiers {
         Some(version)
     }
 
-    #[cfg(all(test, feature = "shuttle"))]
-    pub(super) fn resolve_for_write(
+    fn replace_committed(
         &self,
         path: &[u8],
         e_tag: &str,
         size: u64,
-    ) -> std::result::Result<(FileVersion, bool), UncacheableObject> {
-        self.resolve_write_with_hint(path, e_tag, size)
-            .map(|(version, fresh, _)| (version, fresh))
+    ) -> std::result::Result<(FileVersion, VersionHint), UncacheableObject> {
+        let e_tag = PathTable::cacheable(path, Some(e_tag), size)?;
+        // One lock covers both keys. Otherwise two writers can each retire the
+        // opposite key before either writer publishes its own version.
+        let other = CachePath::opposite_key(path);
+        let changes = self.changes_lock();
+        let (outcome, retired) = self
+            .paths
+            .replace_committed(path, e_tag, size, other.as_deref());
+        let resolved = outcome.map(|version| (version, self.paths.write_hint(version)));
+        self.retire_committed_locked(path, other.as_deref(), retired, changes);
+        resolved
     }
 
-    fn resolve_write_with_hint(
+    fn forget_committed(&self, logical_path: &[u8]) {
+        if logical_path.len() > PathTable::MAX_PATH_LEN {
+            return;
+        }
+        let other = CachePath::opposite_key(logical_path);
+        let changes = self.changes_lock();
+        let retired = self.paths.forget_committed(logical_path, other.as_deref());
+        self.retire_committed_locked(logical_path, other.as_deref(), retired, changes);
+    }
+
+    /// Both keys share one flush, even when the log alone still names a version.
+    fn retire_committed_locked(
         &self,
         path: &[u8],
-        e_tag: &str,
-        size: u64,
-    ) -> std::result::Result<(FileVersion, bool, VersionHint), UncacheableObject> {
-        let e_tag = PathTable::cacheable(path, Some(e_tag), size)?;
-        let mut changes = self.changes_lock();
-        self.adopt_matching(&mut changes, path, e_tag, size);
-        let (outcome, retired) = self.paths.name_for_write(path, e_tag, size);
-        let keep = outcome.ok().map(|(version, _)| version.id());
-        let resolved = outcome.map(|(version, naming)| {
-            (
-                version,
-                naming.has_fresh_id(),
-                self.paths.write_hint(version),
-            )
-        });
-        self.retire_path_locked(path, PathRetirement::All, keep, retired, changes);
-        resolved
+        other: Option<&[u8]>,
+        mut retired: RetiredVersions,
+        changes: ChangesGuard<'_>,
+    ) {
+        if let (Some(log), Some(key)) = (changes.log(), other) {
+            log.collect_path_with(key, PathRetirement::All, |id| retired.push_unique(id));
+        }
+        self.retire_path_locked(path, PathRetirement::All, None, retired, changes);
     }
 
     #[cfg(any(unix, feature = "object-store"))]

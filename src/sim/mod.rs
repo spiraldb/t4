@@ -1056,7 +1056,7 @@ mod tests {
                 .build()
                 .unwrap();
 
-            let file = cache.open("beta", Some("v1".into()), store.data.len() as u64);
+            let file = cache.open("beta", "v1", store.data.len() as u64);
             // Block 0 fills memory; block 1 spills block 0 to simulated disk.
             let mut cx = Context::from_waker(Waker::noop());
             let mut first = std::pin::pin!(file.read(0..4096, None));

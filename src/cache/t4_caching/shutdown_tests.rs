@@ -186,7 +186,7 @@ impl GatedDiskEvict {
         use std::task::Poll;
         use std::task::Waker;
 
-        let file = cache.open(key, Some("v1".into()), crate::cache::BLOCK_SIZE_U64);
+        let file = cache.open(key, "v1", crate::cache::BLOCK_SIZE_U64);
         let mut cx = Context::from_waker(Waker::noop());
         let mut fut = std::pin::pin!(file.read(0..4096, None));
         assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Ready(Ok(_))));
@@ -247,7 +247,7 @@ impl GatedDiskEvict {
             .build()
             .unwrap();
 
-        let warm = cache.open("warm", Some("v1".into()), mib);
+        let warm = cache.open("warm", "v1", mib);
         assert_eq!(block_on(warm.read(0..4096, None)).unwrap().len(), 4096);
         drop(warm);
         cache
@@ -366,7 +366,7 @@ fn threaded_os_shutdown_polled_from_disk_queue_waiter_and_dropping_last_cache_do
     let (writer_exit_tx, writer_exit_rx) = mpsc::channel();
     let (q1_entered_tx, _q1_entered_rx) = mpsc::channel();
     let (q1_release_tx, q1_release_rx) = mpsc::channel();
-    let f2 = cache.open("q-2", Some("v1".into()), mib);
+    let f2 = cache.open("q-2", "v1", mib);
     let mut fut2: BoxFuture<'static, ()> = Box::pin(async move {
         drop(f2.read(0..4096, None).await);
     });
@@ -509,7 +509,7 @@ fn threaded_os_concurrent_shutdown_poll_and_drop_under_task_mutex_does_not_deadl
         let mut cx = Context::from_waker(&waker);
 
         let task_guard = state.task_mutex.lock().unwrap();
-        let f2 = cache.open("q-2", Some("v1".into()), mib);
+        let f2 = cache.open("q-2", "v1", mib);
         let mut fut2 = Box::pin(f2.read(0..4096, None));
         assert!(fut2.as_mut().poll(&mut cx).is_pending());
         drop(fut2);
@@ -535,7 +535,7 @@ fn threaded_os_concurrent_shutdown_poll_and_drop_under_task_mutex_does_not_deadl
         let mut cx = Context::from_waker(&waker);
 
         let task_guard = state.task_mutex.lock().unwrap();
-        let f2 = cache.open("q-2", Some("v1".into()), mib);
+        let f2 = cache.open("q-2", "v1", mib);
         let mut fut2 = Box::pin(f2.read(0..4096, None));
         assert!(fut2.as_mut().poll(&mut cx).is_pending());
 
@@ -605,7 +605,7 @@ fn threaded_os_writer_panic_unblocks_waiting_read_shutdown_and_drop() {
             .build()
             .unwrap();
 
-        let warm = cache.open("warm", Some("v1".into()), mib);
+        let warm = cache.open("warm", "v1", mib);
         assert_eq!(block_on(warm.read(0..4096, None)).unwrap().len(), 4096);
         drop(warm);
         cache
@@ -628,7 +628,7 @@ fn threaded_os_writer_panic_unblocks_waiting_read_shutdown_and_drop() {
         let (read_wake_tx, read_wake_rx) = mpsc::channel();
         let read_waker = Waker::from(Arc::new(SignalWake(read_wake_tx)));
         let mut read_cx = Context::from_waker(&read_waker);
-        let f2 = cache.open("q-2", Some("v1".into()), mib);
+        let f2 = cache.open("q-2", "v1", mib);
         let mut fut2 = Box::pin(f2.read(0..4096, None));
         assert!(fut2.as_mut().poll(&mut read_cx).is_pending());
 
@@ -661,7 +661,7 @@ fn threaded_os_writer_panic_unblocks_waiting_read_shutdown_and_drop() {
 
         // Reading a brand-new path after `on_admit` panicked must succeed without encountering
         // a poisoned `PersistenceLog` mutex.
-        let post_panic = cache.open("after-on-admit-panic", Some("v1".into()), mib);
+        let post_panic = cache.open("after-on-admit-panic", "v1", mib);
         assert_eq!(
             block_on(post_panic.read(0..4096, None)).unwrap(),
             data.slice(0..4096)
@@ -712,14 +712,14 @@ fn threaded_os_writer_panic_unblocks_waiting_read_shutdown_and_drop() {
         let panic_read_flag = Arc::new(PanicWake(AtomicBool::new(false)));
         let panic_read_waker = Waker::from(Arc::clone(&panic_read_flag));
         let mut panic_read_cx = Context::from_waker(&panic_read_waker);
-        let f2 = cache.open("q-2", Some("v1".into()), mib);
+        let f2 = cache.open("q-2", "v1", mib);
         let mut fut2 = std::pin::pin!(f2.read(0..4096, None));
         assert!(fut2.as_mut().poll(&mut panic_read_cx).is_pending());
 
         let (sibling_read_tx, sibling_read_rx) = mpsc::channel();
         let sibling_read_waker = Waker::from(Arc::new(SignalWake(sibling_read_tx)));
         let mut sibling_read_cx = Context::from_waker(&sibling_read_waker);
-        let f3 = cache.open("q-3", Some("v1".into()), mib);
+        let f3 = cache.open("q-3", "v1", mib);
         let mut fut3 = std::pin::pin!(f3.read(0..4096, None));
         assert!(fut3.as_mut().poll(&mut sibling_read_cx).is_pending());
 
@@ -776,7 +776,7 @@ fn threaded_os_writer_panic_unblocks_waiting_read_shutdown_and_drop() {
             .build()
             .unwrap();
 
-        let warm = cache.open("warm-sync", Some("v1".into()), mib);
+        let warm = cache.open("warm-sync", "v1", mib);
         assert_eq!(
             block_on(warm.read(0..4096, None)).unwrap(),
             data.slice(0..4096)
@@ -790,7 +790,7 @@ fn threaded_os_writer_panic_unblocks_waiting_read_shutdown_and_drop() {
             .wait_for_disk_writes();
 
         panic_flag.store(true, Ordering::Release);
-        let f = cache.open("boom", Some("v1".into()), mib);
+        let f = cache.open("boom", "v1", mib);
         assert_eq!(
             block_on(f.read(0..4096, None)).unwrap(),
             data.slice(0..4096)
@@ -806,7 +806,7 @@ fn threaded_os_writer_panic_unblocks_waiting_read_shutdown_and_drop() {
 
         let (done_tx, done_rx) = mpsc::channel();
         std::thread::spawn(move || {
-            let post = cache.open("after-boom-before-drop", Some("v1".into()), mib);
+            let post = cache.open("after-boom-before-drop", "v1", mib);
             drop(block_on(post.read(0..4096, None)).unwrap());
             drop(post);
             drop(cache);
@@ -866,7 +866,7 @@ fn disk_writer_panic_returns_memory_victims_to_policy_without_double_panic() {
         // 1. Place `"a"` explicitly on the sole disk chunk (`Admit::Disk`) and `"b"` on the
         // sole memory chunk (`Admit::Memory`), so both 1-chunk tiers are deterministically full.
         for key in ["a", "b"] {
-            let f = cache.open(key, Some("v1".into()), mib);
+            let f = cache.open(key, "v1", mib);
             assert_eq!(
                 block_on(f.read(0..4096, None)).unwrap(),
                 data.slice(0..4096)
@@ -884,7 +884,7 @@ fn disk_writer_panic_returns_memory_victims_to_policy_without_double_panic() {
 
         // Reading `c` picks memory victim `b` into `PendingDisk`; `write_disk_batch` panics in
         // `pick_disk_victims` and returns `b` to `ClockPolicy` without double-panicking!
-        let fc = cache.open("c", Some("v1".into()), mib);
+        let fc = cache.open("c", "v1", mib);
         assert_eq!(
             block_on(fc.read(0..4096, None)).unwrap(),
             data.slice(0..4096)
@@ -893,7 +893,7 @@ fn disk_writer_panic_returns_memory_victims_to_policy_without_double_panic() {
 
         // Now with the disk writer panicked, reading `d` must still evict the returned memory
         // chunk and admit `d` into memory!
-        let fd = cache.open("d", Some("v1".into()), mib);
+        let fd = cache.open("d", "v1", mib);
         assert_eq!(
             block_on(fd.read(0..4096, None)).unwrap(),
             data.slice(0..4096)
@@ -918,7 +918,7 @@ fn blocked_landing_waker_does_not_stall_independent_shutdown() {
     let hold_guard = landing_state.task_mutex.lock().unwrap();
     let mut landing_cx = Context::from_waker(&landing_waker);
 
-    let f2 = cache.open("q-2", Some("v1".into()), mib);
+    let f2 = cache.open("q-2", "v1", mib);
     let mut fut2 = Box::pin(f2.read(0..4096, None));
     assert!(fut2.as_mut().poll(&mut landing_cx).is_pending());
 
@@ -968,8 +968,8 @@ fn post_shutdown_reads_serve_hits_without_growing_sealed_persistence_log() {
         .build()
         .unwrap();
 
-    let ram = cache.open("ram-file", Some("v1".into()), mib);
-    let disk = cache.open("disk-file", Some("v1".into()), mib);
+    let ram = cache.open("ram-file", "v1", mib);
+    let disk = cache.open("disk-file", "v1", mib);
     assert_eq!(
         block_on(ram.read(0..4096, None)).unwrap(),
         data.slice(0..4096)
@@ -1011,7 +1011,7 @@ fn post_shutdown_reads_serve_hits_without_growing_sealed_persistence_log() {
         "post-shutdown RAM and disk hits must trigger 0 remote fetches"
     );
     for i in 0..16u32 {
-        let fresh = cache.open(format!("post-shutdown-{i}"), Some("v1".into()), mib);
+        let fresh = cache.open(format!("post-shutdown-{i}"), "v1", mib);
         assert_eq!(
             block_on(fresh.read(0..4096, None)).unwrap(),
             data.slice(0..4096)
@@ -1046,7 +1046,7 @@ fn post_shutdown_reads_serve_hits_without_growing_sealed_persistence_log() {
         .with_direct_io(false)
         .build()
         .unwrap();
-    let warmed = reopened.open("disk-file", Some("v1".into()), mib);
+    let warmed = reopened.open("disk-file", "v1", mib);
     assert_eq!(
         block_on(warmed.read(0..4096, None)).unwrap(),
         data.slice(0..4096)

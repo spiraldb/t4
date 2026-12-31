@@ -5,6 +5,44 @@
 use super::*;
 
 #[test]
+fn uncacheable_commit_flushes_both_namespaces_in_one_log_append() {
+    for version in [t4::ObjectVersion::Uncached, "v".repeat(1025).into()] {
+        let sim = Simulation::new(19);
+        let store = ReferenceStore::new(
+            [None, Some(String::new())].map(|tag| ("p".into(), tag, Bytes::from_static(b"old"))),
+        );
+        let build = || {
+            RemoteCache::builder(Arc::<ReferenceStore>::clone(&store))
+                .with_memory_capacity(BLOCK)
+                .with_disk_file("disk.cache", 4 * BLOCK)
+                .with_log_file("t4.log")
+                .with_placement_policy(|sizes| FixedPlacementPolicy::new(sizes, Admit::Disk))
+                .with_simulation(&sim)
+                .build()
+                .unwrap()
+        };
+        {
+            let cache = build();
+            for key in [t4::ObjectVersion::Immutable, "".into()] {
+                let file = cache.open("p", key, 3);
+                assert_eq!(pollster::block_on(file.read(0..3, None)).unwrap(), "old");
+            }
+            pollster::block_on(cache.shutdown()).unwrap();
+        }
+        let cache = build();
+        assert_eq!(cache.check_at_rest().unwrap().len(), 2);
+        let before = sim.io_stats().log_appends();
+        pollster::block_on(cache.admit_committed("p", version, [Bytes::from_static(b"new")]));
+        assert_eq!(sim.io_stats().log_appends() - before, 1);
+        sim.crash_process();
+        drop(cache);
+        let reopened = build();
+        assert!(reopened.check_at_rest().unwrap().is_empty());
+        pollster::block_on(reopened.shutdown()).unwrap();
+    }
+}
+
+#[test]
 fn log_append_eio_and_torn_tail_invalidate_the_entire_log() {
     for tear_mode in [false, true] {
         let sim = Simulation::new(17 + u64::from(tear_mode));
@@ -31,11 +69,11 @@ fn log_append_eio_and_torn_tail_invalidate_the_entire_log() {
         let cache = build();
         pollster::block_on(async {
             // Batch 1 (`f0`): written to disk; its Add sits in LogAppend.pending until next batch flush.
-            let f0 = cache.open("f0", Some("v1".into()), BLOCK);
+            let f0 = cache.open("f0", "v1", BLOCK);
             assert_eq!(f0.read(0..4096, None).await.unwrap(), data0.slice(0..4096));
 
             // Batch 2 (`f1`): flushes `f0`'s Path+Add cleanly to `t4.log`, then writes `f1`.
-            let f1 = cache.open("f1", Some("v1".into()), BLOCK);
+            let f1 = cache.open("f1", "v1", BLOCK);
             assert_eq!(f1.read(0..4096, None).await.unwrap(), data1.slice(0..4096));
             assert!(sim.file_size("t4.log").unwrap() > 0);
 
@@ -46,7 +84,7 @@ fn log_append_eio_and_torn_tail_invalidate_the_entire_log() {
                 sim.fail_next_log_append(io::ErrorKind::Other);
             }
 
-            let f2 = cache.open("f2", Some("v1".into()), BLOCK);
+            let f2 = cache.open("f2", "v1", BLOCK);
             assert_eq!(f2.read(0..4096, None).await.unwrap(), data2.slice(0..4096));
 
             assert_eq!(sim.file_size("t4.log").unwrap(), 0);
@@ -67,12 +105,12 @@ fn log_append_eio_and_torn_tail_invalidate_the_entire_log() {
         store.reset_gets();
         let reopened = build();
         pollster::block_on(async {
-            let f0 = reopened.open("f0", Some("v1".into()), BLOCK);
+            let f0 = reopened.open("f0", "v1", BLOCK);
             assert_eq!(f0.read(0..4096, None).await.unwrap(), data0.slice(0..4096));
             assert_eq!(store.gets(), 1);
-            let f1 = reopened.open("f1", Some("v1".into()), BLOCK);
+            let f1 = reopened.open("f1", "v1", BLOCK);
             assert_eq!(f1.read(0..4096, None).await.unwrap(), data1.slice(0..4096));
-            let f2 = reopened.open("f2", Some("v1".into()), BLOCK);
+            let f2 = reopened.open("f2", "v1", BLOCK);
             assert_eq!(f2.read(0..4096, None).await.unwrap(), data2.slice(0..4096));
             reopened.shutdown().await.unwrap();
         });
@@ -101,7 +139,7 @@ fn kill_during_append_keeps_only_complete_records() {
             .unwrap()
     };
     let read = |cache: &RemoteCache, name: &str| {
-        let file = cache.open(name, Some("v1".into()), BLOCK);
+        let file = cache.open(name, "v1", BLOCK);
         assert_eq!(
             exec.drive(file.read(0..BLOCK, None)).unwrap(),
             store.expected(name, Some("v1"), 0..BLOCK)
@@ -162,8 +200,8 @@ fn lifecycles_clean_shutdown_vs_process_crash_vs_host_reboot() {
     // 1) Clean shutdown lifecycle: persists b0 and b1; reopen serves both with 0 remote GETs.
     {
         let cache = build();
-        let f0 = cache.open("b0", Some("v1".into()), BLOCK);
-        let f1 = cache.open("b1", Some("v1".into()), BLOCK);
+        let f0 = cache.open("b0", "v1", BLOCK);
+        let f1 = cache.open("b1", "v1", BLOCK);
         assert_eq!(
             exec.drive(f0.read(0..4096, None)).unwrap(),
             data0.slice(0..4096)
@@ -179,8 +217,8 @@ fn lifecycles_clean_shutdown_vs_process_crash_vs_host_reboot() {
     store.reset_gets();
     let cache_before_crash = build();
     {
-        let f0 = cache_before_crash.open("b0", Some("v1".into()), BLOCK);
-        let f1 = cache_before_crash.open("b1", Some("v1".into()), BLOCK);
+        let f0 = cache_before_crash.open("b0", "v1", BLOCK);
+        let f1 = cache_before_crash.open("b1", "v1", BLOCK);
         assert_eq!(
             exec.drive(f0.read(0..4096, None)).unwrap(),
             data0.slice(0..4096)
@@ -192,7 +230,7 @@ fn lifecycles_clean_shutdown_vs_process_crash_vs_host_reboot() {
         assert_eq!(store.gets(), 0, "clean shutdown must persist b0 and b1");
 
         // 2) Process crash (SIGKILL) mid-flight while b2's disk write is still pending in SimDriver.
-        let f2 = cache_before_crash.open("b2", Some("v1".into()), BLOCK);
+        let f2 = cache_before_crash.open("b2", "v1", BLOCK);
         assert_eq!(
             exec.drive(f2.read(0..4096, None)).unwrap(),
             data2.slice(0..4096)
@@ -218,9 +256,9 @@ fn lifecycles_clean_shutdown_vs_process_crash_vs_host_reboot() {
     drop(cache_before_crash);
 
     {
-        let f0 = cache_after_crash.open("b0", Some("v1".into()), BLOCK);
-        let f1 = cache_after_crash.open("b1", Some("v1".into()), BLOCK);
-        let f2 = cache_after_crash.open("b2", Some("v1".into()), BLOCK);
+        let f0 = cache_after_crash.open("b0", "v1", BLOCK);
+        let f1 = cache_after_crash.open("b1", "v1", BLOCK);
+        let f2 = cache_after_crash.open("b2", "v1", BLOCK);
         assert_eq!(
             exec.drive(f0.read(0..4096, None)).unwrap(),
             data0.slice(0..4096)
@@ -252,7 +290,7 @@ fn lifecycles_clean_shutdown_vs_process_crash_vs_host_reboot() {
     store.reset_gets();
     {
         let cache_after_reboot = build();
-        let f0 = cache_after_reboot.open("b0", Some("v1".into()), BLOCK);
+        let f0 = cache_after_reboot.open("b0", "v1", BLOCK);
         assert_eq!(
             exec.drive(f0.read(0..4096, None)).unwrap(),
             data0.slice(0..4096)
@@ -268,7 +306,7 @@ fn lifecycles_clean_shutdown_vs_process_crash_vs_host_reboot() {
     // 4) Process crash while `shutdown().await` is pending in manual mode wakes shutdown cleanly
     // with BrokenPipe without corrupting or flushing the log.
     let cache_mid_shutdown = build();
-    let f1 = cache_mid_shutdown.open("b1", Some("v1".into()), BLOCK);
+    let f1 = cache_mid_shutdown.open("b1", "v1", BLOCK);
     assert_eq!(
         exec.drive(f1.read(0..4096, None)).unwrap(),
         data1.slice(0..4096)
@@ -339,13 +377,13 @@ fn stale_writer_resumed_across_reboot_in_queue_waker_does_not_consume_next_boot_
             .unwrap()
     };
     let cache = build();
-    let f0 = cache.open("p0", Some("v1".into()), BLOCK);
+    let f0 = cache.open("p0", "v1", BLOCK);
     assert!(
         std::pin::pin!(f0.read(0..4096, None))
             .poll(&mut Context::from_waker(Waker::noop()))
             .is_ready()
     );
-    let f1 = cache.open("p1", Some("v1".into()), BLOCK);
+    let f1 = cache.open("p1", "v1", BLOCK);
     let mut fut1 = std::pin::pin!(f1.read(0..4096, None));
     let sim_cb = sim.clone();
     let (_state, waker) = TestWaker::with_callback(move || {
@@ -363,7 +401,7 @@ fn stale_writer_resumed_across_reboot_in_queue_waker_does_not_consume_next_boot_
 
     let fresh = build();
     sim.set_manual_stepping(false);
-    let fresh_file = fresh.open("p0", Some("v1".into()), BLOCK);
+    let fresh_file = fresh.open("p0", "v1", BLOCK);
     pollster::block_on(fresh_file.read(0..4096, None)).unwrap();
     assert!(
         pollster::block_on(fresh.shutdown()).is_err(),
@@ -408,7 +446,7 @@ fn bounded_paths_online_compaction_crash_and_warm_recovery() {
     let mut compactions = 0usize;
 
     for (name, _, expected) in &entries {
-        let f = cache.open(name.as_str(), Some("v1".into()), BLOCK);
+        let f = cache.open(name.as_str(), "v1", BLOCK);
         let got = exec.drive(f.read(0..BLOCK, None)).unwrap();
         assert_eq!(&got, expected);
         sim.run_until_idle();
@@ -442,7 +480,7 @@ fn bounded_paths_online_compaction_crash_and_warm_recovery() {
     let mut warm_hits = 0usize;
     for (name, _, expected) in &entries[OBJECTS - 4..OBJECTS - 1] {
         let before = store.gets();
-        let f = reopened.open(name.as_str(), Some("v1".into()), BLOCK);
+        let f = reopened.open(name.as_str(), "v1", BLOCK);
         let got = exec.drive(f.read(0..BLOCK, None)).unwrap();
         assert_eq!(&got, expected);
         if store.gets() == before {
@@ -456,7 +494,7 @@ fn bounded_paths_online_compaction_crash_and_warm_recovery() {
         store.gets() - gets_before
     );
     let (last_name, _, last_expected) = &entries[OBJECTS - 1];
-    let f_last = reopened.open(last_name.as_str(), Some("v1".into()), BLOCK);
+    let f_last = reopened.open(last_name.as_str(), "v1", BLOCK);
     assert_eq!(
         exec.drive(f_last.read(0..BLOCK, None)).unwrap(),
         *last_expected

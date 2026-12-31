@@ -301,14 +301,16 @@ impl Retirement {
         let (new, retired) = match self {
             Self::Forget => (None, paths.forget(b"a", PathRetirement::All)),
             Self::Fresh | Self::Promoted => {
-                let (outcome, retired) = paths.name_for_write(b"a", "new", 64);
-                let version = outcome.unwrap().0;
-                if let Some(staged) = staged {
-                    assert_eq!(version, staged);
-                    assert!(version.id() < other.id());
+                let (version, retired) = if let Some(staged) = staged {
+                    let (committed, retired) = paths.commit_provisional(b"a", "new", staged);
+                    assert!(committed);
+                    assert!(staged.id() < other.id());
+                    (staged, retired)
                 } else {
-                    assert!(version.id() > other.id());
-                }
+                    let (fresh, retired) = paths.name(b"a", "new", 64);
+                    assert!(fresh.id() > other.id());
+                    (fresh, retired)
+                };
                 (Some(version), retired)
             }
         };
