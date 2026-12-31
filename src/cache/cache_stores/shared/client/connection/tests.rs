@@ -27,7 +27,6 @@ use crate::io::test_schedule::TestSchedule;
 impl Default for CallTable {
     fn default() -> Self {
         Self {
-            #[cfg(feature = "object-store")]
             retirements: ClientRetirements::new(16),
             relay: Arc::new(WakerRelay::new("t4-ipc-waker")),
             #[cfg(not(feature = "shuttle"))]
@@ -434,15 +433,9 @@ fn a_lent_span_keeps_its_bytes_for_the_owner_past_the_connection() {
         let region = ClientRegion::make().unwrap();
         let descriptor = region.descriptor().try_clone_to_owned().unwrap();
         let owner_region = OwnerRegion::accept(descriptor).unwrap();
-        let connection = OwnerConnection::start(
-            socket,
-            frames,
-            Some(region),
-            #[cfg(feature = "object-store")]
-            ClientRetirements::new(16),
-            1,
-        )
-        .unwrap();
+        let connection =
+            OwnerConnection::start(socket, frames, Some(region), ClientRetirements::new(16), 1)
+                .unwrap();
 
         // Keep the loan above the hot prefix so an early release still punches it on Linux.
         let _hot = connection.span(ClientRegion::HOT_BYTES).unwrap();
@@ -505,15 +498,8 @@ fn relay_can_drop_the_last_owner_connection() {
             .unwrap();
         let frames = FrameReceiver::new(client_socket.try_clone().unwrap());
         let connection = Arc::new(
-            OwnerConnection::start(
-                client_socket,
-                frames,
-                None,
-                #[cfg(feature = "object-store")]
-                ClientRetirements::new(16),
-                1,
-            )
-            .unwrap(),
+            OwnerConnection::start(client_socket, frames, None, ClientRetirements::new(16), 1)
+                .unwrap(),
         );
         let reader_id = connection
             .reader
@@ -664,15 +650,7 @@ fn dropping_final_owner_connection_under_waker_lock_does_not_deadlock() {
     socket.set_read_timeout(Some(FrameSocket::RECHECK)).unwrap();
     let frames = FrameReceiver::new(socket.try_clone().unwrap());
     let connection = Arc::new(
-        OwnerConnection::start(
-            socket,
-            frames,
-            None,
-            #[cfg(feature = "object-store")]
-            ClientRetirements::new(16),
-            1,
-        )
-        .unwrap(),
+        OwnerConnection::start(socket, frames, None, ClientRetirements::new(16), 1).unwrap(),
     );
     let mut waiting = connection
         .send_read_call(1, true, |call| ClientFrame::Finish { call, read: 1 })
@@ -813,7 +791,6 @@ fn an_unanswered_finish_probe_closes_a_silent_connection() {
         socket,
         frames,
         None,
-        #[cfg(feature = "object-store")]
         ClientRetirements::new(16),
         1,
         Duration::from_millis(60),
@@ -854,15 +831,8 @@ fn dropping_connection_inside_poll_allows_reader_to_wake_failed_call() {
             )
         };
         let frames = FrameReceiver::new(socket.try_clone().unwrap());
-        let connection = OwnerConnection::start(
-            socket,
-            frames,
-            None,
-            #[cfg(feature = "object-store")]
-            ClientRetirements::new(16),
-            1,
-        )
-        .unwrap();
+        let connection =
+            OwnerConnection::start(socket, frames, None, ClientRetirements::new(16), 1).unwrap();
         let mut waiting = connection.calls.wait().unwrap();
         waiting.disable_spin();
 
@@ -896,7 +866,6 @@ fn immediate_disconnects_do_not_wait_for_socket_recheck() {
                     socket,
                     frames,
                     None,
-                    #[cfg(feature = "object-store")]
                     ClientRetirements::new(16),
                     number,
                 )
@@ -980,7 +949,6 @@ fn blocked_policy_allows_sibling_replies_span_release_and_teardown() {
         socket,
         frames,
         Some(Arc::clone(&region)),
-        #[cfg(feature = "object-store")]
         ClientRetirements::new(16),
         1,
     )

@@ -13,9 +13,7 @@ use std::time::Duration;
 #[cfg(feature = "object-store")]
 use bytes::Bytes;
 
-#[cfg(feature = "object-store")]
 use super::super::ClientRetirements;
-#[cfg(feature = "object-store")]
 use super::super::RetirementReceipt;
 use crate::cache::cache_stores::VersionIdSource;
 use crate::cache::cache_stores::shared::protocol::ClientFrame;
@@ -77,7 +75,7 @@ impl OwnerConnection {
     pub(in crate::cache::cache_stores::shared) fn connect(
         file_system: &FileSystem,
         first_file: &Path,
-        #[cfg(feature = "object-store")] retirements: Arc<Mutex<ClientRetirements>>,
+        retirements: Arc<Mutex<ClientRetirements>>,
         number: u64,
         include_region: bool,
         #[cfg(all(feature = "shuttle", any(test, t4_simulated)))]
@@ -94,7 +92,6 @@ impl OwnerConnection {
                 socket,
                 frames,
                 region,
-                #[cfg(feature = "object-store")]
                 retirements,
                 number,
             )?)),
@@ -178,14 +175,13 @@ impl OwnerConnection {
         socket: FrameSocket,
         frames: FrameReceiver,
         region: Option<Arc<ClientRegion>>,
-        #[cfg(feature = "object-store")] retirements: Arc<Mutex<ClientRetirements>>,
+        retirements: Arc<Mutex<ClientRetirements>>,
         number: u64,
     ) -> Result<Self> {
         Self::start_with_call_timeout(
             socket,
             frames,
             region,
-            #[cfg(feature = "object-store")]
             retirements,
             number,
             Self::CALL_TIMEOUT,
@@ -196,7 +192,7 @@ impl OwnerConnection {
         socket: FrameSocket,
         frames: FrameReceiver,
         region: Option<Arc<ClientRegion>>,
-        #[cfg(feature = "object-store")] retirements: Arc<Mutex<ClientRetirements>>,
+        retirements: Arc<Mutex<ClientRetirements>>,
         number: u64,
         call_timeout: Duration,
     ) -> Result<Self> {
@@ -205,7 +201,6 @@ impl OwnerConnection {
         let outgoing = Arc::new(FrameSender::start(socket)?);
         let mut frames = frames;
         let calls = Arc::new(CallTable {
-            #[cfg(feature = "object-store")]
             retirements,
             relay: outgoing.share_shutdown_and_relay(&mut frames),
             #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
@@ -275,7 +270,6 @@ impl OwnerConnection {
             }
             .into_parts(),
         ];
-        #[cfg(feature = "object-store")]
         self.flush_and_attach_receipt(started.number, PendingRetirement::StartRead);
         #[cfg(test)]
         for frame in &frames {
@@ -291,7 +285,6 @@ impl OwnerConnection {
         self.outgoing.send([frame]);
     }
 
-    #[cfg(feature = "object-store")]
     pub(in crate::cache::cache_stores::shared) fn flush_retirements(
         &self,
         pending: &mut ClientRetirements,
@@ -299,7 +292,6 @@ impl OwnerConnection {
         pending.flush_pending_to(self.number, |wire| self.tell_encoded(wire))
     }
 
-    #[cfg(feature = "object-store")]
     fn tell_encoded(&self, wire: Vec<u8>) {
         if !wire.is_empty() {
             #[cfg(test)]
@@ -343,7 +335,6 @@ impl OwnerConnection {
         }
     }
 
-    #[cfg(feature = "object-store")]
     fn flush_and_attach_receipt(
         &self,
         call: u64,
@@ -395,6 +386,11 @@ impl OwnerConnection {
             OwnerFrame::KnownSize { size, .. } => Ok(size),
             answer => Err(Self::unexpected(&answer)),
         }
+    }
+
+    /// For an owner that left before it retired the version of `path` it was told to.
+    pub(super) fn retire_unacknowledged(&self, path: &[u8]) {
+        ClientRetirements::retire_path(&self.calls.retirements, path);
     }
 
     pub(super) fn release_read(&self, read: u64) {
@@ -494,7 +490,6 @@ impl Drop for OwnerConnection {
 }
 
 struct CallTable {
-    #[cfg(feature = "object-store")]
     retirements: Arc<Mutex<ClientRetirements>>,
     // Socket threads must never wait for an executor lock across a join.
     relay: Arc<WakerRelay>,
@@ -504,13 +499,12 @@ struct CallTable {
     calls: Mutex<CallState>,
 }
 
-#[cfg(feature = "object-store")]
 enum PendingRetirement {
     StartRead(RetirementReceipt),
+    #[cfg(feature = "object-store")]
     KnownSize(RetirementReceipt),
 }
 
-#[cfg(feature = "object-store")]
 impl PendingRetirement {
     fn acknowledged_by(self, answer: &OwnerFrame) -> Option<RetirementReceipt> {
         match (self, answer) {
@@ -519,8 +513,9 @@ impl PendingRetirement {
                 OwnerFrame::Started { .. }
                 | OwnerFrame::Uncacheable { .. }
                 | OwnerFrame::Failed { .. },
-            )
-            | (Self::KnownSize(receipt), OwnerFrame::KnownSize { .. }) => Some(receipt),
+            ) => Some(receipt),
+            #[cfg(feature = "object-store")]
+            (Self::KnownSize(receipt), OwnerFrame::KnownSize { .. }) => Some(receipt),
             _ => None,
         }
     }
@@ -534,7 +529,6 @@ struct Reply {
 struct CallEntry {
     collect_for: Option<u64>,
     number: u64,
-    #[cfg(feature = "object-store")]
     retirement: Option<PendingRetirement>,
     completion: Arc<TaskCompletion<Reply>>,
     #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
@@ -659,7 +653,6 @@ impl CallTable {
             calls.waiting.insert(CallEntry {
                 number,
                 collect_for,
-                #[cfg(feature = "object-store")]
                 retirement: None,
                 completion: Arc::clone(&answer),
                 #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
@@ -754,7 +747,6 @@ impl CallTable {
             (waiting, events)
         };
         // The reply proves FIFO progress even if the caller never polls again.
-        #[cfg(feature = "object-store")]
         if let Some(receipt) = waiting
             .retirement
             .and_then(|pending| pending.acknowledged_by(&answer))

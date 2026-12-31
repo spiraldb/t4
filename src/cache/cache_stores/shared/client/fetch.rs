@@ -21,6 +21,7 @@ pub(in crate::cache) struct ClientFetch {
     fetch: u32,
     spec: FetchSpec,
     file: FileVersionKey,
+    path: Bytes,
     staged: Option<RegionSpan>,
     landed: u64,
     settled: bool,
@@ -32,6 +33,7 @@ impl ClientFetch {
         fetch: u32,
         spec: FetchSpec,
         file: FileVersionKey,
+        path: Bytes,
     ) -> Self {
         let bytes = spec.bytes();
         let staged = read.stage(bytes.end - bytes.start);
@@ -40,6 +42,7 @@ impl ClientFetch {
             fetch,
             spec,
             file,
+            path,
             staged,
             landed: 0,
             settled: false,
@@ -116,15 +119,22 @@ impl ClientFetch {
     pub(in crate::cache::cache_stores) async fn abort_oversized(&mut self, merged: bool) {
         let range = self.spec.bytes();
         let block = BLOCK_SIZE as u64;
-        let first_end = (range.start / block + 1) * block;
-        if merged || (first_end < range.end && range.start + self.landed >= first_end) {
+        // The owner settled the first block if the fetch goes past it and its part is in.
+        // Lengths within the range, unlike the block's end, cannot overflow.
+        let first_len = block - range.start % block;
+        if merged || (first_len < range.end - range.start && self.landed >= first_len) {
             self.settled = true;
-            self.read.abort_oversized().await;
+            self.read.abort_oversized(&self.path).await;
         }
     }
 
-    /// An owner gone is no error here: the read finds it, and goes to the remote.
+    /// An owner gone is no error for a fetch that landed whole: the read finds it, and goes
+    /// to the remote. A short fetch fails with or without an owner to say so.
     pub(in crate::cache::cache_stores) async fn finish(mut self) -> Result<()> {
+        let range = self.spec.bytes();
+        if self.landed != range.end - range.start {
+            return Err(self.wrong_length());
+        }
         self.settled = true;
         let answer = self.read.commit(self.fetch).await;
         match answer {

@@ -70,11 +70,13 @@ impl<'c> ClientRead<'c> {
         };
         match started.for_read(number.number(), reads).await? {
             OwnerFrame::Started { version, next, .. } => {
+                // The owner serves the part of the range that the file holds.
+                let end = range.end.min(size);
                 let read = Self {
                     number: std::sync::Arc::new(number),
                     path,
                     version,
-                    asked: range,
+                    asked: range.start.min(end)..end,
                     intent,
                     reads,
                 };
@@ -173,12 +175,16 @@ impl ClientOutput {
             Served::InFrame(served) => {
                 let served = served?;
                 let start = self.asked.start;
-                let mut output = ReadOutput::new(start..start + served.len() as u64).ok()?;
+                let end = start
+                    .checked_add(served.len() as u64)
+                    .filter(|&end| end <= self.asked.end)?;
+                let mut output = ReadOutput::new(start..end).ok()?;
                 output.copy_in(start, &served);
                 output.into_bytes()
             }
             Served::InSpan(asked) => {
-                if asked.start < self.asked.start || asked.end > self.asked.end {
+                // The span holds the bytes from the start the client asked at.
+                if asked.start != self.asked.start || asked.end > self.asked.end {
                     return None;
                 }
                 self.number.clone_output()?.into_output_bytes(asked)
@@ -214,8 +220,20 @@ impl<'c> ClientRound<'c> {
         };
         let file = read.number.file_key(read.version.id());
         let number = std::sync::Arc::clone(&read.number);
+        // A fetch can outlive its owner, and then names the path to retire.
+        let path = if specs.is_empty() {
+            Bytes::new()
+        } else {
+            Bytes::copy_from_slice(read.path)
+        };
         let fetches = (0..).zip(specs).map(move |(fetch, spec)| {
-            ClientFetch::new(std::sync::Arc::clone(&number), fetch, spec, file)
+            ClientFetch::new(
+                std::sync::Arc::clone(&number),
+                fetch,
+                spec,
+                file,
+                path.clone(),
+            )
         });
         Ok((fetches, read.finish(finish)))
     }

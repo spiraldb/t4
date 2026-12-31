@@ -714,3 +714,136 @@ fn oversized_abort_discards_queued_spans_before_the_reply_and_preserves_replacem
         }
     });
 }
+
+mod joined_read {
+    use std::task::Context;
+    use std::task::Waker;
+
+    use super::super::ClientReads;
+    use super::super::NextStep;
+    use super::super::OwnerFrame;
+    use super::*;
+    use crate::cache::policy::PlannedGet;
+    use crate::cache::policy::ReadPlan;
+    use crate::cache::storage::ObjectCache;
+
+    impl<'c> ClientReads<'c> {
+        /// Read 1 holds the claim on the file's block. Read 2 joins it and sends the whole of its
+        /// round, then `extra` in the same pass.
+        fn with_a_joined_read(cache: &'c ObjectCache, extra: Option<ClientFrame>) -> Self {
+            let mut reads = Self::new(
+                cache,
+                Some(OwnerRegion::test_page()),
+                Arc::new(SessionWaker::new().unwrap()),
+            );
+            let mut cx = Context::from_waker(Waker::noop());
+            for read in [1, 2] {
+                let start = ClientFrame::StartRead {
+                    call: read,
+                    read,
+                    path: bytes::Bytes::from_static(b"p1"),
+                    e_tag: "v1".into(),
+                    size: 4096,
+                    range: 0..4096,
+                    intent: None,
+                    output: None,
+                };
+                let finish = ClientFrame::Finish {
+                    call: read + 10,
+                    read,
+                };
+                reads.take(start).unwrap();
+                reads.take(finish).unwrap();
+                reads.run(&mut cx);
+                assert!(matches!(
+                    reads.take_outgoing().unwrap().as_slice(),
+                    [OwnerFrame::Started {
+                        next: NextStep::Plan(_),
+                        ..
+                    }]
+                ));
+                let gets = match read {
+                    1 => vec![PlannedGet::once(0..1)],
+                    _ => Vec::new(),
+                };
+                let plan = ReadPlan::new(gets);
+                let call = read + 20;
+                reads
+                    .take(ClientFrame::TakeGets { call, read, plan })
+                    .unwrap();
+                if read == 2
+                    && let Some(extra) = extra.clone()
+                {
+                    reads.take(extra).unwrap();
+                }
+                reads.run(&mut cx);
+                if read == 1 {
+                    assert!(matches!(
+                        reads.take_outgoing().unwrap().as_slice(),
+                        [OwnerFrame::Next { next: NextStep::Fetch(specs), .. }] if specs.len() == 1
+                    ));
+                }
+            }
+            reads
+        }
+    }
+
+    #[test]
+    fn a_joined_read_rejects_frames_after_its_round_before_the_inbox_stalls() {
+        TestSchedule::once(|| {
+            let cache = cache_with_two_paths();
+            let mut reads = ClientReads::with_a_joined_read(&cache, None);
+            assert!(matches!(
+                reads.take_outgoing().unwrap().as_slice(),
+                [OwnerFrame::Next { next: NextStep::Fetch(specs), .. }] if specs.is_empty()
+            ));
+            assert_eq!(cache.waiting_reads(), 1);
+            let extra = ClientFrame::Abandon { read: 2, fetch: 0 };
+            assert!(reads.take(extra).is_err());
+            assert_eq!(reads.queued_inbox.get(), (0, 0));
+
+            // A frame sent with the round's last waits in the queue until the round closes.
+            let cache = cache_with_two_paths();
+            let extra = ClientFrame::Abandon { read: 2, fetch: 0 };
+            let reads = ClientReads::with_a_joined_read(&cache, Some(extra));
+            assert!(reads.take_outgoing().is_err());
+            assert_eq!(reads.queued_inbox.get(), (0, 0));
+        });
+    }
+
+    #[test]
+    fn a_retried_round_takes_frames_again() {
+        TestSchedule::once(|| {
+            let cache = cache_with_two_paths();
+            let mut reads = ClientReads::with_a_joined_read(&cache, None);
+            let mut cx = Context::from_waker(Waker::noop());
+            reads.take_outgoing().unwrap();
+            reads
+                .take(ClientFrame::Abandon { read: 1, fetch: 0 })
+                .unwrap();
+            reads.run(&mut cx);
+            assert!(matches!(
+                reads.take_outgoing().unwrap().as_slice(),
+                [
+                    OwnerFrame::Failed { call: 11 },
+                    OwnerFrame::Retry {
+                        call: 12,
+                        next: NextStep::Plan(_)
+                    }
+                ]
+            ));
+            let finish = ClientFrame::Finish { call: 32, read: 2 };
+            reads.take(finish).unwrap();
+            let plan = ReadPlan::new(vec![PlannedGet::once(0..1)]);
+            let (call, read) = (42, 2);
+            reads
+                .take(ClientFrame::TakeGets { call, read, plan })
+                .unwrap();
+            reads.run(&mut cx);
+            assert!(matches!(
+                reads.take_outgoing().unwrap().as_slice(),
+                [OwnerFrame::Next { call: 42, next: NextStep::Fetch(specs) }] if specs.len() == 1
+            ));
+        });
+    }
+}

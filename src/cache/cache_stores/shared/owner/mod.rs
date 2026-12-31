@@ -394,7 +394,7 @@ impl ClientSession {
             }
             reads.run(&mut context);
             if self.stopping.load(Ordering::Acquire) {
-                return Ok(());
+                break;
             }
             let outgoing: Vec<_> = reads
                 .take_outgoing()?
@@ -441,11 +441,14 @@ impl ClientSession {
                 }
             } else {
                 if self.stopping.load(Ordering::Acquire) {
-                    return Ok(());
+                    break;
                 }
                 frames.check_incomplete_frame(Self::MOST_CLIENT_FRAME_BYTES)?;
             }
         }
+        // The cache persists its log once the sessions end. Apply what the client retired.
+        frames.fill_queued(Self::MOST_CLIENT_FRAME_BYTES);
+        Self::drain_closing_retirements(frames, &mut reads)
     }
 
     fn drain_closing_retirements(

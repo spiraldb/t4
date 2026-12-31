@@ -1062,8 +1062,8 @@ impl<'a> FrameReader<'a> {
                 let fetches = (0..self.u32()?)
                     .map(|_| {
                         let bytes = self.range()?;
-                        if bytes.is_empty() {
-                            return Err(Self::malformed("empty fetch range"));
+                        if bytes.is_empty() || bytes.end > FileVersion::MAX_SIZE {
+                            return Err(Self::malformed("fetch range: empty or past any file"));
                         }
                         Ok(FetchSpec::new(bytes, self.race()?, self.late_race()?))
                     })

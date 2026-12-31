@@ -24,7 +24,6 @@ pub use frames::FuzzedFrame;
 pub(super) use frames::MAX_OPEN_READS;
 pub(super) use frames::MOST_READ_BYTES;
 pub(super) use frames::NextStep;
-#[cfg(any(test, feature = "object-store"))]
 pub(super) use frames::OwnedPathRetirement;
 pub(super) use frames::OwnerFrame;
 pub(super) use frames::PROTOCOL_VERSION;

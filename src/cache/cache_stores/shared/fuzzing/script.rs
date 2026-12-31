@@ -32,9 +32,18 @@ pub enum FuzzedHello {
 
 /// Each frame is well formed; most aren't where the protocol allows them. A fetch's bytes are its
 /// true bytes where the client knows the fetch, as a shared file's must be.
+///
+/// `Read` is the width of a read's number. A byte names at most the 256 reads a session may
+/// have open, so a script that opens one more takes `FuzzedStep<u16>`.
 #[derive(Clone, Debug)]
-pub enum FuzzedStep {
-    Batch(Vec<FuzzedStep>),
+pub enum FuzzedStep<Read = u8> {
+    Batch(Vec<FuzzedStep<Read>>),
+    /// `count` `Abandon` frames in one write: 2,048 queued frames stall a session's inbox.
+    Burst {
+        read: Read,
+        fetch: u8,
+        count: u16,
+    },
     ForgetPath {
         path: FuzzedPath,
         scope: u8,
@@ -44,7 +53,7 @@ pub enum FuzzedStep {
     ForgetAllPaths,
     StartRead {
         call: u8,
-        read: u8,
+        read: Read,
         path: FuzzedPath,
         /// The file's own unless set.
         e_tag: Option<String>,
@@ -55,40 +64,40 @@ pub enum FuzzedStep {
     },
     TakeGets {
         call: u8,
-        read: u8,
+        read: Read,
         plan: ReadPlan,
     },
     /// `len` bytes, or the rest of the fetch.
     Land {
-        read: u8,
+        read: Read,
         fetch: u8,
         len: Option<u32>,
     },
     LandStaged {
-        read: u8,
+        read: Read,
         fetch: u8,
         len: Option<u32>,
         staged: FuzzedSpan,
     },
     Commit {
         call: u8,
-        read: u8,
+        read: Read,
         fetch: u8,
     },
     Abandon {
-        read: u8,
+        read: Read,
         fetch: u8,
     },
     Oversized {
         call: u8,
-        read: u8,
+        read: Read,
     },
     Finish {
         call: u8,
-        read: u8,
+        read: Read,
     },
     EndRead {
-        read: u8,
+        read: Read,
     },
     KnownSize {
         call: u8,
@@ -115,19 +124,22 @@ pub enum FuzzedStep {
     },
     /// Waits for the owner to answer what came before, or close.
     Fence,
+    /// Fences, then panics unless the owner kept the connection (`true`) or closed it.
+    #[cfg(test)]
+    ExpectConnected(bool),
     /// What a well-behaved client sends next for `read`, as far as the owner's answers say: a
     /// read of `file` if none, then its plans, its fetches (`staged` in the region, if any) and
     /// their commits, its finish, and its end.
     Proceed {
-        read: u8,
+        read: Read,
         file: u8,
         staged: bool,
     },
 }
 
-impl FuzzedStep {
+impl<Read: Copy> FuzzedStep<Read> {
     /// On a fresh read, wait for the fetch plan before the three frames share a write.
-    pub(in crate::cache) fn oversized_during_fetch(call: u8, read: u8) -> [Self; 4] {
+    pub(in crate::cache) fn oversized_during_fetch(call: u8, read: Read) -> [Self; 4] {
         let proceed = Self::Proceed {
             read,
             file: 0,

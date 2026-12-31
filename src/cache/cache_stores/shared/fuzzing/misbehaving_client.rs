@@ -78,14 +78,14 @@ impl MisbehavingClient {
     pub(in crate::cache) const CACHE_FILE: &str = "cache";
 
     /// The caller checks that the owner releases the region after the session ends.
-    pub(in crate::cache) fn play(
+    pub(in crate::cache) fn play<Read: Copy + Into<u64>>(
         file_system: &FileSystem,
         transport: &Transport,
         hello: &FuzzedHello,
-        steps: &[FuzzedStep],
+        steps: &[FuzzedStep<Read>],
         files: &SharedFiles,
         fence_before_close: bool,
-    ) -> impl Fn() -> bool + use<> {
+    ) -> impl Fn() -> bool + use<Read> {
         let mut client = Self::connect(file_system, transport, hello);
         for step in steps {
             client.take(step, files);
@@ -155,7 +155,7 @@ impl MisbehavingClient {
         client
     }
 
-    fn take(&mut self, step: &FuzzedStep, files: &SharedFiles) {
+    fn take<Read: Copy + Into<u64>>(&mut self, step: &FuzzedStep<Read>, files: &SharedFiles) {
         self.take_heard();
         match step {
             FuzzedStep::Batch(steps) => {
@@ -213,7 +213,7 @@ impl MisbehavingClient {
                     Some(FuzzedSpan::Fresh) => self.fresh_output(range, size),
                     Some(FuzzedSpan::Named { offset, len }) => Some(self.named(*offset, *len)),
                 };
-                let (call, read) = (u64::from(*call), u64::from(*read));
+                let (call, read) = (u64::from(*call), (*read).into());
                 self.note_call(call, read);
                 let shared = files.is_read_by_both(&path);
                 self.reads
@@ -231,13 +231,13 @@ impl MisbehavingClient {
                 });
             }
             FuzzedStep::TakeGets { call, read, plan } => {
-                let (call, read) = (u64::from(*call), u64::from(*read));
+                let (call, read) = (u64::from(*call), (*read).into());
                 self.note_call(call, read);
                 let plan = plan.clone();
                 self.send_frame(&ClientFrame::TakeGets { call, read, plan });
             }
             &FuzzedStep::Land { read, fetch, len } => {
-                let (read, fetch) = (u64::from(read), u32::from(fetch));
+                let (read, fetch) = (read.into(), u32::from(fetch));
                 if let Some(bytes) = self.landing(read, fetch, len.map(u64::from)) {
                     let bytes = Bytes::from(bytes);
                     self.send_frame(&ClientFrame::Land { read, fetch, bytes });
@@ -249,34 +249,31 @@ impl MisbehavingClient {
                 len,
                 staged,
             } => self.land_staged(
-                u64::from(*read),
+                (*read).into(),
                 u32::from(*fetch),
                 len.map(u64::from),
                 staged,
             ),
             &FuzzedStep::Commit { call, read, fetch } => {
-                let (call, read, fetch) = (u64::from(call), u64::from(read), u32::from(fetch));
+                let (call, read, fetch) = (u64::from(call), read.into(), u32::from(fetch));
                 self.note_call(call, read);
                 self.settle(read, fetch);
                 self.send_frame(&ClientFrame::Commit { call, read, fetch });
             }
-            &FuzzedStep::Abandon { read, fetch } => {
-                let (read, fetch) = (u64::from(read), u32::from(fetch));
-                self.settle(read, fetch);
-                self.send_frame(&ClientFrame::Abandon { read, fetch });
-            }
+            &FuzzedStep::Abandon { read, fetch } => self.abandon(read.into(), fetch, 1),
+            &FuzzedStep::Burst { read, fetch, count } => self.abandon(read.into(), fetch, count),
             &FuzzedStep::Oversized { call, read } => {
-                let (call, read) = (u64::from(call), u64::from(read));
+                let (call, read) = (u64::from(call), read.into());
                 self.note_call(call, read);
                 self.send_frame(&ClientFrame::Oversized { call, read });
             }
             &FuzzedStep::Finish { call, read } => {
-                let (call, read) = (u64::from(call), u64::from(read));
+                let (call, read) = (u64::from(call), read.into());
                 self.note_call(call, read);
                 self.send_frame(&ClientFrame::Finish { call, read });
             }
             &FuzzedStep::EndRead { read } => {
-                let read = u64::from(read);
+                let read = read.into();
                 self.end(read);
                 self.send_frame(&ClientFrame::EndRead { read });
             }
@@ -306,10 +303,26 @@ impl MisbehavingClient {
                 }
             }
             FuzzedStep::Fence => self.fence(),
+            #[cfg(test)]
+            &FuzzedStep::ExpectConnected(connected) => {
+                assert!(self.batch.is_none());
+                self.fence();
+                assert_eq!(!self.heard.state().closed, connected);
+            }
             &FuzzedStep::Proceed { read, file, staged } => {
-                self.proceed(u64::from(read), file, staged, files);
+                self.proceed(read.into(), file, staged, files);
             }
         }
+    }
+
+    fn abandon(&mut self, read: u64, fetch: u8, count: u16) {
+        if count == 0 {
+            return;
+        }
+        let fetch = u32::from(fetch);
+        self.settle(read, fetch);
+        let frame = ClientFrame::Abandon { read, fetch }.encode();
+        self.send(&frame.repeat(usize::from(count)));
     }
 
     /// Sends what a well-behaved client would next, as far as the owner's answers say, so that

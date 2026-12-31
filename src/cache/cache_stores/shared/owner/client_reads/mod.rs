@@ -439,14 +439,20 @@ struct ReadInbox<'c> {
 }
 
 impl ReadInbox<'_> {
-    /// Drops `frame` if the task ended, the read served or failed before the client knew.
+    /// Drops `frame` if the task ended with its round open, the read failed before the client
+    /// knew. Refuses it once the round has its last frame, whether the task still runs or not.
     fn deliver(&self, frame: ClientFrame) -> Result<()> {
+        let mut frames = self.frames.borrow_mut();
+        // The task takes no frame while it waits for the round's claims. A queued frame
+        // would hold its charge, and enough of them would stall the whole session.
+        if frames.round_closed {
+            return Err(FrameReader::malformed(ReadFrames::AFTER_ROUND));
+        }
         // The task holds the other handle on its frames as long as it runs.
         if Rc::strong_count(&self.frames) == 1 {
             return Ok(());
         }
         let charge = QueuedFrameCharge::reserve(&self.queued_inbox, &frame)?;
-        let mut frames = self.frames.borrow_mut();
         frames.queued.push_back(QueuedClientFrame {
             frame,
             _charge: charge,
@@ -479,8 +485,22 @@ impl ReadInbox<'_> {
 struct ReadFrames {
     start: Option<ReadStart>,
     version: Option<(FileVersionId, Bytes)>,
+    /// Set from the round's last frame until its retry: the client owes none in between.
+    round_closed: bool,
     queued: VecDeque<QueuedClientFrame>,
     waker: Option<Waker>,
+}
+
+impl ReadFrames {
+    const AFTER_ROUND: &str = "frame: after the round's last";
+
+    /// False if the client sent more than the round takes.
+    fn close_round(&mut self) -> bool {
+        self.round_closed = true;
+        let complete = self.queued.is_empty();
+        self.queued.clear();
+        complete
+    }
 }
 
 /// Its last holder may be a buffer over the read's spans, dropped by I/O on another thread.
@@ -752,6 +772,7 @@ impl<'c> ServedRead<'c> {
                     return;
                 }
                 RoundEnd::Retry(next) => {
+                    self.frames.borrow_mut().round_closed = false;
                     round = next;
                     answer = StepAnswer::Retry { call };
                 }
@@ -891,6 +912,10 @@ impl<'c> ServedRead<'c> {
                 self.outbox.break_protocol(misuse);
                 return None;
             }
+        }
+        if !self.frames.borrow_mut().close_round() {
+            self.outbox.break_protocol(ReadFrames::AFTER_ROUND);
+            return None;
         }
         Some(all_committed)
     }
