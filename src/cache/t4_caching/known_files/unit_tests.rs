@@ -608,9 +608,36 @@ fn continuous_delete_errors_do_not_accumulate_old_paths() {
 
 #[test]
 fn a_late_delete_error_or_drop_forgets_a_refill_after_an_earlier_error() {
-    use futures_util::FutureExt;
+    use std::future::poll_fn;
 
-    use crate::cache::t4_caching::test_support::ManualGate;
+    use futures_util::FutureExt;
+    use futures_util::task::AtomicWaker;
+
+    // Each gate releases one buffered future.
+    #[derive(Default)]
+    struct Gate {
+        open: AtomicBool,
+        waiter: AtomicWaker,
+    }
+
+    impl Gate {
+        async fn wait(&self) {
+            poll_fn(|cx| {
+                self.waiter.register(cx.waker());
+                if self.open.load(Ordering::Acquire) {
+                    Poll::Ready(())
+                } else {
+                    Poll::Pending
+                }
+            })
+            .await
+        }
+
+        fn open(&self) {
+            self.open.store(true, Ordering::Release);
+            self.waiter.wake();
+        }
+    }
 
     TestSchedule::once(|| {
         for (forward_error, drop_early) in
@@ -628,8 +655,8 @@ fn a_late_delete_error_or_drop_forgets_a_refill_after_an_earlier_error() {
             }
             inputs.push(Ok(path.clone()));
             let inputs = stream::iter(inputs).boxed();
-            let forwarded = Arc::new(ManualGate::default());
-            let gate = Arc::new(ManualGate::default());
+            let forwarded = Arc::new(Gate::default());
+            let gate = Arc::new(Gate::default());
             let mut output = InFlightDeletes::wrap_stream(&known, inputs, |paths| {
                 let gate = Arc::clone(&gate);
                 let forwarded = Arc::clone(&forwarded);
