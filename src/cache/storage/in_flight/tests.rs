@@ -22,6 +22,8 @@ use crate::io::sync::atomic::Ordering;
 use crate::io::sync::thread;
 use crate::io::test_schedule::TestSchedule;
 
+const TWO_RACERS: NonZeroU8 = NonZeroU8::new(2).unwrap();
+
 fn key(index: u32) -> BlockKey {
     BlockKey::new(FileVersionId::new(1), index)
 }
@@ -53,6 +55,42 @@ fn a_block_is_claimed_once_until_its_fetch_ends() {
             in_flight.claim(key(0), Admit::Memory).is_ok(),
             "fetched anew"
         );
+    });
+}
+
+#[test]
+fn a_join_reserves_the_full_race_only_while_the_fetch_needs_it() {
+    TestSchedule::once(|| {
+        let in_flight = Arc::new(InFlight::default());
+        let primary = in_flight.claim(key(0), Admit::Memory).unwrap();
+        let fetch = primary.fetch();
+        let join = |race| fetch.try_join(&in_flight, NonZeroU8::new(race).unwrap());
+        assert_eq!(fetch.requests(), 1);
+        let pair = join(2).unwrap();
+        assert_eq!(fetch.requests(), 3);
+        assert!(join(2).is_none());
+        assert!(join(3).is_none());
+        let four = join(4).unwrap();
+        assert_eq!(fetch.requests(), 7);
+
+        four.ended(Some(memory(1)));
+        assert!(join(4).is_none());
+        assert_eq!(fetch.requests(), 3);
+        drop(pair);
+        assert_eq!(fetch.requests(), 1);
+
+        let disk = in_flight.claim(key(1), Admit::Disk).unwrap();
+        disk.landed(Bytes::from_static(b"landed"));
+        assert!(disk.fetch().try_join(&in_flight, TWO_RACERS).is_none());
+        assert_eq!(disk.fetch().requests(), 1);
+
+        let claim = in_flight.claim(key(2), Admit::Memory).unwrap();
+        let abandoned = Arc::clone(claim.fetch());
+        drop(claim);
+        assert_eq!(abandoned.ended().now_or_never(), Some(FetchEnd::Abandoned));
+        assert_eq!(abandoned.requests(), 0);
+        assert!(abandoned.try_join(&in_flight, TWO_RACERS).is_none());
+        assert_eq!(abandoned.requests(), 0);
     });
 }
 
@@ -137,14 +175,13 @@ fn a_discarded_blocks_fetch_passes_its_bytes_to_its_waiters() {
 fn the_last_request_to_end_without_the_block_abandons_the_fetch() {
     TestSchedule::once(|| {
         let in_flight = Arc::new(InFlight::default());
-        let mut claim = in_flight.claim(key(0), Admit::Memory).unwrap();
-        claim.fetched_by(NonZeroU8::new(2).unwrap());
+        let claim = in_flight.claim(key(0), Admit::Memory).unwrap();
         let fetch = in_flight.get(key(0)).unwrap();
-        let racer = fetch.join(&in_flight, 1);
+        let racer = fetch.try_join(&in_flight, TWO_RACERS).unwrap();
         assert_eq!(fetch.requests(), 3);
 
         drop(claim);
-        assert_eq!(fetch.requests(), 1);
+        assert_eq!(fetch.requests(), 2);
         assert_eq!(fetch.ended().now_or_never(), None, "a racer is in flight");
         racer.ended(None);
         assert_eq!(fetch.ended().now_or_never(), Some(FetchEnd::Abandoned));
@@ -158,7 +195,7 @@ fn the_first_request_to_cache_the_block_ends_the_fetch() {
         let in_flight = Arc::new(InFlight::default());
         let claim = in_flight.claim(key(0), Admit::Memory).unwrap();
         let fetch = in_flight.get(key(0)).unwrap();
-        let racer = fetch.join(&in_flight, 1);
+        let racer = fetch.try_join(&in_flight, TWO_RACERS).unwrap();
         racer.ended(Some(memory(2)));
         assert_eq!(
             fetch.ended().now_or_never(),
@@ -194,7 +231,7 @@ fn a_losing_discarded_racer_drops_its_bytes_outside_the_fetch_lock() {
         let in_flight = Arc::new(InFlight::default());
         let claim = in_flight.claim(key(0), Admit::Discard).unwrap();
         let fetch = in_flight.get(key(0)).unwrap();
-        let racer = fetch.join(&in_flight, 1);
+        let racer = fetch.try_join(&in_flight, TWO_RACERS).unwrap();
 
         racer.passed(vec![Bytes::from_static(b"winner")]);
 
@@ -276,10 +313,9 @@ fn waker_slots_replace_and_register_again_after_a_wake() {
 fn timeout_detaches_the_fetch_but_siblings_still_receive_landed_bytes() {
     TestSchedule::once(|| {
         let in_flight = Arc::new(InFlight::default());
-        let mut claim = in_flight.claim(key(0), Admit::Memory).unwrap();
-        claim.fetched_by(NonZeroU8::new(2).unwrap());
+        let claim = in_flight.claim(key(0), Admit::Memory).unwrap();
         let fetch = in_flight.get(key(0)).unwrap();
-        let racer = fetch.join(&in_flight, 1);
+        let racer = fetch.try_join(&in_flight, TWO_RACERS).unwrap();
         assert_eq!(fetch.requests(), 3);
 
         let (woken_a, waker_a) = FlagWaker::new();
@@ -321,7 +357,7 @@ fn timeout_detaches_the_fetch_but_siblings_still_receive_landed_bytes() {
         );
         assert_eq!(waiter_b.now_or_never(), Some(FetchEnd::Passed(bytes)));
         claim.ended(Some(memory(7)));
-        assert_eq!(fetch.requests(), 1);
+        assert_eq!(fetch.requests(), 2);
         drop(racer);
         assert_eq!(fetch.requests(), 0);
         assert!(Arc::ptr_eq(
@@ -334,7 +370,7 @@ fn timeout_detaches_the_fetch_but_siblings_still_receive_landed_bytes() {
         // Also verify late `passed` and `drop` on a stalled discarded claim.
         let claim = in_flight.claim(key(1), Admit::Discard).unwrap();
         let fetch = in_flight.get(key(1)).unwrap();
-        let racer = fetch.join(&in_flight, 1);
+        let racer = fetch.try_join(&in_flight, TWO_RACERS).unwrap();
         assert_eq!(fetch.abandon_if_stalled(&in_flight), FetchEnd::Abandoned);
         let replacement = in_flight.claim(key(1), Admit::Discard).unwrap();
         claim.passed(vec![Bytes::from_static(b"late passed")]);
@@ -644,7 +680,7 @@ fn stalled_timeout_and_late_owner_completion_race_cleanly() {
         let in_flight = Arc::new(InFlight::default());
         let claim = in_flight.claim(key(0), Admit::Memory).unwrap();
         let fetch = in_flight.get(key(0)).unwrap();
-        let racer = fetch.join(&in_flight, 1);
+        let racer = fetch.try_join(&in_flight, TWO_RACERS).unwrap();
 
         let owner_handle = thread::spawn(move || {
             claim.ended(Some(memory(9)));
@@ -962,7 +998,7 @@ fn reentrant_waker_clone_dropping_last_claim_does_not_deadlock_poll_ended() {
         //    so `RawWaker::drop` releasing a sibling `FetchClaim` cannot deadlock.
         let claim = in_flight.claim(key(11), Admit::Memory).unwrap();
         let fetch = in_flight.get(key(11)).unwrap();
-        let sibling = fetch.join(&in_flight, 1);
+        let sibling = fetch.try_join(&in_flight, TWO_RACERS).unwrap();
         let (state, waker) = ReentrantWaker::new(
             Some(Box::new(move || claim.ended(Some(memory(1))))),
             Some(Box::new(move || drop(sibling))),

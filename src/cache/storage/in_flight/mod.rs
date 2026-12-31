@@ -308,17 +308,23 @@ impl BlockFetch {
         self.state().requests
     }
 
-    pub(in crate::cache) fn join(
+    /// The policy saw a snapshot. Recheck the threshold and reserve the full race under one lock.
+    pub(in crate::cache) fn try_join(
         self: &Arc<Self>,
         in_flight: &Arc<InFlight>,
-        requests: u32,
-    ) -> FetchClaim {
-        self.state().requests += requests;
-        FetchClaim {
+        race: NonZeroU8,
+    ) -> Option<FetchClaim> {
+        let requests = u32::from(race.get());
+        let mut state = self.state();
+        if state.requests >= requests || state.ended.is_some() || state.landed.is_some() {
+            return None;
+        }
+        state.requests += requests;
+        Some(FetchClaim {
             in_flight: Arc::clone(in_flight),
             fetch: Arc::clone(self),
             requests,
-        }
+        })
     }
 
     pub(in crate::cache) fn landed(&self) -> Option<Bytes> {

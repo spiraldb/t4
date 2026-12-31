@@ -159,6 +159,7 @@ impl PartialRead {
     }
 
     /// A bypass reservation lasts across retries. Each piece keeps the original GET's race settings.
+    #[expect(clippy::expect_used, reason = "A located run fits within one file.")]
     fn plan_get(
         &mut self,
         get: &PlannedGet,
@@ -166,6 +167,7 @@ impl PartialRead {
         run: &LocatedRun,
         mut plan_block: impl FnMut(u32) -> FetchBlockPlan,
     ) {
+        let run_end = run.first + u32::try_from(run.sources.len()).expect("a run fits in a file");
         let blocks = get.blocks();
         let mut start = blocks.start.max(bounds.start);
         let end = blocks.end.min(bounds.end);
@@ -180,11 +182,23 @@ impl PartialRead {
             if part.is_empty() {
                 continue;
             }
-            // Keep standalone policy GETs. Discard a cut fragment if it lost all its targets.
-            if part != blocks && !run.has_target(part.clone()) {
+            // Resolve the requested blocks before any widened block can claim a slot.
+            let inside = run.first.clamp(part.start, part.end)..run_end.clamp(part.start, part.end);
+            let mut fetched = Vec::with_capacity(part.len());
+            let mut has_asked = false;
+            for index in inside.clone() {
+                let block = plan_block(index);
+                has_asked |= matches!(block.fate, BlockFate::Asked(_));
+                fetched.push(block);
+            }
+            // Only a standalone policy GET that never had a target can survive without one.
+            if !has_asked && (part != blocks || run.has_target(part.clone())) {
                 continue;
             }
-            let fetched = part.clone().map(&mut plan_block).collect();
+            if part.start < inside.start {
+                fetched.splice(..0, (part.start..inside.start).map(&mut plan_block));
+            }
+            fetched.extend((inside.end..part.end).map(&mut plan_block));
             self.fetches
                 .push(PlannedFetch::new(&self.version, get, part, fetched));
         }
