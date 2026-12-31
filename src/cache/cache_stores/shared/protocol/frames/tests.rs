@@ -420,19 +420,27 @@ fn landed_bytes_are_the_frames_own() {
 }
 
 #[test]
-fn empty_fetch_range_is_malformed() {
-    let mut frame = FrameWriter {
-        frame: Header::Heap(Vec::new()),
-    };
-    frame.next_step(&NextStep::Fetch(vec![FetchSpec::new(
-        7..7,
-        NonZeroU8::MIN,
-        None,
-    )]));
-    let mut reader = FrameReader::new(frame.frame.as_slice());
-    assert!(
-        matches!(reader.next_step(), Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::InvalidData)
-    );
+fn fetch_ranges_must_fit_a_file_version() {
+    let max = FileVersion::MAX_SIZE;
+    for (bytes, valid) in [
+        (7..7, false),
+        (max - 1..max, true),
+        (max..max + 1, false),
+        (1..u64::MAX, false),
+    ] {
+        let frame = OwnerFrame::Next {
+            call: 1,
+            next: NextStep::Fetch(vec![FetchSpec::new(bytes, NonZeroU8::MIN, None)]),
+        };
+        let result = OwnerFrame::decode(body(&frame.encode()));
+        if valid {
+            assert_eq!(result.unwrap(), frame);
+        } else {
+            assert!(
+                matches!(result, Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::InvalidData)
+            );
+        }
+    }
 }
 
 #[test]

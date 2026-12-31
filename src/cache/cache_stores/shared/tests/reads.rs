@@ -1241,3 +1241,99 @@ fn dropping_a_client_during_handoff_prevents_late_listener_bind() {
         );
     });
 }
+
+#[test]
+fn a_lost_owner_only_excuses_a_missing_commit_reply_for_a_complete_fetch() {
+    TestSchedule::check(|| {
+        for len in [4095, 4096] {
+            let dir = TestDirectory::new();
+            let inner = Arc::new(InMemory::new());
+            let owner = shared(&inner, &dir).build().unwrap();
+            let client = shared(&inner, &dir).build().unwrap();
+            let store = client.cache_store();
+            let policy = FetchRuns::default();
+            let round = block_on(store.start_read(b"file", "v1", 4096, 0..4096, None, &policy))
+                .unwrap()
+                .unwrap();
+            let mut work = block_on(round.plan_gets()).unwrap();
+            let mut fetch = work.fetches.pop().unwrap();
+            drop(owner);
+            wait_until(|| owner_gone(&client));
+            block_on(fetch.land(Bytes::from(vec![1; len]))).unwrap();
+            let result = block_on(fetch.finish());
+            if len == 4096 {
+                result.unwrap();
+            } else {
+                assert!(
+                    matches!(result, Err(crate::Error::Io(error)) if error.kind() == std::io::ErrorKind::InvalidData)
+                );
+            }
+        }
+    });
+}
+
+#[test]
+fn a_lost_oversized_abort_retires_the_disk_prefix_on_handoff() {
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    enum Successor {
+        Peer,
+        ClientAfterAbort,
+        ClientBeforeAbort,
+    }
+
+    TestSchedule::check(|| {
+        for successor in [
+            Successor::Peer,
+            Successor::ClientAfterAbort,
+            Successor::ClientBeforeAbort,
+        ] {
+            let dir = TestDirectory::new();
+            let inner = Arc::new(InMemory::new());
+            let owner = shared(&inner, &dir)
+                .with_placement_policy(|sizes| FixedPlacementPolicy::new(sizes, Admit::Disk))
+                .build()
+                .unwrap();
+            let client = shared(&inner, &dir).build().unwrap();
+            let store = client.cache_store();
+            let policy = FetchRuns::default();
+            let size = MIB + 1;
+            let start = |range| store.start_read(b"file", "v1", size, range, None, &policy);
+            let round = block_on(start(0..size)).unwrap().unwrap();
+            let mut work = block_on(round.plan_gets()).unwrap();
+            let mut fetch = work.fetches.pop().unwrap();
+            assert_eq!(fetch.range(), 0..size);
+            block_on(fetch.land(Bytes::from(vec![1; MIB as usize]))).unwrap();
+            // The second probe follows the poll that processes the first block.
+            block_on(store.known_size(b"file"));
+            assert_eq!(block_on(store.known_size(b"file")), Some(size));
+            owner
+                .cache_store()
+                .local_cache()
+                .unwrap()
+                .wait_for_disk_writes();
+            drop(owner);
+            wait_until(|| owner_gone(&client));
+            let peer =
+                (successor == Successor::Peer).then(|| shared(&inner, &dir).build().unwrap());
+            if successor != Successor::ClientAfterAbort {
+                // The successor adopts the settled block with the file's name.
+                let adopted = peer.as_ref().unwrap_or(&client).cache_store();
+                assert_eq!(block_on(adopted.known_size(b"file")), Some(size));
+            }
+            assert!(block_on(fetch.land(Bytes::from_static(b"xx"))).is_err());
+            let role = store.shared_role().unwrap();
+            assert_eq!(
+                role.unconfirmed_generation().is_some(),
+                successor != Successor::ClientBeforeAbort,
+                "{successor:?}"
+            );
+            block_on(store.sync_forgets());
+            assert!(role.unconfirmed_generation().is_none());
+            assert_eq!(store.local_cache().is_none(), successor == Successor::Peer);
+            let retry = block_on(start(0..MIB)).unwrap().unwrap();
+            let retry = block_on(retry.plan_gets()).unwrap();
+            assert_eq!(retry.fetches.len(), 1, "{successor:?}");
+            assert_eq!(retry.fetches[0].range(), 0..MIB);
+        }
+    });
+}

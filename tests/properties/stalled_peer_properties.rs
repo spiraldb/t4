@@ -686,3 +686,81 @@ fn remote_cache_stalled_peer_deterministic_seeds() {
         "stalled-peer seeds must cover resumed and dropped primary readers and tight network cap"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn shared_stalled_peer_admission_at_the_open_read_limit() {
+    const LIMIT: usize = 256;
+    let dir = tempfile::tempdir().unwrap();
+    let content = ObjectContent::new(77, PAGE_SIZE);
+    let source = Arc::new(StalledSource {
+        #[cfg(feature = "simulation")]
+        sim: t4::sim::Simulation::new(17),
+        content,
+        target: StallTarget::FirstGet,
+        first_gate: Arc::default(),
+        partial: true,
+        clock: Arc::default(),
+        calls: Mutex::default(),
+        extra: Arc::default(),
+        finish: Arc::default(),
+    });
+    let shared = || {
+        RemoteCache::builder(Arc::clone(&source) as Arc<dyn RemoteStorage>)
+            .with_memory_capacity(2 * BLOCK_SIZE)
+            .with_disk_file(dir.path().join("cache"), 4 * BLOCK_SIZE)
+            .with_direct_io(false)
+            .with_multiprocess_sharing()
+            .build()
+            .unwrap()
+    };
+    let _owner = shared();
+    let client = shared();
+    let file = client.open("shared", Some("v1".into()), PAGE_SIZE);
+    let signal = Arc::new(PeerWakeSignal::default());
+    let waker = Waker::from(Arc::clone(&signal));
+    let mut cx = Context::from_waker(&waker);
+    let mut first = pin!(file.read(0..PAGE_SIZE, None));
+    loop {
+        signal.clear();
+        assert!(first.as_mut().poll(&mut cx).is_pending());
+        if !source.calls.lock().unwrap().is_empty() {
+            break;
+        }
+        assert!(signal.wait(Duration::from_secs(5)));
+    }
+
+    // Hold every read slot of the session on one claim. The next read bypasses the owner.
+    let mut peers = (1..LIMIT)
+        .map(|i| Box::pin(file.read(i as u64..PAGE_SIZE, None)))
+        .collect::<Vec<_>>();
+    for peer in &mut peers {
+        assert!(peer.as_mut().poll(&mut cx).is_pending());
+    }
+    assert_eq!(source.calls.lock().unwrap().len(), 1);
+    let excess = LIMIT as u64 + 1..PAGE_SIZE;
+    let mut bypass = pin!(file.read(excess.clone(), None));
+    let bytes = loop {
+        signal.clear();
+        if let Poll::Ready(bytes) = bypass.as_mut().poll(&mut cx) {
+            break bytes.unwrap();
+        }
+        assert!(
+            signal.wait(Duration::from_secs(5)),
+            "the excess read waits on the stalled claim"
+        );
+    };
+    assert_eq!(bytes.as_ref(), content.bytes(excess));
+    source.first_gate.open();
+    assert_eq!(
+        block_on(first).unwrap().as_ref(),
+        content.bytes(0..PAGE_SIZE)
+    );
+    for (i, result) in block_on(join_all(peers)).into_iter().enumerate() {
+        let start = i as u64 + 1;
+        let bytes = result.unwrap();
+        assert_eq!(bytes.as_ref(), content.bytes(start..PAGE_SIZE));
+        PageAlignment::assert_offset(&bytes, start, "shared peer");
+    }
+    assert_eq!(source.calls.lock().unwrap().len(), 2);
+}

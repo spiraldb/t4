@@ -1081,3 +1081,19 @@ fn failed_reply_does_not_wait_for_a_partial_tail_or_eof() {
     );
     assert_eq!(size, None);
 }
+
+#[test]
+fn a_stopping_session_drains_the_retirement_behind_a_pending_reply() {
+    use crate::io::sync::atomic::Ordering;
+
+    TestSchedule::once(|| {
+        let (mut client, session, mut frames) = pending_reply();
+        assert_eq!(session.cache.known_size(b"p1"), Some(4096));
+        client
+            .write_all(&ClientFrame::ForgetAllPaths.encode())
+            .unwrap();
+        session.stopping.store(true, Ordering::Release);
+        session.serve_reads(&mut frames, None).unwrap();
+        assert_eq!(session.cache.known_size(b"p1"), None);
+    });
+}

@@ -117,15 +117,19 @@ impl ReadNumber {
             .await
     }
 
-    /// The owner acknowledges retirement before the caller can retry this read.
-    pub(super) async fn abort_oversized(&self) {
-        let _reply = self
+    /// The owner acknowledges retirement before the caller can retry this read. An owner
+    /// that leaves first can keep the blocks it settled, so its successor retires `path`.
+    pub(super) async fn abort_oversized(&self, path: &[u8]) {
+        let reply = self
             .owner
             .call(|call| ClientFrame::Oversized {
                 call,
                 read: self.number,
             })
             .await;
+        if !matches!(reply, Ok(OwnerFrame::Failed { .. })) {
+            self.owner.retire_unacknowledged(path);
+        }
     }
 
     pub(super) fn abandon(&self, fetch: u32) {
