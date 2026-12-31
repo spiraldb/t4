@@ -80,6 +80,7 @@ pub(in crate::cache) struct TierWork<'c> {
     /// A cursor keeps sparse runs in order without repeated copies of the tail.
     blocks: Vec<PlannedBlock>,
     next: usize,
+    locate_error: Option<crate::Error>,
     page_reads: Vec<(DiskChunkReader<'c>, BoxFuture<'c, Result<()>>)>,
     promotions: Vec<(DiskChunkReader<'c>, PlannedBlock)>,
     waits: Vec<(PlannedBlock, Arc<BlockFetch>)>,
@@ -105,6 +106,7 @@ impl ObjectCache {
             intent,
             blocks: unlocated,
             next: 0,
+            locate_error: None,
             page_reads: Vec::new(),
             promotions: Vec::new(),
             waits: Vec::new(),
@@ -135,8 +137,16 @@ impl<'c> TierWork<'c> {
     /// Skip runs that need no policy decision. A bypass-only read needs no plan exchange.
     pub(in crate::cache) fn locate(&mut self, read: &mut PartialRead) -> Result<Option<HeldRun>> {
         while let Some(blocks) = self.next_run() {
-            if let Some(held) = self.locate_run(read, blocks)? {
-                return Ok(Some(held));
+            match self.locate_run(read, blocks) {
+                Ok(None) => continue,
+                Err(error) if !self.page_reads.is_empty() => {
+                    // A synchronous error skips finish. Stop the plan and drain submitted reads there.
+                    read.clear_fetches();
+                    self.next = self.blocks.len();
+                    self.locate_error = Some(error);
+                    return Ok(None);
+                }
+                result => return result,
             }
         }
         Ok(None)
@@ -333,6 +343,10 @@ impl<'c> TierWork<'c> {
         read: &mut PartialRead,
         wait_timer: Option<WaitTimer<'_>>,
     ) -> Result<BlocksToFetch> {
+        if let Some(error) = self.locate_error {
+            Self::page_reads_done(self.tiers, self.page_reads).await?;
+            return Err(error);
+        }
         if self.waits.is_empty() && self.page_reads.is_empty() && self.promotions.is_empty() {
             return Ok(BlocksToFetch(self.blocks[self.next..].to_vec()));
         }
@@ -633,6 +647,45 @@ mod tests {
             assert_eq!(location(0), None);
             drop(stalled);
             cache.check_at_rest().unwrap();
+        });
+    }
+
+    #[test]
+    fn locate_error_drains_and_evicts_an_earlier_short_read() {
+        use crate::cache::storage::index::Location;
+
+        TestSchedule::check(|| {
+            let disk = CacheFiles::in_memory(NonZeroU32::MIN, NonZeroU32::MIN, 2).unwrap();
+            let cache =
+                ObjectCache::new(NonZeroU32::MIN, disk, Arc::new(TestPolicy::new())).unwrap();
+            let file = cache.resolve(b"short", Some("v1"), MIB + 1).unwrap();
+            let key = |i| BlockKey::new(file.version.id(), i);
+            for i in 0..2 {
+                let writer = cache.tiers.disk().files.allocate_chunk().unwrap();
+                let reader = writer.publish(key(i));
+                cache
+                    .tiers
+                    .blocks
+                    .insert(key(i), Location::Disk(reader.chunk()));
+            }
+            let reads = DiskReads::default();
+            let (mut read, mut work) = cache.start_read(&file, MIB - 1..MIB + 1, None, &reads);
+            // Split the run so allocation can fail after the first submission.
+            assert!(work.locate_run(&mut read, 0..1).unwrap().is_none());
+            work.next = 1;
+            read.fail_output_allocation();
+            assert!(work.locate(&mut read).unwrap().is_none());
+            assert!(read.prepare_fetches().unwrap().is_empty());
+            let error = block_on(work.finish(&mut read, None)).unwrap_err();
+            assert!(
+                matches!(error, crate::Error::Io(err) if err.kind() == std::io::ErrorKind::UnexpectedEof)
+            );
+            assert_eq!(cache.tiers.blocks.get(key(0)), None);
+            assert!(cache.tiers.blocks.get(key(1)).is_some());
+            assert!(matches!(
+                reads.0.lock().unwrap().as_slice(),
+                [IoPhase::Started, IoPhase::Failed { .. }]
+            ));
         });
     }
 

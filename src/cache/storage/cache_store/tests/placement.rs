@@ -638,3 +638,38 @@ fn pinned_full_extent_below_reserve_discards_ram_victims_without_scanning_sparse
         warm.check_at_rest().unwrap();
     });
 }
+
+#[cfg(all(unix, feature = "object-store"))]
+#[test]
+fn cancelled_reads_pin_the_disk_until_worker_completion() {
+    use futures_util::FutureExt;
+
+    TestSchedule::check(|| {
+        let (cache, policy) = cache(1, 1);
+        policy.set_admit(Admit::Disk);
+        let file = cache.resolve(b"cancel", Some("v1"), 4096).unwrap();
+        let data = file_bytes(4096);
+        read_through(&cache, &file, &data, 0..4096);
+        let chunk = disk_chunk(&cache, &file, 0);
+        let files = &cache.tiers.disk().files;
+        let reads = FetchRuns::default();
+        for hit in [DiskHit::Stay, DiskHit::Promote] {
+            policy.set_disk_hit(hit);
+            let pause = cache.pausing_next_read();
+            let mut read = Box::pin(cache.read(&file, 3..53, None, &reads));
+            assert!(read.as_mut().now_or_never().is_none());
+            pause.wait_until_started();
+            drop(read);
+
+            assert!(cache.check_at_rest().unwrap_err().is_transient());
+            assert!(files.check_chunks_at_rest().is_err());
+            assert!(cache.tiers.allocate_disk().is_none());
+            assert_eq!(disk_chunk(&cache, &file, 0), chunk);
+            pause.resume();
+            cache.yield_until_at_rest(1_000).unwrap();
+            assert_eq!(cache.tiers.memory.free_count(), 1);
+        }
+        assert_eq!(cache.tiers.allocate_disk().unwrap().chunk(), chunk);
+        cache.check_at_rest().unwrap();
+    });
+}

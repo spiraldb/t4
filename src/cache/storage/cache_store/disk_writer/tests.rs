@@ -613,3 +613,53 @@ fn dropping_final_cache_on_io_worker_thread_fails_files_without_deadlocking_writ
         "inline t4-io-worker drop must fail files rather than sealing unflushed Add entries"
     );
 }
+
+#[cfg(feature = "shuttle")]
+#[test]
+fn invalid_policy_victims_do_not_stop_disk_replacement() {
+    use shuttle::future::block_on;
+
+    use super::super::test_policy::TestPolicy;
+    use crate::cache::BLOCK_SIZE_U64;
+    use crate::cache::policy::Admit;
+    use crate::cache::policy::FetchRuns;
+    use crate::cache::policy::PlacementPolicy;
+    use crate::cache::policy::Tier;
+    use crate::cache::storage::DiskFile;
+    use crate::cache::storage::ObjectCache;
+    use crate::io::file_system::FileSystem;
+
+    TestSchedule::check(|| {
+        let files = CacheFiles::open(
+            &FileSystem::default(),
+            &[DiskFile::new("cache".into(), 2 * BLOCK_SIZE_U64)],
+            None,
+            NonZeroU32::MIN,
+            false,
+        )
+        .unwrap();
+        let policy = Arc::new(TestPolicy::new());
+        policy.set_admit(Admit::Disk);
+        // Put both invalid IDs ahead of the real victims in the policy FIFO.
+        for id in [u32::MAX, files.chunk_count()] {
+            policy.on_admit(
+                Tier::Disk,
+                ChunkId::new(id),
+                BlockKey::new(FileVersionId::new(1), 0),
+            );
+        }
+        let cache = ObjectCache::new(NonZeroU32::MIN, files, policy).unwrap();
+        let reads = FetchRuns::default();
+        for i in 0..4 {
+            let path = [b'f', i];
+            let file = cache.resolve(&path, Some("v1"), 1).unwrap();
+            let mut read = block_on(cache.read(&file, 0..1, None, &reads)).unwrap();
+            block_on(cache.take_fetched(&mut read, 0..1, &[i])).unwrap();
+            cache.wait_for_disk_writes();
+            let hit = block_on(cache.read(&file, 0..1, None, &reads)).unwrap();
+            assert!(hit.fetches().is_empty());
+            assert_eq!(hit.into_bytes().unwrap(), &[i][..]);
+        }
+        cache.check_at_rest().unwrap();
+    });
+}

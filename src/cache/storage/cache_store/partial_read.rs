@@ -248,7 +248,6 @@ impl PartialRead {
         }
     }
 
-    #[cfg(all(test, feature = "shuttle"))]
     pub(in crate::cache) fn clear_fetches(&mut self) {
         self.fetches.clear();
     }

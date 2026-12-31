@@ -9,6 +9,7 @@ use std::ops::Range;
 use std::path::Component;
 use std::path::Path;
 use std::path::PathBuf;
+use std::ptr::NonNull;
 
 #[cfg(all(
     feature = "object-store",
@@ -49,6 +50,7 @@ use crate::io::file_system::OpenFile;
 use crate::io::io_task::PageWrite;
 use crate::io::io_worker::IoWorker;
 use crate::io::sync::Arc;
+use crate::io::sync::Mutex;
 
 #[derive(Clone, Debug)]
 pub(in crate::cache) struct DiskFile {
@@ -559,12 +561,37 @@ impl CacheFiles {
         self.io.write(writes)?.await
     }
 
+    /// The worker owns both the destination and the disk pin even if the caller cancels.
+    #[expect(
+        clippy::expect_used,
+        reason = "Only the worker and the caller own the loan."
+    )]
+    fn lend_for_read(
+        &self,
+        reader: &DiskChunkReader<'_>,
+        mut into: AlignedBuf,
+    ) -> (AlignedBuf, impl FnOnce() -> AlignedBuf + use<>) {
+        let ptr = NonNull::new(into.as_mut_ptr()).expect("an aligned buffer is non-null");
+        let len = NonZeroU32::new(into.len_u32()).expect("an aligned buffer is nonempty");
+        // The mutex makes the guard Sync. No thread accesses the original buffer during I/O.
+        let guard = Arc::new((Mutex::new(into), reader.hold_for_read(&self.chunks)));
+        // SAFETY: The guard owns the original aligned allocation or loan. Only the worker
+        // writes these pages. The caller can recover the buffer only after the loan ends.
+        let loan = unsafe { AlignedBuf::lent(ptr, len, Arc::clone(&guard) as _) };
+        (loan, move || {
+            let (buffer, _) = Arc::into_inner(guard).expect("the worker returned the loan");
+            buffer.into_inner().expect("the guard never locks")
+        })
+    }
+
     pub(in crate::cache::storage) async fn read_chunk_start(
         &self,
         reader: &DiskChunkReader<'_>,
         into: AlignedBuf,
     ) -> Result<AlignedBuf> {
-        self.io.read_exact_at(into, reader.position()).await
+        let (loan, recover) = self.lend_for_read(reader, into);
+        drop(self.io.read_exact_at(loan, reader.position()).await?);
+        Ok(recover())
     }
 
     /// Submits now, not when polled, so reads started together run at once.
@@ -575,7 +602,8 @@ impl CacheFiles {
         into: AlignedBuf,
     ) -> Result<impl Future<Output = Result<()>> + use<>> {
         let at = reader.position().advanced(u64::from(from));
-        let read = self.io.read_at(into, at)?;
+        let (loan, _) = self.lend_for_read(reader, into);
+        let read = self.io.read_at(loan, at)?;
         Ok(async move {
             let (buf, read_len) = read.await?;
             if read_len != buf.len() {
