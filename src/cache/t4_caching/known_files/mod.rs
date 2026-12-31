@@ -98,8 +98,6 @@ pub(super) struct KnownFile {
     has_strong_etag: bool,
     /// A caller hint that conflicts with a verified slot bypasses block widening.
     detached_hint: AtomicBool,
-    /// A concurrent probe can observe the old version before commit or after an external revert.
-    reobserved: AtomicBool,
     version_hint: VersionHint,
     meta: ObjectMeta,
     /// LIST responses omit attributes.
@@ -137,7 +135,6 @@ impl KnownFile {
             },
             has_strong_etag: meta.e_tag.as_deref().is_some_and(EntityTag::strong),
             attributes: attributes.cloned(),
-            reobserved: AtomicBool::new(false),
             detached_hint: AtomicBool::new(false),
             version_hint: compatible
                 .map_or_else(VersionHint::new, |file| file.version_hint.clone()),
@@ -790,12 +787,11 @@ impl KnownFiles {
         if let Some((_, entry)) = &current
             && let Some(file) = entry.duplicate(meta, attributes)
         {
-            if keep {
-                file.reobserved.store(true, Ordering::Relaxed);
-            }
+            writes.note_duplicate_observation(key);
             return file;
         }
         if !keep {
+            writes.note_fenced_observation(key);
             return KnownFile::snapshot(location, meta, attributes, None, 0);
         }
         writes.note_mutation(key);
@@ -847,7 +843,6 @@ impl KnownFiles {
             attributes: None,
             lease: Arc::default(),
             version_hint: VersionHint::new(),
-            reobserved: AtomicBool::new(false),
             detached_hint: AtomicBool::new(detached_hint),
         });
         if detached_hint {
@@ -874,9 +869,6 @@ impl KnownFiles {
                 let mut writes = stripe.writes.lock();
                 let cache_ticket = store.local_cache()?.begin_write_admission(key);
                 let previous = self.get(location);
-                if let Some(file) = &previous {
-                    file.reobserved.store(false, Ordering::Relaxed);
-                }
                 let known_ticket = writes.begin(key);
                 stripe.writes.started(&writes);
                 Some(PendingWrite::Admit {
@@ -1379,35 +1371,41 @@ impl WriteReservation<'_> {
         result
     }
 
-    /// A duplicate cannot order the old version against the commit. Remove the
-    /// slot under the stripe lock so that later observations must take a new slot.
-    /// Both tickets stay live across the HEAD and protect against a later mutation.
+    /// A duplicate or fenced answer can predate the commit or follow an external overwrite.
+    /// Retire the old slot before HEAD so that a later probe cannot reuse its observation.
     fn recheck_size(&self, tag: &str) -> Option<u64> {
         let PendingWrite::Admit {
-            previous: Some(file),
+            previous,
             staged,
             stripe_idx,
+            known_ticket,
             ..
         } = self.pending.as_ref()?
         else {
             return None;
         };
-        let size = staged.total_bytes();
-        if file.strong_etag() == Some(tag) && file.meta.size == size {
-            return None;
-        }
         let stripe = &self.known.stripes[*stripe_idx];
-        let _writes = stripe.writes.lock();
+        let mut writes = stripe.writes.lock();
         let key = KnownFiles::key(self.location);
-        if self
-            .known
-            .metas
-            .remove_if(key, |entry| Arc::ptr_eq(&entry.file, file))
-            .is_some()
-        {
-            stripe.epoch.fetch_add(1, Ordering::Release);
+        let observation = writes.begin_recheck(key, *known_ticket)?;
+        let size = staged.total_bytes();
+        if let Some(file) = previous {
+            if self
+                .known
+                .metas
+                .remove_if(key, |entry| Arc::ptr_eq(&entry.file, file))
+                .is_some()
+            {
+                stripe.epoch.fetch_add(1, Ordering::Release);
+            }
+            if observation.is_duplicate()
+                && file.strong_etag() == Some(tag)
+                && file.meta.size == size
+            {
+                return None;
+            }
         }
-        file.reobserved.load(Ordering::Relaxed).then_some(size)
+        Some(size)
     }
 
     /// Close both tickets and retire the old metadata before any block I/O.

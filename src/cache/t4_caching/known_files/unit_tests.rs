@@ -773,3 +773,30 @@ fn an_untagged_list_after_an_external_revert_prevents_stale_admission() {
         );
     });
 }
+
+#[test]
+fn a_fenced_answer_after_the_recheck_decision_prevents_admission() {
+    TestSchedule::once(|| {
+        for recheck in [false, true] {
+            let store = test_store();
+            let known = KnownFiles::new(NonZeroUsize::MIN, Arc::downgrade(&store));
+            let old = verified("late");
+            let path = &old.location;
+            let before = known.before(path);
+            known.remember_meta(&old, &before);
+            let mut write = known.reserve_write(path, staged(path));
+            if recheck {
+                known.remember_meta(&old, &known.before(path));
+            }
+            assert_eq!(write.recheck_size("v2"), recheck.then_some(128));
+
+            // The answer can arrive after HEAD samples v2 but before the writer closes its ticket.
+            known.remember_meta(&old, &before);
+            assert!(
+                write
+                    .resolve(Some("v2"), Some(PathRetirement::All))
+                    .is_none()
+            );
+        }
+    });
+}
