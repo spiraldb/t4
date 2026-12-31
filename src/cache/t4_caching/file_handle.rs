@@ -40,7 +40,7 @@ impl fmt::Debug for FileHandle {
 impl T4Caching {
     /// Opens the file at `location`, with a HEAD only if no list or read through the cache saw it.
     pub async fn open(&self, location: &Path) -> object_store::Result<FileHandle> {
-        let (file, _) = self.known_file(location).await?;
+        let (file, _) = self.known_file(location, &Extensions::default()).await?;
         Ok(FileHandle::new(self.handle_backend(), file))
     }
 
@@ -112,8 +112,9 @@ impl FileHandle {
         range: Range<u64>,
         intent: Option<ReadIntent>,
     ) -> object_store::Result<Bytes> {
-        let range = ObjectRead::bounded_bytes_of(range, self.file.meta().size)?;
-        if let Some(bytes) = self.try_read_resident_block(range.clone(), intent) {
+        if let Ok(clamped) = ObjectRead::bounded_bytes_of(range.clone(), self.file.meta().size)
+            && let Some(bytes) = self.try_read_resident_block(clamped, intent)
+        {
             return Ok(bytes);
         }
         self.read_miss(range, intent).await
@@ -157,6 +158,7 @@ impl FileHandle {
     ) -> object_store::Result<Bytes> {
         // A synchronous open_listed can reuse a snapshot with an outstanding retirement.
         self.store.sync_retirement(&self.file).await;
+        let range = ObjectRead::bounded_bytes_of(range, self.file.meta().size)?;
         let extensions = Extensions::new();
         let reader = ObjectRead::new(&self.store, &self.file, &extensions, intent);
         if self.can_read_cache_on_miss()

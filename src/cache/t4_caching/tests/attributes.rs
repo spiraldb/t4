@@ -314,3 +314,35 @@ fn an_answer_sent_before_a_listing_does_not_take_the_place_of_a_newer_version_it
         assert_eq!(listed, (csv("zstd"), new));
     });
 }
+
+#[test]
+fn metadata_probes_keep_the_request_extensions() {
+    TestSchedule::check(|| {
+        let (_dir, store, inner) = t4_caching();
+        let cold = Path::from("cold");
+        let listed = Path::from("listed");
+        for path in [&cold, &listed] {
+            put(inner.as_ref(), path, &file_bytes(32, 1));
+        }
+        let probes = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&probes);
+        inner.on_get(move |origin, path, options| {
+            if options.head {
+                seen.lock()
+                    .unwrap()
+                    .push(options.extensions.get::<u32>().copied());
+            }
+            origin.get_opts(path, options)
+        });
+        let request = |id: u32| {
+            let mut extensions = Extensions::new();
+            extensions.insert(id);
+            GetOptions::new().with_extensions(extensions)
+        };
+        read(&store, &cold, request(1));
+        list(&store);
+        attributes_of(&store, &listed, request(2).with_head(true));
+        read(&store, &cold, request(3).with_range(Some(30..40)));
+        assert_eq!(*probes.lock().unwrap(), [Some(1), Some(2), Some(3)]);
+    });
+}

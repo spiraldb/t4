@@ -651,3 +651,122 @@ fn an_unpolled_read_cannot_overflow_a_client_outbox() {
         run.finish(5);
     });
 }
+
+#[test]
+fn invalid_listed_read_confirms_canceled_open_before_owner_kill() {
+    use SharedOperation::*;
+
+    TestSchedule::once(|| {
+        let settings = SharedSettings::new(2)
+            .with_tiers(4, 4)
+            .on_disk()
+            .congested_ipc();
+        let mut run = ScenarioRun::start(&settings);
+        let path = Remote::path(0);
+        let write = |size| WriteBehind {
+            file: 0,
+            size: Some(size),
+        };
+        run.apply(1, &write(64));
+        run.apply(
+            2,
+            &Read {
+                process: 0,
+                read: ScenarioRead::new(0, None),
+            },
+        );
+        let old = block_on(run.process_store(1).head(&path)).unwrap();
+        assert_eq!(run.known_size(0, 0), Some(64));
+        run.apply(3, &write(128));
+        let new = block_on(run.process_store(1).head(&path)).unwrap();
+
+        let client = run.process_cache(1);
+        assert!(run.cancel(1, client.open(&path), 1).is_none());
+        assert_eq!(client.verified_file(&path).unwrap().meta(), &new);
+        assert_eq!(client.unconfirmed_client_retirements(), 1);
+        let error = block_on(client.open_listed(new).read(128..129, None)).unwrap_err();
+        assert_eq!(ScenarioRead::classify_error(&error), Answer::InvalidRange);
+        assert_eq!(client.unconfirmed_client_retirements(), 0);
+
+        run.apply(4, &Kill { process: 0 });
+        assert_eq!(run.known_size(1, 0), None);
+        assert!(client.cache_store().local_cache().is_some());
+        assert!(matches!(
+            block_on(client.open_listed(old).read(0..64, None)),
+            Err(object_store::Error::Precondition { .. })
+        ));
+        drop(client);
+        run.finish(5);
+    });
+}
+
+#[test]
+fn pinned_ranges_use_the_original_bounds_and_confirm_the_snapshot() {
+    use SharedOperation::*;
+
+    TestSchedule::check(|| {
+        let settings = SharedSettings::new(2).with_tiers(4, 4);
+        let mut run = ScenarioRun::start(&settings);
+        let client = run.process_cache(1);
+        let path = Remote::path(0);
+        let mut step = 0;
+        for size in [0, 64] {
+            for range in [
+                0..0,
+                size..size + 1,
+                u64::MAX..u64::MAX,
+                Range { start: 3, end: 2 },
+                0..65,
+            ] {
+                for retained in [true, false] {
+                    step += 1;
+                    run.apply(
+                        step,
+                        &WriteBehind {
+                            file: 0,
+                            size: Some(size),
+                        },
+                    );
+                    block_on(client.invalidate(&path));
+                    if retained {
+                        step += 1;
+                        run.apply(
+                            step,
+                            &Retain {
+                                process: 1,
+                                file: 0,
+                                listed: true,
+                            },
+                        );
+                    }
+                    let head = block_on(
+                        run.process_store(1)
+                            .get_opts(&path, GetOptions::new().with_head(true)),
+                    )
+                    .unwrap();
+                    client.remember_without_sync(&path, &head);
+                    assert_eq!(client.unconfirmed_client_retirements(), 1);
+                    let read = if retained {
+                        ReadRetained {
+                            process: 1,
+                            file: 0,
+                            range: range.clone(),
+                        }
+                    } else {
+                        ReadListed {
+                            process: 1,
+                            file: 0,
+                            stale: false,
+                            range: range.clone(),
+                        }
+                    };
+                    step += 1;
+                    run.apply(step, &read);
+                    assert_eq!(client.unconfirmed_client_retirements(), 0);
+                }
+            }
+        }
+        drop(client);
+        run.finish(step + 1);
+    });
+}

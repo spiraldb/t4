@@ -1136,3 +1136,24 @@ fn reconnect_before_barrier_replays_forgets_to_the_new_owner() {
         assert_eq!(block_on(second.known_size(&Path::from("path"))), None);
     });
 }
+
+#[test]
+fn a_duplicate_during_a_write_keeps_admission_if_the_commit_is_current() {
+    TestSchedule::check(|| {
+        let dir = CacheDirectory::new();
+        let inner = Arc::new(CountingStore::default());
+        let store = dir.builder(&inner).with_write_through().build().unwrap();
+        let path = Path::from("overlap");
+        put(inner.as_ref(), &path, &file_bytes(64, 1));
+        let old = block_on(store.head(&path)).unwrap();
+        let listed = store.list(None);
+        inner.ack_writes_late(true);
+        let new = file_bytes(64, 2);
+        let mut write = pin!(store.put(&path, new.clone().into()));
+        assert!(write.as_mut().now_or_never().is_none());
+        assert_eq!(block_on(listed.try_collect::<Vec<_>>()).unwrap(), [old]);
+        block_on(write).unwrap();
+        let current = block_on(inner.head(&path)).unwrap();
+        assert_eq!(store.open_listed(current).try_read_memory(0..64), Some(new));
+    });
+}

@@ -160,7 +160,7 @@ impl Process {
         let Some(file) = self.cache.verified_file(&meta.location) else {
             return Some(false);
         };
-        if meta.e_tag.is_some() {
+        if meta.e_tag.is_some() || file.strong_etag().is_some() {
             return file.has_bytes_of(&meta).then_some(true);
         }
         // An untagged hint cannot distinguish an older verified entry.
@@ -1077,6 +1077,18 @@ impl ScenarioRun<'_> {
             assert_eq!(result.unwrap().meta, expected);
         }
         let observations = store.observations();
+        if !duplicate && expected.e_tag.is_some() && step.is_multiple_of(2) {
+            // This snapshot owns the latest retirement. An unrelated warm hit
+            // need not flush a different path's outstanding requests.
+            let size = expected.size;
+            let handle = cache.open_listed(expected.clone());
+            let error = block_on(handle.read(size..size + 1, None)).unwrap_err();
+            assert_eq!(ScenarioRead::classify_error(&error), Answer::InvalidRange);
+            let proc = self.process(slot).unwrap();
+            if proc.connected() {
+                assert_eq!(proc.unconfirmed(), 0);
+            }
+        }
         assert_eq!(block_on(cache.head(&path)).unwrap(), expected);
         assert_eq!(
             store.observations(),

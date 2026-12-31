@@ -43,7 +43,7 @@ fn active_admissions_only_serialize_hits_on_their_stripe() {
         let key = KnownFiles::key(path);
         let ticket = a_gate.lock().begin(key);
         known.remember_meta(&collision, &known.before(path));
-        assert!(!a_gate.lock().complete(key, ticket));
+        assert!(a_gate.lock().complete(key, ticket));
         drop(pending);
         assert!(a_gate.no_active_admissions());
     });
@@ -151,7 +151,7 @@ fn listed_if_match_read_concurrent_with_forget_write_never_deadlocks() {
 }
 
 #[test]
-fn duplicate_verified_remember_never_skips_ticket_revocation_during_admission_close() {
+fn duplicate_verified_answer_and_admission_close_agree_on_the_live_version() {
     TestSchedule::dfs(|| {
         let store = unit_tests::test_store();
         let known = Arc::new(KnownFiles::new(
@@ -182,7 +182,7 @@ fn duplicate_verified_remember_never_skips_ticket_revocation_during_admission_cl
 
         let admitted = guard.resolve(Some("v2"), Some(PathRetirement::All));
         reader.join().unwrap();
-        // A later reader must retire v2. An earlier reader must revoke its tickets.
+        // Only a later reader can publish v1 after the writer removes its slot.
         if known.get(&path).is_some() {
             assert!(
                 admitted.is_none()

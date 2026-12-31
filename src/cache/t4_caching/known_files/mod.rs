@@ -17,10 +17,12 @@ use futures_util::stream::Stream;
 use futures_util::stream::StreamExt;
 use futures_util::stream::{self};
 use object_store::Attributes;
+use object_store::Extensions;
 use object_store::GetOptions;
 use object_store::GetResult;
 use object_store::GetResultPayload;
 use object_store::ObjectMeta;
+use object_store::ObjectStore;
 use object_store::PutResult;
 use object_store::path::Path;
 #[cfg(verus_only)]
@@ -49,6 +51,41 @@ use crate::io::sync::atomic::AtomicU64;
 use crate::io::sync::atomic::Ordering;
 use crate::io::waker_relay::WakerRelay;
 
+/// RFC 9110 section 8.8.3 permits commas inside a quoted opaque tag.
+/// Some stores also use a single bare token.
+pub(super) struct EntityTag;
+
+impl EntityTag {
+    fn strong(tag: &str) -> bool {
+        let opaque = match tag.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+            Some(opaque) => opaque,
+            None if tag.is_empty() || tag == "*" || tag.starts_with("W/") || tag.contains(',') => {
+                return false;
+            }
+            None => tag,
+        };
+        opaque.bytes().all(|b| b > b' ' && b != b'"' && b != 127)
+    }
+
+    pub(super) fn matches(condition: &str, response: Option<&str>) -> bool {
+        if condition.trim_matches([' ', '\t']) == "*" {
+            return true;
+        }
+        let Some(tag) = response.filter(|tag| Self::strong(tag)) else {
+            return false;
+        };
+        let mut quoted = false;
+        condition
+            .split(|ch| {
+                if ch == '"' {
+                    quoted = !quoted;
+                }
+                ch == ',' && !quoted
+            })
+            .any(|candidate| candidate.trim_matches([' ', '\t']) == tag)
+    }
+}
+
 /// Keep the hit flags near the Arc count. Only a store answer can satisfy HEAD.
 #[derive(Debug)]
 #[repr(C)]
@@ -58,6 +95,8 @@ pub(super) struct KnownFile {
     has_strong_etag: bool,
     /// A caller hint that conflicts with a verified slot bypasses block widening.
     detached_hint: AtomicBool,
+    /// A concurrent probe can observe the old version before commit or after an external revert.
+    reobserved: AtomicBool,
     version_hint: VersionHint,
     meta: ObjectMeta,
     /// LIST responses omit attributes.
@@ -93,8 +132,9 @@ impl KnownFile {
                 location: location.clone(),
                 ..meta.clone()
             },
-            has_strong_etag: meta.e_tag.as_deref().is_some_and(Self::is_strong_etag),
+            has_strong_etag: meta.e_tag.as_deref().is_some_and(EntityTag::strong),
             attributes: attributes.cloned(),
+            reobserved: AtomicBool::new(false),
             detached_hint: AtomicBool::new(false),
             version_hint: compatible
                 .map_or_else(VersionHint::new, |file| file.version_hint.clone()),
@@ -152,6 +192,10 @@ impl KnownFile {
 
     /// Only LIST omits attributes. An absent version in that response adds no evidence.
     fn covers(&self, meta: &ObjectMeta, attributes: Option<&Attributes>) -> bool {
+        if attributes.is_none() && meta.e_tag.is_none() && self.has_strong_etag {
+            // A LIST can omit the tag but still identify a different version.
+            return self.meta.size == meta.size && self.compatible_version(meta);
+        }
         self.meta.last_modified == meta.last_modified
             && self.meta.size == meta.size
             && self.meta.e_tag == meta.e_tag
@@ -165,17 +209,11 @@ impl KnownFile {
         self.meta.size == meta.size
             && self.meta.last_modified == meta.last_modified
             && self.meta.e_tag == meta.e_tag
-            && (self.meta.version.is_none()
-                || meta.version.is_none()
-                || self.meta.version == meta.version)
+            && self.compatible_version(meta)
     }
 
-    fn is_strong_etag(tag: &str) -> bool {
-        !tag.is_empty()
-            && tag.trim() == tag
-            && tag != "*"
-            && !tag.contains(',')
-            && !tag.starts_with("W/")
+    fn compatible_version(&self, meta: &ObjectMeta) -> bool {
+        self.meta.version.is_none() || meta.version.is_none() || self.meta.version == meta.version
     }
 
     /// Only a tag and a size can identify the same bytes.
@@ -732,18 +770,12 @@ impl KnownFiles {
             return file;
         }
         let mut writes = stripe.writes.lock();
-        writes.note_mutation(key);
         // Copy the slot under the latch. Read its hint only after the latch releases.
         let current = self
             .metas
             .read_with_observation(key, |obs, entry| (obs, entry.clone()));
         let (slot_obs, kind) = match &current {
-            Some((obs, entry)) if entry.file.verified => {
-                if let Some(file) = entry.duplicate(meta, attributes) {
-                    return file;
-                }
-                (*obs, SlotKind::Verified)
-            }
+            Some((obs, entry)) if entry.file.verified => (*obs, SlotKind::Verified),
             Some((obs, _)) => (*obs, SlotKind::Listed),
             None => (0, SlotKind::Absent),
         };
@@ -751,9 +783,19 @@ impl KnownFiles {
         let fence = FenceSample::capture(kind, slot_obs, epoch, || {
             self.metas.max_evicted_observation()
         });
-        if !fence.decides_to_keep(before) {
+        let keep = fence.decides_to_keep(before);
+        if let Some((_, entry)) = &current
+            && let Some(file) = entry.duplicate(meta, attributes)
+        {
+            if keep {
+                file.reobserved.store(true, Ordering::Relaxed);
+            }
+            return file;
+        }
+        if !keep {
             return KnownFile::snapshot(location, meta, attributes, None, 0);
         }
+        writes.note_mutation(key);
         let compatible = current
             .as_ref()
             .map(|(_, entry)| entry.file.as_ref())
@@ -802,6 +844,7 @@ impl KnownFiles {
             attributes: None,
             lease: Arc::default(),
             version_hint: VersionHint::new(),
+            reobserved: AtomicBool::new(false),
             detached_hint: AtomicBool::new(detached_hint),
         });
         if detached_hint {
@@ -827,9 +870,14 @@ impl KnownFiles {
                 let stripe = &self.stripes[stripe_idx];
                 let mut writes = stripe.writes.lock();
                 let cache_ticket = store.local_cache()?.begin_write_admission(key);
+                let previous = self.get(location);
+                if let Some(file) = &previous {
+                    file.reobserved.store(false, Ordering::Relaxed);
+                }
                 let known_ticket = writes.begin(key);
                 stripe.writes.started(&writes);
                 Some(PendingWrite::Admit {
+                    previous,
                     stripe_idx,
                     store,
                     known_ticket,
@@ -883,13 +931,7 @@ impl KnownFiles {
         self.apply_path_invalidation(&mut writes, key, MetasMutation::Remove, retirement);
     }
 
-    fn forget_in_flight<'p>(&self, clear_all: bool, paths: impl IntoIterator<Item = &'p Path>) {
-        if !clear_all {
-            for path in paths {
-                self.forget_path(path);
-            }
-            return;
-        }
+    pub(super) fn forget_all_paths(&self) {
         let mut guards: Vec<_> = self
             .stripes
             .iter()
@@ -935,7 +977,7 @@ impl KnownFiles {
     }
 
     pub(super) fn single_etag(raw: Option<&str>) -> Option<&str> {
-        raw.filter(|tag| KnownFile::is_strong_etag(tag))
+        raw.filter(|tag| EntityTag::strong(tag))
     }
 
     fn other_versions(meta: &ObjectMeta) -> PathRetirement<'_> {
@@ -1270,6 +1312,7 @@ pub(super) struct WriteReservation<'a> {
 enum PendingWrite {
     Invalidate,
     Admit {
+        previous: Option<Arc<KnownFile>>,
         stripe_idx: usize,
         store: Arc<CacheStore>,
         known_ticket: u64,
@@ -1290,6 +1333,8 @@ impl WriteReservation<'_> {
         mut self,
         result: object_store::Result<PutResult>,
         update_etag: Option<&str>,
+        origin: &dyn ObjectStore,
+        extensions: Extensions,
     ) -> object_store::Result<PutResult> {
         let retirement = match &result {
             Err(object_store::Error::AlreadyExists { .. }) => None,
@@ -1298,10 +1343,23 @@ impl WriteReservation<'_> {
             }
             _ => Some(PathRetirement::All),
         };
-        let tag = result
+        let mut tag = result
             .as_ref()
             .ok()
             .and_then(|put| KnownFiles::single_etag(put.e_tag.as_deref()));
+        if let Some(expected) = tag
+            && let Some(size) = self.recheck_size(expected)
+        {
+            let options = GetOptions::new()
+                .with_head(true)
+                .with_extensions(extensions);
+            let current = origin.get_opts(self.location, options).await;
+            if !current.is_ok_and(|answer| {
+                answer.meta.e_tag.as_deref() == Some(expected) && answer.meta.size == size
+            }) {
+                tag = None;
+            }
+        }
         if let Some(fill) = self.resolve(tag, retirement) {
             fill.store
                 .local_cache()
@@ -1316,6 +1374,37 @@ impl WriteReservation<'_> {
             self.known.sync_forgets().await;
         }
         result
+    }
+
+    /// A duplicate cannot order the old version against the commit. Remove the
+    /// slot under the stripe lock so that later observations must take a new slot.
+    /// Both tickets stay live across the HEAD and protect against a later mutation.
+    fn recheck_size(&self, tag: &str) -> Option<u64> {
+        let PendingWrite::Admit {
+            previous: Some(file),
+            staged,
+            stripe_idx,
+            ..
+        } = self.pending.as_ref()?
+        else {
+            return None;
+        };
+        let size = staged.total_bytes();
+        if file.strong_etag() == Some(tag) && file.meta.size == size {
+            return None;
+        }
+        let stripe = &self.known.stripes[*stripe_idx];
+        let _writes = stripe.writes.lock();
+        let key = KnownFiles::key(self.location);
+        if self
+            .known
+            .metas
+            .remove_if(key, |entry| Arc::ptr_eq(&entry.file, file))
+            .is_some()
+        {
+            stripe.epoch.fetch_add(1, Ordering::Release);
+        }
+        file.reobserved.load(Ordering::Relaxed).then_some(size)
     }
 
     /// Close both tickets and retire the old metadata before any block I/O.
@@ -1335,6 +1424,7 @@ impl WriteReservation<'_> {
             known_ticket,
             cache_ticket,
             staged,
+            ..
         } = self.pending.take()?
         else {
             self.known.forget_write(self.location, retirement);
@@ -1398,6 +1488,7 @@ struct InFlightDeleteState {
     paths: HashMap<Path, usize>,
     pending: usize,
     input_errors: usize,
+    had_input_error: bool,
     last_input_failure: Option<u64>,
     batch_started: bool,
     paused_input: Option<std::task::Waker>,
@@ -1443,7 +1534,17 @@ impl InFlightDeletes {
         let output = DeleteOutputGuard(Arc::clone(&in_flight));
         stream::poll_fn(move |cx| {
             let Some(first) = std::task::ready!(results.poll_next_unpin(cx)) else {
-                return Poll::Ready(None);
+                // One bulk error can account for many inputs. Send a final empty
+                // batch through the same barrier before the caller sees EOF.
+                let mut state = in_flight.lock_state();
+                if state.is_drained() && state.paths.is_empty() && !state.overflowed {
+                    return Poll::Ready(None);
+                }
+                in_flight.forget_pending(&state);
+                state.pending = 0;
+                state.input_errors = 0;
+                state.clear_paths();
+                return Poll::Ready(Some(Vec::new()));
             };
             // Stop at the last accepted input. Another poll can ask the store for new work.
             let limit = {
@@ -1494,7 +1595,7 @@ impl InFlightDeletes {
         for item in batch {
             match item {
                 Ok(path) => self.completed(path),
-                Err(_) => errors += 1,
+                Err(error) => errors += usize::from(!self.finish_not_found(error)),
             }
         }
         if errors > 0 {
@@ -1528,20 +1629,33 @@ impl InFlightDeletes {
 
     fn completed(&self, path: &Path) {
         let mut state = self.lock_state();
-        if let Some(count) = state.paths.get_mut(path) {
-            if *count > 1 {
-                *count -= 1;
-            } else {
-                state.paths.remove(path);
-            }
-        }
-        state.finish_item();
+        state.remove_path(path);
+        state.finish_items(1);
         self.known.forget_path(path);
+    }
+
+    fn finish_not_found(&self, error: &object_store::Error) -> bool {
+        let object_store::Error::NotFound { path, .. } = error else {
+            return false;
+        };
+        let Ok(path) = Path::parse(path) else {
+            return false;
+        };
+        let mut state = self.lock_state();
+        // A delete error can consume the input error count before the store forwards
+        // that input error. Its path remains ambiguous until all results arrive.
+        if state.had_input_error || state.overflowed || !state.remove_path(&path) {
+            return false;
+        }
+        state.finish_items(1);
+        self.known.forget_path(&path);
+        true
     }
 
     fn failed_input(&self) {
         let mut state = self.lock_state();
         state.input_errors += 1;
+        state.had_input_error = true;
         // Sample before the pass so a concurrent insertion forces another pass.
         let observation = self.known.current_observation();
         if state.last_input_failure != Some(observation) {
@@ -1552,20 +1666,21 @@ impl InFlightDeletes {
 
     fn failed_outputs(&self, errors: usize) {
         let mut state = self.lock_state();
-        // Invalidate before the last failure can clear the pending paths.
+        // An unidentified error can cover a batch. Keep all candidates until the
+        // last output or EOF because a read can refill a path between two errors.
         self.forget_pending(&state);
-        // The store can forward input errors without corresponding starts.
         let forwarded = errors.min(state.input_errors);
         state.input_errors -= forwarded;
-        for _ in forwarded..errors {
-            state.finish_item();
-        }
+        state.finish_items(errors - forwarded);
     }
 
     fn forget_pending(&self, state: &InFlightDeleteState) {
-        if state.pending != 0 {
-            self.known
-                .forget_in_flight(state.overflowed, state.paths.keys());
+        if state.overflowed {
+            self.known.forget_all_paths();
+        } else {
+            for path in state.paths.keys() {
+                self.known.forget_path(path);
+            }
         }
     }
 
@@ -1575,14 +1690,34 @@ impl InFlightDeletes {
 }
 
 impl InFlightDeleteState {
-    fn finish_item(&mut self) {
-        self.pending = self.pending.saturating_sub(1);
-        if self.pending == 0 {
-            self.overflowed = false;
-            self.paths.clear();
-            if self.paths.capacity() > 64 {
-                self.paths.shrink_to_fit();
-            }
+    fn remove_path(&mut self, path: &Path) -> bool {
+        let Some(count) = self.paths.get_mut(path) else {
+            return false;
+        };
+        *count -= 1;
+        if *count == 0 {
+            self.paths.remove(path);
+        }
+        true
+    }
+
+    fn is_drained(&self) -> bool {
+        self.pending == 0 && self.input_errors == 0
+    }
+
+    fn finish_items(&mut self, count: usize) {
+        self.pending = self.pending.saturating_sub(count);
+        if self.is_drained() {
+            self.clear_paths();
+        }
+    }
+
+    fn clear_paths(&mut self) {
+        self.had_input_error = false;
+        self.overflowed = false;
+        self.paths.clear();
+        if self.paths.capacity() > 64 {
+            self.paths.shrink_to_fit();
         }
     }
 }

@@ -6,6 +6,7 @@
 //! `tests/properties.rs` and `fuzz/fuzz_targets/cache_equivalence.rs`.
 
 mod race_store;
+pub(super) mod script;
 mod scripted_policies;
 
 use std::collections::BTreeSet;
@@ -255,9 +256,8 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
     }
 
     pub(super) async fn run(&mut self, operations: &[Op]) {
-        for (step, operation) in operations.iter().enumerate() {
-            self.run_step(step, operation).await;
-        }
+        self.run_script(operations.iter().cloned().flat_map(script::Op::expand))
+            .await;
         #[cfg(unix)]
         if let Some(last_restart) = operations
             .iter()
@@ -283,7 +283,7 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
         clippy::cognitive_complexity,
         reason = "The assertions follow one scenario in execution order."
     )]
-    pub(super) async fn run_shared(scenario: &Scenario, operations: &[Op]) {
+    pub(super) async fn run_shared(scenario: &Scenario, operations: &[script::Op]) {
         let mut harness = Self::unbuilt(scenario);
         let dir = harness.dir.as_ref().unwrap().path();
         let build = || {
@@ -301,6 +301,10 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
         for (step, op) in operations.iter().enumerate() {
             let writer = step % 2;
             harness.cache = Some(roles[writer].clone());
+            let script::Op::Store(op) = op else {
+                harness.invalidate(op, &roles).await;
+                continue;
+            };
             let file = match *op {
                 Op::Put { file, .. } | Op::PutMultipart { file, .. } | Op::Delete { file } => file,
                 Op::Get(_) | Op::Head { .. } | Op::ConditionalGet { .. } | Op::GetRanges { .. } => {

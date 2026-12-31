@@ -584,11 +584,12 @@ fn delayed_untagged_span_failure_keeps_newer_metadata_and_blocks() {
             let v2 = file_bytes(64, 2);
             put(&store, &path, &v2);
             assert_eq!(get_range(&store, &path, 0..64), v2);
-            let (current, _) = block_on(store.known_file(&path)).unwrap();
+            let (current, _) = block_on(store.known_file(&path, &Extensions::default())).unwrap();
             inner.take_asked();
             gate.open();
             assert_eq!(block_on(read).unwrap(), [v2.slice(..8), v2.slice(8..16)]);
-            let (after, cached) = block_on(store.known_file(&path)).unwrap();
+            let (after, cached) =
+                block_on(store.known_file(&path, &Extensions::default())).unwrap();
             assert!(cached && Arc::ptr_eq(&current, &after));
             let handle = block_on(store.open(&path)).unwrap();
             assert_eq!(handle.try_read_memory(0..64), Some(v2));

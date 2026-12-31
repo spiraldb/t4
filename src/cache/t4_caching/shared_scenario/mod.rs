@@ -559,6 +559,7 @@ enum PinnedFile {
 
 enum Outcome {
     Read(ScenarioRead, Answer),
+    InvalidPinnedRange,
     Rejected {
         file: usize,
         version: usize,
@@ -576,11 +577,6 @@ enum Outcome {
 
 fn connected(store: &CacheStore) -> bool {
     store.local_cache().is_some() || store.owner_connection().is_some_and(|o| !o.owner_gone())
-}
-
-fn listed_range(range: &Range<u64>, size: u64) -> Range<u64> {
-    let start = range.start.min(size - 1);
-    start..range.end.clamp(start + 1, size)
 }
 
 impl SpawnAction {
@@ -610,8 +606,16 @@ impl SpawnAction {
                     PinnedFile::Listed(meta) => cache.open_listed(meta),
                     PinnedFile::Retained(handle) => handle,
                 };
-                let range = listed_range(&range, version.content().size());
-                match handle.read(range.clone(), None).await {
+                let result = handle.read(range.clone(), None).await;
+                let Ok(range) = GetRange::Bounded(range).as_range(version.content().size()) else {
+                    assert_eq!(
+                        ScenarioRead::classify_error(&result.unwrap_err()),
+                        Answer::InvalidRange,
+                        "invalid range for {version:?}"
+                    );
+                    return Outcome::InvalidPinnedRange;
+                };
+                match result {
                     Ok(bytes) => Outcome::Read(
                         ScenarioRead::pinned(file, range.clone(), version.step()),
                         Answer::Bytes {

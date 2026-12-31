@@ -1,7 +1,7 @@
+use object_store::GetRange;
 use shuttle::future::block_on;
 
 use super::super::fetches::ReadRequest;
-use super::super::listed_range;
 use super::super::model;
 use super::ActionStart;
 use super::Flush;
@@ -74,9 +74,9 @@ impl ScenarioRun<'_> {
             SpawnAction::ReadListed { file, range, .. } | SpawnAction::ReadRetained { file, range },
             Some((version, _)),
         ) = (&action, &pin)
+            && let Ok(range) = GetRange::Bounded(range.clone()).as_range(version.content().size())
         {
             let content = version.content();
-            let range = listed_range(range, content.size());
             self.note_fetch(
                 slot,
                 file % Model::FILES,
@@ -314,6 +314,7 @@ impl ScenarioRun<'_> {
         let mut retired = [0; Model::FILES];
         match outcome {
             Outcome::Read(..) => unreachable!(),
+            Outcome::InvalidPinnedRange => return,
             Outcome::Rejected { .. } => {
                 proc.unsynced = true;
                 return;
