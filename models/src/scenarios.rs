@@ -280,6 +280,7 @@ impl CondKind {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RaceObservation {
+    GetRanges,
     List,
     Head,
     Get,
@@ -294,6 +295,10 @@ impl RaceObservation {
                 prefix: false,
             },
             Self::Head => Op::Head { file },
+            Self::GetRanges => Op::GetRanges {
+                file,
+                spans: vec![0..1, 0..1],
+            },
             Self::Get => Op::Get(ReadRequest::new(file, ByteRange::Full)),
             Self::OpenListed => Op::OpenListedHint {
                 file,
@@ -345,7 +350,7 @@ pub enum Op {
     },
     GetRanges {
         file: FileName,
-        spans: [std::ops::Range<u64>; 2],
+        spans: Vec<std::ops::Range<u64>>,
     },
     ConditionalGet {
         file: FileName,
@@ -452,10 +457,18 @@ impl Op {
             },
             21 => Self::GetRanges {
                 file: file(u)?,
-                spans: if u.arbitrary()? {
-                    [BLOCK_SIZE..BLOCK_SIZE + 31, 0..17]
-                } else {
-                    [0..1, ByteRange::arbitrary_bounded_within(u, offset_max)?]
+                spans: {
+                    let mut spans: Vec<std::ops::Range<u64>> = Vec::new();
+                    let gap = *u.choose(&[16 << 10, 64 << 10, BLOCK_SIZE])?;
+                    for index in 0..u.int_in_range(0..=4)? {
+                        spans.push(match u.int_in_range(0..=4)? {
+                            0 if index > 0 => spans[0].clone(),
+                            1 => gap..gap + 31,
+                            2 => 0..17,
+                            _ => ByteRange::arbitrary_bounded_within(u, offset_max)?,
+                        });
+                    }
+                    spans
                 },
             },
             22 => Self::ConditionalGet {
@@ -475,6 +488,7 @@ impl Op {
                     RaceObservation::List,
                     RaceObservation::Head,
                     RaceObservation::Get,
+                    RaceObservation::GetRanges,
                     RaceObservation::OpenListed,
                 ])?;
                 Self::RaceWriteAndObserve {

@@ -6,6 +6,7 @@
 //! `tests/properties.rs` and `fuzz/fuzz_targets/cache_equivalence.rs`.
 
 mod race_store;
+mod races;
 pub(super) mod script;
 mod scripted_policies;
 
@@ -107,7 +108,6 @@ impl CacheInspector for NoopCacheInspector {
 
 struct PinnedHandle {
     file: FileName,
-    e_tag: String,
     handle: FileHandle,
 }
 
@@ -122,32 +122,42 @@ pub(super) struct EquivalenceHarness<I: CacheInspector> {
     model: ReferenceStore,
     pickable: Option<Arc<PickableChunks>>,
     pinned: Vec<PinnedHandle>,
+    short_reads: Vec<Bytes>,
     writes: std::vec::IntoIter<WriteIdentity>,
     _inspector: PhantomData<I>,
 }
 
 impl<I: CacheInspector> EquivalenceHarness<I> {
     pub(super) fn new(scenario: &Scenario) -> Self {
-        // Fuzz inputs already encode the size. Reuse its low bits to preserve the corpus format.
-        let writes = scenario.operations().iter().filter_map(|op| match op {
-            Op::Put { size, .. } | Op::PutBehind { size, .. } => Some(match size.bytes() % 4 {
-                1 => WriteIdentity::Version,
-                2 => WriteIdentity::Untagged,
-                _ => WriteIdentity::ETag,
-            }),
-            _ => None,
-        });
-        Self::with_writes(scenario, writes.collect())
+        // Reuse existing input bytes so the corpus keeps its layout.
+        let writes = scenario
+            .operations()
+            .iter()
+            .enumerate()
+            .filter_map(|(step, op)| match op {
+                Op::Put { size, .. } | Op::PutBehind { size, .. } => Some(
+                    WriteIdentity::ALL[(size.bytes() as usize + step) % WriteIdentity::ALL.len()],
+                ),
+                _ => None,
+            });
+        let harness = Self::with_writes(scenario, writes.collect());
+        if scenario.config().queue_depth().is_multiple_of(4) {
+            harness.omit_list_tag();
+        }
+        harness
+    }
+
+    pub(super) fn omit_list_tag(&self) {
+        self.store.omit_list_tag();
     }
 
     pub(super) fn with_writes(scenario: &Scenario, writes: Vec<WriteIdentity>) -> Self {
-        let mut harness = Self::unbuilt(scenario);
-        harness.writes = writes.into_iter();
+        let mut harness = Self::unbuilt(scenario, writes);
         harness.build().expect("T4Caching builds");
         harness
     }
 
-    fn unbuilt(scenario: &Scenario) -> Self {
+    fn unbuilt(scenario: &Scenario, writes: Vec<WriteIdentity>) -> Self {
         Self {
             #[cfg(unix)]
             dir: (!scenario.config().is_memory_only())
@@ -158,7 +168,8 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
             model: ReferenceStore::with_log_slot(scenario.config().disk_files().primary()),
             pickable: None,
             pinned: Vec::new(),
-            writes: Default::default(),
+            short_reads: Vec::new(),
+            writes: writes.into_iter(),
             _inspector: PhantomData,
         }
     }
@@ -258,6 +269,7 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
         if let Some(in_use) = self.at_rest(operation) {
             self.check_policy_can_pick(&in_use, operation);
         }
+        self.short_reads.clear();
     }
 
     pub(super) async fn run(&mut self, operations: &[Op]) {
@@ -288,20 +300,27 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
         clippy::cognitive_complexity,
         reason = "The assertions follow one scenario in execution order."
     )]
-    pub(super) async fn run_shared(scenario: &Scenario, operations: &[script::Op]) {
-        let mut harness = Self::unbuilt(scenario);
+    pub(super) async fn run_shared(
+        scenario: &Scenario,
+        operations: &[script::Op],
+        writes: Vec<WriteIdentity>,
+    ) {
+        let mut harness = Self::unbuilt(scenario, writes);
         let dir = harness.dir.as_ref().unwrap().path();
         let build = || {
-            T4Caching::builder(Arc::<RaceStore>::clone(&harness.store))
+            let mut builder = T4Caching::builder(Arc::<RaceStore>::clone(&harness.store))
+                .with_bypass_below(scenario.config().bypass_below())
                 .with_memory_capacity(16 * BLOCK_SIZE)
                 .with_zero_copy_min_bytes(scenario.config().zero_copy_min_bytes())
                 .with_disk_file(dir.join("cache"), 4 * BLOCK_SIZE)
                 .with_log_file(dir.join("cache.log"))
                 .with_direct_io(false)
                 .with_multiprocess_sharing()
-                .with_write_through()
-                .build()
-                .unwrap()
+                .with_write_through();
+            if let Some(limit) = scenario.config().merged_up_to() {
+                builder = builder.with_waiting_gets_merged(limit);
+            }
+            builder.build().unwrap()
         };
         let roles = [build(), build()];
         for (step, op) in operations.iter().enumerate() {
@@ -315,10 +334,12 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
                 Op::Put { file, .. } | Op::PutMultipart { file, .. } | Op::Delete { file } => file,
                 Op::Get(_) | Op::Head { .. } | Op::ConditionalGet { .. } | Op::GetRanges { .. } => {
                     harness.apply(step, op).await;
+                    harness.check_short_reads(&roles[0], op);
                     continue;
                 }
                 _ => continue,
             };
+            let previous_tag = harness.model.file(file).current_etag().map(str::to_owned);
             harness.apply(step, op).await;
             harness.check_model().await;
             let path = StoreAdapter::path(file);
@@ -333,7 +354,16 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
             }
             for (role, cache) in roles.iter().enumerate() {
                 harness.cache = Some(cache.clone());
-                // The two KnownFiles tables are independent. A conditional HEAD observes the store.
+                // A conditional HEAD refreshes this role's metadata. Pin an identical
+                // overwrite first so the other role can still return the earlier time.
+                let pinned = if role != writer
+                    && content.is_some()
+                    && harness.model.file(file).current_etag() == previous_tag.as_deref()
+                {
+                    Some(cache.open(&path).await.unwrap())
+                } else {
+                    None
+                };
                 harness
                     .conditional(file, &ByteRange::Full, true, false, true)
                     .await;
@@ -341,28 +371,52 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
                     .conditional(file, &ByteRange::Full, false, true, true)
                     .await;
                 harness
-                    .conditional(file, &ByteRange::Full, false, true, false)
-                    .await;
-                harness
                     .conditional(file, &ByteRange::Full, false, false, false)
                     .await;
                 let Some(version) = content else {
+                    harness
+                        .conditional(file, &ByteRange::Full, false, true, false)
+                        .await;
                     assert!(matches!(
                         cache.open(&path).await,
                         Err(object_store::Error::NotFound { .. })
                     ));
                     continue;
                 };
-                let handle = cache.open(&path).await.unwrap();
-                assert_eq!(handle.meta(), &harness.store.head(&path).await.unwrap());
+                let handle = match pinned {
+                    Some(handle) => handle,
+                    None => cache.open(&path).await.unwrap(),
+                };
+                let expected = harness.store.head(&path).await.unwrap();
+                harness.assert_cached_meta(file, handle.meta(), &expected);
                 if let Some(size) = size.filter(|size| *size > 0) {
                     let range = 0..size.min(PAGE_SIZE);
-                    let bytes = handle.read(range.clone(), None).await.unwrap();
+                    let intent = PathReadResult::intent(step);
+                    let bypass = range.end < scenario.config().bypass_below()
+                        && intent != Some(t4::policy::ReadIntent::Warm);
+                    let cold = bypass && roles[0].known_size(&path).await.is_none();
+                    let bytes = handle.read(range.clone(), intent).await.unwrap();
                     assert_eq!(bytes, version.bytes(range.clone()));
-                    assert_eq!(handle.try_read_memory(range), (role == 0).then_some(bytes));
-                    assert_eq!(cache.known_size(&path).await, Some(size));
+                    harness.retain_short(&bytes);
+                    let hit = handle.try_read_memory(range.clone());
+                    if cold {
+                        assert!(hit.is_none(), "cold bypass filled memory at step {step}");
+                        assert_eq!(
+                            roles[0].known_size(&path).await,
+                            None,
+                            "cold bypass admitted {path} at step {step}"
+                        );
+                    } else {
+                        assert_eq!(hit, (role == 0).then_some(bytes));
+                        assert_eq!(cache.known_size(&path).await, Some(size));
+                    }
                 }
+                // A full If-Match GET can warm the block before the small read.
+                harness
+                    .conditional(file, &ByteRange::Full, false, true, false)
+                    .await;
             }
+            harness.check_short_reads(&roles[0], op);
         }
         roles[1].shutdown().await.unwrap();
         roles[0].shutdown().await.unwrap();
@@ -437,11 +491,37 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
         harness.apply(2, &Op::Head { file }).await;
     }
 
+    fn retain_short(&mut self, bytes: &Bytes) {
+        if bytes.len() < self.config.zero_copy_min_bytes() {
+            self.short_reads.push(bytes.clone());
+        }
+    }
+
+    #[cfg(all(test, unix))]
+    fn check_short_reads(&mut self, owner: &T4Caching, op: &Op) {
+        if !self.short_reads.is_empty()
+            && let Some(result) = I::wait_until_at_rest(owner, Duration::from_secs(5))
+        {
+            result
+                .unwrap_or_else(|error| panic!("short read pinned a chunk after {op:?}: {error}"));
+        }
+        self.short_reads.clear();
+    }
+
     async fn check_ranges(&mut self, file: FileName, spans: &[Range<u64>]) {
         let answer = self
             .cache()
             .get_ranges(&StoreAdapter::path(file), spans)
             .await;
+        if spans.is_empty() {
+            assert!(answer.unwrap().is_empty());
+            return;
+        }
+        if let Ok(parts) = &answer {
+            for part in parts {
+                self.retain_short(part);
+            }
+        }
         if let Err(object_store::Error::Generic {
             store: "retry HEAD",
             source,
@@ -493,6 +573,30 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
         }
     }
 
+    fn assert_cached_meta(&self, file: FileName, got: &ObjectMeta, expected: &ObjectMeta) {
+        StoreAdapter::assert_meta_second(&self.model, file, got);
+        // Identical writes share a strong tag. A cache hit can retain the earlier time.
+        if expected
+            .e_tag
+            .as_deref()
+            .is_some_and(|tag| tag.starts_with(WriteIdentity::CONTENT_TAG_PREFIX))
+            && got.e_tag == expected.e_tag
+        {
+            assert!(got.last_modified <= expected.last_modified);
+            assert_eq!(
+                (got.location.as_ref(), got.size, &got.e_tag, &got.version),
+                (
+                    expected.location.as_ref(),
+                    expected.size,
+                    &expected.e_tag,
+                    &expected.version
+                )
+            );
+        } else {
+            assert_eq!(got, expected);
+        }
+    }
+
     async fn conditional(
         &mut self,
         file: FileName,
@@ -527,14 +631,21 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
                     assert_eq!(got.meta.e_tag.as_ref(), Some(&tag));
                     self.model.version(path.as_ref(), &tag).unwrap()
                 } else {
-                    assert_eq!(got.meta, expected.unwrap().meta);
+                    let expected = expected.unwrap().meta;
+                    if !head && if_match {
+                        self.assert_cached_meta(file, &got.meta, &expected);
+                    } else {
+                        assert_eq!(got.meta, expected);
+                    }
                     state.current().unwrap()
                 };
                 assert_eq!(got.meta.size, version.size());
                 let resolved = range.resolve(version.size()).unwrap();
                 assert_eq!(got.range, resolved);
                 if !head {
-                    assert_same_bytes(&got.bytes().await.unwrap(), &version.bytes(resolved));
+                    let bytes = got.bytes().await.unwrap();
+                    assert_same_bytes(&bytes, &version.bytes(resolved));
+                    self.retain_short(&bytes);
                 }
                 if pinned {
                     self.model.observe_refresh(file, &tag);
@@ -567,106 +678,6 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
                 }
             }
         }
-    }
-
-    async fn race(
-        &mut self,
-        file: FileName,
-        content: ObjectContent,
-        observe: Op,
-        after_commit: bool,
-    ) {
-        // Establish a single pre-write version even after an external mutation.
-        if !self.model.file(file).stale().is_empty() {
-            self.conditional(file, &ByteRange::Full, true, false, true)
-                .await;
-        }
-        let path = StoreAdapter::path(file);
-        let cache = self.cache();
-        let opts = RaceStore::put_options(after_commit);
-        let write = cache.put_opts(&path, StoreAdapter::payload(content), opts);
-        let mut siblings = Vec::new();
-        let observation = async {
-            match observe {
-                Op::Get(_) => {
-                    let result = cache.get(&path).await?;
-                    let meta = result.meta.clone();
-                    Ok((meta, Some(result.bytes().await?)))
-                }
-                Op::Head { .. } => cache.head(&path).await.map(|meta| (meta, None)),
-                Op::List { .. } => {
-                    let listed: Vec<ObjectMeta> = cache.list(None).try_collect().await?;
-                    let mut target = None;
-                    for (index, meta) in listed.into_iter().enumerate() {
-                        if meta.location == path {
-                            assert!(target.replace(meta).is_none());
-                        } else {
-                            siblings.push((index, meta));
-                        }
-                    }
-                    let meta = target.ok_or_else(|| object_store::Error::NotFound {
-                        path: path.to_string(),
-                        source: "absent from LIST".into(),
-                    })?;
-                    Ok((meta, None))
-                }
-                Op::OpenListedHint { .. } => {
-                    let hint = self.store.head(&path).await?;
-                    let handle = cache.open_listed(hint.clone());
-                    assert_eq!(handle.meta(), &hint);
-                    let size = hint.size;
-                    let bytes = if size == 0 {
-                        Bytes::new()
-                    } else {
-                        handle.read(0..size, None).await?
-                    };
-                    Ok((hint, Some(bytes)))
-                }
-                _ => unreachable!(),
-            }
-        };
-        let (result, observed) = join(write, observation).await;
-        let new_tag = result.unwrap().e_tag.unwrap();
-        if matches!(observe, Op::List { .. }) {
-            // The mutation races only its target. LIST also refreshes the other paths.
-            let mut expected: Vec<_> = self.store.list(None).try_collect().await.unwrap();
-            expected.retain(|meta| meta.location != path);
-            assert_eq!(siblings.len(), expected.len());
-            for ((index, meta), expected) in siblings.into_iter().zip(expected) {
-                assert_eq!(meta, expected);
-                self.observe_list_entry(index, &meta);
-            }
-        }
-        match observed {
-            Ok((meta, bytes)) => {
-                let version = if meta.e_tag.as_ref() == Some(&new_tag) {
-                    content
-                } else {
-                    let state = self.model.file(file);
-                    assert_eq!(meta.e_tag.as_deref(), state.current_etag());
-                    assert_eq!(meta.version.as_deref(), state.current_version());
-                    state.current().unwrap()
-                };
-                assert_eq!(meta.size, version.size());
-                if let Some(bytes) = bytes {
-                    assert_eq!(bytes, version.whole_bytes());
-                }
-            }
-            Err(object_store::Error::NotFound { .. }) => {
-                assert!(self.model.file(file).current().is_none())
-            }
-            Err(error) => panic!("unexpected race error: {error:?}"),
-        }
-        self.model.write_through(file, Some(content));
-        self.model.bind_current_etag(file, &new_tag);
-        let head = self.cache().head(&path).await.unwrap();
-        assert_eq!(head.e_tag.as_ref(), Some(&new_tag));
-        assert_eq!(head.size, content.size());
-        let read = ReadRequest::new(file, ByteRange::Full);
-        let answer = PathReadResult::read(&read, self.cache()).await;
-        assert_eq!(answer.observed_etag(), Some(new_tag.as_str()));
-        self.check_answer(&read, &answer);
-        self.retire_after_read(&read, &answer);
     }
 
     /// Take caller pins immediately before teardown. Other steps check quiescence with no pins.
@@ -842,7 +853,7 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
             pair => panic!("canceled write changed the store: {pair:?}"),
         }
         let read = ReadRequest::new(file, ByteRange::Full);
-        let answer = PathReadResult::read(&read, self.cache()).await;
+        let answer = PathReadResult::read(&read, self.cache(), 0).await;
         self.check_answer(&read, &answer);
         self.retire_after_read(&read, &answer);
     }
@@ -851,52 +862,48 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
         clippy::cognitive_complexity,
         reason = "The match covers every operation in the scenario."
     )]
-    async fn apply(&mut self, step: usize, operation: &Op) {
+    pub(super) async fn apply(&mut self, step: usize, operation: &Op) {
         match operation {
-            &Op::Put { file, size } | &Op::PutBehind { file, size } => {
-                let content = self.model.next_content(size);
-                let identity = self.writes.next().unwrap_or_default();
+            &Op::Put { file, size }
+            | &Op::PutBehind { file, size }
+            | &Op::PutMultipart { file, size } => {
+                let path = StoreAdapter::path(file);
+                let content = size.content(self.model.file(file).current());
                 let behind = matches!(operation, Op::PutBehind { .. });
-                let store: &dyn ObjectStore = if behind {
-                    self.store.as_ref()
+                let result = if matches!(operation, Op::PutMultipart { .. }) {
+                    self.multipart(&path, content).await.unwrap()
                 } else {
-                    self.cache()
+                    let identity = self.writes.next().unwrap_or_default();
+                    let store: &dyn ObjectStore = if behind {
+                        self.store.as_ref()
+                    } else {
+                        self.cache()
+                    };
+                    let mut opts = PutOptions::default();
+                    opts.extensions.insert(identity);
+                    let result = store
+                        .put_opts(&path, StoreAdapter::payload(content), opts)
+                        .await
+                        .unwrap();
+                    assert_eq!(
+                        result.e_tag.is_some(),
+                        !matches!(identity, WriteIdentity::Version | WriteIdentity::Untagged)
+                    );
+                    assert_eq!(
+                        result.version.is_some(),
+                        matches!(identity, WriteIdentity::Version)
+                    );
+                    result
                 };
-                let mut opts = PutOptions::default();
-                opts.extensions.insert(identity);
-                let result = store
-                    .put_opts(
-                        &StoreAdapter::path(file),
-                        StoreAdapter::payload(content),
-                        opts,
-                    )
-                    .await
-                    .unwrap();
                 if behind {
                     self.model.write_behind(file, Some(content));
                 } else {
                     self.model.write_through(file, Some(content));
                 }
-                assert_eq!(
-                    result.e_tag.is_some(),
-                    matches!(identity, WriteIdentity::ETag)
-                );
-                assert_eq!(
-                    result.version.is_some(),
-                    matches!(identity, WriteIdentity::Version)
-                );
-                if let Some(tag) = result.e_tag {
-                    self.model.bind_current_etag(file, tag);
-                } else {
-                    self.model.bind_current_version(file, result.version);
-                }
-            }
-            &Op::PutMultipart { file, size } => {
-                let content = self.model.next_content(size);
-                self.multipart(&StoreAdapter::path(file), content)
-                    .await
-                    .unwrap();
-                self.model.write_through(file, Some(content));
+                let meta = self.store.snapshot(&path).await.unwrap();
+                assert_eq!(result.e_tag, meta.e_tag);
+                assert_eq!(result.version, meta.version);
+                StoreAdapter::bind_commit(&mut self.model, file, &meta);
             }
             &Op::GiveUpWrite {
                 file,
@@ -955,6 +962,10 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
                 } else {
                     self.model.apply_copy(from, to, succeeded)
                 });
+                if succeeded && self.model.file(to).current().is_some() {
+                    let meta = self.store.snapshot(&dest).await.unwrap();
+                    StoreAdapter::bind_commit(&mut self.model, to, &meta);
+                }
             }
             Op::GetRanges { file, spans } => self.check_ranges(*file, spans).await,
             Op::ConditionalGet {
@@ -972,7 +983,7 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
                 observe,
                 after_commit,
             } => {
-                let content = self.model.next_content(size);
+                let content = size.content(self.model.file(file).current());
                 self.race(file, content, observe.operation(file), after_commit)
                     .await;
             }
@@ -1031,13 +1042,13 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
                 let handle = self.cache().open_listed(meta.clone());
                 self.model
                     .observe_open_listed_hint(file, meta.e_tag.as_deref(), meta.size);
-                let state = self.model.file(file);
                 assert_eq!(handle.meta().e_tag, meta.e_tag);
                 assert_eq!(handle.meta().size, meta.size);
                 let span = 0..PAGE_SIZE;
                 let hit = handle.try_read_memory(span.clone());
                 let outcome = match handle.read(span.clone(), None).await {
                     Ok(bytes) => {
+                        self.retain_short(&bytes);
                         PageAlignment::assert_offset(&bytes, span.start, "listed handle");
                         ReadOutcome::Bytes {
                             range: 0..bytes.len() as u64,
@@ -1046,15 +1057,25 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
                     }
                     Err(err) => store_error_kind!(&err).into(),
                 };
-                let extent = span.start..span.end.min(meta.size);
-                if (kind.wrong_size()
-                    && (meta.e_tag.is_some() || extent.end > state.current().unwrap().size()))
-                    || meta.e_tag.as_deref() == Some("never-written")
+                if meta
+                    .e_tag
+                    .as_deref()
+                    .is_none_or(|tag| tag.starts_with("W/"))
                 {
                     assert!(hit.is_none());
                     assert!(
+                        self.model
+                            .allows_unpinned_read(file, meta.size, span, &outcome)
+                    );
+                    if matches!(outcome, ReadOutcome::Bytes { .. }) {
+                        self.model.observe_current(file, true);
+                    }
+                } else if kind.wrong_size() || meta.e_tag.as_deref() == Some("never-written") {
+                    assert!(hit.is_none());
+                    assert!(
                         matches!(outcome, ReadOutcome::Precondition),
-                        "{kind:?}: {meta:?} {outcome:?}, state {state:?}"
+                        "{kind:?}: {meta:?} {outcome:?}, state {:?}",
+                        self.model.file(file)
                     );
                 } else if let Some(tag) = meta.e_tag {
                     assert!(self.model.allows_pinned_memory_hit(
@@ -1070,12 +1091,9 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
                         &outcome
                     ));
                     self.model.observe_pinned_error(file, &tag, &outcome);
-                } else {
-                    assert!(hit.is_none());
-                    assert!(outcome.matches(state.current(), &ByteRange::Bounded(extent)));
-                }
-                if !kind.stale() && matches!(outcome, ReadOutcome::Bytes { .. }) {
-                    self.model.mark_observed(file);
+                    if !kind.stale() && matches!(outcome, ReadOutcome::Bytes { .. }) {
+                        self.model.mark_observed(file);
+                    }
                 }
             }
             &Op::Head { file } => {
@@ -1100,12 +1118,13 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
                 }
             }
             Op::Get(read) => {
-                let result = PathReadResult::read(read, self.cache()).await;
+                let result = PathReadResult::read(read, self.cache(), step).await;
                 self.check_answer(read, &result);
                 self.retire_after_read(read, &result);
             }
             Op::GiveUp { read, polls } => {
-                let completed = Self::poll_budget(PathReadResult::read(read, self.cache()), *polls);
+                let completed =
+                    Self::poll_budget(PathReadResult::read(read, self.cache(), step), *polls);
                 if let Some(result) = completed {
                     self.check_answer(read, &result);
                     self.retire_after_read(read, &result);
@@ -1120,7 +1139,7 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
                 let results = join_all(
                     reads
                         .iter()
-                        .map(|read| PathReadResult::read(read, self.cache())),
+                        .map(|read| PathReadResult::read(read, self.cache(), step)),
                 )
                 .await;
                 for (read, result) in reads.iter().zip(&results) {
@@ -1133,8 +1152,9 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
         }
     }
 
-    fn observe_open(&mut self, file: FileName, meta: &ObjectMeta) {
+    pub(super) fn observe_open(&mut self, file: FileName, meta: &ObjectMeta) {
         assert_eq!(meta.location, StoreAdapter::path(file));
+        StoreAdapter::assert_meta_second(&self.model, file, meta);
         self.model.observe_open(
             file,
             meta.size,
@@ -1147,10 +1167,16 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
         let file = FileName::from_path_str(meta.location.as_ref()).unwrap();
         let state = self.model.file(file);
         assert_eq!(meta.size, state.current().unwrap().size());
-        assert_eq!(meta.e_tag.as_deref(), state.current_etag());
+        let omit = self.store.lists_without_tags();
+        let tag = if omit { None } else { state.current_etag() };
+        assert_eq!(meta.e_tag.as_deref(), tag);
         assert_eq!(meta.version.as_deref(), state.current_version());
-        self.model
-            .observe_current_listed(file, self.list_retires_blocks(index));
+        let retires = self.list_retires_blocks(index);
+        if omit {
+            self.model.observe_untagged_list(file, retires);
+        } else {
+            self.model.observe_current_listed(file, retires);
+        }
     }
 
     // A LIST can update the FIFO head, then evict it. Only a later entry can hit the fence.
@@ -1174,11 +1200,14 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
     }
 
     fn retire_after_read(&mut self, read: &ReadRequest, result: &PathReadResult) {
+        if let Some(bytes) = result.bytes() {
+            self.retain_short(bytes);
+        }
         result.retire_after_read(&mut self.model, read);
     }
 
     /// The harness's own check, so any other failure is the cache's.
-    async fn check_model(&mut self) {
+    async fn check_model(&self) {
         for index in 0..FileName::COUNT {
             let file = FileName::new(index);
             let path = StoreAdapter::path(file);
@@ -1186,9 +1215,6 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
             match self.store.head(&path).await {
                 Ok(meta) => {
                     assert_eq!(Some(meta.size), expected, "{path}");
-                    if let Some(tag) = &meta.e_tag {
-                        self.model.bind_current_etag(file, tag);
-                    }
                     let state = self.model.file(file);
                     assert_eq!(state.current_etag(), meta.e_tag.as_deref());
                     assert_eq!(state.current_version(), meta.version.as_deref());
@@ -1242,19 +1268,11 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
                     let handle = self.cache().open_listed(meta.clone());
                     assert_eq!(handle.meta().e_tag, meta.e_tag);
                     assert_eq!(handle.meta().version, meta.version);
-                    let Some(e_tag) = meta.e_tag else {
-                        assert!(handle.try_read_memory(0..PAGE_SIZE).is_none());
-                        continue;
-                    };
                     // Keep a handle for each file across a full FIFO sweep.
                     if self.pinned.len() >= self.config.active_file_count().max(4) {
                         self.pinned.remove(0);
                     }
-                    self.pinned.push(PinnedHandle {
-                        file,
-                        e_tag,
-                        handle,
-                    });
+                    self.pinned.push(PinnedHandle { file, handle });
                 }
             }
             let expected_live: BTreeSet<FileName> = self
@@ -1279,26 +1297,39 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
 
         for pinned in &self.pinned {
             let mem_hit = pinned.handle.try_read_memory(probe_range.clone());
-            assert!(
-                self.model.allows_pinned_memory_hit(
+            let tag = pinned
+                .handle
+                .meta()
+                .e_tag
+                .as_deref()
+                .filter(|tag| !tag.starts_with("W/"));
+            if let Some(tag) = tag {
+                assert!(
+                    self.model.allows_pinned_memory_hit(
+                        pinned.file,
+                        tag,
+                        probe_range.clone(),
+                        mem_hit.as_deref(),
+                    ),
+                    "try_read_memory returned invalid bytes for pinned ({:?}, {})",
                     pinned.file,
-                    &pinned.e_tag,
-                    probe_range.clone(),
-                    mem_hit.as_deref(),
-                ),
-                "try_read_memory returned invalid bytes for pinned ({:?}, {})",
-                pinned.file,
-                pinned.e_tag
-            );
-            if let Some(bytes) = &mem_hit {
-                PageAlignment::assert_offset(
-                    bytes,
-                    probe_range.start,
-                    "FileHandle::try_read_memory",
+                    tag
                 );
+                if let Some(bytes) = &mem_hit {
+                    PageAlignment::assert_offset(
+                        bytes,
+                        probe_range.start,
+                        "FileHandle::try_read_memory",
+                    );
+                }
+            } else {
+                assert!(mem_hit.is_none());
             }
-
-            let outcome = match pinned.handle.read(probe_range.clone(), None).await {
+            let outcome = match pinned
+                .handle
+                .read(probe_range.clone(), PathReadResult::intent(step))
+                .await
+            {
                 Ok(bytes) => {
                     let resolved = probe_range.start..probe_range.start + bytes.len() as u64;
                     ReadOutcome::Bytes {
@@ -1308,23 +1339,43 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
                 }
                 Err(error) => store_error_kind!(&error).into(),
             };
+            if let ReadOutcome::Bytes { bytes, .. } = &outcome
+                && bytes.len() < self.config.zero_copy_min_bytes()
+            {
+                self.short_reads.push(bytes.clone());
+            }
+            let Some(tag) = tag else {
+                assert!(
+                    self.model.allows_unpinned_read(
+                        pinned.file,
+                        pinned.handle.meta().size,
+                        probe_range.clone(),
+                        &outcome
+                    ),
+                    "unvalidated handle {:?} at {probe_range:?}: {outcome:?}",
+                    pinned.handle.meta()
+                );
+                if matches!(outcome, ReadOutcome::Bytes { .. }) {
+                    self.model.observe_current(pinned.file, true);
+                }
+                continue;
+            };
             assert!(
                 self.model.allows_pinned_read(
                     pinned.file,
-                    &pinned.e_tag,
+                    tag,
                     &ByteRange::Bounded(probe_range.clone()),
                     &outcome,
                 ),
                 "FileHandle::read violated version pinning for ({:?}, {}) on {probe_range:?}: {outcome:?}",
                 pinned.file,
-                pinned.e_tag
+                tag
             );
-            self.model
-                .observe_pinned_error(pinned.file, &pinned.e_tag, &outcome);
+            self.model.observe_pinned_error(pinned.file, tag, &outcome);
             if let ReadOutcome::Bytes { bytes, .. } = &outcome {
                 PageAlignment::assert_offset(bytes, probe_range.start, "FileHandle::read");
-                if self.model.file(pinned.file).current_etag() == Some(pinned.e_tag.as_str()) {
-                    self.model.observe_refresh(pinned.file, &pinned.e_tag);
+                if self.model.file(pinned.file).current_etag() == Some(tag) {
+                    self.model.observe_refresh(pinned.file, tag);
                 }
             }
         }

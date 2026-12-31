@@ -22,13 +22,31 @@ impl<'a> Arbitrary<'a> for SharedScenario {
     fn arbitrary(u: &mut Unstructured<'a>) -> arbitrary::Result<Self> {
         // The low two bits select the compact script. Reuse the next three for the threshold.
         let selector = u.peek_bytes(1).map_or(0, |bytes| bytes[0]);
-        let mut scenario = Self::decode(u, 55)?;
+        let mut scenario = Self::decode(u, 58)?;
         scenario.settings.zero_copy_min_bytes = match (selector >> 2) % 8 {
             5 => 16 << 10,
             6 => 64 << 10,
             7 => usize::MAX,
             _ => 0,
         };
+        // Each process uses a sparse disk tier. Cross the default path limit in one run per 16.
+        if scenario.settings.max_tracked_paths.is_none() && selector >> 4 == 15 {
+            scenario.settings.disk_blocks = 16_388;
+            // Shuttle counts one step per chunk at rest. Keep four operations after setup
+            // and one drive per scan, even when the script switches drives.
+            scenario.operations.truncate(Self::FILES + 4);
+            for operation in &mut scenario.operations {
+                if let MoveFiles { files } = operation {
+                    files.truncate(1);
+                }
+            }
+        }
+        if !scenario.settings.on_disk {
+            scenario.settings.bypass_below = [0, 0, 8192, 65536][usize::from(selector >> 6)];
+            if selector & 32 != 0 {
+                scenario.settings.merged_up_to = if selector & 16 == 0 { 0 } else { BLOCK };
+            }
+        }
         Ok(scenario)
     }
 }
@@ -299,6 +317,23 @@ impl SharedScenario {
                 process,
                 action: SpawnAction::InvalidateAll,
             },
+            55 => Spawn {
+                process,
+                action: SpawnAction::Head {
+                    file: u.choose_index(Self::FILES)?,
+                },
+            },
+            56 => Spawn {
+                process,
+                action: SpawnAction::GetRanges {
+                    file: u.choose_index(Self::FILES)?,
+                    gap: *u.choose(&[16 << 10, 64 << 10, BLOCK, 2 * BLOCK])?,
+                },
+            },
+            57 => WriteBehindWeak {
+                file: u.choose_index(Self::FILES)?,
+                size: Self::size(u)?,
+            },
             _ => Settle,
         })
     }
@@ -358,16 +393,28 @@ impl SharedScenario {
 
     fn read(u: &mut Unstructured<'_>) -> arbitrary::Result<ScenarioRead> {
         let file = u.choose_index(Self::FILES)?;
+        let selector = u.peek_bytes(1).map_or(0, |bytes| bytes[0]);
         let range = match u.int_in_range(0..=3)? {
             0 => None,
             1 => {
                 let (start, len) = (Self::offset(u)?, Self::offset(u)?);
-                Some(GetRange::Bounded(start..start + len))
+                Some(GetRange::Bounded(if selector >> 4 == 15 {
+                    start + 1..start
+                } else {
+                    start..start + len
+                }))
             }
             2 => Some(GetRange::Offset(Self::offset(u)?)),
             _ => Some(GetRange::Suffix(Self::offset(u)?)),
         };
-        Ok(ScenarioRead::new(file, range))
+        let mut read = ScenarioRead::new(file, range);
+        read.intent = [
+            None,
+            Some(ReadIntent::Warm),
+            Some(ReadIntent::Throughput),
+            Some(ReadIntent::Latency),
+        ][usize::from((selector >> 2) % 4)];
+        Ok(read)
     }
 
     /// Up to eight blocks, often a block's edge or a page off it.

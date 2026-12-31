@@ -82,6 +82,38 @@ pub(super) enum Answer {
 }
 
 impl Answer {
+    fn is_invalid_get_range(error: &(dyn std::error::Error + 'static)) -> bool {
+        fn has_cause<T: std::error::Error + 'static>(
+            _: &T,
+            mut current: Option<&(dyn std::error::Error + 'static)>,
+        ) -> bool {
+            while let Some(source) = current {
+                if source.is::<T>() {
+                    return true;
+                }
+                current = source.source();
+            }
+            false
+        }
+        let invalid = Range { start: 1, end: 0 };
+        has_cause(
+            &GetRange::Bounded(invalid).is_valid().unwrap_err(),
+            Some(error),
+        )
+    }
+
+    pub(super) fn classify_error(error: &object_store::Error) -> Self {
+        match error {
+            object_store::Error::NotFound { .. } => Answer::NotFound,
+            object_store::Error::Generic { source, .. }
+                if Self::is_invalid_get_range(&**source) =>
+            {
+                Answer::InvalidRange
+            }
+            _ => Answer::Other,
+        }
+    }
+
     pub(super) fn e_tag(&self) -> Option<&str> {
         match self {
             Self::Bytes { e_tag, .. } | Self::StreamPrecondition { e_tag, .. } => e_tag.as_deref(),
@@ -177,11 +209,18 @@ pub(super) struct Model {
     next_id: u64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Validator {
+    Strong,
+    Weak,
+    Absent,
+}
+
 #[derive(Clone, Debug)]
 struct Written {
     step: usize,
     version: Option<Version>,
-    tagged: bool,
+    validator: Validator,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -196,12 +235,17 @@ impl Model {
     pub(super) const FILES: usize = 4;
 
     pub(super) fn write(&mut self, file: usize, step: usize, size: Option<u64>) -> Option<Version> {
-        self.write_with_tag(file, step, size, true)
+        self.write_with_tag(file, step, size, Validator::Strong)
     }
 
     pub(super) fn write_untagged(&mut self, file: usize, step: usize, size: u64) -> Version {
-        self.write_with_tag(file, step, Some(size), false)
+        self.write_with_tag(file, step, Some(size), Validator::Absent)
             .expect("Some(size) produces a Version")
+    }
+
+    pub(super) fn write_weak(&mut self, file: usize, step: usize, size: u64) -> Version {
+        self.write_with_tag(file, step, Some(size), Validator::Weak)
+            .unwrap()
     }
 
     fn write_with_tag(
@@ -209,7 +253,7 @@ impl Model {
         file: usize,
         step: usize,
         size: Option<u64>,
-        tagged: bool,
+        validator: Validator,
     ) -> Option<Version> {
         let version = size.map(|size| {
             self.next_id += 1;
@@ -224,7 +268,7 @@ impl Model {
         let written = Written {
             step,
             version: version.clone(),
-            tagged,
+            validator,
         };
         self.files[file].push(written);
         version
@@ -240,7 +284,7 @@ impl Model {
         self.files[to].push(Written {
             step,
             version: Some(copied.clone()),
-            tagged: true,
+            validator: Validator::Strong,
         });
         Some(copied)
     }
@@ -312,8 +356,17 @@ impl Model {
         let last = self.files[file].iter().rev().find(|w| w.step <= step)?;
         last.version
             .as_ref()
-            .filter(|_| last.tagged)
+            .filter(|_| last.validator == Validator::Strong)
             .map(Version::step)
+    }
+
+    // A later strong write can hide an earlier full-path retirement before Join.
+    pub(super) fn can_forget_path(&self, file: usize, started: usize, completed: usize) -> bool {
+        self.tagged_step_at(file, started).is_none()
+            || self.files[file].iter().any(|w| {
+                (started..=completed).contains(&w.step)
+                    && (w.version.is_none() || w.validator != Validator::Strong)
+            })
     }
 
     pub(super) fn current(&self, file: usize) -> Option<Content> {
@@ -335,6 +388,96 @@ impl Model {
             .iter()
             .take_while(move |w| w.step <= through)
             .filter_map(Written::content)
+    }
+
+    pub(super) fn check_absence(&self, file: usize, started: usize, completed: usize) {
+        let bounds = ReadBounds {
+            since: 0,
+            retired: 0,
+            started,
+            completed,
+        };
+        assert!(
+            self.check_read(file, bounds, None, &Answer::NotFound, None)
+                .is_some()
+        );
+    }
+
+    pub(super) fn check_unpinned(
+        &self,
+        file: usize,
+        started: usize,
+        completed: usize,
+        span: &Range<u64>,
+        result: &object_store::Result<Bytes>,
+    ) {
+        if matches!(result, Err(object_store::Error::NotFound { .. })) {
+            return self.check_absence(file, started, completed);
+        }
+        assert!(
+            self.contents_during(file, started, completed)
+                .any(|v| match result {
+                    Ok(bytes) =>
+                        span.end <= v.size && *bytes == SeededBytes::new(v.id).over(span.clone()),
+                    Err(object_store::Error::Precondition { .. }) =>
+                        span.start < v.size && span.end > v.size,
+                    Err(error) =>
+                        span.start >= v.size
+                            && Answer::classify_error(error) == Answer::InvalidRange,
+                }),
+            "invalid unpinned read of file {file} at {span:?}"
+        );
+    }
+
+    pub(super) fn check_ranges(
+        &self,
+        file: usize,
+        bounds: ReadBounds,
+        gap: u64,
+        result: &object_store::Result<Vec<Bytes>>,
+        concurrent: bool,
+    ) {
+        if matches!(result, Err(object_store::Error::NotFound { .. })) {
+            return self.check_absence(file, bounds.started, bounds.completed);
+        }
+        let witnessed = self.steps_at(bounds.since)[file];
+        let current = self.steps_at(bounds.started)[file];
+        let since = witnessed.max(bounds.retired);
+        if matches!(result, Err(object_store::Error::Precondition { .. })) {
+            assert!(
+                self.contents_during(file, witnessed, bounds.completed)
+                    .nth(1)
+                    .is_some(),
+                "get_ranges rejected a stationary version for file {file}, {bounds:?}"
+            );
+            return;
+        }
+        assert!(
+            self.files[file].iter().any(|write| {
+                let Some(v) = &write.version else {
+                    return false;
+                };
+                match result {
+                    Ok(parts) => {
+                        (since..=bounds.completed).contains(&write.step)
+                            && (write.validator == Validator::Strong || write.step >= current)
+                            && gap < v.content.size
+                            && parts.len() == 3
+                            && parts[0] == v.bytes[gap as usize..=gap as usize]
+                            && parts[1] == v.bytes[..1]
+                            && parts[2] == parts[1]
+                    }
+                    Err(error) => {
+                        // A refresh can join a sibling's HEAD from before the object grew.
+                        let earliest = if concurrent { witnessed } else { current };
+                        (earliest..=bounds.completed).contains(&write.step)
+                            && gap >= v.content.size
+                            && Answer::classify_error(error) == Answer::InvalidRange
+                    }
+                }
+            }),
+            "no single version explains get_ranges for file {file}, gap {gap}, {bounds:?}: {result:?}"
+        );
     }
 
     /// The blocks of the largest version of `file` written so far.
@@ -474,9 +617,10 @@ impl Written {
         let Some(version) = &self.version else {
             return false;
         };
-        let needs_refresh = !self.tagged || Model::needs_refresh(asked, version.content.size);
+        let needs_refresh = self.validator != Validator::Strong
+            || Model::needs_refresh(asked, version.content.size);
         (!needs_refresh || index >= at_start.unwrap_or(0))
             && observed_step.is_none_or(|step| self.step == step)
-            && answer.is_of(version, self.tagged, asked)
+            && answer.is_of(version, self.validator != Validator::Absent, asked)
     }
 }

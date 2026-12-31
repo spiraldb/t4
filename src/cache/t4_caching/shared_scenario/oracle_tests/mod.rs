@@ -497,7 +497,7 @@ fn initial_precondition_is_an_unexpected_read_error() {
         path: Remote::path(0).to_string(),
         source: "initial GET failed".into(),
     };
-    assert_eq!(ScenarioRead::classify_error(&error), Answer::Other);
+    assert_eq!(Answer::classify_error(&error), Answer::Other);
 }
 
 #[test]

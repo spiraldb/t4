@@ -2,10 +2,10 @@
 //! that counts the blocks the caches fetch.
 
 use std::collections::BTreeMap;
-use std::collections::HashSet;
 use std::fmt;
 use std::future::poll_fn;
 use std::ops::Range;
+use std::sync::atomic::AtomicBool as MarkerFlag;
 use std::task::Poll;
 use std::task::Waker;
 
@@ -37,6 +37,7 @@ use super::model::Model;
 use super::model::Version;
 use crate::cache::BLOCK_SIZE_U64;
 use crate::cache::T4Caching;
+use crate::cache::policy::ReadIntent;
 use crate::cache::t4_caching::known_files::KnownFiles;
 use crate::io::io_task::TaskCompletion;
 use crate::io::sync::Arc;
@@ -47,6 +48,17 @@ use crate::io::sync::mpsc;
 use crate::io::sync::thread;
 use crate::io::time::Clock;
 
+#[derive(Clone, Debug)]
+pub(super) struct RequestMarker(usize, ReadIntent);
+
+impl RequestMarker {
+    pub(super) fn attach(options: &mut GetOptions, file: usize, intent: ReadIntent) {
+        options.extensions.insert(Self(file, intent));
+        options.extensions.insert(intent);
+    }
+}
+
+type ExposedTags = Arc<Mutex<BTreeMap<String, Option<String>>>>;
 type FetchCounts = Arc<Mutex<BTreeMap<(String, u64), u32>>>;
 
 // Only a forwarded answer retains the store's response extensions. Cache hits and
@@ -66,7 +78,7 @@ pub(super) struct Remote {
     store: InMemory,
     /// Each version put, by e-tag, with its file.
     versions: Mutex<BTreeMap<String, (usize, Version, ObjectMeta)>>,
-    untagged_etags: Arc<Mutex<HashSet<String>>>,
+    tags: ExposedTags,
     untagged_versions: Vec<(usize, Version, ObjectMeta)>,
     fetched: FetchCounts,
 }
@@ -84,13 +96,44 @@ impl Remote {
     pub(super) fn write_untagged(&mut self, file: usize, version: Version) {
         // InMemory completes both calls inline. Readers check this set after the
         // store releases its locks, so they cannot expose the new raw tag.
-        let mut tags = self.untagged_etags.lock().unwrap();
+        let mut tags = self.tags.lock().unwrap();
         let mut meta = block_on(async {
             Self::apply(&self.store, file, Some(&version)).await;
             self.store.head(&Self::path(file)).await.unwrap()
         });
-        tags.insert(meta.e_tag.take().unwrap());
+        Self::timestamp(&mut meta);
+        tags.insert(meta.e_tag.take().unwrap(), None);
         self.untagged_versions.push((file, version, meta));
+    }
+
+    fn timestamp(meta: &mut ObjectMeta) {
+        let seq = meta
+            .e_tag
+            .as_ref()
+            .unwrap()
+            .trim_matches('"')
+            .parse::<u64>()
+            .unwrap();
+        meta.last_modified = (std::time::UNIX_EPOCH
+            + std::time::Duration::from_millis((seq / 3) * 5500 + (seq % 3) * 250))
+        .into();
+    }
+
+    pub(super) fn write_weak(&mut self, file: usize, version: Version) {
+        let mut tags = self.tags.lock().unwrap();
+        let mut meta = block_on(async {
+            Self::apply(&self.store, file, Some(&version)).await;
+            self.store.head(&Self::path(file)).await.unwrap()
+        });
+        Self::timestamp(&mut meta);
+        let raw = meta.e_tag.take().unwrap();
+        let weak = format!("W/{raw}");
+        meta.e_tag = Some(weak.clone());
+        tags.insert(raw, meta.e_tag.clone());
+        self.versions
+            .lock()
+            .unwrap()
+            .insert(weak, (file, version, meta));
     }
 
     pub(super) async fn apply(store: &dyn ObjectStore, file: usize, version: Option<&Version>) {
@@ -107,7 +150,8 @@ impl Remote {
 
     pub(super) async fn record(&self, file: usize, version: Option<Version>) {
         if let Some(version) = version {
-            let meta = self.store.head(&Self::path(file)).await.unwrap();
+            let mut meta = self.store.head(&Self::path(file)).await.unwrap();
+            Self::timestamp(&mut meta);
             let tag = meta.e_tag.clone().unwrap();
             self.versions
                 .lock()
@@ -116,22 +160,26 @@ impl Remote {
         }
     }
 
-    pub(super) fn pinned_version(
-        &self,
-        file: usize,
-        meta: &ObjectMeta,
-        since: usize,
-    ) -> Option<Version> {
-        let tag = meta.e_tag.as_ref()?;
-        let versions = self.versions.lock().unwrap();
-        let (index, version, stored) = &versions[tag];
-        assert_eq!(*index, file);
-        assert_eq!(meta, stored);
+    pub(super) fn pinned_version(&self, file: usize, meta: &ObjectMeta, since: usize) -> Version {
+        let version = if let Some(tag) = &meta.e_tag {
+            let versions = self.versions.lock().unwrap();
+            let (index, version, stored) = &versions[tag];
+            assert_eq!(*index, file);
+            assert_eq!(meta, stored);
+            version.clone()
+        } else {
+            let (_, version, _) = self
+                .untagged_versions
+                .iter()
+                .find(|(index, _, stored)| *index == file && stored == meta)
+                .expect("untagged open must match a recorded write");
+            version.clone()
+        };
         assert!(
             version.step() >= since,
             "open predates the process observation"
         );
-        Some(version.clone())
+        version
     }
 
     pub(super) fn listed(
@@ -145,6 +193,7 @@ impl Remote {
             .lock()
             .unwrap()
             .values()
+            .chain(&self.untagged_versions)
             .filter(|(index, version, _)| *index == file && (version.step() < current) == stale)
             .min_by_key(|(_, version, _)| (version.step() >= floor, version.step()))
             .map(|(_, version, meta)| (version.clone(), meta.clone()))
@@ -268,6 +317,9 @@ impl Remote {
         range: Range<u64>,
     ) -> Option<Bytes> {
         let versions = self.versions.lock().unwrap();
+        if e_tag.starts_with("W/") {
+            return None;
+        }
         let (file, version, _) = versions.get(e_tag)?;
         let held = version.step() >= model.floor(*file)
             && Self::path(*file).as_ref().as_bytes() == path
@@ -313,9 +365,10 @@ impl Remote {
     pub(super) fn process_store(&self) -> ProcessStore {
         ProcessStore {
             store: self.store.clone(),
-            untagged_etags: Arc::clone(&self.untagged_etags),
+            tags: Arc::clone(&self.tags),
             fetched: Arc::clone(&self.fetched),
             gate: Mutex::default(),
+            require_marker: Default::default(),
             applied: Default::default(),
             #[cfg(test)]
             pause_observation: Default::default(),
@@ -327,9 +380,10 @@ impl Remote {
 #[derive(Debug)]
 pub(super) struct ProcessStore {
     store: InMemory,
-    untagged_etags: Arc<Mutex<HashSet<String>>>,
+    tags: ExposedTags,
     fetched: FetchCounts,
     gate: Mutex<Gate>,
+    require_marker: MarkerFlag,
     applied: Mutex<Option<mpsc::Sender<()>>>,
     #[cfg(test)]
     pause_observation: std::sync::Mutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>>,
@@ -366,13 +420,14 @@ impl ProcessStore {
         }
     }
 
-    fn strip_untagged(untagged: &Mutex<HashSet<String>>, meta: &mut ObjectMeta) {
-        if meta
-            .e_tag
-            .as_ref()
-            .is_some_and(|tag| untagged.lock().unwrap().contains(tag))
-        {
-            meta.e_tag = None;
+    pub(super) fn require_marker(&self, value: bool) {
+        self.require_marker.store(value, Ordering::Relaxed);
+    }
+
+    fn expose(tags: &ExposedTags, meta: &mut ObjectMeta) {
+        Remote::timestamp(meta);
+        if let Some(tag) = tags.lock().unwrap().get(meta.e_tag.as_ref().unwrap()) {
+            meta.e_tag.clone_from(tag);
         }
     }
 
@@ -485,32 +540,39 @@ impl ObjectStore for ProcessStore {
         #[cfg(test)]
         self.pause_if_requested();
         self.gate.lock().unwrap().observations += 1;
-        // An untagged version has `meta.e_tag == None`: `If-Match` against it fails Precondition,
-        // while `If-None-Match` against any specific ETag succeeds (`200 OK`).
-        if let Ok(head) = self.store.head(location).await
-            && head
-                .e_tag
-                .as_ref()
-                .is_some_and(|tag| self.untagged_etags.lock().unwrap().contains(tag))
+        if self.require_marker.load(Ordering::Relaxed) {
+            let marker = options
+                .extensions
+                .get::<RequestMarker>()
+                .expect("missing caller GET marker");
+            assert_eq!(Remote::path(marker.0), *location);
+            assert_eq!(
+                options.extensions.get::<ReadIntent>().copied(),
+                Some(marker.1)
+            );
+        }
+        if (options.if_match.is_some() || options.if_none_match.is_some())
+            && let Ok(mut head) = self.store.head(location).await
         {
-            if let Some(expected) = options.if_match.as_deref()
-                && expected != "*"
+            Self::expose(&self.tags, &mut head);
+            if options.if_match.is_some()
+                && head
+                    .e_tag
+                    .as_deref()
+                    .is_some_and(|tag| tag.starts_with("W/"))
             {
-                return Err(object_store::Error::Precondition {
-                    path: location.to_string(),
-                    source: "untagged object cannot satisfy specific If-Match".into(),
-                });
+                head.e_tag = None;
             }
-            if options.if_none_match.as_deref().is_some_and(|t| t != "*") {
-                options.if_none_match = None;
-            }
+            options.check_preconditions(&head)?;
+            // Keep the native strong condition for fetch accounting.
+            options.if_none_match = None;
         }
         let mut got = self.store.get_opts(location, options.clone()).await?;
         got.extensions.insert(RemoteAnswer);
         if options.range.is_some() {
             self.count_fetch(&options, &got);
         }
-        Self::strip_untagged(&self.untagged_etags, &mut got.meta);
+        Self::expose(&self.tags, &mut got.meta);
         Ok(got)
     }
 
@@ -530,11 +592,11 @@ impl ObjectStore for ProcessStore {
     }
 
     fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
-        let untagged = Arc::clone(&self.untagged_etags);
+        let tags = Arc::clone(&self.tags);
         self.store
             .list(prefix)
             .map_ok(move |mut meta| {
-                Self::strip_untagged(&untagged, &mut meta);
+                Self::expose(&tags, &mut meta);
                 meta
             })
             .boxed()
@@ -545,7 +607,7 @@ impl ObjectStore for ProcessStore {
         self.pause_if_requested();
         let mut listed = self.store.list_with_delimiter(prefix).await?;
         for meta in &mut listed.objects {
-            Self::strip_untagged(&self.untagged_etags, meta);
+            Self::expose(&self.tags, meta);
         }
         Ok(listed)
     }
@@ -630,6 +692,17 @@ mod tests {
             for meta in list.join().unwrap().objects {
                 assert_eq!(meta.e_tag, None);
             }
+        });
+    }
+
+    #[test]
+    fn untagged_open_rejects_a_snapshot_before_the_process_observation() {
+        TestSchedule::once_panics("open predates the process observation", || {
+            let mut remote = Remote::default();
+            let mut model = Model::default();
+            remote.write_untagged(0, model.write_untagged(0, 1, 64));
+            remote.write_untagged(0, model.write_untagged(0, 2, 64));
+            remote.pinned_version(0, &remote.untagged_versions[0].2, 2);
         });
     }
 

@@ -3,15 +3,18 @@ use std::time::Duration;
 
 use object_store::GetRange;
 
+use super::PinnedFile;
+use super::ReadIntent;
 use super::model::Content;
 use super::model::Model;
 use crate::cache::BLOCK_SIZE_U64;
 use crate::cache::read_output::ReadOutput;
 
 pub(super) enum ReadRequest {
-    Path(Option<GetRange>),
+    Path(Option<GetRange>, Option<ReadIntent>),
+    Ranges(GetRange),
     Listed(Content, Range<u64>),
-    Canceled(Option<GetRange>),
+    Canceled(Option<GetRange>, Option<ReadIntent>),
     // A conditional GET has its own disruption. Only reserve its output here.
     Conditional(Content),
 }
@@ -56,30 +59,27 @@ impl PendingRead {
     }
 
     pub(super) fn resolve(&self, model: &Model) -> Option<ReadWindow<'_>> {
-        match &self.request {
+        let asked = match &self.request {
             ReadRequest::Conditional(content) => {
-                Some(ReadWindow::new(self, *content, 0..content.size()))
+                return Some(ReadWindow::new(self, *content, 0..content.size()));
             }
             ReadRequest::Listed(content, range) => {
-                Some(ReadWindow::new(self, *content, range.clone()))
+                return Some(ReadWindow::new(self, *content, range.clone()));
             }
-            ReadRequest::Path(asked) | ReadRequest::Canceled(asked) => {
-                // KnownFiles can retain a larger version since the client began.
-                // StartRead reserves its output before a precondition retry.
-                let from = self.client().map_or(self.started, |(_, built)| built);
-                model
-                    .contents_during(self.file, from, self.through)
-                    .filter_map(|content| {
-                        let size = content.size();
-                        let range = asked
-                            .as_ref()
-                            .map_or(Ok(0..size), |r| r.as_range(size))
-                            .ok()?;
-                        Some(ReadWindow::new(self, content, range))
-                    })
-                    .max_by_key(|w| (w.output, w.total_output, w.output_spans, w.staged_blocks))
-            }
-        }
+            ReadRequest::Ranges(range) => Some(range),
+            ReadRequest::Path(range, _) | ReadRequest::Canceled(range, _) => range.as_ref(),
+        };
+        // KnownFiles can retain a larger version since the client began.
+        // StartRead reserves its output before a precondition retry.
+        let from = self.client().map_or(self.started, |(_, built)| built);
+        model
+            .contents_during(self.file, from, self.through)
+            .filter_map(|content| {
+                let size = content.size();
+                let range = asked.map_or(Ok(0..size), |r| r.as_range(size)).ok()?;
+                Some(ReadWindow::new(self, content, range))
+            })
+            .max_by_key(|w| (w.output, w.total_output, w.output_spans, w.staged_blocks))
     }
 }
 
@@ -93,7 +93,7 @@ pub(super) struct ReadWindow<'a> {
     direct_from: u64,
     range: Range<u64>,
     staged_blocks: u64,
-    pub(super) uncached: Range<u64>,
+    uncached: Range<u64>,
 }
 
 impl<'a> ReadWindow<'a> {
@@ -104,8 +104,11 @@ impl<'a> ReadWindow<'a> {
 
     fn new(read: &'a PendingRead, content: Content, range: Range<u64>) -> Self {
         let blocks = range.start / BLOCK_SIZE_U64..range.end.div_ceil(BLOCK_SIZE_U64);
-        let listed = matches!(read.request, ReadRequest::Listed(..));
-        let first_end = if listed {
+        let pinned = matches!(
+            read.request,
+            ReadRequest::Listed(..) | ReadRequest::Ranges(_)
+        );
+        let first_end = if pinned {
             range.end
         } else {
             range.end.min(range.start + Self::WINDOW)
@@ -121,14 +124,14 @@ impl<'a> ReadWindow<'a> {
             output_spans += 1;
             start = end;
         }
-        // Only listed reads and stream tails keep If-Match on a direct GET.
+        // Only pinned reads and stream tails keep If-Match on a direct GET.
         // Cancellation already counts as a disruption, even if a disk worker
         // retains the heap output after EndRead.
-        let canceled = matches!(read.request, ReadRequest::Canceled(_));
+        let canceled = matches!(read.request, ReadRequest::Canceled(..));
         let conditional = matches!(read.request, ReadRequest::Conditional(_));
         let direct_from = if conditional {
             blocks.end
-        } else if listed {
+        } else if pinned {
             blocks.start
         } else if first_end < range.end {
             first_end / BLOCK_SIZE_U64
@@ -162,6 +165,36 @@ impl<'a> ReadWindow<'a> {
             && boundary > self.range.start
             && boundary < self.range.end
             && (boundary - self.range.start).is_multiple_of(Self::WINDOW)
+    }
+
+    pub(super) fn apply_bypass(&mut self, threshold: u64) {
+        let intent = match &self.read.request {
+            ReadRequest::Path(_, intent) | ReadRequest::Canceled(_, intent) => *intent,
+            ReadRequest::Listed(_, range) => PinnedFile::intent(range.start),
+            ReadRequest::Ranges(_) | ReadRequest::Conditional(_) => None,
+        };
+        if self.range.is_empty() || intent == Some(ReadIntent::Warm) {
+            return;
+        }
+        let len = self.range.end - self.range.start;
+        let stream = matches!(
+            self.read.request,
+            ReadRequest::Path(..) | ReadRequest::Canceled(..)
+        );
+        if len < threshold || (stream && Self::WINDOW < threshold) {
+            self.uncached = self.blocks();
+        } else if stream {
+            let tail = len % Self::WINDOW;
+            if tail > 0 && tail < threshold {
+                let first = (self.range.end - tail) / BLOCK_SIZE_U64;
+                self.uncached.start = self.uncached.start.min(first);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn uncached(&self, block: u64) -> bool {
+        self.uncached.contains(&block)
     }
 
     fn blocks(&self) -> Range<u64> {
@@ -241,7 +274,7 @@ impl<'a> ReadWindow<'a> {
         }
         let uncached = matches!(self.allowance, Allowance::Uncached);
         // Cancellation already covers one GET per block. Two windows can share a block.
-        if matches!(self.read.request, ReadRequest::Canceled(_)) {
+        if matches!(self.read.request, ReadRequest::Canceled(..)) {
             let direct = matches!(self.allowance, Allowance::Direct);
             return usize::from(
                 (uncached || (direct && block > self.direct_from))
@@ -253,7 +286,7 @@ impl<'a> ReadWindow<'a> {
         }
         // Direct fallback skips the first window because its GET has no If-Match.
         1 + usize::from(
-            matches!(self.read.request, ReadRequest::Path(_))
+            matches!(self.read.request, ReadRequest::Path(..))
                 && (uncached || block > self.direct_from)
                 && self.is_shared_window_boundary(block),
         )
@@ -308,9 +341,46 @@ impl<'a> ReadWindow<'a> {
         }
         if !matches!(
             self.read.request,
-            ReadRequest::Canceled(_) | ReadRequest::Conditional(_)
+            ReadRequest::Canceled(..) | ReadRequest::Conditional(_)
         ) {
             self.uncached.start = self.uncached.start.min(self.direct_from);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bypass_counts_only_nonempty_windows_below_the_threshold() {
+        // The window only needs an identity. Avoid a 64 MiB allocation for its extent.
+        let content = Model::default().write(0, 1, Some(1)).unwrap().content();
+        for request in [
+            ReadRequest::Path(None, None),
+            ReadRequest::Canceled(None, None),
+        ] {
+            let read = PendingRead {
+                file: 0,
+                request,
+                started: 1,
+                through: 1,
+                process: (0, 0),
+                was_client: false,
+                allowance: Allowance::Cached,
+                held_region: false,
+                earliest_timeout: None,
+            };
+            let mut empty = ReadWindow::new(&read, content, 10..10);
+            empty.apply_bypass(8192);
+            assert!(!empty.uncached(0));
+            let end = 10 + 2 * ReadWindow::WINDOW;
+            for tail in [0, 1, 8191, 8192] {
+                let mut window = ReadWindow::new(&read, content, 10..end + tail);
+                window.apply_bypass(8192);
+                assert!(!window.uncached(63));
+                assert_eq!(window.uncached(64), tail > 0 && tail < 8192);
+            }
         }
     }
 }

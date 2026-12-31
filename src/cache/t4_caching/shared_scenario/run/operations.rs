@@ -12,6 +12,7 @@ use super::super::remote::ConditionalOutcome;
 use super::Answer;
 use super::Flush;
 use super::HeldSlice;
+use super::KnownFiles;
 use super::Model;
 use super::Remote;
 use super::ScenarioRun;
@@ -19,6 +20,7 @@ use super::SharedOperation;
 use super::SpawnAction;
 use super::Ticker;
 use crate::cache::BLOCK_SIZE_U64;
+use crate::cache::policy::ReadIntent;
 use crate::io::sync::thread;
 
 impl ScenarioRun<'_> {
@@ -40,12 +42,43 @@ impl ScenarioRun<'_> {
                 let Some(flush) = self.begin_read(slot) else {
                     return;
                 };
+                let file = read.file();
+                let cold = self.cold_write[file].filter(|&written| {
+                    !concurrent
+                        && !self.settings.on_disk
+                        && self.settings.bypass_below > 0
+                        && read.intent != Some(ReadIntent::Warm)
+                        && self.model.tagged_step(file) == Some(written)
+                });
                 self.note_read(slot, read, step, step);
                 let proc = self.process(slot).unwrap();
                 let bounds = self.read_bounds(slot, read.file(), step);
                 let retain = matches!(operation, SharedOperation::Hold { .. })
                     && proc.cache.cache_store().owner_connection().is_some();
+                let store = &self.slots[slot].store;
+                let owner = cold
+                    .and_then(|_| self.local_owner())
+                    .filter(|&(owner, _)| self.known_size(owner, file).is_none());
+                store.require_marker(!concurrent && read.intent.is_some());
                 let answer = self.drive(slot, read.answer(&proc.cache));
+                store.require_marker(false);
+                if let Some((owner, _)) = owner
+                    && let Answer::Bytes {
+                        bytes,
+                        e_tag: Some(tag),
+                        ..
+                    } = &answer
+                    && !bytes.is_empty()
+                    && (bytes.len() as u64) < self.settings.bypass_below
+                    && self.remote.step_of_etag(file, tag) == cold
+                {
+                    assert_eq!(
+                        self.known_size(owner, file),
+                        None,
+                        "cold bypass admitted file {file} at step {step}"
+                    );
+                    self.cold_write[file] = cold;
+                }
                 let observed = self.finish_flush(&flush);
                 self.check_and_record_answer(&flush, read, bounds, &answer, concurrent);
                 if retain
@@ -64,7 +97,11 @@ impl ScenarioRun<'_> {
                         .cache
                         .cache_store()
                         .owner_connection()
-                        .filter(|owner| fits && !owner.region_all_free())
+                        .filter(|owner| {
+                            bytes.len() >= self.settings.zero_copy_min_bytes
+                                && fits
+                                && !owner.region_all_free()
+                        })
                         .map(|_| (slot, flush.built));
                     let bytes = bytes.slice(bytes.len() / 3..);
                     self.slices.push(HeldSlice {
@@ -204,7 +241,7 @@ impl ScenarioRun<'_> {
                 let (witnessed_step, forget) = match &outcome {
                     ConditionalOutcome::Matched { meta, .. } => (
                         meta.e_tag.as_deref().map_or(current_step, step_of),
-                        meta.e_tag.is_none(),
+                        KnownFiles::single_etag(meta.e_tag.as_deref()).is_none(),
                     ),
                     ConditionalOutcome::NotModified { e_tag } => (step_of(e_tag), true),
                     ConditionalOutcome::NotFound | ConditionalOutcome::Precondition { .. } => {
@@ -274,6 +311,14 @@ impl ScenarioRun<'_> {
                 let size = size.map(|size| size.min(Self::MOST_FILE_BYTES));
                 let version = self.model.write(file, step, size);
                 block_on(self.remote.write(file, version));
+                self.cold_write[file] = (!concurrent && size.is_some()).then_some(step);
+            }
+            &SharedOperation::WriteBehindWeak { file, size } => {
+                let file = file % Model::FILES;
+                let version = self
+                    .model
+                    .write_weak(file, step, size.min(Self::MOST_FILE_BYTES));
+                self.remote.write_weak(file, version);
             }
             &SharedOperation::WriteBehindUntagged { file, size } => {
                 let file = file % Model::FILES;
@@ -461,10 +506,9 @@ impl ScenarioRun<'_> {
             let result = self.drive(slot, cache.open(&Remote::path(file)));
             // A warm open can drain the outbox but cannot add a path.
             if self.finish_flush(&flush) {
-                let forget = result
-                    .as_ref()
-                    .ok()
-                    .is_none_or(|handle| handle.meta().e_tag.is_none());
+                let forget = result.as_ref().ok().is_none_or(|handle| {
+                    KnownFiles::single_etag(handle.meta().e_tag.as_deref()).is_none()
+                });
                 self.note_client_paths(
                     &flush,
                     step,
@@ -476,10 +520,14 @@ impl ScenarioRun<'_> {
                 self.confirm(slot);
             }
             match result {
-                Ok(handle) => self
-                    .remote
-                    .pinned_version(file, handle.meta(), self.model.steps_at(since)[file])
-                    .map(|version| (version, handle)),
+                Ok(handle) => {
+                    let version = self.remote.pinned_version(
+                        file,
+                        handle.meta(),
+                        self.model.steps_at(since)[file],
+                    );
+                    Some((version, handle))
+                }
                 Err(object_store::Error::NotFound { .. }) => {
                     assert!(self.model.current(file).is_none());
                     None

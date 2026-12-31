@@ -377,6 +377,12 @@ impl LinearizabilityOracle {
         )
     }
 
+    fn note_invalidation(&self, actor: usize, idx: usize, before: u64) {
+        // Another worker on this instance can advance the floor during the call.
+        let mut hist = self.lock_path(idx);
+        hist.retired_below_meta_seq[actor] = hist.retired_below_meta_seq[actor].max(before);
+    }
+
     fn note_completed_local_mutation(&self, actor_id: usize, path_idx: usize) {
         let mut hist = self.lock_path(path_idx);
         let retired_floor = hist
@@ -397,6 +403,16 @@ impl LinearizabilityOracle {
             .expect("copy returned NotFound for a source that always existed");
         hist.retired_below_meta_seq[actor] = hist.retired_below_meta_seq[actor].max(deleted);
         hist.retired_below_byte_seq = hist.retired_below_byte_seq.max(deleted);
+    }
+
+    fn note_precondition(&self, actor: usize, idx: usize, options: &GetOptions) {
+        if options
+            .extensions
+            .get::<OriginConditionRejected>()
+            .is_some_and(OriginConditionRejected::rejected)
+        {
+            self.note_condition(actor, idx, options);
+        }
     }
 
     fn note_condition(&self, actor: usize, idx: usize, options: &GetOptions) {
@@ -548,13 +564,26 @@ impl LinearizabilityOracle {
     }
 
     fn verify_answer(&self, idx: usize, answer: &GetResult, floor: u64, allow_empty: bool) {
-        let expected = self.verify_meta(idx, &answer.meta, floor, "get_opts");
-        // An If-Match body read can use a caller hint (`open_listed`) before any attribute
-        // observation; regressions where a `Verified` If-Match body read drops its attribute
-        // HEAD are covered by `attributes_and_bytes_are_of_one_version_when_the_file_changed_behind_the_cache`.
+        // An If-Match hit on a warm block can return a caller's LIST hint.
+        // The hint must exist in history, and its bytes must survive the floor.
         if allow_empty && answer.attributes.is_empty() {
+            let hist = self.lock_path(idx);
+            let meta = &answer.meta;
+            assert!(
+                hist.by_seq
+                    .values()
+                    .rev()
+                    .any(|record| &record.meta == meta)
+                    && hist.by_seq.range(floor..).rev().any(|(_, record)| {
+                        record.meta.location == meta.location
+                            && record.meta.e_tag == meta.e_tag
+                            && record.meta.size == meta.size
+                    }),
+                "get_opts: stale or unknown {meta:?} on path {idx} with floor {floor}"
+            );
             return;
         }
+        let expected = self.verify_meta(idx, &answer.meta, floor, "get_opts");
         assert_eq!(
             answer.attributes, expected,
             "wrong attributes on path {idx}"
@@ -636,6 +665,16 @@ enum ProxyFault {
         trigger_range: Range<u64>,
         replacement: Bytes,
     },
+}
+
+// A size mismatch can produce a local 412 even when the origin accepts If-Match.
+#[derive(Clone, Default)]
+struct OriginConditionRejected(Arc<AtomicBool>);
+
+impl OriginConditionRejected {
+    fn rejected(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
+    }
 }
 
 struct GetBarrier {
@@ -1130,7 +1169,16 @@ impl ObjectStore for ChaosObjectStore {
                 Some((oracle, idx, oracle.current(idx)?))
             });
             if let Some((_, _, record)) = &revision {
-                options.check_preconditions(&record.meta)?;
+                options
+                    .check_preconditions(&record.meta)
+                    .inspect_err(|error| {
+                        if matches!(error, object_store::Error::Precondition { .. })
+                            && let Some(marker) =
+                                options.extensions.get::<OriginConditionRejected>()
+                        {
+                            marker.0.store(true, Ordering::Relaxed);
+                        }
+                    })?;
                 options.if_modified_since = None;
                 options.if_unmodified_since = None;
             }
@@ -1378,6 +1426,102 @@ impl AtRestCheck {
 }
 
 #[test]
+fn repro_synthetic_412_from_wrong_size_hint_raises_the_meta_floor() {
+    TestSchedule::once(|| {
+        let catalog = VersionCatalog::build_with_paths(vec![Path::from("key")]);
+        let oracle = LinearizabilityOracle::new(Arc::clone(&catalog));
+        let chaos = ChaosObjectStore::with_oracle(0, Arc::clone(&oracle));
+        chaos.set_chaos(false);
+        let store = T4Caching::builder(Arc::clone(&chaos) as Arc<dyn ObjectStore>)
+            .with_memory_capacity(2 * MIB)
+            .build()
+            .unwrap();
+        let path = catalog.path(0);
+        chaos.write_behind(path, catalog.payload(0, 1).clone());
+        block_on(store.invalidate(path));
+        oracle.note_invalidation(0, 0, oracle.highest_seq(0));
+        let mut hint = oracle.current(0).unwrap().meta;
+        hint.size -= 1;
+        let mut opts = GetOptions::new()
+            .with_if_match(hint.e_tag.clone())
+            .with_range(Some(0..1024));
+        store.open_listed(hint);
+        opts.extensions.insert(OriginConditionRejected::default());
+        let (entered, release) = chaos.gate_next_get();
+        let reader = store.clone();
+        let request = opts.clone();
+        let key = path.clone();
+        let read = thread::spawn(move || block_on(reader.get_opts(&key, request)));
+        entered.recv().unwrap();
+        let verified = block_on(store.head(path)).unwrap();
+        release.send(()).unwrap();
+        assert!(matches!(
+            read.join().unwrap(),
+            Err(object_store::Error::Precondition { .. })
+        ));
+        chaos.write_behind(path, catalog.payload(0, 2).clone());
+        oracle.note_precondition(0, 0, &opts);
+        assert_eq!(oracle.floors(0, 0).1, 1);
+        let head = block_on(store.head(path)).unwrap();
+        assert_eq!(head, verified);
+        oracle.verify_meta(0, &head, oracle.floors(0, 0).1, "HEAD");
+
+        // The same condition now fails at the origin.
+        opts.head = true;
+        opts.range = None;
+        assert!(matches!(
+            block_on(store.get_opts(path, opts.clone())),
+            Err(object_store::Error::Precondition { .. })
+        ));
+        oracle.note_precondition(0, 0, &opts);
+        assert_eq!(oracle.floors(0, 0).1, 2);
+    });
+}
+
+#[test]
+fn listed_if_match_can_reuse_bytes_after_an_encoding_change_and_invalidation() {
+    TestSchedule::once(|| {
+        let catalog = VersionCatalog::build_with_paths(vec![Path::from("key")]);
+        let oracle = LinearizabilityOracle::new(Arc::clone(&catalog));
+        let chaos = ChaosObjectStore::with_oracle(0, Arc::clone(&oracle));
+        chaos.set_chaos(false);
+        let store = T4Caching::builder(Arc::clone(&chaos) as Arc<dyn ObjectStore>)
+            .with_memory_capacity(2 * MIB)
+            .with_max_tracked_paths(1)
+            .build()
+            .unwrap();
+        let path = catalog.path(0);
+        let bytes = catalog.payload(0, 1);
+        chaos.write_behind(path, bytes.clone());
+        let hint = oracle.current(0).unwrap().meta;
+        chaos.change_encoding(0);
+        let before = oracle.highest_seq(0);
+        block_on(store.invalidate(path));
+        oracle.note_invalidation(0, 0, before);
+        let (_, floor) = oracle.floors(0, 0);
+        assert_eq!(floor, 2);
+
+        let warm = store.open_listed(oracle.current(0).unwrap().meta);
+        let range = 0..1024;
+        block_on(warm.read(range.clone(), None)).unwrap();
+        // Evict the verified metadata while the block stays warm.
+        let mut other = hint.clone();
+        other.location = Path::from("other");
+        store.open_listed(other);
+        let listed = store.open_listed(hint.clone());
+        assert!(listed.try_read_memory(range.clone()).is_some());
+        let opts = GetOptions::new()
+            .with_if_match(hint.e_tag.clone())
+            .with_range(Some(range));
+        let answer = block_on(store.get_opts(path, opts)).unwrap();
+        assert_eq!(answer.meta, hint);
+        assert!(answer.attributes.is_empty());
+        oracle.verify_answer(0, &answer, floor, true);
+        assert_eq!(block_on(answer.bytes()).unwrap(), bytes.slice(..1024));
+    });
+}
+
+#[test]
 fn mutation_floors_follow_commit_order_when_responses_race() {
     let catalog = VersionCatalog::build_with_paths(vec![Path::from("key")]);
     TestSchedule::check(move || {
@@ -1388,6 +1532,7 @@ fn mutation_floors_follow_commit_order_when_responses_race() {
         store.write_behind(path, catalog.payload(0, 1).clone());
         block_on(store.put(path, catalog.payload(0, 2).clone().into())).unwrap();
 
+        let before = oracle.highest_seq(0);
         // Both workers report completion after the external overwrite.
         // The order of their reports must not affect either floor.
         let (overwritten, ready) = mpsc::channel();
@@ -1401,9 +1546,15 @@ fn mutation_floors_follow_commit_order_when_responses_race() {
         });
 
         ready.recv().unwrap();
+        // An invalidation on the peer can finish on either side of its delete response.
+        oracle.note_invalidation(1, 0, before);
         oracle.note_completed_local_mutation(0, 0);
         worker.join().unwrap();
         assert_eq!(oracle.floors(0, 0), (3, 2));
+        assert_eq!(oracle.floors(1, 0), (3, 3));
+
+        oracle.note_invalidation(0, 0, oracle.highest_seq(0));
+        assert_eq!(oracle.floors(0, 0), (3, 4));
         assert_eq!(oracle.floors(1, 0), (3, 3));
     });
 }
