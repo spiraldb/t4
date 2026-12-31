@@ -373,6 +373,7 @@
                     cargoWithProfile clippy ${commonArgs.cargoExtraArgs} --all-targets -- -D warnings
                     cargoWithProfile clippy ${commonArgs.cargoExtraArgs} --no-default-features --all-targets -- -D warnings
                     cargoWithProfile clippy ${commonArgs.cargoExtraArgs} --no-default-features --features simulation --all-targets -- -D warnings
+                    cargoWithProfile clippy ${commonArgs.cargoExtraArgs} --features simulation --all-targets -- -D warnings
                     cargoWithProfile clippy ${commonArgs.cargoExtraArgs} --no-default-features --features shuttle --all-targets -- -D warnings
                   '' + pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
                     cargoWithProfile clippy ${commonArgs.cargoExtraArgs} --no-default-features --features io-uring --all-targets -- -D warnings
