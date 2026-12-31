@@ -388,11 +388,10 @@ impl PlannedGet {
     }
 }
 
-/// The default: a normal or [`ReadIntent::Latency`] read's runs split into GETs of
-/// [`Self::NORMAL_GET_MOST`] at most so no one GET holds it up, each sent once; a
-/// [`ReadIntent::Throughput`] or [`ReadIntent::Warm`] read fetches each run in one GET.
-/// Use [`Self::racing_footers`] to opt in to racing a Parquet or Vortex file's last
-/// [`Self::FOOTER_BYTES`].
+/// Splits each remote run into GETs and sends each GET once by default.
+/// Normal reads and [`ReadIntent::Latency`] reads use [`Self::NORMAL_GET_MOST`] as the limit.
+/// [`ReadIntent::Throughput`] and [`ReadIntent::Warm`] reads use [`Self::BULK_GET_MOST`].
+/// [`Self::racing_footers`] enables duplicate footer requests only for normal and latency reads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FetchRuns {
     footer_race: NonZeroU8,
@@ -406,6 +405,9 @@ impl Default for FetchRuns {
 
 impl FetchRuns {
     pub const NORMAL_GET_MOST: u64 = 4 << 20;
+    /// Each bulk GET can request at most 32 MiB.
+    /// This limit lets several GETs share the default network budget.
+    pub const BULK_GET_MOST: u64 = 32 << 20;
     pub const FOOTER_BYTES: u64 = 2 << 20;
     /// Typical request count when opting in to [`Self::racing_footers`].
     pub const FOOTER_RACE: NonZeroU8 = NonZeroU8::new(2).unwrap();
@@ -442,12 +444,13 @@ impl ReadPolicy for FetchRuns {
         reason = "The file size limit bounds the block count to u32."
     )]
     fn plan(&self, read: &LocatedRead<'_>) -> ReadPlan {
-        let most = if read.is_bulk() {
-            u32::MAX
+        let most_bytes = if read.is_bulk() {
+            Self::BULK_GET_MOST
         } else {
-            u32::try_from((Self::NORMAL_GET_MOST / BLOCK_SIZE_U64).max(1))
-                .expect("a GET's blocks fit a u32")
+            Self::NORMAL_GET_MOST
         };
+        let most =
+            u32::try_from((most_bytes / BLOCK_SIZE_U64).max(1)).expect("a GET's blocks fit a u32");
         let footer_start = self.footer_start(read);
         ReadPlan::new(
             read.remote_runs()
@@ -609,6 +612,38 @@ mod tests {
     ) -> Vec<PlannedGet> {
         let read = LocatedRead::new(path, size, 0..size, intent, first, sources);
         fetches.plan(&read).gets().to_vec()
+    }
+
+    #[test]
+    fn bulk_gets_split_at_32_mib_without_footer_races() {
+        let sources = [BlockSource::Remote; 70];
+        for fetches in [
+            FetchRuns::default(),
+            FetchRuns::racing_footers(FetchRuns::FOOTER_RACE),
+        ] {
+            for intent in [Some(ReadIntent::Throughput), Some(ReadIntent::Warm)] {
+                let plan = |blocks: usize| {
+                    plan_by(
+                        fetches,
+                        b"data.parquet",
+                        blocks as u64 * MIB,
+                        intent,
+                        0,
+                        &sources[..blocks],
+                    )
+                };
+                assert_eq!(plan(10), [PlannedGet::once(0..10)]);
+                assert_eq!(plan(32), [PlannedGet::once(0..32)]);
+                assert_eq!(
+                    plan(70),
+                    [
+                        PlannedGet::once(0..32),
+                        PlannedGet::once(32..64),
+                        PlannedGet::once(64..70),
+                    ]
+                );
+            }
+        }
     }
 
     #[test]
@@ -870,7 +905,7 @@ mod tests {
         ];
 
         arbtest::arbtest(|u| {
-            let total_blocks = u.int_in_range(0u32..=20)?;
+            let total_blocks = u.int_in_range(0u32..=100)?;
             let file_size = if total_blocks == 0 {
                 0
             } else {
@@ -887,7 +922,10 @@ mod tests {
                 u.int_in_range(0..=total_blocks - first)? as usize
             };
             let mut sources = Vec::with_capacity(len);
-            for _ in 0..len {
+            if u.arbitrary()? {
+                sources.resize(len, BlockSource::Remote);
+            }
+            while sources.len() < len {
                 let source = match u.choose_index(4)? {
                     0 => BlockSource::Memory,
                     1 => BlockSource::Disk,
@@ -916,6 +954,13 @@ mod tests {
 
             let race = NonZeroU8::new(u.int_in_range(1u8..=4)?).unwrap();
             let raced_plan = FetchRuns::racing_footers(race).plan(&located);
+            if located.is_bulk() {
+                assert_eq!(raced_plan, default_plan);
+                for get in default_plan.gets() {
+                    assert_eq!(get.race(), NonZeroU8::MIN);
+                    assert!(get.blocks().len() as u64 * MIB <= FetchRuns::BULK_GET_MOST);
+                }
+            }
             assert!(
                 located.accepts(&raced_plan),
                 "FetchRuns::racing_footers({race}) produced an invalid plan {raced_plan:?} for {located:?}"

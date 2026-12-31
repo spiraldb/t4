@@ -44,7 +44,9 @@ pub(in crate::cache) type PlacementMaker =
     Box<dyn FnOnce(TierSizes) -> Arc<dyn PlacementPolicy> + Send>;
 
 enum PlacementSource {
-    Clock,
+    Clock {
+        bypass_below: u64,
+    },
     Given(PlacementMaker),
     /// Built for a failed open or listener attempt; reused if a later takeover retry succeeds
     /// (`PlacementPolicy` tolerates stale `on_admit` notifications from the discarded cache).
@@ -87,6 +89,7 @@ impl TierSettings {
         queue_depth: NonZeroU32,
         direct_io: bool,
         placement: Option<PlacementMaker>,
+        bypass_below: u64,
         clock: Clock,
         in_flight_wait_timeout: Option<Duration>,
         sleep: Option<Sleep>,
@@ -107,7 +110,10 @@ impl TierSettings {
             log_file,
             queue_depth,
             direct_io,
-            placement: placement.map_or(PlacementSource::Clock, PlacementSource::Given),
+            placement: placement.map_or(
+                PlacementSource::Clock { bypass_below },
+                PlacementSource::Given,
+            ),
         }
     }
 
@@ -132,6 +138,7 @@ impl TierSettings {
             queue_depth,
             direct_io,
             placement,
+            0,
             Clock::default(),
             None,
             None,
@@ -162,9 +169,12 @@ impl TierSettings {
     ) -> Result<Arc<dyn PlacementPolicy>> {
         let sizes = TierSizes::new(self.memory_chunks, disk_chunks);
         match std::mem::replace(&mut self.placement, PlacementSource::Spent) {
-            PlacementSource::Clock => {
-                self.placement = PlacementSource::Clock;
-                Ok(Arc::new(ClockPolicy::new(self.memory_chunks, disk_chunks)))
+            PlacementSource::Clock { bypass_below } => {
+                self.placement = PlacementSource::Clock { bypass_below };
+                Ok(Arc::new(
+                    ClockPolicy::new(self.memory_chunks, disk_chunks)
+                        .with_bypass_below(bypass_below),
+                ))
             }
             PlacementSource::Given(make) => Ok(make(sizes)),
             PlacementSource::Ready(policy) => Ok(policy),
