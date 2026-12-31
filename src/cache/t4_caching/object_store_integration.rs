@@ -403,7 +403,10 @@ impl T4Caching {
     /// can pin a different ETag and size without a metadata request.
     pub fn builder(inner: Arc<dyn ObjectStore>) -> T4CachingBuilder {
         CacheBuilder::new("T4CachingBuilder", |resources| {
-            let known = Arc::new(resources.cache.known_files(resources.max_tracked_paths));
+            let known = Arc::new(KnownFiles::new(
+                resources.known_files_capacity,
+                Arc::downgrade(&resources.cache.cache_store),
+            ));
             Self {
                 backend: Arc::new(ObjectBackend {
                     inner,

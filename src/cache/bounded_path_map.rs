@@ -7,14 +7,10 @@ use std::sync::atomic::AtomicU64 as StdAtomicU64;
 use bbtree::BBTreeMap;
 
 use crate::cache::InsertOrAbort;
-#[cfg(any(test, feature = "object-store"))]
-use crate::io::sync::Arc;
 use crate::io::sync::Mutex;
 use crate::io::sync::MutexGuard;
 #[cfg(any(test, feature = "object-store"))]
 use crate::io::sync::atomic::AtomicU64;
-#[cfg(any(test, feature = "object-store"))]
-use crate::io::sync::atomic::AtomicUsize;
 #[cfg(any(test, feature = "object-store"))]
 use crate::io::sync::atomic::Ordering;
 use crate::io::sync::cooperative_yield;
@@ -224,8 +220,6 @@ pub(in crate::cache) struct BoundedPathMap<V, I: SlotIndex<V>> {
     index: I,
     entries: BBTreeMap<Box<[u8]>, Slot<V, I>>,
     capacity: NonZeroUsize,
-    #[cfg(any(test, feature = "object-store"))]
-    promoted_capacity: Option<Arc<AtomicUsize>>,
     eviction: Mutex<EvictionState>,
 }
 
@@ -329,8 +323,6 @@ impl<V, I: SlotIndex<V>> BoundedPathMap<V, I> {
             index,
             entries: BBTreeMap::new(),
             capacity,
-            #[cfg(any(test, feature = "object-store"))]
-            promoted_capacity: None,
             eviction: Mutex::new(EvictionState {
                 queue: EvictionQueue::new(),
                 live: 0,
@@ -339,23 +331,7 @@ impl<V, I: SlotIndex<V>> BoundedPathMap<V, I> {
         }
     }
 
-    /// The shared client publishes its local limit once at takeover.
-    #[cfg(any(test, feature = "object-store"))]
-    pub(in crate::cache) fn with_promoted_capacity(
-        mut self,
-        promoted: Option<Arc<AtomicUsize>>,
-    ) -> Self {
-        self.promoted_capacity = promoted;
-        self
-    }
-
     pub(in crate::cache) fn capacity(&self) -> NonZeroUsize {
-        #[cfg(any(test, feature = "object-store"))]
-        if let Some(promoted) = &self.promoted_capacity
-            && let Some(capacity) = NonZeroUsize::new(promoted.load(Ordering::Acquire))
-        {
-            return capacity.max(self.capacity);
-        }
         self.capacity
     }
 
@@ -385,7 +361,7 @@ impl<V, I: SlotIndex<V>> BoundedPathMap<V, I> {
         &self,
         mut entries: impl ExactSizeIterator<Item = (&'a [u8], V)>,
     ) {
-        let overflow = entries.len().saturating_sub(self.capacity().get());
+        let overflow = entries.len().saturating_sub(self.capacity.get());
         #[cfg(debug_assertions)]
         let mut seen = std::collections::HashSet::with_capacity(entries.len());
         if overflow > 0 {
@@ -458,7 +434,7 @@ impl<V, I: SlotIndex<V>> BoundedPathMap<V, I> {
         if fifo.is_some() {
             cooperative_yield();
         }
-        let victim = (fifo.is_none() && state.live == self.capacity().get())
+        let victim = (fifo.is_none() && state.live == self.capacity.get())
             .then(|| self.evict_one_locked(&mut state));
         state.next_observed_gen = state.next_observed_gen.wrapping_add(1);
         let observed_gen = state.next_observed_gen;
@@ -615,7 +591,7 @@ impl<V, I: SlotIndex<V>> BoundedPathMap<V, I> {
     }
 
     fn compact_queue_if_needed(&self, state: &mut EvictionState) {
-        let limit = self.capacity().get().saturating_mul(2).max(16);
+        let limit = self.capacity.get().saturating_mul(2).max(16);
         state.queue.compact_if_needed(limit, |fifo_gen, key| {
             self.entries.read(key, |_, slot| {
                 I::fifo_gen(&slot.header, &slot.value) == fifo_gen
@@ -631,6 +607,7 @@ impl<V, I: SlotIndex<V>> BoundedPathMap<V, I> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::io::sync::Arc;
     use crate::io::test_schedule::TestSchedule;
 
     type TestMap<V> = ObservedPathMap<TestEntry<V>>;
@@ -660,37 +637,6 @@ mod tests {
             self.insert_observed(key, |_| TestEntry::new(value))
                 .map(|entry| entry.value)
         }
-    }
-
-    #[test]
-    fn promoted_capacity_defers_eviction_and_preserves_fifo_order() {
-        TestSchedule::once(|| {
-            let promoted = Arc::new(AtomicUsize::new(0));
-            let map = TestMap::new_observed(NonZeroUsize::MIN)
-                .with_promoted_capacity(Some(Arc::clone(&promoted)));
-            assert_eq!(map.capacity().get(), 1);
-            map.insert(b"a", 1);
-            promoted.store(3, Ordering::Release);
-            assert_eq!(map.capacity().get(), 3);
-            map.insert(b"b", 2);
-            map.insert(b"c", 3);
-            assert_eq!(map.len(), 3);
-            assert_eq!(map.max_evicted_observation(), 0);
-            map.insert(b"d", 4);
-            assert_eq!(map.len(), 3);
-            assert_eq!(map.max_evicted_observation(), 1);
-            assert_eq!(map.read(b"a", |entry| entry.value), None);
-            assert_eq!(map.read(b"b", |entry| entry.value), Some(2));
-        });
-    }
-
-    #[test]
-    fn promotion_cannot_reduce_the_base_capacity() {
-        TestSchedule::once(|| {
-            let map = TestMap::<u8>::new_observed(NonZeroUsize::new(2).unwrap())
-                .with_promoted_capacity(Some(Arc::new(AtomicUsize::new(1))));
-            assert_eq!(map.capacity().get(), 2);
-        });
     }
 
     #[test]

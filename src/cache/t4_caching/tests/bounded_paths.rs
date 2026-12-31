@@ -1656,14 +1656,15 @@ fn known_files_scale_with_tier_chunks_unless_the_builder_sets_a_limit() {
 
 #[cfg(not(feature = "shuttle"))]
 #[test]
-fn shared_client_uses_the_local_path_limit_after_takeover() {
+fn shared_client_keeps_the_same_path_limit_across_takeover() {
     for limit in [None, Some(128)] {
         let dir = CacheDirectory::new();
         let inner = Arc::new(CountingStore::default());
         let build = || {
             let builder = T4Caching::builder(Arc::<CountingStore>::clone(&inner))
                 .with_memory_capacity(2 * MIB)
-                .with_disk_file(dir.path().join("large"), 16_384 * MIB)
+                .with_disk_file(dir.path().join("first"), 8_192 * MIB + MIB / 2)
+                .with_disk_file(dir.path().join("second"), 8_192 * MIB + MIB / 2)
                 .with_direct_io(false)
                 .with_multiprocess_sharing();
             match limit {
@@ -1676,11 +1677,10 @@ fn shared_client_uses_the_local_path_limit_after_takeover() {
         let owner = build();
         let client = build();
         let store = client.cache_store();
-        let initial = limit.unwrap_or(65_536);
-        let expected = limit.unwrap_or(4 * (16_384 + 2));
+        let expected = limit.unwrap_or(4 * (2 * 8_192 + 2));
         assert_eq!(owner.known_files_capacity(), expected);
         assert!(store.local_cache().is_none());
-        assert_eq!(client.known_files_capacity(), initial);
+        assert_eq!(client.known_files_capacity(), expected);
 
         drop(owner);
         let probe = Path::from("probe");
@@ -1693,18 +1693,18 @@ fn shared_client_uses_the_local_path_limit_after_takeover() {
         );
         assert_eq!(client.known_files_capacity(), expected);
         assert_eq!(
-            store.local_cache().unwrap().paths_capacity().get(),
+            store.local_cache().unwrap().tracked_paths_capacity(),
             expected
         );
 
         put(inner.as_ref(), &probe, &Bytes::from_static(b"x"));
         let meta = block_on(inner.head(&probe)).unwrap();
-        for index in 0..=initial {
+        for index in 0..=expected {
             client.open_listed(ObjectMeta {
                 location: Path::from(index.to_string()),
                 ..meta.clone()
             });
         }
-        assert_eq!(client.known_files_len(), (initial + 1).min(expected));
+        assert_eq!(client.known_files_len(), expected);
     }
 }

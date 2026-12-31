@@ -48,7 +48,6 @@ use crate::io::sync::Mutex;
 use crate::io::sync::MutexGuard;
 use crate::io::sync::atomic::AtomicBool;
 use crate::io::sync::atomic::AtomicU64;
-use crate::io::sync::atomic::AtomicUsize;
 use crate::io::sync::atomic::Ordering;
 use crate::io::waker_relay::WakerRelay;
 
@@ -630,11 +629,6 @@ impl KnownFiles {
                 .try_into()
                 .unwrap_or_else(|_| unreachable!()),
         }
-    }
-
-    pub(super) fn with_promoted_capacity(mut self, promoted: Option<Arc<AtomicUsize>>) -> Self {
-        self.metas = self.metas.with_promoted_capacity(promoted);
-        self
     }
 
     #[cfg(test)]

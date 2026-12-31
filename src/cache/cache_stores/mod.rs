@@ -15,8 +15,6 @@ use super::storage::PartialRead;
 use crate::cache::storage::PathRetirement;
 use crate::io::error::Result;
 use crate::io::sync::Arc;
-#[cfg(feature = "object-store")]
-use crate::io::sync::atomic::AtomicUsize;
 
 mod in_process;
 #[cfg(unix)]
@@ -65,15 +63,6 @@ impl CacheStore {
             Self::InProcess(store) => Some(store.cache_arc()),
             #[cfg(unix)]
             Self::Shared(_) => None,
-        }
-    }
-
-    #[cfg(feature = "object-store")]
-    pub(in crate::cache) fn shared_paths_capacity(&self) -> Option<Arc<AtomicUsize>> {
-        match self {
-            Self::InProcess(_) => None,
-            #[cfg(unix)]
-            Self::Shared(store) => Some(store.local_paths_capacity()),
         }
     }
 

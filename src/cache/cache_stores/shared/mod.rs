@@ -26,8 +26,6 @@ use crate::io::sync::RwLock;
 #[cfg(test)]
 use crate::io::sync::atomic::AtomicBool;
 use crate::io::sync::atomic::AtomicU64;
-#[cfg(feature = "object-store")]
-use crate::io::sync::atomic::AtomicUsize;
 use crate::io::sync::atomic::Ordering;
 use crate::io::sync::catch_foreign_unwind;
 use crate::io::sync::cooperative_yield;
@@ -187,9 +185,6 @@ pub(in crate::cache) struct CacheRole {
     transport: protocol::Transport,
     clock: Clock,
     owned: OnceLock<OwnedCache>,
-    /// Zero until takeover. Metadata streams can outlive the store.
-    #[cfg(feature = "object-store")]
-    local_paths_capacity: Arc<AtomicUsize>,
     client: RwLock<Option<Arc<OwnerConnection>>>,
     hand_off: Mutex<HandOff>,
     state: Mutex<HandoffState>,
@@ -251,8 +246,6 @@ impl SharedCacheStore {
             transport,
             clock,
             owned: OnceLock::new(),
-            #[cfg(feature = "object-store")]
-            local_paths_capacity: Arc::new(AtomicUsize::new(0)),
             client: RwLock::new(None),
             retirements,
             #[cfg(feature = "object-store")]
@@ -339,11 +332,6 @@ impl CacheRole {
             }
         }
         self.live()
-    }
-
-    #[cfg(feature = "object-store")]
-    fn local_paths_capacity(&self) -> Arc<AtomicUsize> {
-        Arc::clone(&self.local_paths_capacity)
     }
 
     fn local_store(&self) -> Option<&InProcessCacheStore> {
@@ -578,11 +566,6 @@ impl CacheRole {
                     _listener: listener,
                     store,
                 };
-                #[cfg(feature = "object-store")]
-                self.local_paths_capacity.store(
-                    owned.store.local_cache().paths_capacity().get(),
-                    Ordering::Release,
-                );
                 if self.owned.set(owned).is_err() {
                     unreachable!("a process takes the lock once, and owns the cache for good");
                 }
@@ -938,11 +921,6 @@ impl ClientRetirements {
 }
 
 impl SharedCacheStore {
-    #[cfg(feature = "object-store")]
-    pub(super) fn local_paths_capacity(&self) -> Arc<AtomicUsize> {
-        self.role.local_paths_capacity()
-    }
-
     pub(super) fn local_cache(&self) -> Option<&ObjectCache> {
         self.role
             .local_store()
