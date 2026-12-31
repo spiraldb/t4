@@ -341,6 +341,11 @@ impl CacheRole {
         self.live()
     }
 
+    #[cfg(feature = "object-store")]
+    fn local_paths_capacity(&self) -> Arc<AtomicUsize> {
+        Arc::clone(&self.local_paths_capacity)
+    }
+
     fn local_store(&self) -> Option<&InProcessCacheStore> {
         self.owned.get().map(|owned| &owned.store)
     }
@@ -935,7 +940,7 @@ impl ClientRetirements {
 impl SharedCacheStore {
     #[cfg(feature = "object-store")]
     pub(super) fn local_paths_capacity(&self) -> Arc<AtomicUsize> {
-        Arc::clone(&self.role.local_paths_capacity)
+        self.role.local_paths_capacity()
     }
 
     pub(super) fn local_cache(&self) -> Option<&ObjectCache> {
