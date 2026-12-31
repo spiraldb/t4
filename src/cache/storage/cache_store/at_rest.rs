@@ -107,17 +107,32 @@ impl ObjectCache {
         disk.files.check_replay_bytes(expected).await
     }
 
-    /// Waits for cancelled-read fetches and I/O holds to drain once caller mutations and shared
-    /// session frames have settled, failing immediately on `AtRestError::Invariant`.
+    /// Waits for fetches and I/O holds to drain after caller mutations and shared sessions settle.
+    /// A zero timeout requests one check. Invariant errors always return immediately.
     pub(in crate::cache) fn wait_until_at_rest(
         &self,
         timeout: Duration,
     ) -> Result<Vec<(Tier, ChunkId)>, AtRestError> {
+        if timeout.is_zero() {
+            return self.check_at_rest();
+        }
+        #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
+        let mut yields_left = 4;
         let start = Instant::now();
         loop {
             match self.check_at_rest() {
                 Err(error) if error.is_transient() && start.elapsed() < timeout => {
+                    #[cfg(all(feature = "shuttle", any(test, t4_simulated)))]
                     thread::yield_now();
+                    #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
+                    if yields_left > 0 {
+                        yields_left -= 1;
+                        thread::yield_now();
+                    } else {
+                        thread::sleep(
+                            Duration::from_micros(250).min(timeout.saturating_sub(start.elapsed())),
+                        );
+                    }
                 }
                 result => return result,
             }
