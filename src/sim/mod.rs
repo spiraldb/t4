@@ -92,8 +92,8 @@ impl Simulation {
 
     /// Creates a deterministic simulation seeded with `seed` in manual-stepping mode.
     ///
-    /// In manual-stepping mode, submitted async disk I/Os and `DiskWriter` batches remain queued
-    /// until the host explicitly advances them via [`Self::step`] or [`Self::run_until_idle`].
+    /// The host advances disk I/O and `DiskWriter` batches with [`Self::step`] or [`Self::run_until_idle`].
+    /// A clean shutdown also drains the final requests for each worker that closes.
     pub fn manual(seed: u64) -> Self {
         Self::with_mode(seed, true)
     }
@@ -435,10 +435,7 @@ impl SimScheduler {
         clippy::expect_used,
         reason = "The scheduler selects from a nonempty set."
     )]
-    fn select_io(
-        &mut self,
-        ready: &[(Arc<SimIoWorkerSlot>, Vec<u64>)],
-    ) -> (Arc<SimIoWorkerSlot>, usize) {
+    fn select_io<'a, T>(&mut self, ready: &'a [(T, Vec<u64>)]) -> (&'a T, usize) {
         let mut candidates = ready.iter().flat_map(|(slot, seqs)| {
             seqs.iter()
                 .enumerate()
@@ -454,12 +451,8 @@ impl SimScheduler {
             }
         }
         .expect("ready is non-empty");
-        (Arc::clone(slot), op_index)
+        (slot, op_index)
     }
-}
-
-trait SimAborted {
-    fn abort_item(self);
 }
 
 struct SimSlot<T> {
@@ -468,38 +461,36 @@ struct SimSlot<T> {
 }
 
 struct SimSlotState<T> {
-    aborted: bool,
+    on_return: Option<Box<dyn FnOnce(T) + Send>>,
     item: Option<T>,
 }
 
-impl<T: SimAborted> SimSlot<T> {
+impl<T> SimSlot<T> {
     fn new(epoch: u64, item: T) -> Self {
         Self {
             epoch,
             state: Mutex::new(SimSlotState {
-                aborted: false,
+                on_return: None,
                 item: Some(item),
             }),
         }
     }
 
     fn checkout(&self) -> Option<T> {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        (!state.aborted).then(|| state.item.take()).flatten()
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .item
+            .take()
     }
 
     fn checkin(&self, item: T) {
-        let to_abort = {
-            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-            if state.aborted {
-                Some(item)
-            } else {
-                state.item = Some(item);
-                None
-            }
-        };
-        if let Some(item) = to_abort {
-            item.abort_item();
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(close) = state.on_return.take() {
+            drop(state);
+            close(item);
+        } else {
+            state.item = Some(item);
         }
     }
 
@@ -508,35 +499,55 @@ impl<T: SimAborted> SimSlot<T> {
         f(state.item.as_ref())
     }
 
-    fn abort(&self) {
-        let taken = {
-            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-            state.aborted = true;
-            state.item.take()
-        };
-        if let Some(item) = taken {
-            item.abort_item();
+    // A step can own the item when its registration drops. Let that step close it
+    // on return. Neither path holds the slot lock across callbacks.
+    fn close(&self, close: impl FnOnce(T) + Send + 'static) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(item) = state.item.take() {
+            drop(state);
+            close(item);
+        } else {
+            state.on_return = Some(Box::new(close));
         }
     }
 }
 
-impl SimAborted for BackendLoop<SimDriver> {
-    fn abort_item(mut self) {
-        let err = Error::Io(io::Error::new(
-            io::ErrorKind::BrokenPipe,
-            "simulated process crashed",
-        ));
+impl BackendLoop<SimDriver> {
+    // The last sender dropped before the registration. Drain only this worker,
+    // even in manual mode. A completion callback can crash the process.
+    fn drain_worker(mut self, is_live: impl Fn() -> bool, select: impl Fn(Vec<u64>) -> usize) {
+        while is_live() {
+            let mut deferred = Vec::new();
+            self.poll_ready_completions(&mut deferred);
+            self.intake_submissions(&mut deferred);
+            DeferredCompletion::complete_all(deferred);
+            let driver = self.driver_mut();
+            let seqs = driver.inflight_seqs();
+            if seqs.is_empty() {
+                return;
+            }
+            if !is_live() {
+                break;
+            }
+            driver.execute_at(select(seqs));
+        }
+        self.abort_crashed();
+    }
+
+    fn abort_crashed(mut self) {
         let mut deferred = Vec::new();
-        self.abort_all(err, &mut deferred);
+        self.abort_all(
+            || {
+                Error::Io(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "simulated process crashed",
+                ))
+            },
+            &mut deferred,
+        );
         // Drop the backend (closing its receiver) before running user wakers and dropping buffers.
         drop(self);
         DeferredCompletion::complete_all(deferred);
-    }
-}
-
-impl SimAborted for Box<dyn SimWriterTask> {
-    fn abort_item(mut self) {
-        self.abort();
     }
 }
 
@@ -595,7 +606,7 @@ impl SimIoWorkerSlot {
     fn abort(&self) {
         // The scheduler already detached this slot. Concurrent sends and intake still own
         // their count adjustments, so a reset here can cause subtraction from zero.
-        self.slot.abort();
+        self.slot.close(BackendLoop::abort_crashed);
     }
 
     fn pending_count(&self) -> usize {
@@ -606,6 +617,10 @@ impl SimIoWorkerSlot {
 type SimWriterSlot = SimSlot<Box<dyn SimWriterTask>>;
 
 impl SimWriterSlot {
+    fn abort(&self) {
+        self.close(|mut writer| writer.abort());
+    }
+
     fn has_runnable_work(&self) -> bool {
         self.inspect(|task| task.is_some_and(|task| task.has_runnable_work()))
     }
@@ -680,7 +695,22 @@ impl SimHost for SimCore {
         queue_depth: usize,
         rx: mpsc::Receiver<WorkerRequest>,
     ) -> io::Result<(Box<dyn Send + Sync>, SimTaskHandle)> {
-        let epoch = files[0].process_epoch();
+        let host = Arc::clone(&self) as Arc<dyn SimHost>;
+        let epoch = self.process_epoch();
+        for file in &files {
+            if !Arc::ptr_eq(file.host(), &host) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "cannot mix simulated hosts",
+                ));
+            }
+            if file.process_epoch() != epoch {
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "stale simulated file",
+                ));
+            }
+        }
         let driver = SimDriver::new(Arc::clone(&self.io), files, queue_depth);
         let backend = BackendLoop::new(queue_depth, rx, driver);
         let (registration, notify) = self.register_io_worker(epoch, backend)?;
@@ -741,10 +771,17 @@ impl SimCore {
         Ok((registration, notify))
     }
 
-    fn unregister_io_worker(&self, worker_id: u64) {
+    fn unregister_io_worker(self: &Arc<Self>, worker_id: u64) {
         let removed = self.scheduler().workers.remove(worker_id);
         if let Some(slot) = removed {
-            slot.abort();
+            let core = Arc::clone(self);
+            let epoch = slot.slot.epoch;
+            slot.slot.close(move |backend| {
+                backend.drain_worker(
+                    || core.is_epoch_alive(epoch),
+                    |seqs| core.scheduler().select_io(&[((), seqs)]).1,
+                )
+            });
         }
     }
 

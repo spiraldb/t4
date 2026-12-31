@@ -426,15 +426,13 @@ impl<D: IoDriver> BackendLoop<D> {
         }
     }
 
-    #[cfg(all(
-        target_os = "linux",
-        feature = "io-uring",
-        not(feature = "shuttle"),
-        test
-    ))]
-    pub(super) fn max_batch_ops(&mut self) -> usize {
-        self.queue_depth
-            .min(self.driver.available_submission_slots())
+    #[cfg(any(unix, all(feature = "shuttle", any(test, t4_simulated))))]
+    #[expect(clippy::expect_used, reason = "The driver caps a nonzero u32 depth.")]
+    pub(super) fn queue_depth(&self) -> std::num::NonZeroU32 {
+        u32::try_from(self.queue_depth)
+            .ok()
+            .and_then(std::num::NonZeroU32::new)
+            .expect("invalid driver queue depth")
     }
 
     #[cfg(any(unix, test, all(feature = "shuttle", t4_simulated)))]
@@ -970,11 +968,14 @@ impl<D: AbortableDriver> BackendLoop<D> {
     /// Discards all unexecuted driver ops and collects pending, in-flight, and channel-queued
     /// requests as deferred error completions in deterministic `submission_seq` order without
     /// invoking wakers or dropping buffers yet.
-    pub(crate) fn abort_all(&mut self, err: Error, deferred: &mut Vec<DeferredCompletion>) {
-        let msg = format!("io worker aborted: {err}");
+    pub(crate) fn abort_all(
+        &mut self,
+        make_err: impl Fn() -> Error,
+        deferred: &mut Vec<DeferredCompletion>,
+    ) {
         // A resubmitted tail has a new driver sequence. Use the original request sequence.
         self.driver.discard_all();
-        self.fail_remaining_with(None, || Error::worker_failed(&msg));
+        self.fail_remaining_with(None, make_err);
         self.deferred
             .sort_by_key(DeferredCompletion::submission_seq);
         deferred.append(&mut self.deferred);

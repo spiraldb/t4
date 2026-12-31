@@ -4,6 +4,7 @@ use std::thread::JoinHandle;
 use crossbeam_channel::Receiver;
 use crossbeam_channel::Select;
 use crossbeam_channel::Sender;
+use crossbeam_channel::TryRecvError;
 use crossbeam_channel::unbounded;
 
 use crate::io::backend_loop::CompletionEvent;
@@ -27,6 +28,7 @@ pub(super) struct GenericIoDriver {
     // Before `_pool`, so it drops first: the threads see the channel close before the join.
     job_tx: Sender<IoJob>,
     completion_rx: Receiver<CompletionEvent>,
+    ready: Option<CompletionEvent>,
     _pool: IoThreadPool,
 }
 
@@ -72,6 +74,7 @@ impl GenericIoDriver {
             inflight: 0,
             job_tx,
             completion_rx,
+            ready: None,
             _pool: pool,
         })
     }
@@ -127,22 +130,31 @@ impl IoDriver for GenericIoDriver {
     }
 
     fn pop_completion(&mut self) -> Option<CompletionEvent> {
-        match self.completion_rx.try_recv() {
-            Ok(event) => {
-                self.inflight = self.inflight.saturating_sub(1);
-                Some(event)
-            }
-            Err(_) => None,
-        }
+        let event = self
+            .ready
+            .take()
+            .or_else(|| self.completion_rx.try_recv().ok())?;
+        self.inflight -= 1;
+        Some(event)
     }
 
     fn wait_for_progress(&mut self, request_rx: Option<&Receiver<WorkerRequest>>) -> Result<()> {
+        if self.ready.is_some() || self.inflight == 0 {
+            return Ok(());
+        }
         let mut sel = Select::new();
         if let Some(rx) = request_rx {
             sel.recv(rx);
         }
-        sel.recv(&self.completion_rx);
-        sel.ready();
+        let completion = sel.recv(&self.completion_rx);
+        if sel.ready() == completion {
+            // Select can report spurious readiness. Only try_recv proves a disconnect.
+            match self.completion_rx.try_recv() {
+                Ok(event) => self.ready = Some(event),
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => return Err(Error::worker_disconnected()),
+            }
+        }
         Ok(())
     }
 }
@@ -188,6 +200,30 @@ mod tests {
 
     use super::*;
     use crate::io::io_task::FilePosition;
+
+    #[test]
+    fn disconnect_delivers_buffered_completions_then_fails_the_lost_job() {
+        let mut driver = GenericIoDriver::with_spawner(vec![], 2, 0, |_| unreachable!()).unwrap();
+        let (tx, rx) = unbounded();
+        driver.completion_rx = rx;
+        driver.inflight = 2;
+        tx.send(CompletionEvent {
+            user_data: 42,
+            result: 0,
+        })
+        .unwrap();
+        drop(tx);
+        let (_tx, requests) = unbounded();
+        driver.wait_for_progress(Some(&requests)).unwrap();
+        assert_eq!(driver.pop_completion().unwrap().user_data, 42);
+        assert_eq!(driver.available_submission_slots(), 1);
+        for request_rx in [Some(&requests), None] {
+            assert!(matches!(
+                driver.wait_for_progress(request_rx),
+                Err(Error::Io(err)) if err.kind() == std::io::ErrorKind::BrokenPipe
+            ));
+        }
+    }
 
     #[test]
     fn pool_spawn_failure_joins_started_threads_and_returns_os_error() {

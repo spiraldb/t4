@@ -225,6 +225,8 @@ mod tests {
     use std::path::Path;
     use std::sync::Arc;
 
+    use futures_util::FutureExt;
+
     use super::*;
     use crate::PAGE_SIZE;
     use crate::PAGE_SIZE_NZ_U32;
@@ -235,6 +237,8 @@ mod tests {
     use crate::io::io_task::FileWriteTask;
     use crate::io::io_task::PageWrite;
     use crate::io::io_worker::IoWorker;
+    use crate::io::sync::thread;
+    use crate::io::test_schedule::TestSchedule;
     use crate::sim::Simulation;
 
     fn page(offset: u64) -> PageWrite {
@@ -245,24 +249,160 @@ mod tests {
     }
 
     #[test]
-    fn worker_registration_rejects_files_from_a_dead_process() {
-        let sim = Simulation::manual(17);
-        let fs = sim.file_system();
-        let depth = NonZeroU32::new(1).unwrap();
-        let path = Path::new("epoch.cache");
-        for crash in [Simulation::crash_process, Simulation::reboot_host] {
-            let stale = fs.open_cache_file(path, false).unwrap();
-            crash(&sim);
+    fn worker_registration_checks_each_host_and_process_epoch() {
+        TestSchedule::once(|| {
+            let sim = Simulation::manual(17);
+            let other = Simulation::manual(17);
+            let open = |sim: &Simulation| {
+                sim.file_system()
+                    .open_cache_file(Path::new("epoch"), false)
+                    .unwrap()
+            };
+            let depth = NonZeroU32::MIN;
             assert!(matches!(
-                IoWorker::new(depth, vec![stale]),
-                Err(Error::Io(err)) if err.kind() == io::ErrorKind::Interrupted
+                IoWorker::new(depth, vec![open(&sim), open(&other)]),
+                Err(Error::Io(err)) if err.kind() == io::ErrorKind::InvalidInput
             ));
-            assert!(sim.core().snapshot_workers().is_empty());
-            let current = fs.open_cache_file(path, false).unwrap();
-            let worker = IoWorker::new(depth, vec![current]).unwrap();
-            assert_eq!(sim.core().snapshot_workers().len(), 1);
+            for crash in [Simulation::crash_process, Simulation::reboot_host] {
+                let stale = open(&sim);
+                let second = open(&sim);
+                crash(&sim);
+                for files in [vec![stale], vec![open(&sim), second]] {
+                    assert!(matches!(
+                        IoWorker::new(depth, files),
+                        Err(Error::Io(err)) if err.kind() == io::ErrorKind::Interrupted
+                    ));
+                }
+                assert!(sim.core().snapshot_workers().is_empty());
+                let worker = IoWorker::new(depth, vec![open(&sim), open(&sim)]).unwrap();
+                assert_eq!(sim.core().snapshot_workers().len(), 1);
+                drop(worker);
+            }
+        });
+    }
+
+    #[test]
+    fn last_handle_drains_only_its_worker_across_short_transfers() {
+        TestSchedule::once(|| {
+            for stepped in [false, true] {
+                for sim in [Simulation::new(23), Simulation::manual(23)] {
+                    let open = |path: &str| {
+                        let file = sim
+                            .file_system()
+                            .open_cache_file(Path::new(path), false)
+                            .unwrap();
+                        IoWorker::new(NonZeroU32::MIN, vec![file]).unwrap()
+                    };
+                    let worker = open("drain");
+                    let last = worker.clone();
+                    sim.short_write_next_chunk(37);
+                    sim.short_read_next_chunk(53);
+                    let mut data = page(0);
+                    data.buf.as_mut_slice().fill(0x42);
+                    let write = worker.write(vec![data]).unwrap();
+                    let read = worker
+                        .read_at(page(0).buf, FilePosition::new(0, 0))
+                        .unwrap();
+                    drop(worker);
+                    assert_eq!(sim.pending_io_count(), 2);
+                    if stepped {
+                        assert!(sim.step());
+                    }
+                    let other = open("other");
+                    drop(other.write(vec![page(0)]).unwrap());
+                    drop(last);
+                    assert_eq!(sim.pending_io_count(), 1);
+                    write.now_or_never().unwrap().unwrap();
+                    let (buf, len) = read.now_or_never().unwrap().unwrap();
+                    assert_eq!(len, PAGE_SIZE);
+                    assert_eq!(buf.as_slice(), &[0x42; PAGE_SIZE]);
+                    assert_eq!(sim.read_file("other").unwrap().len(), 0);
+                    drop(other);
+                    assert_eq!(sim.pending_io_count(), 0);
+                    assert_eq!(sim.read_file("other").unwrap().len(), PAGE_SIZE);
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn drop_and_a_concurrent_step_preserve_lifo_order() {
+        TestSchedule::check(|| {
+            let sim = Simulation::manual(67);
+            sim.set_completion_order(crate::sim::IoCompletionOrder::Lifo);
+            let file = sim
+                .file_system()
+                .open_cache_file(Path::new("race"), false)
+                .unwrap();
+            let worker = IoWorker::new(NonZeroU32::new(2).unwrap(), vec![file]).unwrap();
+            let writes = [1, 2].map(|byte| {
+                let mut data = page(0);
+                data.buf.as_mut_slice().fill(byte);
+                worker.write(vec![data]).unwrap()
+            });
+            let stepper = sim.clone();
+            let step = thread::spawn(move || stepper.step());
             drop(worker);
-        }
+            step.join().unwrap();
+            for write in writes {
+                write.now_or_never().unwrap().unwrap();
+            }
+            assert_eq!(sim.io_stats().chunk_writes(), 2);
+            assert_eq!(sim.read_file("race").unwrap(), vec![1; PAGE_SIZE]);
+        });
+    }
+
+    #[test]
+    fn checked_out_worker_drains_on_return_unless_the_process_died() {
+        TestSchedule::once(|| {
+            for crash in [
+                None,
+                Some(Simulation::crash_process as fn(&Simulation)),
+                Some(Simulation::reboot_host),
+            ] {
+                for drop_first in [false, true] {
+                    let sim = Simulation::manual(72);
+                    let file = sim
+                        .file_system()
+                        .open_cache_file(Path::new("busy"), false)
+                        .unwrap();
+                    let worker = IoWorker::new(NonZeroU32::MIN, vec![file]).unwrap();
+                    let write = worker.write(vec![page(0)]).unwrap();
+                    let read = worker
+                        .read_at(page(0).buf, FilePosition::new(0, 0))
+                        .unwrap();
+                    let slot = sim.core().snapshot_workers().pop().unwrap();
+                    slot.intake();
+                    let backend = slot.slot.checkout().unwrap();
+                    if drop_first {
+                        drop(worker);
+                        if let Some(crash) = crash {
+                            crash(&sim);
+                        }
+                    } else {
+                        if let Some(crash) = crash {
+                            crash(&sim);
+                        }
+                        drop(worker);
+                    }
+                    slot.slot.checkin(backend);
+                    let write = write.now_or_never().unwrap();
+                    let read = read.now_or_never().unwrap();
+                    if crash.is_some() {
+                        for err in [write.unwrap_err(), read.unwrap_err()] {
+                            assert!(
+                                matches!(err, Error::Io(err) if err.kind() == io::ErrorKind::BrokenPipe && err.to_string() == "simulated process crashed")
+                            );
+                        }
+                        assert_eq!(sim.io_stats().chunk_writes(), 0);
+                    } else {
+                        write.unwrap();
+                        assert_eq!(read.unwrap().1, PAGE_SIZE);
+                    }
+                    assert_eq!(sim.pending_io_count(), 0);
+                }
+            }
+        });
     }
 
     #[test]
