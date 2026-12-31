@@ -3,6 +3,45 @@ use crate::cache::storage::AtRestError;
 use crate::io::test_schedule::TestSchedule;
 
 #[test]
+fn cold_bypass_preserves_page_offsets_for_object_store_reads() {
+    TestSchedule::check(|| {
+        let dir = CacheDirectory::new();
+        let inner = Arc::new(CountingStore::default());
+        let transport = TestTransport::default();
+        let build = || {
+            dir.builder(&inner)
+                .with_multiprocess_sharing()
+                .with_test_transport(transport.clone())
+        };
+        let owner = build().with_bypass_below(1024).build().unwrap();
+        // Only the owner knows the threshold.
+        let client = build().build().unwrap();
+        assert!(client.cache_store().owner_connection().is_some());
+        let path = Path::from("small");
+        let data = file_bytes(512, 7);
+        put(inner.as_ref(), &path, &data);
+        inner.on_get(|mem, path, options| {
+            if !options.head {
+                assert!(options.if_match.is_some());
+            }
+            mem.get_opts(path, options)
+        });
+        for store in [&owner, &client] {
+            let full = block_on(store.get(&path)).unwrap();
+            let bytes = block_on(full.bytes()).unwrap();
+            assert_eq!(bytes, data);
+            assert_eq!(inner.take_asked(), [Asked::Head, bounded(0..512)]);
+            assert!(agrees_with_its_offset(&bytes, 0));
+            let part = get_range(store, &path, 13..127);
+            assert_eq!(part, data.slice(13..127));
+            assert!(agrees_with_its_offset(&part, 13));
+            assert_eq!(inner.take_asked(), [bounded(13..127)]);
+            assert_eq!(block_on(store.known_size(&path)), None);
+        }
+    });
+}
+
+#[test]
 fn a_hit_asks_the_store_nothing() {
     TestSchedule::check(|| {
         let (_dir, store, inner) = t4_caching();

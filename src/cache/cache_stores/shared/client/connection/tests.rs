@@ -1232,8 +1232,8 @@ fn receipt_binding_rejects_stale_connections_disconnects_and_confirms_every_star
         }
         drop((peer1, req1, conn1, conn2));
 
-        // 2. Wire order (`ForgetPath` before `StartRead`, M22) and `Started` / `Failed` replies (M26, M27).
-        for kind in [0u8, 1] {
+        // Each reply to StartRead acknowledges the preceding ForgetPath.
+        for kind in [0u8, 1, 2, 3] {
             let outbox = ClientRetirements::new(16);
             let (peer, mut requests, conn) = make_conn(Arc::clone(&outbox), 1);
             outbox
@@ -1276,8 +1276,12 @@ fn receipt_binding_rejects_stale_connections_disconnects_and_confirms_every_star
                     version: FileVersion::named(FileVersionId::new(1), 64).unwrap(),
                     next: NextStep::Fetch(Vec::new()),
                 }
-            } else {
+            } else if kind == 1 {
                 OwnerFrame::Failed { call }
+            } else if kind == 2 {
+                OwnerFrame::Bypass { call }
+            } else {
+                OwnerFrame::Uncacheable { call }
             };
             peer.send(&reply.encode()).unwrap();
             drop(shuttle::future::block_on(started).unwrap());

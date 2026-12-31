@@ -154,9 +154,12 @@ Spiral's `ManagedStore`), and an idle-exiting daemon drops warm cache state
      owner), or a reader-thread panic, `OwnerFramesShutdown` runs on drop to
      call `calls.fail_all()` and `frames.shut_down()` unwind-safely.
    - **Read protocol:**
-     - `StartRead` (path, `e_tag`, size, range, intent, optional output span)
-       returns `Started` (a file version plus `NextStep::Plan(LocatedRun)` or
-       `NextStep::Fetch`), `Uncacheable`, or `Failed`.
+     - `StartRead` names the path, tag, size, range, intent, and optional output span.
+       The owner returns one of four replies.
+       - `Started` supplies a file version and either `NextStep::Plan(LocatedRun)` or `NextStep::Fetch`.
+       - `Bypass` requests a direct GET for the exact range. The client retains the version condition and page offset.
+       - `Uncacheable` leaves the fallback to the adapter.
+       - `Failed` reports a read error.
      - `TakeGets` sends the client's `ReadPlan` for one run. The owner
        returns `Next` with another run or all fetches for the round.
      - `Land` and `LandStaged` stream fetched bytes, and `Abandon` reports a
@@ -186,9 +189,9 @@ Spiral's `ManagedStore`), and an idle-exiting daemon drops warm cache state
 
        After local admission, the client attaches the connection number and
        retirement generation to the call. A valid `StartRead` or `KnownSize`
-       reply confirms that generation on that connection. This includes
-       `Uncacheable` and a size reply with no match. A local refusal or
-       disconnect confirms nothing.
+       reply confirms that generation on that connection. Both `Bypass` and
+       `Uncacheable` count. A size reply with no match also counts.
+       A local refusal or disconnect confirms nothing.
 
        After a replacement connection replays the outbox, replies on the
        previous connection cannot confirm that replay. A barrier follows
@@ -288,7 +291,7 @@ Spiral's `ManagedStore`), and an idle-exiting daemon drops warm cache state
      owner. On transient refusal (owner starting or shutting down), it
      retries `flock` and `connect` every `10 ms` up to `CacheBuilder::OWNER_WAIT`
      (`10 s`) before returning `Error::Busy`.
-   - **Handshake (`PROTOCOL_VERSION = 9`):** Both sides apply a 5-second read
+   - **Handshake (`PROTOCOL_VERSION = 11`):** Both sides apply a 5-second read
      timeout (`Hello::WAIT`) during the handshake. The client sends a
      fixed-size `Hello` frame (`Hello::FRAME_BYTES`) plus `SCM_RIGHTS`
      descriptors for its open read-write handle on the first cache file and
@@ -310,8 +313,16 @@ Spiral's `ManagedStore`), and an idle-exiting daemon drops warm cache state
 
      The `Hello` and `Welcome` formats stay stable across protocol versions.
      Peers with different versions fail with `Error::Busy` at the handshake.
+
+     Version 11 adds the `Bypass` reply. The owner sends it when
+     `PlacementPolicy::bypasses_cold_read` returns `true` and no fill matches
+     the cold read. The client fetches the bytes directly.
+
+     Version 10 adds an optional ETag to `KnownSize` queries.
+     If the ETag differs, the `KnownSize` reply omits the cached object size.
+
      Version 9 adds `Oversized` so the owner discards queued read frames before
-     retiring a partially settled fetch prefix.
+     it retires a partially settled fetch prefix.
      Version 8 adds the read number to `DiskRead`, allows `TakeGets` to request
      another client `Next(Plan)` step within one round, and rejects earlier peers.
      Version 7 introduced `ForgetPath` and `ForgetAllPaths`. Version 6 refined
@@ -475,7 +486,7 @@ reachable `v*` tag (`bench/ci/workflow_policy.py`).
 | `src/cache/cache_stores/shared/spin_wait.rs` | `SpinWait::BEFORE_SLEEP` (100 µs spin before sleep) |
 | `src/cache/cache_stores/shared/owner/` | `OwnerListener`, `Acceptor` (peer UID check, `MAX_LIVE_SESSIONS`), `ClientSession`, `client_reads.rs`, `session_waker.rs`, `simulated_waker.rs` |
 | `src/cache/cache_stores/shared/client/` | `OwnerConnection`, `WaitingCall`, `LentSpans`, `OwnerFramesShutdown`, `read.rs`, `fetch.rs` |
-| `src/cache/cache_stores/shared/protocol/frames/` | Wire framing (`PROTOCOL_VERSION = 9`) and validation |
+| `src/cache/cache_stores/shared/protocol/frames/` | Wire framing (`PROTOCOL_VERSION = 11`) and validation |
 | `src/cache/cache_stores/shared/protocol/frame_socket/` | `FrameSocket` (Unix and simulated), `FrameReceiver`, `FrameSender` |
 | `src/cache/cache_stores/shared/protocol/address.rs`, `simulated_address.rs` | Owner socket addressing and peer UID verification (`admit_peer`) |
 | `src/cache/cache_stores/shared/protocol/handshake.rs` | `Hello`, `SCM_RIGHTS` descriptor passing, `CLOEXEC`, and admission checks |

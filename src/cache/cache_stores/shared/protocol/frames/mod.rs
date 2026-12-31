@@ -22,7 +22,7 @@ use crate::io::error::Result;
 
 /// `Hello` and `Welcome` stay the same in every version, so that peers of different versions
 /// learn each other's; a version that needs more handshake adds frames after the welcome.
-pub(in crate::cache::cache_stores::shared) const PROTOCOL_VERSION: u32 = 10;
+pub(in crate::cache::cache_stores::shared) const PROTOCOL_VERSION: u32 = 11;
 
 /// A read's bytes come back in one frame, which holds 2 GiB, or in a span of a 1 GiB region: a
 /// client asks for no more, and its owner serves no more.
@@ -117,6 +117,10 @@ pub(in crate::cache::cache_stores::shared) enum OwnerFrame {
         next: NextStep,
     },
     Uncacheable {
+        call: u64,
+    },
+    /// The client must fetch this exact range with the requested version.
+    Bypass {
         call: u64,
     },
     Next {
@@ -462,6 +466,7 @@ impl OwnerFrame {
         match *self {
             Self::Started { call, .. }
             | Self::Uncacheable { call }
+            | Self::Bypass { call }
             | Self::Next { call, .. }
             | Self::Committed { call }
             | Self::Retry { call, .. }
@@ -485,6 +490,7 @@ impl OwnerFrame {
     const SERVED_IN_SPAN: u8 = 10;
     const ENDED: u8 = 11;
     const KNOWN_SIZE: u8 = 12;
+    const BYPASS: u8 = 13;
 
     pub(in crate::cache::cache_stores::shared) fn into_parts(self) -> Outbound {
         let header = self.header();
@@ -529,6 +535,7 @@ impl OwnerFrame {
                 frame.finish()
             }
             Self::Uncacheable { call } => FrameWriter::numbered(Self::UNCACHEABLE, *call),
+            Self::Bypass { call } => FrameWriter::numbered(Self::BYPASS, *call),
             Self::Next { call, next } => {
                 let mut frame = FrameWriter::new(Self::NEXT);
                 frame.u64(*call);
@@ -599,6 +606,7 @@ impl OwnerFrame {
                 next: frame.next_step()?,
             },
             Self::UNCACHEABLE => Self::Uncacheable { call: frame.u64()? },
+            Self::BYPASS => Self::Bypass { call: frame.u64()? },
             Self::NEXT => Self::Next {
                 call: frame.u64()?,
                 next: frame.next_step()?,

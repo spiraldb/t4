@@ -7,6 +7,8 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::time::Duration;
 
+use super::ReadFallback;
+use super::ReadStart;
 use super::RoundEnd;
 use super::StoreRound;
 use crate::cache::Sleep;
@@ -317,11 +319,16 @@ impl InProcessCacheStore {
         range: Range<u64>,
         intent: Option<ReadIntent>,
         reads: &'s dyn ReadPolicy,
-    ) -> Result<Option<StoreRound<'s>>> {
-        let Ok((file, provisional)) = self.cache.resolve_provisional(path, Some(e_tag), size)
-        else {
-            return Ok(None);
-        };
+    ) -> Result<ReadStart<StoreRound<'s>>> {
+        let (file, provisional) =
+            match self
+                .cache
+                .resolve_for_read(path, Some(e_tag), size, &range, intent)
+            {
+                Ok(Some(resolved)) => resolved,
+                Ok(None) => return Ok(Err(ReadFallback::Bypass(range))),
+                Err(_) => return Ok(Err(ReadFallback::Uncacheable)),
+            };
         let round = InProcessRound::start(
             &self.cache,
             self.sleep.as_ref(),
@@ -331,7 +338,7 @@ impl InProcessCacheStore {
             range,
             intent,
         );
-        Ok(Some(StoreRound::InProcess(round)))
+        Ok(Ok(StoreRound::InProcess(round)))
     }
 }
 

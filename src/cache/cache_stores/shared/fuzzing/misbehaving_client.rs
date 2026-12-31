@@ -531,6 +531,7 @@ impl MisbehavingClient {
             OwnerFrame::Served { call, .. }
             | OwnerFrame::ServedInSpan { call, .. }
             | OwnerFrame::Failed { call }
+            | OwnerFrame::Bypass { call }
             | OwnerFrame::Uncacheable { call } => {
                 if let Some(read) = self.read_of(call) {
                     read.done();

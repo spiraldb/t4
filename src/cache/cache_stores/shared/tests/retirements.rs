@@ -22,11 +22,10 @@ fn only_a_wire_reply_confirms_retirements_even_if_the_owner_refuses_the_read() {
         let long = vec![0; PathTable::MAX_PATH_LEN + 1];
         assert_eq!(block_on(store.known_size(&long, None)), None);
         for (path, size) in [(&long[..], 1), (&b"x"[..], MOST_READ_BYTES + 1)] {
-            assert!(
-                block_on(store.start_read(path, "v", size, 0..size, None, &policy))
-                    .unwrap()
-                    .is_none()
-            );
+            assert!(matches!(
+                block_on(store.start_read(path, "v", size, 0..size, None, &policy)).unwrap(),
+                Err(ReadFallback::Uncacheable)
+            ));
         }
         assert_eq!(socket_bytes(&client).0, before);
         assert_eq!(store.unconfirmed_retirements(), 1);
@@ -43,11 +42,10 @@ fn only_a_wire_reply_confirms_retirements_even_if_the_owner_refuses_the_read() {
                     .unwrap()
             })
             .collect();
-        assert!(
-            block_on(store.start_read(b"x", "overflow", 1, 0..1, None, &policy))
-                .unwrap()
-                .is_none()
-        );
+        assert!(matches!(
+            block_on(store.start_read(b"x", "overflow", 1, 0..1, None, &policy)).unwrap(),
+            Err(ReadFallback::Uncacheable)
+        ));
         assert!(socket_bytes(&client).0 > before);
         assert_eq!(store.unconfirmed_retirements(), 0);
         drop(versions);

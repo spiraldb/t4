@@ -251,11 +251,10 @@ fn cancelled_shutdown_during_active_handoff_keeps_the_client_open() {
         let listener = address.listen().unwrap();
         let store = client.cache_store();
         let policy = FetchRuns::default();
-        assert!(
-            block_on(store.start_read(b"x", "v", 1, 0..1, None, &policy))
-                .unwrap()
-                .is_none()
-        );
+        assert!(matches!(
+            block_on(store.start_read(b"x", "v", 1, 0..1, None, &policy)).unwrap(),
+            Err(ReadFallback::Uncacheable)
+        ));
         let (socket, _) = listener.accept().unwrap();
         let _hello = Hello::receive(&socket).unwrap();
         let mut shutdown = Box::pin(client.shutdown());
@@ -311,11 +310,10 @@ fn shutdown_waits_for_active_handoff_then_closes() {
         let listener = address.listen().unwrap();
         let store = client.cache_store();
         let policy = FetchRuns::default();
-        assert!(
-            block_on(store.start_read(b"x", "v", 1, 0..1, None, &policy))
-                .unwrap()
-                .is_none()
-        );
+        assert!(matches!(
+            block_on(store.start_read(b"x", "v", 1, 0..1, None, &policy)).unwrap(),
+            Err(ReadFallback::Uncacheable)
+        ));
         let (socket, _) = listener.accept().unwrap();
         let _hello = Hello::receive(&socket).unwrap();
         let mut shutdown = Box::pin(client.shutdown());
@@ -371,11 +369,10 @@ fn a_stalled_handshake_does_not_block_a_read_or_a_barrier_poll() {
         let listener = address.listen().unwrap();
         let store = client.cache_store();
         let policy = FetchRuns::default();
-        assert!(
-            block_on(store.start_read(b"x", "v", 1, 0..1, None, &policy))
-                .unwrap()
-                .is_none()
-        );
+        assert!(matches!(
+            block_on(store.start_read(b"x", "v", 1, 0..1, None, &policy)).unwrap(),
+            Err(ReadFallback::Uncacheable)
+        ));
         let (socket, _) = listener.accept().unwrap();
         let _hello = Hello::receive(&socket).unwrap();
         store.forget_all_paths();

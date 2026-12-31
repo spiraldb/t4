@@ -7,6 +7,8 @@ use super::connection::OwnerConnection;
 use super::connection::WaitingCall;
 use super::fetch::ClientFetch;
 use super::read_number::ReadNumber;
+use crate::cache::cache_stores::ReadFallback;
+use crate::cache::cache_stores::ReadStart;
 use crate::cache::cache_stores::RoundEnd;
 use crate::cache::cache_stores::shared::protocol::ClientFrame;
 use crate::cache::cache_stores::shared::protocol::FetchSpec;
@@ -54,11 +56,11 @@ impl<'c> ClientRead<'c> {
         range: Range<u64>,
         intent: Option<ReadIntent>,
         reads: &'c dyn ReadPolicy,
-    ) -> Result<Option<ClientRound<'c>>> {
+    ) -> Result<ReadStart<ClientRound<'c>>> {
         if range.end - range.start > MOST_READ_BYTES
             || PathTable::cacheable(path, Some(e_tag), size).is_err()
         {
-            return Ok(None);
+            return Ok(Err(ReadFallback::Uncacheable));
         }
         let output_len = ReadOutput::padded_len(&range).ok();
         let Some((number, [started, finish])) =
@@ -66,7 +68,7 @@ impl<'c> ClientRead<'c> {
                 ClientFrame::encode_start(call, read, (path, e_tag), size, &range, intent, output)
             })?
         else {
-            return Ok(None);
+            return Ok(Err(ReadFallback::Uncacheable));
         };
         match started.for_read(number.number(), reads).await? {
             OwnerFrame::Started { version, next, .. } if version.size() == size => {
@@ -80,9 +82,10 @@ impl<'c> ClientRead<'c> {
                     intent,
                     reads,
                 };
-                Ok(Some(ClientRound { read, next, finish }))
+                Ok(Ok(ClientRound { read, next, finish }))
             }
-            OwnerFrame::Uncacheable { .. } => Ok(None),
+            OwnerFrame::Bypass { .. } => Ok(Err(ReadFallback::Bypass(range))),
+            OwnerFrame::Uncacheable { .. } => Ok(Err(ReadFallback::Uncacheable)),
             answer => Err(Self::failed(&answer)),
         }
     }

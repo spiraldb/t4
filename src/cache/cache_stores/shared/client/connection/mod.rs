@@ -517,6 +517,7 @@ impl PendingRetirement {
             (
                 Self::StartRead(receipt),
                 OwnerFrame::Started { .. }
+                | OwnerFrame::Bypass { .. }
                 | OwnerFrame::Uncacheable { .. }
                 | OwnerFrame::Failed { .. },
             ) => Some(receipt),

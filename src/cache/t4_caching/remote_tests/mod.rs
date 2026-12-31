@@ -50,6 +50,8 @@ use crate::cache::policy::ReadPolicy;
 use crate::cache::policy::Tier;
 use crate::io::sync::Mutex;
 
+#[cfg(feature = "shuttle")]
+mod bypass;
 #[cfg(not(feature = "shuttle"))]
 mod reads;
 #[cfg(not(feature = "shuttle"))]
@@ -205,7 +207,6 @@ impl TestStorage {
         })
     }
 
-    #[cfg(not(feature = "shuttle"))]
     fn builder(self: &Arc<Self>) -> RemoteCacheBuilder {
         RemoteCache::builder(Arc::<TestStorage>::clone(self)).with_memory_capacity(8 << 20)
     }
@@ -217,7 +218,6 @@ impl TestStorage {
             .with_log_file(dir.path().join("log"))
     }
 
-    #[cfg(not(feature = "shuttle"))]
     pub(super) fn get_count(&self) -> usize {
         self.gets.lock().unwrap().len()
     }

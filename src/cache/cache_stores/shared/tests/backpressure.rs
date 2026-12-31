@@ -20,12 +20,12 @@ fn concurrent_reads_past_owner_cap_fall_back_without_disconnecting() {
     let mut rounds = Vec::new();
     for _ in 0..protocol::MAX_OPEN_READS {
         let round = block_on(store.start_read(b"a", "v1", MIB, 0..4096, None, &policy)).unwrap();
-        assert!(round.is_some(), "reads within cap use the shared owner");
+        assert!(round.is_ok(), "reads within cap use the shared owner");
         rounds.push(round.unwrap());
     }
     let overflow = block_on(store.start_read(b"a", "v1", MIB, 0..4096, None, &policy)).unwrap();
     assert!(
-        overflow.is_none(),
+        matches!(overflow, Err(ReadFallback::Uncacheable)),
         "257th concurrent read must bypass to remote storage"
     );
     assert!(
@@ -37,7 +37,7 @@ fn concurrent_reads_past_owner_cap_fall_back_without_disconnecting() {
     rounds.pop();
     let reused = block_on(store.start_read(b"a", "v1", MIB, 0..4096, None, &policy)).unwrap();
     assert!(
-        reused.is_some(),
+        reused.is_ok(),
         "releasing an open read restores shared-cache admission"
     );
     assert!(!connection.owner_gone());

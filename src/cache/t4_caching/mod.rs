@@ -647,12 +647,18 @@ impl Cache {
         intent: Option<ReadIntent>,
     ) -> impl Future<Output = Result<Option<Bytes>, R::Error>> + Send + 'a {
         async move {
+            use super::cache_stores::ReadFallback;
+
             let started = self
                 .cache_store
                 .start_read(path, e_tag, size, range, intent, &*self.reads)
                 .await;
-            let Ok(Some(mut round)) = started else {
-                return Ok(None);
+            let mut round = match started {
+                Ok(Err(ReadFallback::Bypass(range))) => {
+                    return self.fetch_direct(reader, range).await.map(Some);
+                }
+                Ok(Ok(round)) => round,
+                Ok(Err(ReadFallback::Uncacheable)) | Err(_) => return Ok(None),
             };
             loop {
                 let Ok(RoundFetches { fetches, ended }) = round.plan_gets().await else {
