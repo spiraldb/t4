@@ -350,6 +350,26 @@ fn metadata_probes_keep_the_request_extensions() {
 }
 
 #[test]
+fn a_ready_head_does_not_register_the_callers_waker() {
+    TestSchedule::check(|| {
+        let (_dir, store, inner) = t4_caching();
+        let path = Path::from("ready");
+        put(inner.as_ref(), &path, &file_bytes(32, 1));
+        let (counter, waker) = CountingWaker::new();
+        let owners = Arc::strong_count(&counter);
+        inner.on_get(move |origin, path, options| {
+            assert!(options.head);
+            assert_eq!(Arc::strong_count(&counter), owners);
+            origin.get_opts(path, options)
+        });
+        let mut head = pin!(store.head(&path));
+        let result = head.as_mut().poll(&mut Context::from_waker(&waker));
+        assert!(matches!(result, Poll::Ready(Ok(meta)) if meta.size == 32));
+        assert_eq!(inner.take_asked(), [Asked::Head]);
+    });
+}
+
+#[test]
 fn cold_reads_share_a_head_even_during_a_store_poll() {
     TestSchedule::check(|| {
         let (_dir, store, inner) = t4_caching();

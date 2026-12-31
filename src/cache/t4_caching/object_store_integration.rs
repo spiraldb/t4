@@ -1,10 +1,8 @@
-use std::collections::HashMap;
 use std::fmt;
 use std::future::poll_fn;
 use std::ops::Range;
 use std::sync::OnceLock;
 use std::sync::PoisonError;
-use std::sync::Weak;
 use std::task::Context;
 use std::task::Poll;
 use std::task::Wake;
@@ -17,7 +15,6 @@ use futures_util::future::ready;
 use futures_util::stream::BoxStream;
 use futures_util::stream::StreamExt;
 use futures_util::stream::{self};
-use futures_util::task::AtomicWaker;
 use object_store::CopyOptions;
 use object_store::Extensions;
 use object_store::GetOptions;
@@ -74,190 +71,227 @@ use crate::io::waker_relay::WakerRelay;
 pub(super) struct ObjectBackend {
     inner: Arc<dyn ObjectStore>,
     known: Arc<KnownFiles>,
-    heads: Arc<HeadFlights>,
+    heads: Box<[HeadStripe]>,
     staging: WriteStagingBudget,
     cache: Cache,
 }
 
 type HeadResult = object_store::Result<Arc<KnownFile>>;
-type HeadKey = (Path, HeadGeneration);
+type HeadRequest = BoxFuture<'static, object_store::Result<GetResult>>;
+type HeadStripe = Mutex<Vec<Arc<HeadFlight>>>;
 
-#[derive(Default)]
-struct HeadFlights(Mutex<HashMap<HeadKey, HeadFlight>>);
-
-// A store can retain its waker after cancellation. It must not retain the registry
-// or notify a later request for the same key.
-struct FlightWaker {
-    flights: Weak<HeadFlights>,
-    key: HeadKey,
+struct HeadFlight {
+    location: Path,
+    generation: HeadGeneration,
+    before: KnownBeforeSnapshot,
+    state: Mutex<FlightState>,
 }
 
-impl Wake for FlightWaker {
+#[derive(Default)]
+struct FlightState {
+    request: Option<HeadRequest>,
+    notified: bool,
+    active: usize,
+    next_id: usize,
+    parked: Vec<(usize, Waker)>,
+    // The driver returns the store error. A peer retries on Some(None).
+    answer: Option<Option<Arc<KnownFile>>>,
+}
+
+impl FlightState {
+    fn unpark(&mut self, id: usize) -> Option<Waker> {
+        let index = self.parked.iter().position(|(key, _)| *key == id)?;
+        Some(self.parked.swap_remove(index).1)
+    }
+
+    // A wake during poll stays pending until the driver puts the request back.
+    fn ready_waiters(&mut self) -> Vec<(usize, Waker)> {
+        if self.notified && self.request.is_some() {
+            std::mem::take(&mut self.parked)
+        } else {
+            Vec::new()
+        }
+    }
+}
+
+impl HeadFlight {
+    fn lock(&self) -> MutexGuard<'_, FlightState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn wake_all(waiters: Vec<(usize, Waker)>) {
+        WakerRelay::wake_inline(waiters.into_iter().map(|(_, waker)| waker));
+    }
+}
+
+impl Wake for HeadFlight {
     fn wake(self: Arc<Self>) {
         self.wake_by_ref();
     }
 
     fn wake_by_ref(self: &Arc<Self>) {
-        let Some(registry) = self.flights.upgrade() else {
-            return;
-        };
         let waiters = {
-            let mut flights = registry.lock();
-            let Some(flight) = flights.get_mut(&self.key) else {
-                return;
-            };
-            if !Arc::ptr_eq(self, &flight.signal) {
-                return;
-            }
-            flight.notified = true;
-            flight.waiters.clone()
+            let mut state = self.lock();
+            state.notified = true;
+            state.ready_waiters()
         };
-        HeadFlight::wake_all(waiters);
-    }
-}
-
-struct HeadFlight {
-    signal: Arc<FlightWaker>,
-    notified: bool,
-    request: Option<BoxFuture<'static, HeadResult>>,
-    waiters: Vec<Arc<AtomicWaker>>,
-    // Only the caller that polls the error can return it. The others retry.
-    answer: Arc<OnceLock<Option<Arc<KnownFile>>>>,
-}
-
-impl HeadFlight {
-    fn wake_all(waiters: Vec<Arc<AtomicWaker>>) {
-        WakerRelay::wake_inline(waiters.into_iter().filter_map(|w| w.take()));
+        Self::wake_all(waiters);
     }
 }
 
 struct HeadWaiter<'a> {
-    flights: &'a HeadFlights,
-    signal: Arc<FlightWaker>,
-    waker: Arc<AtomicWaker>,
-    answer: Arc<OnceLock<Option<Arc<KnownFile>>>>,
+    stripe: &'a HeadStripe,
+    flight: Arc<HeadFlight>,
+    id: usize,
     driving: bool,
+    answer: Option<Arc<KnownFile>>,
 }
 
-impl HeadFlights {
-    fn lock(&self) -> MutexGuard<'_, HashMap<HeadKey, HeadFlight>> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+impl ObjectBackend {
+    fn join_head(&self, location: &Path) -> HeadWaiter<'_> {
+        let (before, generation) = self.known.before_head(location);
+        let stripe = &self.heads[generation.stripe % self.heads.len()];
+        let mut flights = stripe.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(flight) = flights
+            .iter()
+            .find(|flight| flight.location == *location && flight.generation == generation)
+        {
+            let mut state = flight.lock();
+            let id = state.next_id;
+            state.next_id += 1;
+            state.active += 1;
+            return HeadWaiter {
+                stripe,
+                flight: Arc::clone(flight),
+                id,
+                driving: false,
+                answer: None,
+            };
+        }
+        let flight = Arc::new(HeadFlight {
+            location: location.clone(),
+            generation,
+            before,
+            state: Mutex::new(FlightState {
+                active: 1,
+                next_id: 1,
+                ..FlightState::default()
+            }),
+        });
+        flights.push(Arc::clone(&flight));
+        HeadWaiter {
+            stripe,
+            flight,
+            id: 0,
+            driving: true,
+            answer: None,
+        }
     }
 
-    fn join(
-        self: &Arc<Self>,
-        key: HeadKey,
-        start: impl FnOnce() -> BoxFuture<'static, HeadResult>,
-    ) -> HeadWaiter<'_> {
-        let mut flights = self.lock();
-        let flight = flights.entry(key.clone()).or_insert_with(|| HeadFlight {
-            signal: Arc::new(FlightWaker {
-                flights: Arc::downgrade(self),
-                key,
-            }),
-            notified: true,
-            request: Some(start()),
-            waiters: Vec::new(),
-            answer: Arc::default(),
-        });
-        let waker = Arc::new(AtomicWaker::new());
-        flight.waiters.push(Arc::clone(&waker));
-        HeadWaiter {
-            flights: self,
-            signal: Arc::clone(&flight.signal),
-            waker,
-            answer: Arc::clone(&flight.answer),
-            driving: false,
+    fn record_head(
+        &self,
+        location: &Path,
+        before: &KnownBeforeSnapshot,
+        result: object_store::Result<GetResult>,
+    ) -> HeadResult {
+        match result {
+            Ok(head) => Ok(self.known.remember_answer(location, &head, before)),
+            Err(error) => {
+                if matches!(error, object_store::Error::NotFound { .. }) {
+                    self.known.forget_path(location);
+                }
+                Err(error)
+            }
         }
     }
 }
 
 impl HeadWaiter<'_> {
-    fn poll(&mut self, cx: &mut Context<'_>) -> Poll<Option<HeadResult>> {
-        self.waker.register(cx.waker());
-        let mut request = {
-            let mut flights = self.flights.lock();
-            if let Some(answer) = self.answer.get() {
+    fn poll(&mut self, backend: &ObjectBackend, cx: &mut Context<'_>) -> Poll<Option<HeadResult>> {
+        let mut request: HeadRequest = if self.driving {
+            // get_opts borrows both arguments. Keep them alive across driver changes.
+            let store = Arc::clone(&backend.inner);
+            let flight = Arc::clone(&self.flight);
+            Box::pin(async move {
+                store
+                    .as_ref()
+                    .get_opts(&flight.location, GetOptions::new().with_head(true))
+                    .await
+            })
+        } else {
+            let mut state = self.flight.lock();
+            if let Some(answer) = &state.answer {
                 return Poll::Ready(answer.clone().map(Ok));
             }
-            let Some(flight) = flights.get_mut(&self.signal.key) else {
-                unreachable!("a live waiter owns a flight")
+            let notified = state.notified;
+            let Some(request) = state.request.take_if(|_| notified) else {
+                drop(state);
+                return self.park(cx, None);
             };
-            if !flight.notified {
-                return Poll::Pending;
-            }
-            let Some(request) = flight.request.take() else {
-                return Poll::Pending;
-            };
-            flight.notified = false;
+            state.notified = false;
             self.driving = true;
             request
         };
 
-        // The store can call arbitrary code. No lock spans its poll or the drop of its future.
-        let waker = Waker::from(Arc::clone(&self.signal));
+        let waker = Waker::from(Arc::clone(&self.flight));
         match request.as_mut().poll(&mut Context::from_waker(&waker)) {
-            Poll::Pending => {
-                let mut flights = self.flights.lock();
-                let Some(flight) = flights.get_mut(&self.signal.key) else {
-                    unreachable!("the driver owns a flight")
-                };
-                flight.request = Some(request);
-                self.driving = false;
-                // A peer can consume its wake while the request is still out for this poll.
-                if flight.notified {
-                    let waiters = flight.waiters.clone();
-                    drop(flights);
-                    HeadFlight::wake_all(waiters);
-                }
-                Poll::Pending
-            }
+            Poll::Pending => self.park(cx, Some(request)),
             Poll::Ready(result) => {
-                self.finish(result.as_ref().ok().cloned());
+                let result =
+                    backend.record_head(&self.flight.location, &self.flight.before, result);
+                self.answer = result.as_ref().ok().cloned();
                 Poll::Ready(Some(result))
             }
         }
     }
 
-    fn finish(&self, answer: Option<Arc<KnownFile>>) {
-        let flight = {
-            let mut flights = self.flights.lock();
-            assert!(self.answer.set(answer).is_ok());
-            flights.remove(&self.signal.key)
-        };
-        if let Some(mut flight) = flight {
-            flight.waiters.retain(|w| !Arc::ptr_eq(w, &self.waker));
-            HeadFlight::wake_all(flight.waiters);
+    fn park(&mut self, cx: &Context<'_>, request: Option<HeadRequest>) -> Poll<Option<HeadResult>> {
+        // Waker callbacks can reenter the store. Check completion again after the clone.
+        let waker = cx.waker().clone();
+        let mut state = self.flight.lock();
+        if let Some(answer) = &state.answer {
+            return Poll::Ready(answer.clone().map(Ok));
         }
+        if let Some(request) = request {
+            state.request = Some(request);
+            self.driving = false;
+        }
+        let old = state.unpark(self.id);
+        state.parked.push((self.id, waker));
+        let waiters = state.ready_waiters();
+        drop(state);
+        drop(old);
+        HeadFlight::wake_all(waiters);
+        Poll::Pending
     }
 }
 
 impl Drop for HeadWaiter<'_> {
     fn drop(&mut self) {
-        if self.answer.get().is_some() {
-            return;
+        // Join and last drop both lock the stripe first. A waiter cannot join a cancelled HEAD.
+        let mut flights = self.stripe.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut state = self.flight.lock();
+        state.active -= 1;
+        if self.driving || state.active == 0 {
+            flights.retain(|flight| !Arc::ptr_eq(flight, &self.flight));
         }
-        if self.driving {
-            // The store panicked inside poll. Other callers need a fresh request.
-            self.finish(None);
-            return;
-        }
-        let mut flights = self.flights.lock();
-        let Some(flight) = flights.get_mut(&self.signal.key) else {
-            return;
-        };
-        if !Arc::ptr_eq(&flight.signal, &self.signal) {
-            return;
-        }
-        flight.waiters.retain(|w| !Arc::ptr_eq(w, &self.waker));
-        if flight.waiters.is_empty() {
-            let cancelled = flights.remove(&self.signal.key);
-            drop(flights);
-            drop(cancelled);
-        } else if flight.notified {
-            let waiters = flight.waiters.clone();
-            drop(flights);
+        drop(flights);
+
+        if state.active == 0 {
+            // Break the request/waker cycle and release the answer even if the store keeps a waker.
+            let retired = std::mem::take(&mut *state);
+            drop(state);
+            drop(retired);
+        } else if self.driving {
+            // A driver leaves only on completion or panic. Both errors and panics let peers retry.
+            state.answer = Some(self.answer.take());
+            let waiters = std::mem::take(&mut state.parked);
+            drop(state);
             HeadFlight::wake_all(waiters);
+        } else {
+            let old = state.unpark(self.id);
+            drop(state);
+            drop(old);
         }
     }
 }
@@ -356,7 +390,7 @@ impl T4Caching {
                 backend: Arc::new(ObjectBackend {
                     inner,
                     known,
-                    heads: Arc::default(),
+                    heads: (0..64).map(|_| HeadStripe::default()).collect(),
                     staging: WriteStagingBudget::new(resources.write_through_limit),
                     cache: resources.cache,
                 }),
@@ -612,56 +646,23 @@ impl T4Caching {
         let backend = &self.backend;
         let result = if extensions.is_empty() {
             loop {
-                let (before, generation) = backend.known.before_head(location);
-                let key = (location.clone(), generation);
-                let mut waiter = backend.heads.join(key, || {
-                    let inner = Arc::clone(&backend.inner);
-                    let known = Arc::clone(&backend.known);
-                    let path = location.clone();
-                    Box::pin(async move {
-                        Self::probe(inner.as_ref(), &known, &path, Extensions::new(), before).await
-                    })
-                });
-                if let Some(result) = poll_fn(|cx| waiter.poll(cx)).await {
+                let mut waiter = backend.join_head(location);
+                if let Some(result) = poll_fn(|cx| waiter.poll(backend, cx)).await {
                     break result;
                 }
             }
         } else {
             let before = backend.known.before(location);
-            Self::probe(
-                backend.inner.as_ref(),
-                &backend.known,
-                location,
-                extensions.clone(),
-                before,
-            )
-            .await
+            let options = GetOptions::new()
+                .with_head(true)
+                .with_extensions(extensions.clone());
+            let head = backend.inner.as_ref().get_opts(location, options).await;
+            backend.record_head(location, &before, head)
         };
         if result.is_ok() || matches!(result, Err(object_store::Error::NotFound { .. })) {
             backend.known.sync_forgets().await;
         }
         result
-    }
-
-    async fn probe(
-        inner: &dyn ObjectStore,
-        known: &KnownFiles,
-        location: &Path,
-        extensions: Extensions,
-        before: KnownBeforeSnapshot,
-    ) -> HeadResult {
-        let options = GetOptions::new()
-            .with_head(true)
-            .with_extensions(extensions);
-        match inner.get_opts(location, options).await {
-            Ok(head) => Ok(known.remember_answer(location, &head, &before)),
-            Err(error) => {
-                if matches!(error, object_store::Error::NotFound { .. }) {
-                    known.forget_path(location);
-                }
-                Err(error)
-            }
-        }
     }
 
     /// `file` once its attributes are known, with a HEAD if nothing told them yet. The store may

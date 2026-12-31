@@ -320,8 +320,9 @@ pub(super) struct KnownBeforeSnapshot {
     observation: u64,
 }
 
-#[derive(Clone, Eq, Hash, PartialEq)]
+#[derive(Eq, PartialEq)]
 pub(super) struct HeadGeneration {
+    pub(super) stripe: usize,
     epoch: u64,
     slot: Option<u64>,
     evicted: u64,
@@ -678,14 +679,18 @@ impl KnownFiles {
     /// Capture the stripe epoch and observation before the path lookup.
     /// An early counter read can only reject more responses.
     pub(super) fn before(&self, location: &Path) -> KnownBeforeSnapshot {
-        self.before_path(location, || self.metas.observation_of(Self::key(location)))
+        self.before_path(Self::stripe_of(location), || {
+            self.metas.observation_of(Self::key(location))
+        })
     }
 
     // A compatible conditional error advances the slot observation without a new stripe epoch.
     // If eviction removes that slot, the eviction watermark separates the two cold probes.
     pub(super) fn before_head(&self, location: &Path) -> (KnownBeforeSnapshot, HeadGeneration) {
+        let stripe = Self::stripe_of(location);
         loop {
-            let before = self.before(location);
+            let before =
+                self.before_path(stripe, || self.metas.observation_of(Self::key(location)));
             let BeforeSlot::Probed(slot) = before.slot else {
                 unreachable!("HEAD requires a path snapshot")
             };
@@ -699,6 +704,7 @@ impl KnownFiles {
                 continue;
             }
             let generation = HeadGeneration {
+                stripe,
                 epoch: before.epoch,
                 slot,
                 evicted,
@@ -708,7 +714,7 @@ impl KnownFiles {
     }
 
     pub(super) fn before_for_file(&self, file: &KnownFile) -> KnownBeforeSnapshot {
-        self.before_path(&file.meta.location, || {
+        self.before_path(Self::stripe_of(&file.meta.location), || {
             let live_obs = file.live_observation();
             if live_obs != 0 {
                 Some(live_obs)
@@ -728,8 +734,7 @@ impl KnownFiles {
         hash.finish() as usize % EPOCH_STRIPES
     }
 
-    #[cfg(all(unix, test))]
-    pub(in crate::cache::t4_caching) fn stripe_of(location: &Path) -> usize {
+    pub(super) fn stripe_of(location: &Path) -> usize {
         Self::stripe(Self::key(location))
     }
 
@@ -752,13 +757,11 @@ impl KnownFiles {
 
     fn before_path(
         &self,
-        location: &Path,
+        stripe: usize,
         probe: impl FnOnce() -> Option<u64>,
     ) -> KnownBeforeSnapshot {
         KnownBeforeSnapshot::capture(
-            self.stripe_for(Self::key(location))
-                .epoch
-                .load(Ordering::Acquire),
+            self.stripes[stripe].epoch.load(Ordering::Acquire),
             self.current_observation(),
             || BeforeSlot::Probed(probe()),
         )
