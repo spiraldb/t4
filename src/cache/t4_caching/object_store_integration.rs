@@ -58,6 +58,7 @@ use crate::cache::network::RangeReader;
 use crate::cache::policy::ReadIntent;
 #[cfg(any(feature = "__fuzz", feature = "simulation"))]
 use crate::cache::policy::Tier;
+use crate::cache::read_output::ReadOutput;
 use crate::cache::storage::ObjectCache;
 use crate::cache::storage::PathTable;
 #[cfg(feature = "__fuzz")]
@@ -73,6 +74,7 @@ pub(super) struct ObjectBackend {
     known: Arc<KnownFiles>,
     heads: Box<[HeadStripe]>,
     staging: WriteStagingBudget,
+    zero_copy_min_bytes: usize,
     cache: Cache,
 }
 
@@ -414,6 +416,7 @@ impl T4Caching {
                     known,
                     heads: (0..64).map(|_| HeadStripe::default()).collect(),
                     staging: WriteStagingBudget::new(resources.write_through_limit),
+                    zero_copy_min_bytes: resources.zero_copy_min_bytes,
                     cache: resources.cache,
                 }),
             }
@@ -1109,13 +1112,22 @@ impl ObjectStore for T4Caching {
                     ObjectRead::bytes_of(&GetRange::Bounded(range.clone()), file.meta().size)
                 })
                 .collect::<object_store::Result<_>>()?;
+            let min_bytes = self.backend.zero_copy_min_bytes;
+            let mut spans = (min_bytes > 0 && clamped.len() > 1).then(Vec::new);
+            // coalesce_ranges calls the fetch closure in file order, regardless of completion order.
+            let mut record_span = |merged: Range<u64>| {
+                if let Some(spans) = &mut spans {
+                    spans.push(merged.clone());
+                }
+                merged
+            };
             let tagged = file.strong_etag().is_some();
             let result = if tagged {
                 let extensions = Extensions::new();
                 let reader = ObjectRead::new(&self.backend, &file, &extensions, None);
                 coalesce_ranges(
                     &clamped,
-                    |merged| reader.read_pinned(merged),
+                    |merged| reader.read_pinned(record_span(merged)),
                     OBJECT_STORE_COALESCE_DEFAULT,
                 )
                 .await
@@ -1123,13 +1135,31 @@ impl ObjectStore for T4Caching {
                 let observed_version = OnceLock::new();
                 coalesce_ranges(
                     &clamped,
-                    |merged| self.fetch_untagged_span(&file, merged, &observed_version),
+                    |merged| {
+                        self.fetch_untagged_span(&file, record_span(merged), &observed_version)
+                    },
                     OBJECT_STORE_COALESCE_DEFAULT,
                 )
                 .await
             };
             match result {
-                Ok(result) => return Ok(result),
+                Ok(mut results) => {
+                    if let Some(spans) = spans {
+                        for (asked, bytes) in clamped.into_iter().zip(&mut results) {
+                            if bytes.is_empty() || bytes.len() >= min_bytes {
+                                continue;
+                            }
+                            // Only a split can leave a short result with a larger span.
+                            let index = spans.partition_point(|span| span.end <= asked.start);
+                            if spans[index] != asked
+                                && let Ok(copy) = ReadOutput::copy_slice(asked, bytes)
+                            {
+                                *bytes = copy;
+                            }
+                        }
+                    }
+                    return Ok(results);
+                }
                 Err(error) if attempt + 1 == MAX_ATTEMPTS => return Err(error),
                 Err(object_store::Error::Precondition { .. }) => {}
                 Err(object_store::Error::NotFound { .. })

@@ -69,6 +69,8 @@ struct CacheResources {
     #[cfg(feature = "object-store")]
     known_files_capacity: NonZeroUsize,
     #[cfg(feature = "object-store")]
+    zero_copy_min_bytes: usize,
+    #[cfg(feature = "object-store")]
     write_through_limit: u64,
 }
 
@@ -202,6 +204,11 @@ impl<T> CacheBuilder<T> {
     /// - `FileHandle::read`
     /// - `RemoteFile::read`
     /// - `T4Caching::get_range`
+    /// - `ObjectStore::get_opts`
+    /// - `ObjectStore::get_ranges` on `T4Caching`
+    ///
+    /// For coalesced ranges, `T4Caching::get_ranges` applies the threshold to each result after it splits merged reads.
+    /// If a copy fails, the result retains the original buffer.
     ///
     /// The copy uses only the 4 KiB pages that cover the result. Even a short result
     /// can cross a page boundary. The address satisfies
@@ -539,6 +546,8 @@ impl<T> CacheBuilder<T> {
             },
             #[cfg(feature = "object-store")]
             known_files_capacity,
+            #[cfg(feature = "object-store")]
+            zero_copy_min_bytes: self.zero_copy_min_bytes,
             #[cfg(feature = "object-store")]
             write_through_limit: self.write_through_limit.unwrap_or(0),
         }))
