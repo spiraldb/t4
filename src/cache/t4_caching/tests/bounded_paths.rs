@@ -1634,3 +1634,22 @@ fn second_chance_keeps_a_hot_path_and_reclaims_unlogged_blocks() {
         }
     });
 }
+
+#[test]
+fn known_files_scale_with_tier_chunks_unless_the_builder_sets_a_limit() {
+    TestSchedule::once(|| {
+        let dir = CacheDirectory::new();
+        let inner = Arc::new(CountingStore::default());
+        let builder = || {
+            dir.holding(T4Caching::builder(Arc::<CountingStore>::clone(&inner)))
+                .with_memory_capacity(2 * MIB)
+                .with_disk_file(dir.path().join("large"), 16_384 * MIB)
+                .with_direct_io(false)
+        };
+        let store = builder().build().unwrap();
+        assert_eq!(store.known_files_capacity(), 4 * (16_384 + 2));
+        drop(store);
+        let limited = builder().with_max_tracked_paths(3).build().unwrap();
+        assert_eq!(limited.known_files_capacity(), 3);
+    });
+}
