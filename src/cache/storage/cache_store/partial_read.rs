@@ -227,22 +227,16 @@ impl PartialRead {
     }
 
     fn prepare_planned_fetch(&mut self, plan: PlannedFetch) -> Result<PreparedFetch> {
-        let mut has_landing = false;
         let blocks = (plan.first..)
             .zip(plan.blocks)
             .map(|(index, FetchBlockPlan { fate, claim })| {
                 let output = self.lend_for_fetch(index, fate)?;
-                let admission = match fate {
-                    BlockFate::Asked(admit) | BlockFate::Widened(admit) => Some(admit),
-                    BlockFate::Bypass | BlockFate::Dropped => None,
-                };
-                has_landing |= admission.is_some();
-                Ok((admission, output, claim))
+                Ok((fate, output, claim))
             })
             .collect::<Result<_>>()?;
         Ok(PreparedFetch {
             version: self.version,
-            provisional: self.provisional.as_ref().filter(|_| has_landing).cloned(),
+            provisional: self.provisional.clone(),
             bytes: plan.bytes,
             race: plan.race,
             late: plan.late,
@@ -438,7 +432,7 @@ pub(super) struct PreparedFetch {
     pub(super) race: NonZeroU8,
     pub(super) late: Option<Duration>,
     pub(super) first: u32,
-    pub(super) blocks: Vec<(Option<Admit>, Option<FetchedOutput>, Option<FetchClaim>)>,
+    pub(super) blocks: Vec<(BlockFate, Option<FetchedOutput>, Option<FetchClaim>)>,
 }
 
 #[derive(Debug)]

@@ -20,6 +20,7 @@ use crate::cache::storage::write_admission::AdmissionTickets;
 use crate::io::sync::Mutex;
 use crate::io::sync::MutexGuard;
 use crate::io::sync::atomic::AtomicU64;
+use crate::io::sync::atomic::AtomicUsize;
 use crate::io::sync::atomic::Ordering;
 use crate::io::sync::cooperative_yield;
 
@@ -248,6 +249,8 @@ impl VersionHint {
 struct LiveVersionIds {
     entries: BBTreeMap<u64, Arc<FileEntry>>,
     eviction_pass: StdAtomicU64,
+    // The eviction callback runs under a tree latch. Shuttle must not yield here.
+    has_evicted: AtomicBool,
 }
 
 #[cfg(target_pointer_width = "64")]
@@ -285,6 +288,7 @@ impl SlotIndex<Arc<FileEntry>> for LiveVersionIds {
     }
 
     fn record_evicted(&self, _: &u64, _: &Arc<FileEntry>, cleared_references: bool) {
+        self.has_evicted.store(true, Ordering::Release);
         if cleared_references {
             self.eviction_pass.fetch_add(1, Ordering::Relaxed);
         }
@@ -415,6 +419,7 @@ struct ProvisionalEntry {
 /// Active in-flight cold misses and owner write-through tickets.
 struct ProvisionalVersions {
     entries: HashMap<Box<[u8]>, Vec<ProvisionalEntry>>,
+    path_count: Arc<AtomicUsize>,
     max_paths: usize,
     #[cfg(feature = "object-store")]
     admissions: AdmissionTickets,
@@ -424,9 +429,10 @@ impl ProvisionalVersions {
     const MIN_CAP: usize = 4096;
     const MAX_VERSIONS_PER_PATH: usize = 64;
 
-    fn with_capacity(max_tracked_paths: usize) -> Self {
+    fn with_capacity(max_tracked_paths: usize, path_count: Arc<AtomicUsize>) -> Self {
         Self {
             entries: HashMap::new(),
+            path_count,
             max_paths: max_tracked_paths.saturating_mul(2).max(Self::MIN_CAP),
             #[cfg(feature = "object-store")]
             admissions: AdmissionTickets::default(),
@@ -477,8 +483,28 @@ impl ProvisionalVersions {
         let out = f(list);
         if list.is_empty() {
             self.entries.remove(path);
+            self.path_count.store(self.entries.len(), Ordering::Release);
         }
         Some(out)
+    }
+
+    fn join(&mut self, path: &[u8], e_tag: &str, size: u64) -> Option<FileVersion> {
+        let staged = self
+            .entries
+            .get_mut(path)?
+            .iter_mut()
+            .find(|e| e.entry.is_version(e_tag, size))?;
+        let version = FileVersion::named(staged.entry.id, size)?;
+        staged.refs += 1;
+        Some(version)
+    }
+
+    #[cfg(any(test, feature = "__fuzz", feature = "simulation"))]
+    fn check_path_count(&self) -> Result<(), String> {
+        if self.path_count.load(Ordering::Acquire) != self.entries.len() {
+            return Err("provisional path count differs from the staged paths".into());
+        }
+        Ok(())
     }
 
     fn stage(
@@ -514,6 +540,7 @@ impl ProvisionalVersions {
                 refs: 1,
             }],
         );
+        self.path_count.store(self.entries.len(), Ordering::Release);
         Ok(id)
     }
 
@@ -584,6 +611,7 @@ impl ProvisionalVersions {
         for (_, entries) in self.entries.drain() {
             retired.extend(entries.into_iter().map(|staged| staged.entry.id));
         }
+        self.path_count.store(0, Ordering::Release);
     }
 }
 
@@ -593,6 +621,7 @@ impl ProvisionalVersions {
 pub(in crate::cache) struct PathTable {
     paths: BoundedPathMap<Arc<FileEntry>, LiveVersionIds>,
     provisional: Mutex<ProvisionalVersions>,
+    provisional_paths: Arc<AtomicUsize>,
     next_id: AtomicU64,
 }
 
@@ -611,15 +640,21 @@ impl PathTable {
     }
 
     pub(in crate::cache::storage) fn with_capacity(max_paths: NonZeroUsize) -> Self {
+        let provisional_paths = Arc::new(AtomicUsize::new(0));
         Self {
             paths: BoundedPathMap::with_index(
                 max_paths,
                 LiveVersionIds {
                     entries: BBTreeMap::new(),
                     eviction_pass: Default::default(),
+                    has_evicted: AtomicBool::new(false),
                 },
             ),
-            provisional: Mutex::new(ProvisionalVersions::with_capacity(max_paths.get())),
+            provisional: Mutex::new(ProvisionalVersions::with_capacity(
+                max_paths.get(),
+                Arc::clone(&provisional_paths),
+            )),
+            provisional_paths,
             next_id: AtomicU64::new(0),
         }
     }
@@ -736,6 +771,7 @@ impl PathTable {
 
     #[cfg(any(test, feature = "__fuzz", feature = "simulation"))]
     pub(in crate::cache::storage) fn check_at_rest(&self) -> Result<(), String> {
+        self.lock_provisional().check_path_count()?;
         let mut expected = Vec::new();
         self.paths.for_each_slot(|size, entry| {
             expected.push((entry.id.get(), *size, Arc::clone(entry)));
@@ -757,6 +793,31 @@ impl PathTable {
             ));
         }
         Ok(())
+    }
+
+    /// Only capacity eviction or replay overflow can leave a live path solely in the log.
+    pub(in crate::cache::storage) fn has_evicted(&self) -> bool {
+        self.paths.index().has_evicted.load(Ordering::Acquire)
+    }
+
+    /// A bypass can lease an existing fill but cannot stage a new version.
+    pub(in crate::cache::storage) fn join_provisional(
+        &self,
+        path: &[u8],
+        e_tag: &str,
+        size: u64,
+    ) -> Option<(FileVersion, bool)> {
+        if self.provisional_paths.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        let mut provisional = self.lock_provisional();
+        // The fill can commit before this read acquires the lock.
+        if let Some(version) = self.find(path, e_tag, size) {
+            return Some((version, false));
+        }
+        provisional
+            .join(path, e_tag, size)
+            .map(|version| (version, true))
     }
 
     /// The version `path` holds at `e_tag` and `size`, if the cache knows it.
@@ -920,7 +981,7 @@ impl PathTable {
         Ok((version, true))
     }
 
-    /// The first successful fetch publishes its version and retires older competitors.
+    /// The first admitted block that settles publishes its version and retires older competitors.
     pub(in crate::cache::storage) fn commit_provisional(
         &self,
         path: &[u8],
@@ -1078,6 +1139,12 @@ impl PathTable {
         versions: impl ExactSizeIterator<Item = (&'a [u8], &'a str, FileVersion)>,
     ) {
         self.resume_ids_at(next_id);
+        if versions.len() > self.capacity().get() {
+            self.paths
+                .index()
+                .has_evicted
+                .store(true, Ordering::Release);
+        }
         self.paths
             .restore_unique(versions.map(|(path, e_tag, version)| {
                 (

@@ -210,6 +210,67 @@ fn bypassed_version_preserves_the_resident_version() {
 
 #[cfg(unix)]
 #[test]
+fn cold_bypass_skips_version_ids_and_preserves_disk_hits() {
+    for shared in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let size = 4096;
+        let source = TestStorage::bytes(Bytes::from(vec![2; size]));
+        let disk = Bytes::from(vec![1; size]);
+        {
+            let seed = source
+                .disk_builder(&dir)
+                .with_placement_policy(|sizes| FixedPlacementPolicy::new(sizes, Admit::Disk))
+                .build()
+                .unwrap();
+            for path in ["a", "b"] {
+                block_on(seed.admit_committed(path, "v1", [disk.clone()]));
+            }
+            block_on(seed.shutdown()).unwrap();
+        }
+        let build = || {
+            let builder = source
+                .disk_builder(&dir)
+                .with_max_tracked_paths(1)
+                .with_bypass_below(1024);
+            if shared {
+                builder.with_multiprocess_sharing()
+            } else {
+                builder
+            }
+            .build()
+            .unwrap()
+        };
+        let owner = build();
+        let client = shared.then(build);
+        let reader = client.as_ref().unwrap_or(&owner);
+        assert_eq!(reader.inner.local_cache().is_none(), shared);
+        let cache = owner.inner.local_cache().unwrap();
+        let next = cache.next_version_id();
+        let cold = reader.open("cold", "v1", size as u64);
+        for _ in 0..4 {
+            assert_eq!(block_on(cold.read(4000..5000, None)).unwrap(), vec![2; 96]);
+        }
+        assert_eq!(cache.next_version_id(), next);
+        // Replay omits a. Each subsequent adoption evicts the other path.
+        assert_eq!(cache.known_size(b"a", Some("v1")), None);
+        for path in ["b", "a", "b"] {
+            let file = reader.open(path, "v1", size as u64);
+            assert_eq!(
+                block_on(file.read(0..512, None)).unwrap(),
+                disk.slice(..512)
+            );
+        }
+        assert_eq!(source.get_count(), 4);
+        assert_eq!(cache.next_version_id(), next);
+        if let Some(client) = client {
+            block_on(client.shutdown()).unwrap();
+        }
+        block_on(owner.shutdown()).unwrap();
+    }
+}
+
+#[cfg(unix)]
+#[test]
 fn bypassed_shared_read_preserves_the_disk_version_across_restart() {
     let dir = tempfile::tempdir().unwrap();
     let original = Bytes::from(vec![1; 1 << 20]);

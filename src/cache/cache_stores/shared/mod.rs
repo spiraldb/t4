@@ -10,6 +10,8 @@ use std::time::Duration;
 use futures_util::future::BoxFuture;
 
 use super::InProcessCacheStore;
+use super::ReadFallback;
+use super::ReadStart;
 use super::StoreRound;
 use super::TierSettings;
 use crate::cache::policy::ReadIntent;
@@ -935,7 +937,7 @@ impl SharedCacheStore {
         range: Range<u64>,
         intent: Option<ReadIntent>,
         reads: &'s dyn ReadPolicy,
-    ) -> Result<Option<StoreRound<'s>>> {
+    ) -> Result<ReadStart<StoreRound<'s>>> {
         match self.role.server(Probe::Read).await {
             Server::Owned(store) => store.start_read(path, e_tag, size, range, intent, reads),
             Server::Owner(owner) => {
@@ -943,7 +945,7 @@ impl SharedCacheStore {
                     ClientRead::start(owner, path, e_tag, size, range, intent, reads).await?;
                 Ok(round.map(StoreRound::Client))
             }
-            Server::NoOwner => Ok(None),
+            Server::NoOwner => Ok(Err(ReadFallback::Uncacheable)),
         }
     }
 

@@ -10,6 +10,7 @@ use super::ObjectCache;
 use super::ProvisionalRead;
 use super::Tiers;
 use super::disk_writer::LandedBlock;
+use super::partial_read::BlockFate;
 use super::partial_read::FetchedOutput;
 use super::partial_read::PartialRead;
 use super::partial_read::PreparedFetch;
@@ -343,14 +344,17 @@ impl<'c> FetchedBlocks<'c> {
     #[expect(clippy::expect_used, reason = "The plan contains exactly one block.")]
     fn for_read(tiers: &'c Tiers, prepared: PreparedFetch) -> Self {
         let single = prepared.blocks.len() == 1;
-        let mut blocks = prepared
-            .blocks
-            .into_iter()
-            .map(|(admission, output, claim)| FetchedBlock {
-                landing: admission.map_or(Landing::Nowhere, Landing::Due),
+        let mut blocks = prepared.blocks.into_iter().map(|(fate, output, claim)| {
+            let landing = match fate {
+                BlockFate::Asked(admit) | BlockFate::Widened(admit) => Landing::Due(admit),
+                BlockFate::Bypass | BlockFate::Dropped => Landing::Nowhere,
+            };
+            FetchedBlock {
+                landing,
                 output,
                 claim,
-            });
+            }
+        });
         let blocks = if single {
             FetchedBlockSlots::Single([blocks.next().expect("single planned block")])
         } else {

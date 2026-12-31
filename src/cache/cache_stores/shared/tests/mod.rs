@@ -26,6 +26,7 @@ use super::ClientRead;
 use super::ClientRetirements;
 use super::OwnerConnection;
 use super::OwnerListener;
+use super::ReadFallback;
 use super::protocol;
 use super::protocol::ClientFrame;
 use super::protocol::ClientRegion;

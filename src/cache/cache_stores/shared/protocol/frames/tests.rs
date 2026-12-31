@@ -211,6 +211,7 @@ fn owner_frames() -> Vec<OwnerFrame> {
             call: 13,
             size: None,
         },
+        OwnerFrame::Bypass { call: 14 },
     ];
     frames.extend(phases.map(|phase| OwnerFrame::DiskRead {
         read: u64::MAX - 1,

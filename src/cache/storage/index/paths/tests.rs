@@ -43,7 +43,9 @@ fn only_matching_reads_and_writes_earn_a_second_chance() {
         assert_eq!(table.known_size(b"a", None), Some(64));
         assert_eq!(table.find(b"a", "v2", 64), None);
         assert_eq!(table.find(b"a", "v1", 65), None);
+        assert!(!table.has_evicted());
         let (version_c, retired) = table.name(b"c", "v1", 64);
+        assert!(table.has_evicted());
         assert_eq!(retired.evicted(), Some(version_a.id()));
         assert_eq!(table.eviction_pass(), 0);
         let hint = table.write_hint(version_c);
@@ -285,6 +287,7 @@ fn bounded_path_table_evicts_fifo_and_caps_restore() {
             10,
             versions.iter().map(|(name, v)| (name.as_bytes(), "e", *v)),
         );
+        assert!(restored.has_evicted());
         assert_eq!(restored.len(), 2);
         assert_eq!(restored.find(b"restored-0", "e", 64), None);
         assert_eq!(restored.find(b"restored-2", "e", 64), None);
@@ -315,6 +318,7 @@ fn provisional_stage_preserves_committed_coalesces_misses_and_honors_forget() {
         );
         assert_ne!(v1_a.id(), v2.id());
         assert_eq!(table.find(b"a", "v2", 200), Some(v2));
+        assert_eq!(table.join_provisional(b"a", "v2", 200), Some((v2, false)));
         #[cfg(any(unix, feature = "object-store"))]
         assert_eq!(table.known_size(b"a", None), Some(200));
 
@@ -428,6 +432,22 @@ fn provisional_stage_preserves_committed_coalesces_misses_and_honors_forget() {
             &[named_e2.id()]
         );
         assert_eq!(table.find(b"e", "v2", 200), None);
+    });
+}
+
+#[cfg(feature = "shuttle")]
+#[test]
+fn empty_provisional_lookup_skips_the_mutex_after_release() {
+    TestSchedule::once(|| {
+        let table = PathTable::new();
+        let (version, _) = table.stage_read(b"a", "v1", 8).unwrap();
+        assert_eq!(table.join_provisional(b"a", "v1", 8), Some((version, true)));
+        assert_eq!(table.join_provisional(b"a", "v1", 9), None);
+        table.release_provisional(b"a", "v1", version);
+        assert_eq!(table.provisional_paths.load(Ordering::Acquire), 1);
+        table.release_provisional(b"a", "v1", version);
+        let _guard = table.lock_provisional();
+        assert_eq!(table.join_provisional(b"a", "v1", 8), None);
     });
 }
 

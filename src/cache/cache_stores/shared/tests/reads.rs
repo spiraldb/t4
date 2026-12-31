@@ -8,41 +8,37 @@ use crate::io::sync::Mutex;
 use crate::io::sync::thread;
 use crate::io::test_schedule::TestSchedule;
 
-/// A client may name a version of any size: planned, a read of all of it would take the owner's
-/// memory, for bytes that come back in no frame.
+/// The owner limits the requested range independently of the object size.
 #[cfg(feature = "shuttle")]
 #[test]
 fn a_read_longer_than_a_client_asks_fails_at_once() {
     TestSchedule::check(|| {
         let dir = TestDirectory::new();
         let inner = Arc::new(InMemory::new());
-        let (_data, meta) = put_file(&inner, &Path::from("a"), MIB);
-        let _owner = shared(&inner, &dir).build().unwrap();
-        let mut client = RawClient::admitted(&dir);
+        let (_data, mut meta) = put_file(&inner, &Path::from("a"), MIB);
+        let _owner = shared(&inner, &dir)
+            .with_bypass_below(u64::MAX)
+            .build()
+            .unwrap();
+        let (mut client, region) = RawClient::admitted_with_region(&dir);
+        meta.size = MOST_READ_BYTES + 1;
 
-        let size = MOST_READ_BYTES + 1;
-        let ClientFrame::StartRead {
-            call,
-            read,
-            path,
-            e_tag,
-            ..
-        } = start_read(1, &meta, 0..size)
-        else {
-            unreachable!("a start");
-        };
-        client.send(&ClientFrame::StartRead {
-            call,
-            read,
-            path,
-            e_tag,
-            size,
-            range: 0..size,
-            intent: None,
-            output: None,
-        });
-        assert_eq!(client.answer(), OwnerFrame::Failed { call });
+        client.send(&start_read(1, &meta, 0..meta.size));
+        assert_eq!(client.answer(), OwnerFrame::Failed { call: 100 });
         assert!(client.quiet(), "the client is still served");
+
+        let span = region.span(crate::PAGE_SIZE_U64).unwrap();
+        client.send(&start_read_into(2, &meta, 0..16, span.name()));
+        assert_eq!(client.answer(), OwnerFrame::Bypass { call: 200 });
+        client.send(&ClientFrame::EndRead { read: 2 });
+        assert_eq!(client.answer(), OwnerFrame::Ended { read: 2 });
+
+        // A span skips the heap limit. The owner must reject this range before bypass resolution.
+        client.send(&start_read_into(3, &meta, 0..meta.size, span.name()));
+        assert_eq!(
+            client.frames.receive(FrameSocket::MOST_BYTES).unwrap(),
+            None
+        );
     });
 }
 
@@ -57,11 +53,11 @@ fn an_oversized_e_tag_bypasses_client_ipc_and_is_refused_by_owner() {
         let store = client.cache_store();
         let before = socket_bytes(&client);
         let long_e_tag = "e".repeat(PathTable::MAX_ETAG_LEN + 1);
-        assert!(
+        assert!(matches!(
             block_on(store.start_read(b"a", &long_e_tag, MIB, 0..64, None, &FetchRuns::default()))
-                .unwrap()
-                .is_none()
-        );
+                .unwrap(),
+            Err(ReadFallback::Uncacheable)
+        ));
         assert_eq!(socket_bytes(&client), before);
         #[cfg(feature = "shuttle")]
         assert!(store.owner_connection().unwrap().region_all_free());
