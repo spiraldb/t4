@@ -366,7 +366,7 @@ impl ChaosWorkload {
                 if client.cache_store().local_cache().is_none() {
                     thread::sleep(Duration::from_millis(5));
                 }
-                let _ = block_on(client.cache_store().known_size(b""));
+                let _ = block_on(client.cache_store().known_size(b"", None));
                 client.cache_store().local_cache().is_some()
             },
             "shared client takes over cache ownership after mid-run owner drop",

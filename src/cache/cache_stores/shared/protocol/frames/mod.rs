@@ -22,7 +22,7 @@ use crate::io::error::Result;
 
 /// `Hello` and `Welcome` stay the same in every version, so that peers of different versions
 /// learn each other's; a version that needs more handshake adds frames after the welcome.
-pub(in crate::cache::cache_stores::shared) const PROTOCOL_VERSION: u32 = 9;
+pub(in crate::cache::cache_stores::shared) const PROTOCOL_VERSION: u32 = 10;
 
 /// A read's bytes come back in one frame, which holds 2 GiB, or in a span of a 1 GiB region: a
 /// client asks for no more, and its owner serves no more.
@@ -92,6 +92,7 @@ pub(in crate::cache::cache_stores::shared) enum ClientFrame {
     KnownSize {
         call: u64,
         path: Bytes,
+        e_tag: Option<Box<str>>,
     },
     ForgetPath {
         path: Box<[u8]>,
@@ -241,6 +242,7 @@ impl ClientFrame {
         Self::KnownSize {
             call,
             path: Bytes::new(),
+            e_tag: None,
         }
     }
 
@@ -361,10 +363,14 @@ impl ClientFrame {
                 frame.finish()
             }
             Self::EndRead { read } => FrameWriter::numbered(Self::END_READ, *read),
-            Self::KnownSize { call, path } => {
+            Self::KnownSize { call, path, e_tag } => {
                 let mut frame = FrameWriter::new(Self::KNOWN_SIZE);
                 frame.u64(*call);
                 frame.bytes(path);
+                frame.flag(e_tag.is_some());
+                if let Some(tag) = e_tag {
+                    frame.bytes(tag.as_bytes());
+                }
                 frame.finish()
             }
             Self::ForgetPath { path, scope } => {
@@ -437,6 +443,11 @@ impl ClientFrame {
             Self::KNOWN_SIZE => Self::KnownSize {
                 call: frame.u64()?,
                 path: body.slice_ref(frame.field()?),
+                e_tag: match frame.u8()? {
+                    0 => None,
+                    1 => Some(frame.e_tag()?),
+                    _ => return Err(FrameReader::malformed("an optional e_tag")),
+                },
             },
             Self::FORGET_PATH => Self::ForgetPath {
                 path: frame.field()?.into(),

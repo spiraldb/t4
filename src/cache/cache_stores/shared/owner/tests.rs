@@ -588,6 +588,7 @@ mod acceptor_and_session_tests {
                     &ClientFrame::KnownSize {
                         call: 9,
                         path: bytes::Bytes::from_static(b"slow-read"),
+                        e_tag: None,
                     }
                     .encode(),
                 )
@@ -959,6 +960,7 @@ fn pending_reply() -> (UnixStream, super::ClientSession, super::FrameReceiver) {
             &ClientFrame::KnownSize {
                 call: 1,
                 path: b"p1".as_slice().into(),
+                e_tag: None,
             }
             .encode(),
         )
@@ -1005,8 +1007,8 @@ fn close_skips_read_work_between_retirements() {
         }
         frames.fill_queued(super::ClientSession::MOST_CLIENT_FRAME_BYTES);
         super::ClientSession::drain_closing_retirements(&mut frames, &mut reads).unwrap();
-        assert_eq!(session.cache.known_size(b"p1"), None);
-        assert_eq!(session.cache.known_size(b"p2"), None);
+        assert_eq!(session.cache.known_size(b"p1", None), None);
+        assert_eq!(session.cache.known_size(b"p2", None), None);
         assert!(reads.take_outgoing().unwrap().is_empty());
         reads
             .take(start)
@@ -1026,7 +1028,7 @@ fn failed_reply_drains_retirements_after_close() {
             ClientFrame::ForgetAllPaths,
         ] {
             let (mut client, session, mut frames) = pending_reply();
-            assert_eq!(session.cache.known_size(b"p1"), Some(4096));
+            assert_eq!(session.cache.known_size(b"p1", None), Some(4096));
             client.write_all(&retirement.encode()).unwrap();
             client.write_all(&u64::MAX.to_le_bytes()).unwrap();
             drop(client);
@@ -1035,9 +1037,9 @@ fn failed_reply_drains_retirements_after_close() {
                 matches!(&error, io_error::Error::Io(e) if matches!(e.kind(), std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset)),
                 "{error}"
             );
-            assert_eq!(session.cache.known_size(b"p1"), None);
+            assert_eq!(session.cache.known_size(b"p1", None), None);
             assert_eq!(
-                session.cache.known_size(b"p2"),
+                session.cache.known_size(b"p2", None),
                 matches!(retirement, ClientFrame::ForgetPath { .. }).then_some(8192)
             );
         }
@@ -1068,7 +1070,8 @@ fn failed_reply_does_not_wait_for_a_partial_tail_or_eof() {
     let (done, result) = std_mpsc::channel();
     let owner = thread::spawn(move || {
         let error = session.serve_reads(&mut frames, None).unwrap_err();
-        done.send((error, session.cache.known_size(b"p1"))).unwrap();
+        done.send((error, session.cache.known_size(b"p1", None)))
+            .unwrap();
     });
     let (error, size) = result
         .recv_timeout(std::time::Duration::from_secs(2))
@@ -1088,12 +1091,12 @@ fn a_stopping_session_drains_the_retirement_behind_a_pending_reply() {
 
     TestSchedule::once(|| {
         let (mut client, session, mut frames) = pending_reply();
-        assert_eq!(session.cache.known_size(b"p1"), Some(4096));
+        assert_eq!(session.cache.known_size(b"p1", None), Some(4096));
         client
             .write_all(&ClientFrame::ForgetAllPaths.encode())
             .unwrap();
         session.stopping.store(true, Ordering::Release);
         session.serve_reads(&mut frames, None).unwrap();
-        assert_eq!(session.cache.known_size(b"p1"), None);
+        assert_eq!(session.cache.known_size(b"p1", None), None);
     });
 }

@@ -1304,8 +1304,8 @@ fn a_lost_oversized_abort_retires_the_disk_prefix_on_handoff() {
             assert_eq!(fetch.range(), 0..size);
             block_on(fetch.land(Bytes::from(vec![1; MIB as usize]))).unwrap();
             // The second probe follows the poll that processes the first block.
-            block_on(store.known_size(b"file"));
-            assert_eq!(block_on(store.known_size(b"file")), Some(size));
+            block_on(store.known_size(b"file", None));
+            assert_eq!(block_on(store.known_size(b"file", None)), Some(size));
             owner
                 .cache_store()
                 .local_cache()
@@ -1318,7 +1318,7 @@ fn a_lost_oversized_abort_retires_the_disk_prefix_on_handoff() {
             if successor != Successor::ClientAfterAbort {
                 // The successor adopts the settled block with the file's name.
                 let adopted = peer.as_ref().unwrap_or(&client).cache_store();
-                assert_eq!(block_on(adopted.known_size(b"file")), Some(size));
+                assert_eq!(block_on(adopted.known_size(b"file", None)), Some(size));
             }
             assert!(block_on(fetch.land(Bytes::from_static(b"xx"))).is_err());
             let role = store.shared_role().unwrap();

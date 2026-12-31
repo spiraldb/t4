@@ -102,6 +102,7 @@ pub enum FuzzedStep {
     KnownSize {
         call: u8,
         path: FuzzedPath,
+        e_tag: Option<String>,
     },
     Hello {
         version: u32,

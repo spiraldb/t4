@@ -988,7 +988,7 @@ fn late_client_provisional_commit_does_not_regress_newer_published_version() {
         owned.wait_for_disk_writes();
 
         assert_eq!(
-            block_on(owner_store.known_size(path.as_ref().as_bytes())),
+            block_on(owner_store.known_size(path.as_ref().as_bytes(), None)),
             Some(8192)
         );
         inner.take_asked();

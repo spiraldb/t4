@@ -278,10 +278,12 @@ impl MisbehavingClient {
                 self.end(read);
                 self.send_frame(&ClientFrame::EndRead { read });
             }
-            FuzzedStep::KnownSize { call, path } => {
-                let path = path.bytes();
-                let call = u64::from(*call);
-                self.send_frame(&ClientFrame::KnownSize { call, path });
+            FuzzedStep::KnownSize { call, path, e_tag } => {
+                self.send_frame(&ClientFrame::KnownSize {
+                    call: u64::from(*call),
+                    path: path.bytes(),
+                    e_tag: e_tag.as_deref().map(Into::into),
+                });
             }
             &FuzzedStep::Hello { version, region } => {
                 self.send_frame(&ClientFrame::Hello { version, region });
@@ -408,6 +410,7 @@ impl MisbehavingClient {
             self.send_frame(&ClientFrame::KnownSize {
                 call: Self::PROBE,
                 path: Bytes::new(),
+                e_tag: None,
             });
             let probes = self.probes_answered + 1;
             loop {

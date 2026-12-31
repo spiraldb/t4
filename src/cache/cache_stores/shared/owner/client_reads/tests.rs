@@ -586,46 +586,41 @@ fn client_reads_executes_protocol_v7_forgets_without_object_store_feature() {
                 scope: OwnedPathRetirement::All,
             })
             .unwrap();
-        reads
-            .take(ClientFrame::KnownSize {
-                call: 1,
-                path: b"p1".as_slice().into(),
-            })
-            .unwrap();
-        reads
-            .take(ClientFrame::KnownSize {
-                call: 2,
-                path: b"p2".as_slice().into(),
-            })
-            .unwrap();
+        let probes = [
+            (1, b"p1", None, None),
+            (2, b"p2", None, Some(8192)),
+            (3, b"p2", Some("v1"), Some(8192)),
+            (4, b"p2", Some("v2"), None),
+            (5, b"p2", Some(""), None),
+        ];
+        for (call, path, e_tag, _) in probes {
+            reads
+                .take(ClientFrame::KnownSize {
+                    call,
+                    path: path.as_slice().into(),
+                    e_tag: e_tag.map(Into::into),
+                })
+                .unwrap();
+        }
         reads.run(&mut cx);
         assert_eq!(
             reads.take_outgoing().unwrap(),
-            vec![
-                OwnerFrame::KnownSize {
-                    call: 1,
-                    size: None
-                },
-                OwnerFrame::KnownSize {
-                    call: 2,
-                    size: Some(8192)
-                },
-            ],
-            "owner must honor protocol-v7 ForgetPath even when compiled without object-store"
+            probes.map(|(call, _, _, size)| OwnerFrame::KnownSize { call, size })
         );
 
         reads.take(ClientFrame::ForgetAllPaths).unwrap();
         reads
             .take(ClientFrame::KnownSize {
-                call: 3,
+                call: 6,
                 path: b"p2".as_slice().into(),
+                e_tag: None,
             })
             .unwrap();
         reads.run(&mut cx);
         assert_eq!(
             reads.take_outgoing().unwrap(),
             vec![OwnerFrame::KnownSize {
-                call: 3,
+                call: 6,
                 size: None
             }],
             "owner must honor protocol-v7 ForgetAllPaths even when compiled without object-store"
@@ -704,7 +699,7 @@ fn oversized_abort_discards_queued_spans_before_the_reply_and_preserves_replacem
                 .take(ClientFrame::Oversized { call: 4, read: 1 })
                 .unwrap();
             assert_eq!(reads.queued_inbox_bytes(), 0);
-            assert_eq!(cache.known_size(b"p1"), replace.then_some(8192));
+            assert_eq!(cache.known_size(b"p1", None), replace.then_some(8192));
             reads.run(&mut cx);
             assert_eq!(
                 reads.take_outgoing().unwrap(),

@@ -356,7 +356,10 @@ fn cold_probe_before_admitted_write_cannot_install() {
         for before in probes {
             known.remember_meta(&stale_v1, &before);
             assert!(known.get(path).is_none());
-            assert_eq!(store.local_cache().unwrap().known_size(b"write"), Some(128));
+            assert_eq!(
+                store.local_cache().unwrap().known_size(b"write", None),
+                Some(128)
+            );
         }
     });
 }
@@ -395,7 +398,7 @@ fn cancelled_and_revoked_writes_release_both_tickets() {
             .complete(Ok(weak.clone()), None, &origin, Extensions::default())
             .now_or_never();
         assert_eq!(result.unwrap().unwrap(), weak);
-        assert_eq!(cache.known_size(b"write"), None);
+        assert_eq!(cache.known_size(b"write", None), None);
         assert_released();
 
         // A failed conditional update retires only the rejected tag.
@@ -413,7 +416,7 @@ fn cancelled_and_revoked_writes_release_both_tickets() {
                 result,
                 Some(Err(object_store::Error::Precondition { .. }))
             ));
-            assert_eq!(cache.known_size(b"write"), expected);
+            assert_eq!(cache.known_size(b"write", None), expected);
             assert_released();
         }
 
@@ -432,7 +435,7 @@ fn cancelled_and_revoked_writes_release_both_tickets() {
         assert!(second.resolve(Some("second"), all).is_none());
         assert!(first.resolve(Some("first"), all).is_none());
         assert_released();
-        assert_eq!(cache.known_size(b"write"), None);
+        assert_eq!(cache.known_size(b"write", None), None);
         let mut pending = reserve();
         store.forget_all_paths();
         assert!(pending.resolve(Some("revoked-by-owner"), all).is_none());

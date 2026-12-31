@@ -87,6 +87,17 @@ fn client_frames() -> Vec<ClientFrame> {
         ClientFrame::KnownSize {
             call: 9,
             path: Bytes::from_static(b"digest/a.vortex"),
+            e_tag: None,
+        },
+        ClientFrame::KnownSize {
+            call: 11,
+            path: Bytes::from_static(b"digest/a.vortex"),
+            e_tag: Some("".into()),
+        },
+        ClientFrame::KnownSize {
+            call: 12,
+            path: Bytes::from_static(b"digest/a.vortex"),
+            e_tag: Some("v2".into()),
         },
         ClientFrame::ForgetPath {
             path: Box::from(&b"digest/a.vortex"[..]),
@@ -314,6 +325,15 @@ fn a_value_no_field_takes_is_malformed() {
     );
     let magic = patched(&hello, 1, b"t4sX");
     assert!(ClientFrame::decode(magic).is_err(), "magic");
+
+    let probe = ClientFrame::KnownSize {
+        call: 1,
+        path: Bytes::new(),
+        e_tag: None,
+    }
+    .encode();
+    let flag = patched(&probe, body(&probe).len() - 1, &[2]);
+    assert!(ClientFrame::decode(flag).is_err(), "optional e_tag flag");
 
     let start = ClientFrame::StartRead {
         call: 1,

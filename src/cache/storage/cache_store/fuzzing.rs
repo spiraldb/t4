@@ -115,7 +115,7 @@ impl FuzzedLogBase {
         let mut count = 0;
         for entry in base.versions() {
             let version = entry.version();
-            assert_eq!(paths.known_size(entry.path()), Some(version.size()));
+            assert_eq!(paths.known_size(entry.path(), None), Some(version.size()));
             for &(index, chunk) in entry.blocks() {
                 let key = BlockKey::new(version.id(), index);
                 chunks.restore(chunk, key);
@@ -141,7 +141,7 @@ impl FuzzedLogBase {
             let overflow = base.versions().len() - cap;
             for (idx, entry) in base.versions().iter().enumerate() {
                 let expected = (idx >= overflow).then_some(entry.version().size());
-                assert_eq!(bounded.known_size(entry.path()), expected);
+                assert_eq!(bounded.known_size(entry.path(), None), expected);
             }
         }
     }
@@ -305,7 +305,7 @@ impl FuzzedLogRecords {
         assert!(in_use.iter().all(|&(tier, _)| tier == Tier::Disk));
         for version in base.versions() {
             let size = version.version().size();
-            assert_eq!(cache.known_size(version.path()), Some(size));
+            assert_eq!(cache.known_size(version.path(), None), Some(size));
         }
     }
 

@@ -740,6 +740,32 @@ impl RemoteHarness {
         }
     }
 
+    async fn verify_known_sizes(
+        cache: &RemoteCache,
+        source: &VersionedRemoteSource,
+        files: &[(RemoteFile, RemoteContent)],
+        superseded: &[(RemoteFile, RemoteContent)],
+    ) {
+        let before = source.get_count();
+        let mut visible_tags = BTreeMap::new();
+        // Each path has at most one active immutable handle. Old immutable handles share its key.
+        let old_tags = superseded
+            .iter()
+            .filter(|(file, _)| file.version().is_some());
+        for (file, content) in files.iter().chain(old_tags) {
+            let path = file.path();
+            assert_eq!(cache.known_size(path, &ObjectVersion::Uncached).await, None);
+            let version = file.object_version();
+            if let Some(size) = cache.known_size(path, version).await {
+                assert_eq!(size, content.size(), "{path:?} {version:?}");
+                if let Some(tag) = version.as_tag() {
+                    assert_eq!(*visible_tags.entry(path).or_insert(tag), tag, "{path:?}");
+                }
+            }
+        }
+        assert_eq!(source.get_count(), before);
+    }
+
     fn run(scenario: &RemoteScenario) {
         let chunk_script = match &scenario.policy {
             RemotePolicyMode::Clock => vec![1, 2, 3],
@@ -925,11 +951,17 @@ impl RemoteHarness {
                         assert_eq!(admitted.object_version(), &version);
                         assert_eq!(admitted.version(), version.as_tag());
                         assert_eq!(admitted.size(), content.size());
+                        let before = source.get_count();
                         for (old, _) in files.iter().chain(&superseded) {
                             if old.path() == path && old.object_version() != &version {
                                 assert!(old.try_read_memory(0..1).is_none());
+                                assert_eq!(
+                                    cache.known_size(&path, old.object_version()).await,
+                                    None
+                                );
                             }
                         }
+                        assert_eq!(source.get_count(), before);
                         if keep_hit {
                             assert_eq!(
                                 admitted.try_read_memory(0..1).unwrap().as_ref(),
@@ -1034,6 +1066,7 @@ impl RemoteHarness {
                         retained.clear();
                     }
                 }
+                Self::verify_known_sizes(&cache, &source, &files, &superseded).await;
             }
             for (old, content) in superseded {
                 if old.size() > 0 {

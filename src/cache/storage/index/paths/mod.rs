@@ -1053,9 +1053,18 @@ impl PathTable {
         (version.unwrap(), retired)
     }
 
-    #[cfg(any(unix, feature = "object-store"))]
-    pub(in crate::cache::storage) fn known_size(&self, path: &[u8]) -> Option<u64> {
-        self.paths.peek(path, |size, _| *size)
+    pub(in crate::cache::storage) fn known_size(
+        &self,
+        path: &[u8],
+        e_tag: Option<&str>,
+    ) -> Option<u64> {
+        self.paths
+            .peek(path, |size, entry| {
+                e_tag
+                    .is_none_or(|tag| entry.matches_tag(tag))
+                    .then_some(*size)
+            })
+            .flatten()
     }
 
     pub(in crate::cache::storage) fn next_id(&self) -> u64 {

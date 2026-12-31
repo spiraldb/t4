@@ -448,7 +448,7 @@ impl T4Caching {
     pub async fn known_size(&self, location: &Path) -> Option<u64> {
         self.backend
             .cache
-            .known_size(location.as_ref().as_bytes())
+            .known_size(location.as_ref().as_bytes(), None)
             .await
     }
 
