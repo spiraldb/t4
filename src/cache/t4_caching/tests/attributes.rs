@@ -1,3 +1,5 @@
+use std::pin::pin;
+
 use object_store::Attribute;
 use object_store::Attributes;
 
@@ -358,8 +360,8 @@ fn cold_reads_share_a_head_even_during_a_store_poll() {
         let other = store.clone();
         let leader = thread::spawn(move || block_on(other.head(&Path::from("cold"))).unwrap());
         captured.recv().unwrap();
-        let mut read = Box::pin(store.get_range(&path, 0..4));
-        let mut head = Box::pin(store.head(&path));
+        let mut read = pin!(store.get_range(&path, 0..4));
+        let mut head = pin!(store.head(&path));
         assert!(read.as_mut().now_or_never().is_none());
         assert!(head.as_mut().now_or_never().is_none());
         release.send(()).unwrap();
@@ -394,26 +396,18 @@ fn a_cancelled_head_hands_off_until_the_last_waiter_drops() {
         put(inner.as_ref(), &path, &file_bytes(32, 1));
         for cancel_both in [true, false] {
             let gate = hold_head(&inner);
-            let mut leader = Box::pin(store.head(&path));
-            let mut follower = Box::pin(store.head(&path));
-            assert!(leader.as_mut().now_or_never().is_none());
-            if cancel_both {
-                assert!(follower.as_mut().now_or_never().is_none());
-                drop(leader);
+            {
+                let mut follower = pin!(store.head(&path));
+                {
+                    let mut leader = pin!(store.head(&path));
+                    assert!(leader.as_mut().now_or_never().is_none());
+                    assert!(follower.as_mut().now_or_never().is_none());
+                }
                 assert_eq!(inner.gets_out_now(), 1);
-                drop(follower);
-            } else {
-                let mut leader = Some(leader);
-                let result = block_on(poll_fn(|cx| {
-                    let poll = follower.as_mut().poll(cx);
-                    if let Some(cancel) = leader.take() {
-                        assert!(poll.is_pending());
-                        drop(cancel);
-                        gate.open();
-                    }
-                    poll
-                }));
-                assert_eq!(result.unwrap().size, 32);
+                if !cancel_both {
+                    gate.open();
+                    assert_eq!(block_on(follower).unwrap().size, 32);
+                }
             }
             assert_eq!(inner.gets_out_now(), 0);
             assert_eq!(inner.take_asked(), [Asked::Head]);
@@ -429,7 +423,7 @@ fn invalidation_and_writes_separate_old_and_new_heads() {
             let path = Path::from(operation);
             put(inner.as_ref(), &path, &file_bytes(16, 1));
             let gate = hold_head(&inner);
-            let mut old = Box::pin(store.head(&path));
+            let mut old = pin!(store.head(&path));
             assert!(old.as_mut().now_or_never().is_none());
             inner.clear_on_get();
             let bytes = file_bytes(32, 2);
@@ -464,7 +458,7 @@ fn concurrent_heads_keep_extensions_private() {
         let path = Path::from("extensions");
         put(inner.as_ref(), &path, &file_bytes(16, 1));
         let gate = hold_head(&inner);
-        let mut plain = Box::pin(store.head(&path));
+        let mut plain = pin!(store.head(&path));
         assert!(plain.as_mut().now_or_never().is_none());
         let ids = Arc::new(Mutex::new(Vec::new()));
         let seen = Arc::clone(&ids);
@@ -510,8 +504,8 @@ fn a_failed_head_gives_each_waiter_a_store_error() {
         let (_dir, store, inner) = t4_caching();
         let path = Path::from("missing");
         let gate = hold_head(&inner);
-        let mut first = Box::pin(store.head(&path));
-        let mut second = Box::pin(store.head(&path));
+        let mut first = pin!(store.head(&path));
+        let mut second = pin!(store.head(&path));
         assert!(first.as_mut().now_or_never().is_none());
         assert!(second.as_mut().now_or_never().is_none());
         assert_eq!(inner.take_asked(), [Asked::Head]);
@@ -538,7 +532,7 @@ fn a_conditional_error_fences_a_cold_head_even_after_verified_metadata_leaves() 
         put(inner.as_ref(), &path, &file_bytes(16, 1));
         let old = block_on(inner.head(&path)).unwrap();
         let gate = hold_head(&inner);
-        let mut delayed = Box::pin(store.head(&path));
+        let mut delayed = pin!(store.head(&path));
         assert!(delayed.as_mut().now_or_never().is_none());
         inner.clear_on_get();
         put(inner.as_ref(), &path, &file_bytes(32, 2));
@@ -597,9 +591,9 @@ fn a_paused_head_and_a_cancelled_peer_cannot_strand_the_active_waiter() {
             }
             .boxed()
         });
-        let mut paused = Box::pin(store.head(&path));
+        let mut paused = pin!(store.head(&path));
         assert!(paused.as_mut().now_or_never().is_none());
-        let mut active = Box::pin(store.head(&path));
+        let mut active = pin!(store.head(&path));
         let result = block_on(poll_fn(|cx| {
             let poll = active.as_mut().poll(cx);
             if !gate.ready.load(Ordering::Acquire) {
@@ -652,7 +646,7 @@ fn a_peer_that_joins_inside_a_head_poll_recovers_after_a_wake_or_panic() {
             let other = store.clone();
             let leader = thread::spawn(move || {
                 let path = Path::from("mid-poll");
-                let mut paused = Box::pin(other.head(&path));
+                let mut paused = pin!(other.head(&path));
                 let attempt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     paused.as_mut().now_or_never()
                 }));
@@ -665,7 +659,7 @@ fn a_peer_that_joins_inside_a_head_poll_recovers_after_a_wake_or_panic() {
             });
             captured.recv().unwrap();
             inner.clear_on_get();
-            let mut active = Box::pin(store.head(&path));
+            let mut active = pin!(store.head(&path));
             let mut release = Some(release);
             let result = block_on(poll_fn(|cx| {
                 let poll = active.as_mut().poll(cx);
