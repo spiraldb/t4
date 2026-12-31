@@ -20,7 +20,7 @@ jobs:
       contents: read
       actions: write
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: ${{ matrix.target == 'shared_mode' && 75 || 45 }}
     strategy:
       fail-fast: false
       matrix:
