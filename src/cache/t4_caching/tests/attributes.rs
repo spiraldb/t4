@@ -4,6 +4,7 @@ use object_store::Attribute;
 use object_store::Attributes;
 
 use super::*;
+use crate::io::sync::Barrier;
 use crate::io::test_schedule::TestSchedule;
 
 fn csv(encoding: &'static str) -> Attributes {
@@ -535,6 +536,140 @@ fn a_failed_head_gives_each_waiter_a_store_error() {
             assert!(matches!(result, Err(object_store::Error::NotFound { .. })));
         }
         assert_eq!(inner.take_asked(), [Asked::Head]);
+    });
+}
+
+#[test]
+fn a_failed_head_sends_all_peers_directly_to_the_store() {
+    TestSchedule::check(|| {
+        let (_dir, store, inner) = t4_caching();
+        let path = Path::from("denied");
+        put(inner.as_ref(), &path, &file_bytes(32, 1));
+        let first = Arc::new(ManualGate::default());
+        let retries = Arc::new(ManualGate::default());
+        let driver_gate = Arc::clone(&first);
+        let retry_gate = Arc::clone(&retries);
+        let probes = AtomicUsize::new(0);
+        inner.on_get(move |_, path, options| {
+            assert!(options.head);
+            let probe = probes.fetch_add(1, Ordering::Relaxed);
+            let gate = Arc::clone(if probe == 0 {
+                &driver_gate
+            } else {
+                &retry_gate
+            });
+            async move {
+                gate.wait().await;
+                Err(object_store::Error::PermissionDenied {
+                    path: path.to_string(),
+                    source: std::io::Error::from_raw_os_error(i32::try_from(probe + 1).unwrap())
+                        .into(),
+                })
+            }
+            .boxed()
+        });
+
+        let mut driver = pin!(store.head(&path));
+        assert!(driver.as_mut().now_or_never().is_none());
+        let phase = Arc::new(Barrier::new(4));
+        let peers: [_; 3] = std::array::from_fn(|_| {
+            let store = store.clone();
+            let path = path.clone();
+            let phase = Arc::clone(&phase);
+            thread::spawn(move || {
+                let mut head = pin!(store.head(&path));
+                assert!(head.as_mut().now_or_never().is_none());
+                phase.wait(); // All peers joined the first flight.
+                phase.wait(); // The driver returned its error.
+                assert!(head.as_mut().now_or_never().is_none());
+                phase.wait(); // All peers polled once after the failure.
+                block_on(head).unwrap_err()
+            })
+        });
+        phase.wait();
+        assert_eq!(inner.take_asked(), [Asked::Head]);
+        first.open();
+        let error = block_on(driver).unwrap_err();
+        phase.wait();
+        phase.wait();
+        // No retry can finish until all three reach the store.
+        assert_eq!(inner.gets_out_now(), 3);
+        retries.open();
+        let mut sources = Vec::new();
+        for error in std::iter::once(error).chain(peers.map(|peer| peer.join().unwrap())) {
+            assert!(
+                matches!(&error, object_store::Error::PermissionDenied { path, .. } if path == "denied")
+            );
+            let source = std::error::Error::source(&error).unwrap();
+            sources.push(
+                source
+                    .downcast_ref::<std::io::Error>()
+                    .unwrap()
+                    .raw_os_error()
+                    .unwrap(),
+            );
+        }
+        sources.sort_unstable();
+        assert_eq!(sources, [1, 2, 3, 4]);
+        assert_eq!(inner.take_asked(), vec![Asked::Head; 3]);
+        assert_eq!(store.known_files_len(), 0);
+        inner.clear_on_get();
+        assert_eq!(block_on(store.head(&path)).unwrap().size, 32);
+        assert_eq!(inner.take_asked(), [Asked::Head]);
+    });
+}
+
+#[test]
+fn a_head_can_finish_while_peers_join_and_park() {
+    TestSchedule::check(|| {
+        let (_dir, store, inner) = t4_caching();
+        let path = Path::from("wake");
+        put(inner.as_ref(), &path, &file_bytes(32, 1));
+        // The store wakes the flight on its first poll and completes on its second.
+        inner.answer_gets_late(true);
+        let peers: [_; 2] = std::array::from_fn(|_| {
+            let store = store.clone();
+            let path = path.clone();
+            thread::spawn(move || block_on(store.head(&path)).unwrap())
+        });
+        let meta = block_on(store.head(&path)).unwrap();
+        assert_eq!(meta.size, 32);
+        for peer in peers {
+            assert_eq!(peer.join().unwrap(), meta);
+        }
+        // Pre-commit (`None`) and post-commit (`Some`) peers can overlap after the first flight ends.
+        assert!((1..=2).contains(&inner.most_gets_out()));
+        assert_eq!(inner.gets_out_now(), 0);
+        inner.take_asked();
+        assert_eq!(block_on(store.head(&path)).unwrap(), meta);
+        assert_eq!(inner.take_asked(), []);
+    });
+}
+
+#[test]
+fn a_head_can_join_as_the_last_waiter_cancels() {
+    TestSchedule::check(|| {
+        let (_dir, store, inner) = t4_caching();
+        let path = Path::from("cancel");
+        put(inner.as_ref(), &path, &file_bytes(32, 1));
+        inner.answer_gets_late(true);
+        let peer = {
+            let mut first = pin!(store.head(&path));
+            assert!(first.as_mut().now_or_never().is_none());
+            let other = store.clone();
+            let target = path.clone();
+            thread::spawn(move || block_on(other.head(&target)).unwrap())
+        };
+        let meta = peer.join().unwrap();
+        assert_eq!(meta.size, 32);
+        assert_eq!(inner.gets_out_now(), 0);
+        // The peer either takes over the first request or starts a new one after cancellation.
+        assert!(matches!(
+            inner.take_asked().as_slice(),
+            [Asked::Head] | [Asked::Head, Asked::Head]
+        ));
+        assert_eq!(block_on(store.head(&path)).unwrap(), meta);
+        assert_eq!(inner.take_asked(), []);
     });
 }
 

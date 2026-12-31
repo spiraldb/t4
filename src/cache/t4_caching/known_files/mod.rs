@@ -322,10 +322,16 @@ pub(super) struct KnownBeforeSnapshot {
 
 #[derive(Eq, PartialEq)]
 pub(super) struct HeadGeneration {
-    pub(super) stripe: usize,
+    stripe: usize,
     epoch: u64,
     slot: Option<u64>,
     evicted: u64,
+}
+
+impl HeadGeneration {
+    pub(super) fn stripe(&self) -> usize {
+        self.stripe
+    }
 }
 
 #[cfg_attr(verus_only, verus_verify)]
