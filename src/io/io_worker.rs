@@ -349,6 +349,47 @@ impl IoWorker {
 }
 
 #[cfg(test)]
+#[cfg(feature = "simulation")]
+mod simulation_tests {
+    use std::num::NonZeroU32;
+    use std::path::Path;
+
+    use super::IoWorker;
+    use crate::Error;
+    #[cfg(feature = "shuttle")]
+    use crate::io::file_system::FileSystem;
+    use crate::io::test_schedule::TestSchedule;
+    use crate::sim::Simulation;
+
+    #[test]
+    fn worker_rejects_os_and_simulated_files_in_either_order() {
+        TestSchedule::once(|| {
+            let sim = Simulation::manual(17);
+            let fs = sim.file_system();
+            let path = Path::new("mixed");
+            for os_first in [false, true] {
+                let file = fs.open_cache_file(path, false).unwrap();
+                file.try_lock().unwrap();
+                // Shuttle uses its own disk for files outside the simulation.
+                #[cfg(feature = "shuttle")]
+                let other = FileSystem::default().open_cache_file(path, false).unwrap();
+                #[cfg(not(feature = "shuttle"))]
+                let other = tempfile::tempfile().unwrap().into();
+                let mut files = vec![file, other];
+                if os_first {
+                    files.reverse();
+                }
+                assert!(matches!(
+                    IoWorker::new(NonZeroU32::MIN, files),
+                    Err(Error::InvalidArgument("cannot mix simulated and OS files"))
+                ));
+                fs.open_cache_file(path, false).unwrap().try_lock().unwrap();
+            }
+        });
+    }
+}
+
+#[cfg(test)]
 #[cfg(any(unix, feature = "shuttle"))]
 #[expect(
     clippy::cast_possible_truncation,

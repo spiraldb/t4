@@ -248,27 +248,6 @@ mod tests {
         }
     }
 
-    #[cfg(not(feature = "shuttle"))]
-    #[test]
-    fn worker_rejects_os_and_simulated_files_in_either_order() {
-        let sim = Simulation::manual(17);
-        for os_first in [false, true] {
-            let file = sim
-                .file_system()
-                .open_cache_file(Path::new("mixed"), false)
-                .unwrap();
-            let mut files = vec![file, tempfile::tempfile().unwrap().into()];
-            if os_first {
-                files.reverse();
-            }
-            assert!(matches!(
-                IoWorker::new(NonZeroU32::MIN, files),
-                Err(Error::InvalidArgument("cannot mix simulated and OS files"))
-            ));
-            assert!(sim.core().snapshot_workers().is_empty());
-        }
-    }
-
     #[test]
     fn worker_registration_checks_each_host_and_process_epoch() {
         TestSchedule::once(|| {
