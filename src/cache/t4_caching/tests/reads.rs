@@ -1,4 +1,5 @@
 use super::*;
+use crate::cache::storage::AtRestError;
 use crate::io::test_schedule::TestSchedule;
 
 #[test]
@@ -52,6 +53,171 @@ fn ranges_read_through_the_cache() {
         inner.take_asked();
         block_on(store.get_ranges(&path, &ranges)).unwrap();
         assert_eq!(inner.take_asked(), Vec::<Asked>::new());
+    });
+}
+
+fn assert_range_bytes(data: &Bytes, ranges: &[Range<u64>], results: &[Bytes], min_bytes: usize) {
+    use crate::PAGE_SIZE_U64 as PAGE;
+
+    assert_eq!(results.len(), ranges.len());
+    for (asked, bytes) in ranges.iter().zip(results) {
+        let end = asked.end.min(data.len() as u64);
+        assert_eq!(bytes, &data[asked.start as usize..end as usize]);
+        if bytes.len() < min_bytes {
+            assert_eq!(bytes.as_ptr() as u64 % PAGE, asked.start % PAGE);
+        }
+    }
+}
+
+#[test]
+fn duplicate_ranges_share_each_exact_read() {
+    TestSchedule::once(|| {
+        let inner = Arc::new(CountingStore::default());
+        let store = T4Caching::builder(Arc::<CountingStore>::clone(&inner))
+            .with_memory_capacity(2 * MIB)
+            .with_zero_copy_min_bytes(32 * 1024)
+            .build()
+            .unwrap();
+        let path = Path::from("duplicates");
+        let data = file_bytes(4 * MIB, 4);
+        put(inner.as_ref(), &path, &data);
+
+        let ranges = [
+            0..4_096,
+            0..4_096,
+            4_000_000..4_004_096,
+            4_000_000..4_004_096,
+        ];
+        let read = block_on(store.get_ranges(&path, &ranges)).unwrap();
+        assert_range_bytes(&data, &ranges, &read, 32 * 1024);
+        assert_eq!(read[0].as_ptr(), read[1].as_ptr());
+        assert_eq!(read[2].as_ptr(), read[3].as_ptr());
+        store
+            .cache_store()
+            .local_cache()
+            .unwrap()
+            .check_at_rest()
+            .unwrap();
+    });
+}
+
+#[test]
+fn small_coalesced_ranges_release_the_memory_chunk() {
+    TestSchedule::once(|| {
+        let inner = Arc::new(CountingStore::default());
+        let store = T4Caching::builder(Arc::<CountingStore>::clone(&inner))
+            .with_memory_capacity(2 * MIB)
+            .with_zero_copy_min_bytes(32 * 1024)
+            .build()
+            .unwrap();
+        let path = Path::from("warm");
+        let data = file_bytes(MIB, 1);
+        put(inner.as_ref(), &path, &data);
+        assert_eq!(get_range(&store, &path, 0..MIB), data);
+        inner.take_asked();
+
+        let cache = store.cache_store();
+        let local = cache.local_cache().unwrap();
+        for ranges in [[100_000..104_000, 140_000..144_000], [100..300, 200..400]] {
+            let held = block_on(store.get_ranges(&path, &ranges)).unwrap();
+            assert_eq!(local.check_at_rest().unwrap().len(), 1);
+            assert_range_bytes(&data, &ranges, &held, 32 * 1024);
+        }
+
+        let ranges = [100_000..104_000, 140_000..180_000];
+        let mut held = block_on(store.get_ranges(&path, &ranges)).unwrap();
+        assert_eq!(inner.take_asked(), []);
+        assert_range_bytes(&data, &ranges, &held, 32 * 1024);
+        assert!(matches!(
+            local.check_at_rest(),
+            Err(AtRestError::ChunkHeld {
+                tier: Tier::Memory,
+                ..
+            })
+        ));
+        drop(held.pop().unwrap());
+        assert_eq!(local.check_at_rest().unwrap().len(), 1);
+        assert_range_bytes(&data, &ranges[..1], &held, 32 * 1024);
+    });
+}
+
+#[test]
+fn small_coalesced_ranges_release_the_client_span() {
+    TestSchedule::check(|| {
+        let dir = CacheDirectory::new();
+        let inner = Arc::new(CountingStore::default());
+        let transport = TestTransport::default();
+        let shared = || {
+            dir.builder(&inner)
+                .with_test_transport(transport.clone())
+                .with_multiprocess_sharing()
+        };
+        let owner = shared().build().unwrap();
+        let client = shared()
+            .with_zero_copy_min_bytes(32 * 1024)
+            .build()
+            .unwrap();
+        let path = Path::from("warm");
+        let data = file_bytes(MIB, 2);
+        put(inner.as_ref(), &path, &data);
+        assert_eq!(get_range(&owner, &path, 0..MIB), data);
+        let connection = client.cache_store().owner_connection().unwrap();
+        let pages = connection.region_free_pages().unwrap();
+        let merged = get_range(&client, &path, 100_000..144_000);
+        assert!(connection.region_holds(&merged));
+        drop(merged);
+
+        let ranges = [100_000..104_000, 140_000..144_000];
+        let held = block_on(client.get_ranges(&path, &ranges)).unwrap();
+        // The reply follows Ended on the same connection.
+        assert_eq!(block_on(client.known_size(&path)), Some(MIB));
+        assert_eq!(connection.region_free_pages(), Some(pages));
+        assert_range_bytes(&data, &ranges, &held, 32 * 1024);
+    });
+}
+
+#[test]
+fn coalesced_ranges_apply_the_minimum_to_each_clamped_length() {
+    TestSchedule::once(|| {
+        let size = MIB + 4095;
+        let data = file_bytes(size, 3);
+        let path = Path::from("gap");
+        for tagged in [true, false] {
+            let inner = Arc::new(CountingStore::default());
+            put(inner.as_ref(), &path, &data);
+            if !tagged {
+                inner.on_get(|mem, path, opts| {
+                    Box::pin(async move {
+                        let mut answer = mem.get_opts(path, opts).await?;
+                        answer.meta.e_tag = None;
+                        Ok(answer)
+                    })
+                });
+            }
+            for min in [0, 4096, usize::MAX] {
+                let store = T4Caching::builder(Arc::<CountingStore>::clone(&inner))
+                    .with_memory_capacity(2 * MIB)
+                    .with_zero_copy_min_bytes(min)
+                    .build()
+                    .unwrap();
+                for len in [4095, 4096, 4097] {
+                    let first = 100_000..104_096;
+                    let last = size - len..size + 1;
+                    // Equal ranges share an address in the merged buffer until the copy.
+                    let ranges = [last.clone(), first.clone(), first, last];
+                    let read = block_on(store.get_ranges(&path, &ranges)).unwrap();
+                    assert_range_bytes(&data, &ranges, &read, min);
+                    for (a, b) in [(0, 3), (1, 2)] {
+                        let shared = read[a].as_ptr() == read[b].as_ptr();
+                        assert_eq!(
+                            shared,
+                            read[a].len() >= min,
+                            "tagged={tagged} min={min} len={len}"
+                        );
+                    }
+                }
+            }
+        }
     });
 }
 
