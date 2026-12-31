@@ -97,6 +97,7 @@ pub struct CacheBuilder<T> {
     queue_depth: u32,
     direct_io: bool,
     placement: Option<PlacementMaker>,
+    bypass_below: u64,
     reads: Option<Arc<dyn ReadPolicy>>,
     sleep: Option<Sleep>,
     in_flight_wait_timeout: Option<Duration>,
@@ -130,6 +131,7 @@ impl<T> CacheBuilder<T> {
             queue_depth: 64,
             direct_io: true,
             placement: None,
+            bypass_below: 0,
             reads: None,
             sleep: None,
             in_flight_wait_timeout: None,
@@ -296,6 +298,18 @@ impl<T> CacheBuilder<T> {
         self
     }
 
+    /// Sets the threshold in bytes for the default [`ClockPolicy`](crate::policy::ClockPolicy).
+    /// For cold reads smaller than `bytes`, the cache sends an exact-range GET and skips
+    /// block admission. The threshold does not apply to [`ReadIntent::Warm`] reads.
+    /// The default threshold of zero disables bypass.
+    ///
+    /// With a nonzero threshold and [`Self::with_placement_policy`], [`Self::build`]
+    /// returns [`crate::Error::InvalidArgument`].
+    pub fn with_bypass_below(mut self, bytes: u64) -> Self {
+        self.bypass_below = bytes;
+        self
+    }
+
     /// A CLOCK per tier unless set. A cache built for sharing may build it later, on another
     /// thread, when it takes over from an owner that went.
     pub fn with_placement_policy<P: PlacementPolicy + 'static>(
@@ -306,15 +320,17 @@ impl<T> CacheBuilder<T> {
         self
     }
 
-    /// The default is [`FetchRuns`] without a timer and [`RaceStragglers`] at p90 with a timer.
+    /// Overrides the default read policy. The default is [`FetchRuns`] unless the caller
+    /// sets [`Self::with_sleep`], which selects [`RaceStragglers`] at p90.
+    /// The automatic simulation timer does not change the default.
     pub fn with_read_policy(mut self, policy: impl ReadPolicy + 'static) -> Self {
         self.reads = Some(Arc::new(policy));
         self
     }
 
-    /// The timer a GET's late racer and [`Self::with_in_flight_wait_timeout`] wait on,
-    /// `tokio::time::sleep` boxed, say: t4 has no runtime of its own. Without it no GET is raced
-    /// late and [`Self::with_in_flight_wait_timeout`] cannot be enabled.
+    /// Sets the timer for late GET races and [`Self::with_in_flight_wait_timeout`].
+    /// For example, a Tokio caller can supply a boxed `tokio::time::sleep` future.
+    /// This timer overrides the simulation timer and selects [`RaceStragglers`] as the default policy.
     pub fn with_sleep(
         mut self,
         sleep: impl Fn(Duration) -> BoxFuture<'static, ()> + Send + Sync + 'static,
@@ -340,7 +356,7 @@ impl<T> CacheBuilder<T> {
     /// exceed a normal queue wait, plus the remote's TTFB, plus a 1 MiB transfer. For tail
     /// latency under a second, use [`RaceStragglers`].
     ///
-    /// Requires [`Self::with_sleep`] and a non-zero `timeout`.
+    /// Requires a nonzero `timeout` and a timer from [`Self::with_sleep`] or simulation.
     /// A stalled reader that later resumes or drops finishes cleanly without corrupting cached blocks.
     ///
     /// In multiprocess sharing, the active owner's timeout governs shared in-flight block waits.
@@ -377,9 +393,13 @@ impl<T> CacheBuilder<T> {
         self
     }
 
-    /// Runs this cache on a deterministic [`crate::sim::Simulation`]: zero background OS threads,
-    /// virtual clock and default sleep timer, deterministic file identities and boot IDs, and
-    /// fault-injectable in-memory disk I/O.
+    /// Runs this cache on a deterministic [`crate::sim::Simulation`] without background OS threads.
+    /// The simulation supplies a virtual clock and in-memory disk I/O with fault injection.
+    /// File identities and boot IDs are deterministic.
+    ///
+    /// The virtual timer supports timeouts and explicit read policies. The default policy stays
+    /// [`FetchRuns`] unless the caller sets [`Self::with_sleep`], which overrides the timer
+    /// and selects [`RaceStragglers`] by default.
     #[cfg(feature = "simulation")]
     pub fn with_simulation(mut self, sim: &crate::sim::Simulation) -> Self {
         self.clock = Some(sim.clock());
@@ -394,6 +414,15 @@ impl<T> CacheBuilder<T> {
     )]
     pub fn build(mut self) -> crate::Result<T> {
         let memory_chunks = Self::chunks(self.memory_capacity)?;
+        if self.bypass_below > 0 && self.placement.is_some() {
+            return Err(crate::Error::InvalidArgument(
+                "with_bypass_below cannot be combined with a custom placement policy",
+            ));
+        }
+        let reads = self.reads.take().unwrap_or_else(|| match self.sleep {
+            Some(_) => Arc::new(RaceStragglers::default()),
+            None => Arc::new(FetchRuns::default()),
+        });
         #[cfg(feature = "simulation")]
         if let Some(sim) = &self.simulation {
             if self.sharing {
@@ -460,10 +489,6 @@ impl<T> CacheBuilder<T> {
             crate::Error::InvalidArgument("the network's bytes in flight must be > 0"),
         )?;
         let clock = self.clock.unwrap_or_default();
-        let reads = self.reads.take().unwrap_or_else(|| match self.sleep {
-            Some(_) => Arc::new(RaceStragglers::default()),
-            None => Arc::new(FetchRuns::default()),
-        });
         let mut tiers = TierSettings::new(
             self.file_system,
             memory_chunks,
@@ -475,6 +500,7 @@ impl<T> CacheBuilder<T> {
             queue_depth,
             self.direct_io,
             self.placement,
+            self.bypass_below,
             clock.clone(),
             self.in_flight_wait_timeout,
             self.sleep.clone(),
@@ -544,6 +570,7 @@ impl<T> fmt::Debug for CacheBuilder<T> {
             .field("max_tracked_paths", &self.max_tracked_paths)
             .field("queue_depth", &self.queue_depth)
             .field("direct_io", &self.direct_io)
+            .field("bypass_below", &self.bypass_below)
             .field("in_flight_wait_timeout", &self.in_flight_wait_timeout)
             .field("network_rate", &self.network_rate)
             .field("merged_up_to", &self.merged_up_to)

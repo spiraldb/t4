@@ -92,6 +92,55 @@ impl RemoteCache {
 }
 
 #[test]
+fn bypass_below_skips_only_small_cold_reads_unless_warm() {
+    let mib = crate::cache::BLOCK_SIZE_U64;
+    let threshold = 16 * 1024;
+    let data = Bytes::from(vec![7; mib as usize]);
+    for (len, intent, bypass) in [
+        (threshold - 1, None, true),
+        (4096, Some(ReadIntent::Latency), true),
+        (4096, Some(ReadIntent::Throughput), true),
+        (4096, Some(ReadIntent::Warm), false),
+        (threshold, None, false),
+        (threshold + 1, None, false),
+    ] {
+        let source = TestStorage::bytes(data.clone());
+        let cache = source
+            .builder()
+            .with_bypass_below(threshold)
+            .build()
+            .unwrap();
+        let file = cache.open("file", "v1", mib);
+        let asked = 128..128 + len;
+        let expected = data.slice(128..128 + len as usize);
+        assert_eq!(
+            block_on(file.read(asked.clone(), intent)).unwrap(),
+            expected
+        );
+        let fetched = if bypass { asked.clone() } else { 0..mib };
+        assert_eq!(source.recorded_ranges(), [("file".to_owned(), fetched)]);
+        assert_eq!(file.try_read_memory(asked), (!bypass).then_some(expected));
+    }
+}
+
+#[test]
+fn nonzero_bypass_threshold_conflicts_with_custom_placement() {
+    let source = TestStorage::bytes(Bytes::new());
+    let custom = || {
+        source
+            .builder()
+            .with_placement_policy(|sizes| FixedPlacementPolicy::new(sizes, Admit::Discard))
+    };
+    assert!(custom().with_bypass_below(0).build().is_ok());
+    assert!(matches!(
+        custom().with_bypass_below(16 * 1024).build(),
+        Err(crate::Error::InvalidArgument(
+            "with_bypass_below cannot be combined with a custom placement policy"
+        ))
+    ));
+}
+
+#[test]
 fn in_flight_wait_timeout_builder_validation() {
     let source = TestStorage::versioned_table();
     let zero_with_sleep = source
@@ -212,7 +261,8 @@ fn stalled_owner_reader_evicts_and_recovers_when_resumed_or_dropped() {
 #[test]
 fn shared_mode_remote_client_recovers_from_stalled_blocks_without_session_sleep() {
     let mib = crate::cache::BLOCK_SIZE_U64;
-    for (blocks, intent) in [(1u64, None), (36, Some(ReadIntent::Throughput))] {
+    let bulk_blocks = FetchRuns::BULK_GET_MOST / mib;
+    for (blocks, intent) in [(1u64, None), (bulk_blocks, Some(ReadIntent::Throughput))] {
         let dir = tempfile::tempdir().unwrap();
         let len = blocks * mib;
         let mem = blocks.max(4) * mib + (4 << 20);

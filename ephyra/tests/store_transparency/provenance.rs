@@ -43,6 +43,7 @@ fn metadata_provenance_distinguishes_verified_and_write_through_listed_sequences
     assert_eq!(cap1.get(ObjectName::Second), ObjectProvenance::Absent);
 
     let mut cached = CachedStore::new(CacheShape {
+        zero_copy_min_bytes: 0,
         memory_blocks: 2,
         disk_blocks: Some(2),
         disk_write_through: false,
@@ -107,6 +108,7 @@ fn listing_replays_fifo_watermarks_at_capacity_one_followed_by_open_listed() {
         Path::from("table/part-2"),
     ];
     let shape = CacheShape {
+        zero_copy_min_bytes: 0,
         memory_blocks: 2,
         disk_write_through: false,
         disk_blocks: None,
@@ -204,6 +206,7 @@ fn listing_replays_fifo_watermarks_at_capacity_one_followed_by_open_listed() {
 fn retired_versions_stay_retired_across_graceful_and_drop_restarts_and_cancellations() {
     for graceful_shutdown in [true, false] {
         let shape = CacheShape {
+            zero_copy_min_bytes: 0,
             memory_blocks: 2,
             disk_write_through: true,
             disk_blocks: Some(4),
@@ -382,6 +385,7 @@ fn timestamp_only_not_modified_requires_a_fresh_observation_after_external_overw
 #[test]
 fn conditional_errors_preserve_verified_metadata_only_for_one_strong_tag() {
     let mut cached = CachedStore::new(CacheShape {
+        zero_copy_min_bytes: 0,
         memory_blocks: 1,
         disk_blocks: None,
         disk_write_through: false,
