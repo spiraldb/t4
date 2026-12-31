@@ -31,6 +31,7 @@ use super::ScriptedReads;
 use super::SharedOperation;
 use super::SharedSettings;
 use super::SpawnAction;
+use super::WideGets;
 use super::fetches::PendingRead;
 use super::model::Answer;
 use super::model::Content;
@@ -79,6 +80,7 @@ pub(super) struct ScenarioRun<'s> {
     reads: Vec<PendingRead>,
     /// Extra GETs for individual blocks outside a stable cache lifetime.
     fetch_history: BTreeMap<(Content, u64), FetchCount>,
+    wide_gets: Option<WideGets>,
     /// Canceled reads and write-through puts can occupy chunks without a counted GET.
     /// These totals span rebuilds because the remote counts span them too.
     other_chunks: u64,
@@ -301,6 +303,7 @@ impl<'s> ScenarioRun<'s> {
             disruptions: Vec::new(),
             reads: Vec::new(),
             fetch_history: BTreeMap::new(),
+            wide_gets: settings.uses_custom_reads().then(WideGets::default),
             other_chunks: 0,
             written_paths: [false; Model::FILES],
         };
@@ -360,15 +363,15 @@ impl<'s> ScenarioRun<'s> {
     }
 
     #[cfg(test)]
-    pub(super) fn wait_for_held_get(&self, process: usize) {
+    pub(super) fn wait_for_held_gets(&self, process: usize, count: usize) {
         let store = &self.slots[self.slot(process)].store;
         for _ in 0..Self::SETTLE_ROUNDS {
-            if store.has_held_get() {
+            if store.held_gets() >= count {
                 return;
             }
             thread::yield_now();
         }
-        panic!("process {process} never reached the GET gate");
+        panic!("process {process} never held {count} GETs");
     }
 
     #[cfg(test)]
@@ -532,10 +535,7 @@ impl<'s> ScenarioRun<'s> {
             }
             false => builder,
         };
-        let mut builder = builder.with_read_policy(ScriptedReads {
-            custom: settings.uses_custom_reads(),
-            next: Default::default(),
-        });
+        let mut builder = builder.with_read_policy(ScriptedReads::new(self.wide_gets.clone()));
         if settings.is_write_through() {
             builder = builder.with_write_through();
         }
@@ -582,7 +582,11 @@ impl<'s> ScenarioRun<'s> {
         }
         let mut future = pin!(future);
         let mut context = Context::from_waker(Waker::noop());
-        for _ in 0..polls {
+        for poll in 0..polls {
+            // Match the poll-lock executor. A shutdown can need a peer's reply.
+            if poll > 0 {
+                thread::yield_now();
+            }
             if let Poll::Ready(result) = future.as_mut().poll(&mut context) {
                 return Some(result);
             }

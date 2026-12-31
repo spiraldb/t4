@@ -6,7 +6,9 @@ use super::Flush;
 use super::Model;
 use super::ScenarioRead;
 use super::ScenarioRun;
+use super::ScriptedReads;
 use super::SharedOperation;
+use super::WideGets;
 
 #[derive(Default)]
 pub(super) struct FetchCount {
@@ -204,17 +206,24 @@ impl ScenarioRun<'_> {
             request,
             started,
             through,
-            client: None,
+            process: (slot, proc.built),
+            was_client: proc.cache.cache_store().local_cache().is_none(),
             allowance: Allowance::Cached,
             held_region: false,
+            earliest_timeout: self
+                .settings
+                .in_flight_wait_timeout()
+                .map(|delay| self.ticker.now().saturating_add(delay)),
         };
         if self.outboxes.values().any(|o| o.forget[file]) {
             read.allow_uncached();
         }
-        if proc.cache.cache_store().local_cache().is_none() {
-            read.client = Some((slot, proc.built));
+        if read.was_client {
             read.held_region = proc.region_unsettled
-                || self.slices.iter().any(|slice| slice.region == read.client);
+                || self
+                    .slices
+                    .iter()
+                    .any(|slice| slice.region == Some(read.process));
             if !proc.connected() || proc.is_closed_client() || proc.shutdown_started {
                 read.allow_direct();
             }
@@ -254,8 +263,8 @@ impl ScenarioRun<'_> {
         }
     }
 
-    /// One GET fills each stable block until a disruption. A read that loses its
-    /// cache can issue one extra GET per block in each window. Eviction removes this bound.
+    /// One plan fills each stable block until a disruption. Each plan can race its GETs.
+    /// An uncached read or an expired wait can require another plan. Eviction removes this bound.
     pub(super) fn check_fetches(&mut self, step: usize, after: &SharedOperation) {
         let reads = std::mem::take(&mut self.reads);
         let (paths, fetched) = self.remote.fetched(self.written_paths);
@@ -265,13 +274,24 @@ impl ScenarioRun<'_> {
             .settings
             .max_tracked_paths
             .is_some_and(|limit| paths > limit);
-        if evicted
-            || paths_full
-            || self.settings.uses_custom_reads()
-            || self.settings.in_flight_wait_timeout().is_some()
-        {
+        if evicted || paths_full {
             return;
         }
+        let wide = self
+            .wide_gets
+            .as_ref()
+            .map(WideGets::take)
+            .unwrap_or_default();
+        let racers = if self.settings.uses_custom_reads() {
+            usize::from(ScriptedReads::MAX_RACERS)
+        } else {
+            1
+        };
+        let now = self
+            .settings
+            .in_flight_wait_timeout()
+            .map(|_| self.ticker.now());
+        let max_merge_blocks = self.settings.max_merge_blocks();
         let windows = self.read_windows(&reads);
         for (&(content, written, block), &count) in &fetched {
             let Some(file) = self.model.single_write_file(content) else {
@@ -288,9 +308,26 @@ impl ScenarioRun<'_> {
                 .iter()
                 .map(|read| read.permitted_gets(content, block))
                 .sum::<usize>();
-            previous.extra += uncached.min(count as usize - previous.observed);
+            let retries = now.map_or(0, |now| {
+                let claims = ReadWindow::timeout_retries(&windows, content, block, now);
+                let merges = ReadWindow::merge_timeout_retries(
+                    &windows,
+                    content,
+                    block,
+                    now,
+                    max_merge_blocks,
+                );
+                racers * claims + merges
+            });
+            let widened = wide.get(&(file, block)).copied().unwrap_or_default();
+            let new_gets = count as usize - previous.observed;
+            previous.extra += (racers * uncached + widened).min(new_gets);
+            // A possible timeout only explains GETs above the normal limit.
+            let fills = 1 + disruptions;
+            let excess = (count as usize).saturating_sub(racers * fills + previous.extra);
+            previous.extra += retries.min(excess);
             previous.observed = count as usize;
-            let extra = previous.extra;
+            let extra = previous.extra + (racers - 1) * fills;
             assert!(
                 count as usize <= 1 + disruptions + extra,
                 "after step {step}, {after:?}: block {block} of {content:?} fetched {count} \

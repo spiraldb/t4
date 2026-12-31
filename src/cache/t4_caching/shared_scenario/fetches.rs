@@ -1,4 +1,5 @@
 use std::ops::Range;
+use std::time::Duration;
 
 use object_store::GetRange;
 
@@ -28,9 +29,11 @@ pub(super) struct PendingRead {
     pub(super) started: usize,
     /// Last possible step, or usize::MAX until the next quiet step.
     pub(super) through: usize,
-    pub(super) client: Option<(usize, usize)>,
+    pub(super) process: (usize, usize),
+    pub(super) was_client: bool,
     pub(super) allowance: Allowance,
     pub(super) held_region: bool,
+    pub(super) earliest_timeout: Option<Duration>,
 }
 
 impl PendingRead {
@@ -44,9 +47,12 @@ impl PendingRead {
         }
     }
 
+    fn client(&self) -> Option<(usize, usize)> {
+        self.was_client.then_some(self.process)
+    }
+
     pub(super) fn on_client(&self, slot: Option<usize>) -> bool {
-        self.client
-            .is_some_and(|(reader, _)| slot.is_none_or(|s| s == reader))
+        self.was_client && slot.is_none_or(|s| s == self.process.0)
     }
 
     pub(super) fn resolve(&self, model: &Model) -> Option<ReadWindow<'_>> {
@@ -60,7 +66,7 @@ impl PendingRead {
             ReadRequest::Path(asked) | ReadRequest::Canceled(asked) => {
                 // KnownFiles can retain a larger version since the client began.
                 // StartRead reserves its output before a precondition retry.
-                let from = self.client.map_or(self.started, |(_, built)| built);
+                let from = self.client().map_or(self.started, |(_, built)| built);
                 model
                     .contents_during(self.file, from, self.through)
                     .filter_map(|content| {
@@ -158,6 +164,77 @@ impl<'a> ReadWindow<'a> {
             && (boundary - self.range.start).is_multiple_of(Self::WINDOW)
     }
 
+    fn blocks(&self) -> Range<u64> {
+        self.range.start / BLOCK_SIZE_U64..self.range.end.div_ceil(BLOCK_SIZE_U64)
+    }
+
+    fn can_time_out(&self, content: Content, now: Duration) -> bool {
+        self.content == content
+            && !self.range.is_empty()
+            && self
+                .read
+                .earliest_timeout
+                .is_some_and(|deadline| deadline <= now)
+    }
+
+    // GetQueue can chain adjacent GETs. Only the highest one sends the merged
+    // request. Each lower reader can time out and retry once without a merge.
+    pub(super) fn merge_timeout_retries(
+        reads: &[Self],
+        content: Content,
+        block: u64,
+        now: Duration,
+        max_merge_blocks: u64,
+    ) -> usize {
+        if max_merge_blocks <= 1 {
+            return 0;
+        }
+        let mut retries = 0;
+        for window in reads {
+            if !window.can_time_out(content, now) || !window.blocks().contains(&block) {
+                continue;
+            }
+            let read = window.read;
+            if reads.iter().any(|other| {
+                let peer = other.read;
+                let higher = other.blocks();
+                !std::ptr::eq(read, peer)
+                    && peer.process == read.process
+                    && peer.started <= read.through
+                    && read.started <= peer.through
+                    && other.can_time_out(content, now)
+                    && higher.end > block + 1
+                    && higher.start < block + max_merge_blocks
+            }) {
+                retries += 1 + usize::from(window.is_shared_window_boundary(block));
+            }
+        }
+        retries
+    }
+
+    // A timeout can replace one stalled claim per block in each read window.
+    // The first reader cannot wait unless another read overlaps it.
+    pub(super) fn timeout_retries(
+        reads: &[Self],
+        content: Content,
+        block: u64,
+        now: Duration,
+    ) -> usize {
+        let mut through = None;
+        let mut retries = 0;
+        for window in reads {
+            let read = window.read;
+            if !window.can_time_out(content, now) || !window.blocks().contains(&block) {
+                continue;
+            }
+            if through.is_some_and(|end| end >= read.started) {
+                retries += 1 + usize::from(window.is_shared_window_boundary(block));
+            }
+            through = Some(through.unwrap_or(0).max(read.through));
+        }
+        retries
+    }
+
     pub(super) fn permitted_gets(&self, content: Content, block: u64) -> usize {
         if self.content != content {
             return 0;
@@ -183,11 +260,11 @@ impl<'a> ReadWindow<'a> {
     }
 
     pub(super) fn check_heap_output(&mut self, previous: &mut [Self], region: u64) {
-        let Some(client) = self.read.client else {
+        let Some(client) = self.read.client() else {
             return;
         };
         let step = self.read.started;
-        let active = |r: &Self| r.read.client == Some(client) && r.read.through >= step;
+        let active = |r: &Self| r.read.client() == Some(client) && r.read.through >= step;
         let mut in_use = 0u64;
         let mut max_need = self.output;
         let mut bytes = 0u64;
@@ -198,7 +275,7 @@ impl<'a> ReadWindow<'a> {
         for r in previous
             .iter()
             .chain(std::iter::once(&*self))
-            .filter(|r| r.read.client == Some(client))
+            .filter(|r| r.read.client() == Some(client))
         {
             let staged = r.staged_blocks.saturating_mul(BLOCK_SIZE_U64);
             bytes = bytes.saturating_add(r.total_output).saturating_add(staged);

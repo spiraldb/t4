@@ -588,7 +588,7 @@ fn spawned_read_witnesses_the_first_window_before_a_stream_precondition() {
                 action: SpawnAction::Read(ScenarioRead::new(0, None)),
             },
         );
-        run.wait_for_held_get(1);
+        run.wait_for_held_gets(1, 1);
         run.apply(4, &write(4096));
         run.apply(5, &Join);
         assert_eq!(run.witnessed(1, 0), 1);
