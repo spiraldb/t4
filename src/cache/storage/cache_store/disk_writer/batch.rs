@@ -191,8 +191,10 @@ impl Tiers {
                 break;
             }
             let mut victims: Vec<_> = victims
-                .into_iter()
-                .filter_map(|chunk| files.pin_chunk_for_eviction(chunk))
+                .iter()
+                .enumerate()
+                .filter(|(i, chunk)| !victims[..*i].contains(chunk))
+                .filter_map(|(_, &chunk)| files.pin_chunk_for_eviction(chunk))
                 .collect();
             skipped
                 .pending
