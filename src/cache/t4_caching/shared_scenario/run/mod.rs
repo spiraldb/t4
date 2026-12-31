@@ -519,6 +519,7 @@ impl<'s> ScenarioRun<'s> {
         let builder = builder
             .with_log_file(format!("cache{}.log", self.files[0]))
             .with_memory_capacity(settings.memory_blocks * BLOCK_SIZE_U64)
+            .with_zero_copy_min_bytes(settings.zero_copy_min_bytes)
             .with_network_rate(
                 settings.network_blocks * BLOCK_SIZE_U64,
                 Duration::from_secs(1),

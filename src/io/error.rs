@@ -1,11 +1,17 @@
 use std::fmt;
 
+/// The result of a cache operation that can return an [`Error`].
 pub type Result<T> = std::result::Result<T, Error>;
 
+/// An error from a cache operation.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum Error {
+    /// An I/O operation failed. [`std::error::Error::source`] returns the original error.
     Io(std::io::Error),
+    /// The requested byte range falls outside the file.
     RangeOutOfBounds,
+    /// An argument is invalid. The message explains why.
     InvalidArgument(&'static str),
     /// Another cache, in this process or another, owns a cache file.
     Busy,
@@ -22,7 +28,14 @@ impl fmt::Display for Error {
     }
 }
 
-impl std::error::Error for Error {}
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(err) => Some(err),
+            Self::RangeOutOfBounds | Self::InvalidArgument(_) | Self::Busy => None,
+        }
+    }
+}
 
 impl From<std::io::Error> for Error {
     fn from(value: std::io::Error) -> Self {
@@ -74,14 +87,43 @@ impl Error {
 }
 
 #[cfg(test)]
-#[cfg(any(feature = "simulation", feature = "shuttle"))]
 mod tests {
-    use std::io::ErrorKind;
+    use std::error::Error as _;
 
     use super::Error;
 
     #[test]
+    fn io_error_exposes_its_source_and_message() {
+        let error = Error::Io(std::io::Error::other("read failed"));
+        let source = error
+            .source()
+            .unwrap()
+            .downcast_ref::<std::io::Error>()
+            .unwrap();
+        assert_eq!(source.to_string(), "read failed");
+        assert_eq!(error.to_string(), "io error: read failed");
+    }
+
+    #[test]
+    fn cache_errors_have_messages_without_sources() {
+        for (error, message) in [
+            (Error::RangeOutOfBounds, "requested range is out of bounds"),
+            (
+                Error::InvalidArgument("zero size"),
+                "invalid argument: zero size",
+            ),
+            (Error::Busy, "a cache file is owned by another cache"),
+        ] {
+            assert!(error.source().is_none());
+            assert_eq!(error.to_string(), message);
+        }
+    }
+
+    #[cfg(any(feature = "simulation", feature = "shuttle"))]
+    #[test]
     fn raw_os_error_preserves_distinct_error_kinds_across_round_trip() {
+        use std::io::ErrorKind;
+
         for kind in [
             ErrorKind::NotFound,
             ErrorKind::PermissionDenied,

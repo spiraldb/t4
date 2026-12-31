@@ -50,6 +50,7 @@ use t4_models::ByteScript;
 use t4_models::FileSize;
 use t4_models::ObjectContent;
 use t4_models::PageAlignment;
+use t4_models::TierConfig;
 
 use super::PropertyBudget;
 
@@ -242,6 +243,7 @@ enum RemoteOp {
 
 #[derive(Clone, Debug)]
 struct RemoteScenario {
+    zero_copy_min_bytes: usize,
     memory_blocks: u64,
     #[cfg(unix)]
     disk_blocks: Option<u64>,
@@ -275,7 +277,10 @@ impl RemoteScenario {
 impl<'a> Arbitrary<'a> for RemoteScenario {
     fn arbitrary(u: &mut Unstructured<'a>) -> arbitrary::Result<Self> {
         // Small memory pools (1 or 2 blocks) force CallerPins copy fallback and disk spillover.
-        let memory_blocks = u.int_in_range(1u64..=2)?;
+        // The byte's spare bits pick the threshold, so that old seeds keep their operations.
+        let memory = u.arbitrary::<u8>()?;
+        let memory_blocks = 1 + u64::from(memory % 2);
+        let zero_copy_min_bytes = TierConfig::ZERO_COPY_THRESHOLDS[usize::from((memory >> 1) % 8)];
         let disk_blocks = if u.arbitrary()? {
             Some(u.int_in_range(2u64..=4)?)
         } else {
@@ -414,6 +419,7 @@ impl<'a> Arbitrary<'a> for RemoteScenario {
         }
 
         Ok(Self {
+            zero_copy_min_bytes,
             memory_blocks,
             #[cfg(unix)]
             disk_blocks,
@@ -632,6 +638,7 @@ impl RemoteHarness {
     ) -> t4::RemoteCacheBuilder {
         let mut builder = RemoteCache::builder(source)
             .with_memory_capacity(scenario.memory_blocks * BLOCK_SIZE)
+            .with_zero_copy_min_bytes(scenario.zero_copy_min_bytes)
             .with_direct_io(false);
         if let Some(limit) = scenario.max_paths {
             builder = builder.with_max_tracked_paths(limit);

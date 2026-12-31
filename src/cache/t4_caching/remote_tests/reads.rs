@@ -832,6 +832,7 @@ fn healthy_large_gets_survive_a_footer_burst_and_both_sizes_race_on_stalls() {
     let cache = source
         .builder()
         .with_simulation(&sim)
+        .with_read_policy(RaceStragglers::default())
         .with_placement_policy(|sizes| FixedPlacementPolicy::new(sizes, Admit::Discard))
         .build()
         .unwrap();

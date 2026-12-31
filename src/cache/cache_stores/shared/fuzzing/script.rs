@@ -33,14 +33,14 @@ pub enum FuzzedHello {
 /// Each frame is well formed; most aren't where the protocol allows them. A fetch's bytes are its
 /// true bytes where the client knows the fetch, as a shared file's must be.
 ///
-/// `Read` is the width of a read's number. A byte names at most the 256 reads a session may
-/// have open, so a script that opens one more takes `FuzzedStep<u16>`.
+/// A read's number is wider than a byte, so that a script can open one read more than the 256
+/// a session may have open.
 #[derive(Clone, Debug)]
-pub enum FuzzedStep<Read = u8> {
-    Batch(Vec<FuzzedStep<Read>>),
+pub enum FuzzedStep {
+    Batch(Vec<FuzzedStep>),
     /// `count` `Abandon` frames in one write: 2,048 queued frames stall a session's inbox.
     Burst {
-        read: Read,
+        read: u16,
         fetch: u8,
         count: u16,
     },
@@ -53,7 +53,7 @@ pub enum FuzzedStep<Read = u8> {
     ForgetAllPaths,
     StartRead {
         call: u8,
-        read: Read,
+        read: u16,
         path: FuzzedPath,
         /// The file's own unless set.
         e_tag: Option<String>,
@@ -64,40 +64,40 @@ pub enum FuzzedStep<Read = u8> {
     },
     TakeGets {
         call: u8,
-        read: Read,
+        read: u16,
         plan: ReadPlan,
     },
     /// `len` bytes, or the rest of the fetch.
     Land {
-        read: Read,
+        read: u16,
         fetch: u8,
         len: Option<u32>,
     },
     LandStaged {
-        read: Read,
+        read: u16,
         fetch: u8,
         len: Option<u32>,
         staged: FuzzedSpan,
     },
     Commit {
         call: u8,
-        read: Read,
+        read: u16,
         fetch: u8,
     },
     Abandon {
-        read: Read,
+        read: u16,
         fetch: u8,
     },
     Oversized {
         call: u8,
-        read: Read,
+        read: u16,
     },
     Finish {
         call: u8,
-        read: Read,
+        read: u16,
     },
     EndRead {
-        read: Read,
+        read: u16,
     },
     KnownSize {
         call: u8,
@@ -131,15 +131,29 @@ pub enum FuzzedStep<Read = u8> {
     /// read of `file` if none, then its plans, its fetches (`staged` in the region, if any) and
     /// their commits, its finish, and its end.
     Proceed {
-        read: Read,
+        read: u16,
         file: u8,
         staged: bool,
     },
 }
 
-impl<Read: Copy> FuzzedStep<Read> {
+impl FuzzedStep {
+    /// Reads the first shared file's first byte into no span.
+    pub(in crate::cache) fn start_read(call: u8, read: u16) -> Self {
+        Self::StartRead {
+            call,
+            read,
+            path: FuzzedPath::Picked(0),
+            e_tag: None,
+            size: None,
+            range: 0..1,
+            intent: None,
+            output: None,
+        }
+    }
+
     /// On a fresh read, wait for the fetch plan before the three frames share a write.
-    pub(in crate::cache) fn oversized_during_fetch(call: u8, read: Read) -> [Self; 4] {
+    pub(in crate::cache) fn oversized_during_fetch(call: u8, read: u16) -> [Self; 4] {
         let proceed = Self::Proceed {
             read,
             file: 0,

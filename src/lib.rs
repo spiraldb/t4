@@ -12,6 +12,7 @@ mod io;
 #[cfg(feature = "simulation")]
 pub mod sim;
 
+#[cfg(all(test, any(unix, feature = "simulation", feature = "shuttle")))]
 use std::num::NonZeroU32;
 
 pub use cache::CacheBuilder;
@@ -71,20 +72,24 @@ pub mod __fuzz {
     pub use crate::cache::SharedSettings;
 }
 
+/// The size of a cache page in bytes.
 #[cfg_attr(verus_only, verus_verify)]
 pub const PAGE_SIZE: usize = 4096;
 
+#[cfg(any(test, verus_only))]
 #[cfg_attr(verus_only, verus_verify)]
 #[expect(
     clippy::cast_possible_truncation,
     reason = "The fixed page and block sizes fit the destination type."
 )]
-pub const PAGE_SIZE_U32: u32 = PAGE_SIZE as u32;
+const PAGE_SIZE_U32: u32 = PAGE_SIZE as u32;
 
+/// The size of a cache page in bytes as a `u64`.
 #[cfg_attr(verus_only, verus_verify)]
 pub const PAGE_SIZE_U64: u64 = PAGE_SIZE as u64;
 
-pub const PAGE_SIZE_NZ_U32: NonZeroU32 = match NonZeroU32::new(PAGE_SIZE_U32) {
+#[cfg(all(test, any(unix, feature = "simulation", feature = "shuttle")))]
+const PAGE_SIZE_NZ_U32: NonZeroU32 = match NonZeroU32::new(PAGE_SIZE_U32) {
     Some(value) => value,
     None => panic!("PAGE_SIZE must be non-zero"),
 };
