@@ -72,8 +72,16 @@ use t4_models::StoreErrorKind;
 use t4_models::assert_same_bytes;
 use t4_models::store_error_kind;
 
+#[path = "store_transparency/deletes.rs"]
+mod deletes;
+use deletes::DeleteFault;
+use deletes::Deletes;
+
 #[path = "store_transparency/provenance.rs"]
 mod provenance;
+#[path = "store_transparency/requests.rs"]
+mod requests;
+use requests::RequestMarker;
 
 /// Two siblings and a similar directory name exercise prefix and capacity limits.
 #[derive(Arbitrary, Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -240,6 +248,10 @@ enum Read {
 
 #[derive(Arbitrary, Clone, Debug)]
 enum Write {
+    Invalidate {
+        name: ObjectName,
+    },
+    InvalidateAll,
     PutOverPieceLimit {
         name: ObjectName,
     },
@@ -247,6 +259,9 @@ enum Write {
         #[ephyra(gen = gens::vec(any::<ObjectName>()).len(2..=5))]
         names: Vec<ObjectName>,
         inject_input_error: bool,
+        fault: DeleteFault,
+        #[ephyra(gen = gens::bool_with(0.01))]
+        overflow: bool,
         #[ephyra(gen = gens::option(gens::int(0usize..=3)))]
         drop_after: Option<usize>,
     },
@@ -406,8 +421,26 @@ impl VersionedMemory {
         format!("v{seq}")
     }
 
+    // InMemory splits conditions on every comma. Translate our generated tags
+    // at its boundary so that the reference uses its native numeric conditions.
+    fn expose(tag: &mut Option<String>) {
+        if let Some(raw) = tag {
+            let seq = raw.trim_matches('"').parse::<usize>().unwrap();
+            if seq.is_multiple_of(2) {
+                *raw = format!("\"v1,{seq}\"");
+            }
+        }
+    }
+
+    fn native(tag: &mut Option<String>) {
+        if let Some(raw) = tag {
+            *raw = raw.replace("\"v1,", "\"");
+        }
+    }
+
     fn committed(mut result: PutResult) -> PutResult {
         result.version = Some(Self::version(result.e_tag.as_deref()));
+        Self::expose(&mut result.e_tag);
         result
     }
 }
@@ -424,8 +457,11 @@ impl ObjectStore for VersionedMemory {
         &self,
         path: &Path,
         data: PutPayload,
-        options: PutOptions,
+        mut options: PutOptions,
     ) -> object_store::Result<PutResult> {
+        if let PutMode::Update(update) = &mut options.mode {
+            Self::native(&mut update.e_tag);
+        }
         self.0
             .put_opts(path, data, options)
             .await
@@ -444,8 +480,12 @@ impl ObjectStore for VersionedMemory {
     }
 
     async fn get_opts(&self, path: &Path, options: GetOptions) -> object_store::Result<GetResult> {
+        let mut options = options;
+        Self::native(&mut options.if_match);
+        Self::native(&mut options.if_none_match);
         let mut result = self.0.get_opts(path, options).await?;
         result.meta.version = Some(Self::version(result.meta.e_tag.as_deref()));
+        Self::expose(&mut result.meta.e_tag);
         Ok(result)
     }
 
@@ -466,11 +506,21 @@ impl ObjectStore for VersionedMemory {
 
     // InMemory never sets version. The default list_with_offset filters this stream.
     fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
-        self.0.list(prefix)
+        self.0
+            .list(prefix)
+            .map_ok(|mut meta| {
+                Self::expose(&mut meta.e_tag);
+                meta
+            })
+            .boxed()
     }
 
     async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<ListResult> {
-        self.0.list_with_delimiter(prefix).await
+        let mut result = self.0.list_with_delimiter(prefix).await?;
+        for meta in &mut result.objects {
+            Self::expose(&mut meta.e_tag);
+        }
+        Ok(result)
     }
 
     async fn copy_opts(
@@ -481,12 +531,6 @@ impl ObjectStore for VersionedMemory {
     ) -> object_store::Result<()> {
         self.0.copy_opts(from, to, options).await
     }
-}
-
-#[derive(Debug, Default)]
-struct Deletes {
-    started: Vec<Path>,
-    deleted: Vec<Path>,
 }
 
 /// Records each object that a get or a HEAD asks for, along with its observed ETag or
@@ -659,14 +703,7 @@ impl ObjectStore for RecordedStore {
         &self,
         paths: BoxStream<'static, object_store::Result<Path>>,
     ) -> BoxStream<'static, object_store::Result<Path>> {
-        let started = Arc::clone(&self.deletes);
-        let deleted = Arc::clone(&self.deletes);
-        let paths =
-            paths.inspect_ok(move |path| started.lock().unwrap().started.push(path.clone()));
-        self.memory
-            .delete_stream(paths.boxed())
-            .inspect_ok(move |path| deleted.lock().unwrap().deleted.push(path.clone()))
-            .boxed()
+        self.delete_results(paths)
     }
 
     fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
@@ -985,17 +1022,19 @@ impl CachedStore {
                     StoreErrorKind::Precondition => event.options.if_match.as_deref(),
                     _ => None,
                 };
-                let compatible = condition.map(str::trim).is_some_and(|tag| {
-                    !tag.is_empty() && tag != "*" && !tag.contains(',') && !tag.starts_with("W/")
-                }) && current.iter().chain(self.superseded.get(&name)).any(
-                    |meta| {
-                        tag == meta.e_tag.as_deref()
-                            && event
-                                .options
-                                .check_preconditions(meta)
-                                .is_err_and(|err| store_error_kind!(&err) == kind)
-                    },
-                );
+                // Every fixture tag has one pair of quotes, even if it contains a comma.
+                let compatible = condition.is_some_and(|value| {
+                    value.matches('"').count() == 2
+                        && current
+                            .iter()
+                            .chain(self.superseded.get(&name))
+                            .any(|meta| tag == meta.e_tag.as_deref())
+                        && match kind {
+                            StoreErrorKind::NotModified => tag == Some(value),
+                            StoreErrorKind::Precondition => tag != Some(value),
+                            _ => false,
+                        }
+                });
                 if compatible {
                     self.provenance.bump_observation(name);
                 } else {
@@ -1084,6 +1123,7 @@ impl CachedStore {
                     self.versions.contains_key(&(name, handle_etag.clone())),
                     "open_listed returned unknown version ({name:?}, {handle_etag})"
                 );
+                ephyra::classify(handle_etag.contains(','), "quoted comma listed handle");
                 self.provenance.open_listed(name, handle_etag.clone());
                 self.check_handle_memory_probe(&handle, name, &handle_etag, 0..PAGE_SIZE);
                 if self.retained_handles.len() >= 4 {
@@ -1130,52 +1170,28 @@ impl CachedStore {
                 assert_eq!(self.cache().known_size(&name.path()).await, None);
                 self.assert_at_rest();
             }
+            &Write::Invalidate { name } => {
+                self.cache().invalidate(&name.path()).await;
+                self.check_invalidated(name).await;
+                ephyra::label("invalidate");
+            }
+            Write::InvalidateAll => {
+                self.cache().invalidate_all().await;
+                self.provenance.clear();
+                for name in ObjectName::ALL {
+                    self.check_invalidated(name).await;
+                }
+                ephyra::label("invalidate all");
+            }
             Write::DeleteStream {
                 names,
                 inject_input_error,
                 drop_after,
+                fault,
+                overflow,
             } => {
-                *self.store.deletes.lock().unwrap() = Deletes::default();
-                let mut paths: Vec<_> = names.iter().map(|name| Ok(name.path())).collect();
-                if *inject_input_error {
-                    paths.insert(
-                        1,
-                        Err(Error::Generic {
-                            store: "input",
-                            source: "delete input".into(),
-                        }),
-                    );
-                }
-                let count = drop_after.unwrap_or(paths.len()).min(paths.len());
-                let expected: Vec<_> = paths
-                    .iter()
-                    .take(count)
-                    .filter_map(|path| path.as_ref().ok().cloned())
-                    .collect();
-                let mut results = self.cache().delete_stream(stream::iter(paths).boxed());
-                for i in 0..count {
-                    let result = results.next().await.expect("one result per input");
-                    if *inject_input_error && i == 1 {
-                        assert!(matches!(result, Err(Error::Generic { store: "input", .. })));
-                    } else {
-                        assert_eq!(
-                            result.unwrap(),
-                            names[i - usize::from(*inject_input_error && i > 1)].path()
-                        );
-                    }
-                }
-                if drop_after.is_none() {
-                    assert!(results.next().await.is_none());
-                }
-                drop(results);
-                let deletes = std::mem::take(&mut *self.store.deletes.lock().unwrap());
-                assert_eq!(deletes.started, expected);
-                assert_eq!(deletes.deleted, expected);
-                for path in expected {
-                    self.provenance
-                        .invalidate(ObjectName::from_path(&path).unwrap());
-                    self.reference.delete(&path).await.unwrap();
-                }
+                self.delete_stream(names, *inject_input_error, *drop_after, *fault, *overflow)
+                    .await;
             }
             &Write::Put { name, .. } | &Write::PutMultipart { name, .. } => {
                 let path = name.path();
@@ -1211,6 +1227,11 @@ impl CachedStore {
                     let expected = Self::submit(&self.reference, &path, &pieces, mode, attrs).await;
                     self.provenance.invalidate(name);
                     if let Some((expected, actual)) = Self::both_succeed(expected, actual) {
+                        ephyra::classify(
+                            self.shape.staging_limit().is_some()
+                                && actual.e_tag.as_ref().is_some_and(|tag| tag.contains(',')),
+                            "quoted comma PUT with write-through",
+                        );
                         assert_eq!(actual.e_tag, expected.e_tag);
                         assert_eq!(actual.version, expected.version);
                     }
@@ -1250,6 +1271,17 @@ impl CachedStore {
             }
         }
         self.finish_write_accounting(before).await;
+    }
+
+    async fn check_invalidated(&mut self, name: ObjectName) {
+        self.provenance.invalidate(name);
+        assert_eq!(self.cache().known_size(&name.path()).await, None);
+        for pin in self.retained_handles.iter().filter(|pin| pin.name == name) {
+            ephyra::label("invalidate retained handle");
+            for offset in (0..pin.handle.meta().size).step_by(BLOCK_SIZE as usize) {
+                assert!(pin.handle.try_read_memory(offset..offset + 1).is_none());
+            }
+        }
     }
 
     fn poll_n_times<F: Future>(future: F, polls: u8) -> Option<F::Output> {
@@ -1541,11 +1573,12 @@ impl CachedStore {
         polls: Option<u8>,
     ) {
         let path = name.path();
-        let options = GetOptions {
+        let mut options = GetOptions {
             range: range.into(),
             head,
             ..self.conditional(name, condition).await
         };
+        let marker = RequestMarker::attach(name, &mut options);
         // Only a zero-request hit from Listed(current_etag) can lack attributes (decision 11).
         let current = self.stored(name).await;
         let current_etag = current.as_ref().and_then(|meta| meta.e_tag.as_ref());
@@ -1609,6 +1642,14 @@ impl CachedStore {
             }
         })
         .await;
+        RequestMarker::check(
+            marker.as_ref(),
+            &self.store.gets.lock().unwrap(),
+            self.provenance.entries.get(&path),
+            head,
+            condition.is_none(),
+            requires_head,
+        );
         if verified && !requires_head {
             self.assert_no_head();
         }

@@ -20,7 +20,7 @@ impl SharedScenario {
 
 impl<'a> Arbitrary<'a> for SharedScenario {
     fn arbitrary(u: &mut Unstructured<'a>) -> arbitrary::Result<Self> {
-        Self::decode(u, 51)
+        Self::decode(u, 55)
     }
 }
 
@@ -275,6 +275,21 @@ impl SharedScenario {
                     }
                 }
             }
+            51 => Invalidate {
+                process,
+                file: u.choose_index(Self::FILES)?,
+            },
+            52 => InvalidateAll { process },
+            53 => Spawn {
+                process,
+                action: SpawnAction::Invalidate {
+                    file: u.choose_index(Self::FILES)?,
+                },
+            },
+            54 => Spawn {
+                process,
+                action: SpawnAction::InvalidateAll,
+            },
             _ => Settle,
         })
     }

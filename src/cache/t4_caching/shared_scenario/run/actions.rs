@@ -97,7 +97,10 @@ impl ScenarioRun<'_> {
         .unwrap();
         let retirement = match &action {
             SpawnAction::ForgetUnsynced { .. } => Retirement::Forget,
-            SpawnAction::Write { .. } | SpawnAction::List { .. } => Retirement::Mutation,
+            SpawnAction::Invalidate { .. }
+            | SpawnAction::InvalidateAll
+            | SpawnAction::Write { .. }
+            | SpawnAction::List { .. } => Retirement::Mutation,
             _ => Retirement::None,
         };
         if !matches!(retirement, Retirement::None) {
@@ -145,6 +148,7 @@ impl ScenarioRun<'_> {
             concurrent: spawn || !self.spawned.is_empty(),
             flush,
             started: step,
+            first_kill: None,
             witnessed,
             current,
             floor,
@@ -212,8 +216,10 @@ impl ScenarioRun<'_> {
     )]
     fn complete(&mut self, start: ActionStart, outcome: Outcome, completed: usize) {
         self.finish_flush(&start.flush);
-        if matches!(outcome, Outcome::Rejected { .. } | Outcome::Write(_))
-            || matches!(outcome, Outcome::Forget { connected, .. } if connected || start.connected)
+        if matches!(
+            outcome,
+            Outcome::Rejected { .. } | Outcome::Write(_) | Outcome::Invalidate { .. }
+        ) || matches!(outcome, Outcome::Forget { connected, .. } if connected || start.connected)
             || matches!(&outcome, Outcome::List(objects) if !objects.is_empty())
         {
             // A live sender can reconnect, disconnect, or drop before Join observes its result.
@@ -229,7 +235,6 @@ impl ScenarioRun<'_> {
             size_pending,
             connected,
             owner,
-            barrier,
             ..
         } = start;
         if let Outcome::Read(read, answer) = outcome {
@@ -256,7 +261,7 @@ impl ScenarioRun<'_> {
             } else if self.settings.on_disk {
                 self.allow_uncached(started, |_| true);
             }
-            self.finish_shutdown(slot, barrier.unwrap(), result, client);
+            self.finish_shutdown(slot, start.barrier.unwrap(), result, client);
             self.disruptions.push((started, Self::ALL_FILES));
             return;
         }
@@ -264,15 +269,14 @@ impl ScenarioRun<'_> {
         let flush = &start.flush;
         let mut listed = Vec::new();
         match &outcome {
-            Outcome::Forget { file, all, .. } => {
+            Outcome::Invalidate { affected, .. } | Outcome::Forget { affected, .. } => {
                 if flush.was_client {
-                    let files = (0..Model::FILES).filter(|index| *all || index == file);
+                    let files = (0..Model::FILES).filter(|&index| affected[index]);
                     self.note_client_paths(flush, started, completed, concurrent, files, true);
                 } else {
-                    let affected = std::array::from_fn(|i| *all || i == *file);
                     self.allow_uncached(started, |read| affected[read.file]);
                     self.disruptions
-                        .push((completed + usize::from(concurrent), affected));
+                        .push((completed + usize::from(concurrent), *affected));
                 }
             }
             Outcome::Write(file) => {
@@ -306,6 +310,19 @@ impl ScenarioRun<'_> {
             }
             _ => {}
         }
+        if let Outcome::Invalidate {
+            affected,
+            confirmed,
+        } = outcome
+        {
+            self.finish_invalidation(
+                &start,
+                completed,
+                Model::invalidation_floors(current, affected),
+                confirmed,
+            );
+            return;
+        }
         if self.process(slot).is_none_or(|proc| proc.built != built) {
             return;
         }
@@ -313,7 +330,7 @@ impl ScenarioRun<'_> {
         let proc = self.slots[slot].process.as_mut().unwrap();
         let mut retired = [0; Model::FILES];
         match outcome {
-            Outcome::Read(..) => unreachable!(),
+            Outcome::Read(..) | Outcome::Invalidate { .. } => unreachable!(),
             Outcome::InvalidPinnedRange => return,
             Outcome::Rejected { .. } => {
                 proc.unsynced = true;
@@ -325,10 +342,10 @@ impl ScenarioRun<'_> {
                     assert_eq!(size, None);
                 }
             }
-            Outcome::Forget { file, all, .. } => {
+            Outcome::Forget { affected, .. } => {
                 proc.unsynced = true;
                 for (index, step) in current.into_iter().enumerate() {
-                    if all || file == index {
+                    if affected[index] {
                         proc.pending[index] = proc.pending[index].max(step);
                     }
                 }

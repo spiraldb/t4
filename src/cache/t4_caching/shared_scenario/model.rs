@@ -259,6 +259,15 @@ impl Model {
         })
     }
 
+    // An invalidation does not change the backing object. A refill can fetch the
+    // version at entry or any later write, even if that write finishes before Join.
+    pub(super) fn invalidation_floors(
+        current: [usize; Self::FILES],
+        affected: [bool; Self::FILES],
+    ) -> [usize; Self::FILES] {
+        std::array::from_fn(|i| if affected[i] { current[i] } else { 0 })
+    }
+
     pub(super) fn retire(&mut self, floors: [usize; Self::FILES]) {
         for (floor, new) in self.retired_before.iter_mut().zip(floors) {
             *floor = (*floor).max(new);

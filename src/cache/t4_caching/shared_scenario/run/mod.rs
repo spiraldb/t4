@@ -213,6 +213,7 @@ enum Retirement {
 }
 
 struct ActionStart {
+    first_kill: Option<usize>,
     flush: Flush,
     current: [usize; Model::FILES],
     floor: usize,
@@ -1102,6 +1103,39 @@ impl ScenarioRun<'_> {
         // A warm HEAD only waits for its own snapshot. A duplicate can skip an unrelated forget.
         if !flush.was_client || !duplicate {
             self.slots[slot].process.as_mut().unwrap().pending[file] = version;
+            self.confirm(slot);
+        }
+    }
+
+    fn finish_invalidation(
+        &mut self,
+        start: &ActionStart,
+        completed: usize,
+        floors: [usize; Model::FILES],
+        confirmed: bool,
+    ) {
+        let slot = start.flush.slot;
+        // A receipt before Kill survives the owner. A call across Kill can reach
+        // an abandoned log, so its receipt alone proves no durable floor.
+        if confirmed && start.first_kill.is_none_or(|kill| completed < kill) {
+            self.model.retire(floors);
+        }
+        let Some(proc) = self.slots[slot]
+            .process
+            .as_mut()
+            .filter(|p| p.built == start.flush.built)
+        else {
+            return;
+        };
+        for (file, floor) in floors.into_iter().enumerate() {
+            proc.witnessed[file] = proc.witnessed[file].max(floor);
+            // A sibling can refill the outbox after the old owner replies.
+            // Its next receipt proves nothing about a call across Kill.
+            if !confirmed && start.first_kill.is_none() {
+                proc.pending[file] = proc.pending[file].max(floor);
+            }
+        }
+        if !start.concurrent {
             self.confirm(slot);
         }
     }
