@@ -853,12 +853,8 @@ impl ObjectStore for T4Caching {
             let result = if tagged {
                 let extensions = Extensions::new();
                 let reader = ObjectRead::new(&self.backend, &file, &extensions, None);
-                coalesce_ranges(
-                    &clamped,
-                    |merged| reader.read_pinned(merged),
-                    OBJECT_STORE_COALESCE_DEFAULT,
-                )
-                .await
+                // The cache combines block requests. Only merge overlapping or adjacent spans here.
+                coalesce_ranges(&clamped, |merged| reader.read_pinned(merged), 0).await
             } else {
                 let observed_version = OnceLock::new();
                 coalesce_ranges(
