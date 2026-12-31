@@ -119,9 +119,11 @@ pub(super) fn new_backend(
 
 #[cfg(test)]
 mod tests {
+    use std::num::NonZeroU32;
+
     use super::*;
     use crate::io::error as io_error;
-    use crate::io::sync::mpsc;
+    use crate::io::io_worker::IoWorker;
 
     #[test]
     fn selects_uring_on_supported_host() {
@@ -130,11 +132,20 @@ mod tests {
     }
 
     #[test]
-    fn backend_clamps_queue_depth_to_reserved_uring_capacity() {
-        let (_tx, rx) = mpsc::channel();
-        let (mut backend, _wake) =
-            new_backend(vec![tempfile::tempfile().unwrap().into()], u32::MAX, rx).unwrap();
-        assert_eq!(backend.max_batch_ops(), 32_767);
+    fn worker_reports_the_depth_after_reserving_the_uring_wake_slot() {
+        for (requested, expected) in [
+            (3, 3),
+            (32_767, 32_767),
+            (32_768, 32_767),
+            (u32::MAX, 32_767),
+        ] {
+            let worker = IoWorker::new(
+                NonZeroU32::new(requested).unwrap(),
+                vec![tempfile::tempfile().unwrap().into()],
+            )
+            .unwrap();
+            assert_eq!(worker.queue_depth().get(), expected);
+        }
     }
 
     #[test]

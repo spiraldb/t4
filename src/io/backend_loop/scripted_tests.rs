@@ -191,7 +191,7 @@ fn abort_orders_short_reads_by_original_request_even_after_resubmission() {
                 backend.submit_requests().unwrap();
             }
             let mut done = Vec::new();
-            backend.abort_all(Error::worker_disconnected(), &mut done);
+            backend.abort_all(Error::worker_disconnected, &mut done);
             let order: Vec<_> = done
                 .iter()
                 .map(DeferredCompletion::submission_seq)

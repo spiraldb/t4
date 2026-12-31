@@ -134,13 +134,13 @@ impl IoWorker {
             return Err(Error::InvalidArgument("an I/O worker needs a file"));
         }
         #[cfg(feature = "simulation")]
-        if files[0].is_simulated() {
+        if files.iter().any(OpenFile::is_simulated) {
             return Self::start_simulated(queue_depth, files);
         }
         #[cfg(any(unix, all(feature = "shuttle", any(test, t4_simulated))))]
         {
             let unlock_on_drop = UnlockOnDrop::share(&files)?;
-            Self::start(queue_depth, unlock_on_drop, move |rx| {
+            Self::start(unlock_on_drop, move |rx| {
                 let backend = new_backend(files, queue_depth.get(), rx)?;
                 #[cfg(not(all(
                     target_os = "linux",
@@ -215,7 +215,6 @@ impl IoWorker {
 
     #[cfg(any(unix, all(feature = "shuttle", any(test, t4_simulated))))]
     fn start<D: IoDriver>(
-        queue_depth: NonZeroU32,
         unlock_on_drop: UnlockOnDrop,
         backend: impl FnOnce(mpsc::Receiver<WorkerRequest>) -> Result<(BackendLoop<D>, SubmissionWake)>
         + Send
@@ -230,7 +229,7 @@ impl IoWorker {
         }
 
         let (tx, rx) = mpsc::channel::<WorkerRequest>();
-        let (init_tx, init_rx) = mpsc::channel::<Result<SubmissionWake>>();
+        let (init_tx, init_rx) = mpsc::channel::<Result<(NonZeroU32, SubmissionWake)>>();
         let unlock = Arc::new(unlock_on_drop);
         let worker_unlock = Arc::clone(&unlock);
         let read_waker = Arc::new(WakerRelay::new("t4-io-waker"));
@@ -250,7 +249,7 @@ impl IoWorker {
                 let _close_waker = CloseRelayOnDrop(worker_waker);
                 let mut backend = match backend(rx) {
                     Ok((backend, wake)) => {
-                        drop(init_tx.send(Ok(wake)));
+                        drop(init_tx.send(Ok((backend.queue_depth(), wake))));
                         backend
                     }
                     Err(err) => {
@@ -266,7 +265,7 @@ impl IoWorker {
             })?;
 
         match init_rx.recv() {
-            Ok(Ok(wake)) => Ok(Self {
+            Ok(Ok((queue_depth, wake))) => Ok(Self {
                 tx,
                 queue_depth,
                 read_waker,
@@ -616,7 +615,7 @@ mod test {
             let file = fs.open_cache_file(&path, false).unwrap();
             file.try_lock().unwrap();
             let unlock = UnlockOnDrop::share(&[file]).unwrap();
-            let worker = IoWorker::start(NonZero::<u32>::MIN, unlock, |rx| {
+            let worker = IoWorker::start(unlock, |rx| {
                 let driver = FatalWaitDriver {
                     slots: 1,
                     untaken: 0,
@@ -806,6 +805,7 @@ mod test {
         TestSchedule::check(|| {
             let io_worker =
                 IoWorker::new(NonZero::new(u32::MAX).unwrap(), scratch_files(1)).unwrap();
+            assert_eq!(io_worker.queue_depth().get(), u32::MAX);
             let start = FilePosition::new(0, 0);
 
             block_on(
@@ -981,7 +981,7 @@ mod test {
             let unlock_on_drop = super::UnlockOnDrop::share(std::slice::from_ref(&file)).unwrap();
 
             let (dropped_tx, dropped_rx) = mpsc::channel();
-            let worker = IoWorker::start(NonZero::new(4).unwrap(), unlock_on_drop, move |rx| {
+            let worker = IoWorker::start(unlock_on_drop, move |rx| {
                 Ok((
                     BackendLoop::new(
                         4,
@@ -1120,7 +1120,7 @@ mod test {
         file.try_lock().unwrap();
         let unlock = super::UnlockOnDrop::share(std::slice::from_ref(&file)).unwrap();
         let (release_tx, release_rx) = mpsc::channel();
-        let worker = IoWorker::start(NonZero::new(2).unwrap(), unlock, move |rx| {
+        let worker = IoWorker::start(unlock, move |rx| {
             Ok((
                 BackendLoop::new(
                     2,

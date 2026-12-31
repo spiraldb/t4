@@ -78,6 +78,8 @@ pub(super) struct UringDriver {
     ring: IoUring,
     bell: Arc<SubmissionBell>,
     wake: WakePoll,
+    // After a fatal error the SQ can contain pointers to released buffers.
+    failed: bool,
     files: Box<[OpenFile]>,
     /// A saturated direct I/O batch can wait without a wake poll.
     all_direct_io: bool,
@@ -103,6 +105,7 @@ impl UringDriver {
             ring,
             bell: Arc::new(SubmissionBell::new()?),
             wake: WakePoll::Idle,
+            failed: false,
             files: files.into_boxed_slice(),
             all_direct_io,
             queue_depth: (queue_depth as usize).min(sq_capacity - 1),
@@ -194,6 +197,18 @@ impl UringDriver {
         })
     }
 
+    fn check_active(&self) -> Result<()> {
+        if self.failed {
+            return Err(Error::worker_disconnected());
+        }
+        Ok(())
+    }
+
+    fn fail(&mut self, err: io::Error) -> Result<()> {
+        self.failed = true;
+        Err(err.into())
+    }
+
     // Only the poll can enter the SQ here. In particular, a failed submit
     // can leave a suffix of user operations that must never reach the kernel.
     fn enter(&mut self, submit_poll: bool) -> Result<()> {
@@ -215,6 +230,7 @@ impl UringDriver {
         submit_poll: bool,
         mut enter: impl FnMut(&IoUring, u32) -> io::Result<usize>,
     ) -> Result<()> {
+        self.check_active()?;
         loop {
             let count = u32::from(submit_poll && self.wake == WakePoll::Queued);
             let result = enter(&self.ring, count);
@@ -232,7 +248,7 @@ impl UringDriver {
                     }
                     return Ok(());
                 }
-                Err(err) => return Err(err.into()),
+                Err(err) => return self.fail(err),
             }
         }
     }
@@ -243,6 +259,7 @@ impl UringDriver {
         request_rx: Option<&mpsc::Receiver<WorkerRequest>>,
         mut submit: impl FnMut(&IoUring, usize) -> io::Result<usize>,
     ) -> Result<()> {
+        self.check_active()?;
         loop {
             let batch = self.unsubmitted();
             if batch == 0 && self.wake != WakePoll::Queued {
@@ -269,10 +286,10 @@ impl UringDriver {
             }
             match result {
                 Ok(0) => {
-                    return Err(Error::Io(io::Error::new(
+                    return self.fail(io::Error::new(
                         io::ErrorKind::WriteZero,
                         "io_uring submitted 0 queued SQEs",
-                    )));
+                    ));
                 }
                 Ok(_) => {}
                 Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
@@ -281,7 +298,7 @@ impl UringDriver {
                     // An armed eventfd poll cannot guarantee progress.
                     if self.ring.completion().is_empty() {
                         if self.in_flight == self.unsubmitted() + self.ready.len() {
-                            return Err(err.into());
+                            return self.fail(err);
                         }
                         if !allow_wait {
                             // The worker flushes deferred completions before it retries this suffix.
@@ -293,7 +310,7 @@ impl UringDriver {
                         self.ready.push_back(event);
                     }
                 }
-                Err(err) => return Err(err.into()),
+                Err(err) => return self.fail(err),
             }
         }
     }
@@ -339,6 +356,7 @@ impl IoDriver for UringDriver {
     }
 
     fn push(&mut self, entry: SubmissionEntry) -> Result<()> {
+        self.check_active()?;
         if self.available_submission_slots() == 0 {
             return Err(Error::Io(io::Error::new(
                 io::ErrorKind::WouldBlock,
@@ -389,6 +407,7 @@ impl IoDriver for UringDriver {
         &mut self,
         request_rx: Option<&mpsc::Receiver<WorkerRequest>>,
     ) -> Result<()> {
+        self.check_active()?;
         let unsubmitted = self.unsubmitted();
         if !self.ready.is_empty()
             || self.in_flight <= unsubmitted
@@ -510,7 +529,6 @@ mod tests {
 
     #[test]
     fn completion_wait_retries_interrupts_and_propagates_fatal_errors() {
-        let mut driver = UringDriver::new(vec![], 2).unwrap();
         for errno in [
             libc::EAGAIN,
             libc::EBUSY,
@@ -518,6 +536,7 @@ mod tests {
             libc::EFAULT,
             libc::EINVAL,
         ] {
+            let mut driver = UringDriver::new(vec![], 2).unwrap();
             let mut errors = [libc::EINTR, errno].into_iter();
             let result = driver.enter_with(false, |_, count| {
                 assert_eq!(count, 0);
@@ -528,7 +547,34 @@ mod tests {
                 result.unwrap();
             } else {
                 assert!(matches!(result, Err(Error::Io(err)) if err.raw_os_error() == Some(errno)));
+                assert!(driver.enter_with(true, |_, _| unreachable!()).is_err());
+                assert!(driver.submit().is_err());
             }
+        }
+    }
+
+    #[test]
+    fn fatal_errors_leave_the_unsubmitted_suffix_untouched() {
+        for failure in [Ok(0), Err(libc::EIO), Err(libc::EBUSY), Err(libc::EAGAIN)] {
+            let mut driver = UringDriver::new(vec![], 2).unwrap();
+            driver.queue_wake_poll();
+            driver.push_nop(1);
+            let result = driver.submit_with(false, None, |_, _| {
+                failure.map_err(io::Error::from_raw_os_error)
+            });
+            assert!(result.is_err());
+            let (_tx, rx) = mpsc::channel();
+            assert!(
+                driver
+                    .submit_with(false, None, |_, _| unreachable!())
+                    .is_err()
+            );
+            assert!(driver.enter_with(true, |_, _| unreachable!()).is_err());
+            assert!(driver.submit().is_err());
+            assert!(driver.submit_or_wait(&rx).is_err());
+            assert!(driver.wait_for_progress(None).is_err());
+            assert!(driver.wait_for_progress(Some(&rx)).is_err());
+            assert_eq!(driver.unsubmitted(), 1);
         }
     }
 
