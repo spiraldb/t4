@@ -138,20 +138,16 @@ impl CacheFiles {
         CacheFileOwner::PAGE + chunks_per_file as u64 * BLOCK_SIZE_U64
     }
 
-    /// No `O_DSYNC`: a kill loses no write already done, and a log of another boot is never
-    /// taken back (`doc/13-persistence.md`). Each build claims the files after replay.
-    /// Only the new base can name their chunks after reuse.
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "Each restored length fits one chunk."
-    )]
-    pub(in crate::cache) fn open(
-        file_system: &FileSystem,
-        files: &[DiskFile],
-        log_file: Option<&Path>,
-        queue_depth: NonZeroU32,
-        direct_io: bool,
-    ) -> Result<Self> {
+    #[cfg(feature = "object-store")]
+    pub(in crate::cache) fn disk_chunks(files: &[DiskFile]) -> Result<usize> {
+        if files.is_empty() {
+            return Ok(0);
+        }
+        let (_, _, striping) = Self::striping(files)?;
+        Ok(striping.chunk_count() as usize)
+    }
+
+    fn striping(files: &[DiskFile]) -> Result<(NonZeroU32, u32, DiskStriping)> {
         let count = u32::try_from(files.len())
             .ok()
             .and_then(NonZeroU32::new)
@@ -176,6 +172,24 @@ impl CacheFiles {
             || Error::InvalidArgument("a disk tier holds at most 2^32 - 1 chunks");
         let chunks_per_file = u32::try_from(blocks).map_err(|_| too_many_chunks())?;
         let striping = DiskStriping::new(count, chunks_per_file).ok_or_else(too_many_chunks)?;
+        Ok((count, chunks_per_file, striping))
+    }
+
+    /// No `O_DSYNC`: a kill loses no write already done, and a log of another boot is never
+    /// taken back (`doc/13-persistence.md`). Each build claims the files after replay.
+    /// Only the new base can name their chunks after reuse.
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "Each restored length fits one chunk."
+    )]
+    pub(in crate::cache) fn open(
+        file_system: &FileSystem,
+        files: &[DiskFile],
+        log_file: Option<&Path>,
+        queue_depth: NonZeroU32,
+        direct_io: bool,
+    ) -> Result<Self> {
+        let (count, chunks_per_file, striping) = Self::striping(files)?;
         if let Some(log_path) = log_file {
             Self::verify_no_log_path_collision(file_system, files, log_path)?;
         }

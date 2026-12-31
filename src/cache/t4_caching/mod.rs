@@ -45,6 +45,7 @@ use super::policy::ReadPolicy;
 ))]
 use super::policy::Tier;
 use super::policy::TierSizes;
+use super::storage::CacheFiles;
 use super::storage::DiskFile;
 use super::storage::ObjectCache;
 use super::storage::PathTable;
@@ -184,7 +185,7 @@ impl<T> CacheBuilder<T> {
     /// The default read policy's normal GET, so that merging never undoes its split.
     pub const DEFAULT_MERGED_UP_TO: u64 = FetchRuns::NORMAL_GET_MOST;
     /// Default appended log record bytes before online compaction runs: 64 MiB.
-    pub const DEFAULT_MAX_LOG_BYTES: u64 = super::storage::CacheFiles::DEFAULT_MAX_LOG_BYTES;
+    pub const DEFAULT_MAX_LOG_BYTES: u64 = CacheFiles::DEFAULT_MAX_LOG_BYTES;
     /// Minimum default tracked path capacity (`65_536`).
     pub const DEFAULT_MIN_TRACKED_PATHS: usize = PathTable::DEFAULT_MIN_CAPACITY;
     /// How long a cache built for sharing tries to reach its owner before `Error::Busy`: an
@@ -278,16 +279,17 @@ impl<T> CacheBuilder<T> {
         self
     }
 
-    /// Bounds the live path-to-version entries held in the cache's path index and (with
-    /// `object-store`) the cached `ObjectMeta` and `Attributes` entries in `T4Caching`.
+    /// This limit bounds the number of live entries in the path index.
+    /// With `object-store`, it also bounds the number of `ObjectMeta` and `Attributes` entries in `T4Caching`.
     ///
     /// The path index gives recently read paths a second chance at eviction.
     /// Eviction frees blocks unless the persistence log records their version.
     /// A later lookup can recover a logged ID and reuse its resident blocks.
     /// The metadata cache uses strict FIFO order.
     ///
-    /// The limit must exceed zero. The path index defaults to `max(65_536, 4 * total_chunks)`.
-    /// The metadata cache in `T4Caching` defaults to [`Self::DEFAULT_MIN_TRACKED_PATHS`] (`65_536`).
+    /// The limit must exceed zero. The path index and the `T4Caching` metadata cache
+    /// both default to `max(65_536, 4 * total_chunks)` in local and shared caches.
+    /// Each process counts the memory and disk chunks in its configuration.
     pub fn with_max_tracked_paths(mut self, max_paths: usize) -> Self {
         self.max_tracked_paths = Some(max_paths);
         self
@@ -415,10 +417,6 @@ impl<T> CacheBuilder<T> {
         self
     }
 
-    #[cfg_attr(
-        feature = "object-store",
-        expect(clippy::expect_used, reason = "The default path limit is positive.")
-    )]
     pub fn build(mut self) -> crate::Result<T> {
         let memory_chunks = Self::chunks(self.memory_capacity)?;
         if self.bypass_below > 0 && self.placement.is_some() {
@@ -470,11 +468,6 @@ impl<T> CacheBuilder<T> {
             )?),
             None => None,
         };
-        #[cfg(feature = "object-store")]
-        let known_files_capacity = max_tracked_paths.unwrap_or_else(|| {
-            NonZeroUsize::new(Self::DEFAULT_MIN_TRACKED_PATHS)
-                .expect("default tracked paths is non-zero")
-        });
         let queue_depth = NonZeroU32::new(self.queue_depth)
             .ok_or(crate::Error::InvalidArgument("queue depth must be > 0"))?;
         if let Some(timeout) = self.in_flight_wait_timeout {
@@ -495,6 +488,12 @@ impl<T> CacheBuilder<T> {
         let bytes_in_flight = NonZeroU64::new(u64::try_from(bytes).unwrap_or(u64::MAX)).ok_or(
             crate::Error::InvalidArgument("the network's bytes in flight must be > 0"),
         )?;
+        #[cfg(feature = "object-store")]
+        let known_files_capacity = {
+            let disk_chunks = CacheFiles::disk_chunks(&self.disk_files)?;
+            max_tracked_paths
+                .unwrap_or_else(|| ObjectCache::default_tracked_paths(memory_chunks, disk_chunks))
+        };
         let clock = self.clock.unwrap_or_default();
         let mut tiers = TierSettings::new(
             self.file_system,
@@ -593,11 +592,6 @@ impl<T> fmt::Debug for CacheBuilder<T> {
 }
 
 impl Cache {
-    #[cfg(feature = "object-store")]
-    fn known_files(&self, capacity: NonZeroUsize) -> known_files::KnownFiles {
-        known_files::KnownFiles::new(capacity, Arc::downgrade(&self.cache_store))
-    }
-
     pub(super) async fn known_size(&self, path: &[u8], e_tag: Option<&str>) -> Option<u64> {
         if let Some(cache) = &self.direct_local_cache {
             return cache.known_size(path, e_tag);

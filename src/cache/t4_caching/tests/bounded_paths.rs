@@ -1653,3 +1653,58 @@ fn known_files_scale_with_tier_chunks_unless_the_builder_sets_a_limit() {
         assert_eq!(limited.known_files_capacity(), 3);
     });
 }
+
+#[cfg(not(feature = "shuttle"))]
+#[test]
+fn shared_client_keeps_the_same_path_limit_across_takeover() {
+    for limit in [None, Some(128)] {
+        let dir = CacheDirectory::new();
+        let inner = Arc::new(CountingStore::default());
+        let build = || {
+            let builder = T4Caching::builder(Arc::<CountingStore>::clone(&inner))
+                .with_memory_capacity(2 * MIB)
+                .with_disk_file(dir.path().join("first"), 8_192 * MIB + MIB / 2)
+                .with_disk_file(dir.path().join("second"), 8_192 * MIB + MIB / 2)
+                .with_direct_io(false)
+                .with_multiprocess_sharing();
+            match limit {
+                Some(paths) => builder.with_max_tracked_paths(paths),
+                None => builder,
+            }
+            .build()
+            .unwrap()
+        };
+        let owner = build();
+        let client = build();
+        let store = client.cache_store();
+        let expected = limit.unwrap_or(4 * (2 * 8_192 + 2));
+        assert_eq!(owner.known_files_capacity(), expected);
+        assert!(store.local_cache().is_none());
+        assert_eq!(client.known_files_capacity(), expected);
+
+        drop(owner);
+        let probe = Path::from("probe");
+        wait_until(
+            || {
+                let _ = block_on(client.known_size(&probe));
+                store.local_cache().is_some()
+            },
+            "client takes over ownership",
+        );
+        assert_eq!(client.known_files_capacity(), expected);
+        assert_eq!(
+            store.local_cache().unwrap().tracked_paths_capacity(),
+            expected
+        );
+
+        put(inner.as_ref(), &probe, &Bytes::from_static(b"x"));
+        let meta = block_on(inner.head(&probe)).unwrap();
+        for index in 0..=expected {
+            client.open_listed(ObjectMeta {
+                location: Path::from(index.to_string()),
+                ..meta.clone()
+            });
+        }
+        assert_eq!(client.known_files_len(), expected);
+    }
+}
