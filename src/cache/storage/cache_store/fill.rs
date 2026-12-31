@@ -10,7 +10,6 @@ use super::ObjectCache;
 use super::ProvisionalRead;
 use super::Tiers;
 use super::disk_writer::LandedBlock;
-use super::partial_read::BlockFate;
 use super::partial_read::FetchedOutput;
 use super::partial_read::PartialRead;
 use super::partial_read::PreparedFetch;
@@ -253,19 +252,24 @@ impl FetchedBlocks<'_> {
 
     /// Caches a block whose bytes are all in, so that it may go to disk while the fetch goes on.
     async fn settle(&mut self, index: usize) {
-        // Commit any provisional PathTable entry right before publishing the first settled block
-        // (after piece-length validation and full block receipt).
-        if let Some(provisional) = self.provisional.take() {
-            provisional.commit();
-        }
         let key = self.key(index);
         let block = &mut self.blocks[index];
+        let landing = std::mem::replace(&mut block.landing, Landing::Nowhere);
+        // A widened GET can start with a dropped block. Keep the lease for the first
+        // block that goes to a tier or passes to waiters.
+        if matches!(
+            landing,
+            Landing::Memory(_) | Landing::Disk(_) | Landing::Passing(_)
+        ) && let Some(provisional) = self.provisional.take()
+        {
+            provisional.commit();
+        }
         // Released before caching: the read may take its bytes already.
         if let Some(output) = block.output.take() {
             output.finish();
         }
         let claim = block.claim.take();
-        match std::mem::replace(&mut block.landing, Landing::Nowhere) {
+        match landing {
             Landing::Passing(passing) => {
                 if let Some(mut claim) = claim
                     && !claim.finish_if_unshared()
@@ -339,17 +343,14 @@ impl<'c> FetchedBlocks<'c> {
     #[expect(clippy::expect_used, reason = "The plan contains exactly one block.")]
     fn for_read(tiers: &'c Tiers, prepared: PreparedFetch) -> Self {
         let single = prepared.blocks.len() == 1;
-        let mut blocks = prepared.blocks.into_iter().map(|(fate, output, claim)| {
-            let landing = match fate {
-                BlockFate::Asked(admit) | BlockFate::Widened(admit) => Landing::Due(admit),
-                BlockFate::Bypass | BlockFate::Dropped => Landing::Nowhere,
-            };
-            FetchedBlock {
-                landing,
+        let mut blocks = prepared
+            .blocks
+            .into_iter()
+            .map(|(admission, output, claim)| FetchedBlock {
+                landing: admission.map_or(Landing::Nowhere, Landing::Due),
                 output,
                 claim,
-            }
-        });
+            });
         let blocks = if single {
             FetchedBlockSlots::Single([blocks.next().expect("single planned block")])
         } else {

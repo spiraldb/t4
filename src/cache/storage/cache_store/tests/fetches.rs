@@ -331,6 +331,46 @@ fn bypass_widened_blocks_are_dropped_without_claiming_in_flight() {
 }
 
 #[test]
+fn bypassed_prefix_defers_commit_until_the_requested_block_settles() {
+    TestSchedule::check(|| {
+        let (cache, policy) = cache(2, 2);
+        let reads = FetchRuns::default();
+        let size = MIB + 3;
+        let prefix = vec![0; MIB as usize];
+        for (tag, placement) in [
+            ("v1", Admit::Memory),
+            ("v2", Admit::Disk),
+            ("v3", Admit::Discard),
+        ] {
+            policy.set_admit(placement);
+            let (file, provisional) = cache.resolve_provisional(b"a", Some(tag), size).unwrap();
+            let (read, mut work) = cache.start_read(&file, MIB..size, None, &reads);
+            let mut read = read.with_provisional(provisional);
+            let held = work.locate(&mut read).unwrap().unwrap();
+            // The policy bypasses only the prefix that the GET adds to the read.
+            policy.set_admit(Admit::Bypass);
+            let plan = ReadPlan::new(vec![PlannedGet::once(0..2)]);
+            work.take_gets(&mut read, held, &plan);
+            let mut blocks = cache.receive(&mut read, 0..size).unwrap();
+            block_on(blocks.land(prefix.as_slice())).unwrap();
+            assert_eq!(cache.known_size(b"a", Some(tag)), None);
+            block_on(blocks.land(&b"end"[..])).unwrap();
+            block_on(blocks.finish()).unwrap();
+            block_on(work.finish(&mut read, None)).unwrap();
+            cache.wait_for_disk_writes();
+            assert_eq!(read.into_bytes().unwrap(), &b"end"[..]);
+            assert_eq!(cache.known_size(b"a", Some(tag)), Some(size));
+            assert_eq!(location(&cache, &file, 0), None);
+            assert_eq!(
+                location(&cache, &file, 1).is_some(),
+                placement != Admit::Discard
+            );
+        }
+        cache.check_at_rest().unwrap();
+    });
+}
+
+#[test]
 fn bypass_hits_block_cached_between_plan_and_locate() {
     TestSchedule::once(|| {
         let (cache, policy) = cache(2, 2);

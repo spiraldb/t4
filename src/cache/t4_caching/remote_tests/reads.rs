@@ -135,6 +135,122 @@ fn admit_committed_primes_the_hint_and_overwrites_retire_it() {
 }
 
 #[test]
+fn bypassed_scan_preserves_hot_paths_in_a_bounded_cache() {
+    let data = Bytes::from(vec![0x31; 1 << 20]);
+    let size = data.len() as u64;
+    let source = TestStorage::bytes(data.clone());
+    let cache = source
+        .builder()
+        .with_memory_capacity(4 << 20)
+        .with_bypass_below(16 * 1024)
+        .with_max_tracked_paths(4)
+        .build()
+        .unwrap();
+    let hot = ["hot_0", "hot_1"].map(|path| cache.open(path, "v1", size));
+    for file in &hot {
+        assert_eq!(block_on(file.read(0..size, None)).unwrap(), data);
+    }
+    for i in 0..16 {
+        let file = cache.open(format!("cold_{i}"), "v1", size);
+        assert_eq!(
+            block_on(file.read(0..512, None)).unwrap(),
+            data.slice(..512)
+        );
+        assert_eq!(
+            block_on(cache.known_size(file.path(), file.object_version())),
+            None
+        );
+    }
+    assert_eq!(source.get_count(), 18);
+    for file in hot {
+        assert_eq!(file.try_read_memory(0..size).unwrap(), data);
+        assert_eq!(block_on(file.read(0..size, None)).unwrap(), data);
+    }
+    assert_eq!(source.get_count(), 18);
+}
+
+#[test]
+fn bypassed_version_preserves_the_resident_version() {
+    let size = 1 << 20;
+    let source = TestStorage::new(move |path, version, range| {
+        assert_eq!(path, "data.parquet");
+        let bytes = match version {
+            Some("v1") => {
+                assert_eq!(range, 0..size);
+                Bytes::from(vec![1; size as usize])
+            }
+            Some("v2") => {
+                assert_eq!(range, 0..512);
+                Bytes::from(vec![2; 512])
+            }
+            _ => return Err("unexpected version".into()),
+        };
+        Ok(Box::pin(stream::iter([Ok(bytes)])))
+    });
+    let cache = source
+        .builder()
+        .with_bypass_below(16 * 1024)
+        .build()
+        .unwrap();
+    let v1 = cache.open("data.parquet", "v1", size);
+    let original = block_on(v1.read(0..size, None)).unwrap();
+    let v2 = cache.open("data.parquet", "v2", size);
+    assert_eq!(block_on(v2.read(0..512, None)).unwrap(), vec![2; 512]);
+    assert_eq!(v1.try_read_memory(0..size).unwrap(), original);
+    assert_eq!(
+        block_on(cache.known_size(v1.path(), v1.object_version())),
+        Some(size)
+    );
+    assert_eq!(
+        block_on(cache.known_size(v2.path(), v2.object_version())),
+        None
+    );
+    assert_eq!(source.get_count(), 2);
+}
+
+#[cfg(unix)]
+#[test]
+fn bypassed_shared_read_preserves_the_disk_version_across_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let original = Bytes::from(vec![1; 1 << 20]);
+    let size = original.len() as u64;
+    let source = TestStorage::bytes(Bytes::from(vec![2; original.len()]));
+    let path = "data.parquet";
+    {
+        let cache = source
+            .disk_builder(&dir)
+            .with_placement_policy(|sizes| FixedPlacementPolicy::new(sizes, Admit::Disk))
+            .build()
+            .unwrap();
+        block_on(cache.admit_committed(path, "v1", [original.clone()]));
+        block_on(cache.shutdown()).unwrap();
+    }
+    let build = || {
+        source
+            .disk_builder(&dir)
+            .with_bypass_below(16 * 1024)
+            .with_multiprocess_sharing()
+            .build()
+            .unwrap()
+    };
+    {
+        let owner = build();
+        let client = build();
+        assert!(client.inner.cache_store().owner_connection().is_some());
+        let v2 = client.open(path, "v2", size);
+        assert_eq!(block_on(v2.read(0..512, None)).unwrap(), vec![2; 512]);
+        assert_eq!(block_on(client.known_size(path, &"v1".into())), Some(size));
+        assert_eq!(block_on(owner.known_size(path, &"v2".into())), None);
+        block_on(client.shutdown()).unwrap();
+        block_on(owner.shutdown()).unwrap();
+    }
+    let reopened = build();
+    let v1 = reopened.open(path, "v1", size);
+    assert_eq!(block_on(v1.read(0..size, None)).unwrap(), original);
+    assert_eq!(source.recorded_ranges(), [(path.into(), 0..512)]);
+}
+
+#[test]
 fn failed_stale_read_preserves_warm_newer_version() {
     let v2 = Bytes::from(vec![0x22u8; 200]);
     let v2_for_source = v2.clone();
