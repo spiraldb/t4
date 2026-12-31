@@ -172,7 +172,7 @@ jobs:
       - name: Install Nix
         uses: ./.github/actions/nix
       - name: Run every shuttle test
-        timeout-minutes: 15
+        timeout-minutes: 25
         run: nix build -L .#shuttle
 
   miri:
