@@ -396,6 +396,63 @@ fn warm_single_chunk_ram_hit_is_zero_copy_aligned_and_releases_pin_on_drop() {
 }
 
 #[test]
+fn zero_copy_minimum_frees_every_chunk_for_reuse_with_small_results_still_live() {
+    use crate::PAGE_SIZE_U64 as PAGE;
+
+    TestSchedule::once(|| {
+        let size = 2 * MIB;
+        let data = file_bytes(size);
+        for min in [16 * 1024, usize::MAX] {
+            let (cache, _) = cache(2, 1);
+            let cache = cache.with_zero_copy_min_bytes(min);
+            let pool = &cache.tiers.memory;
+            let file = cache.resolve(b"warm", Some("v1"), size).unwrap();
+            read_through(&cache, &file, &data, 0..size);
+            let mut held = Vec::new();
+            for index in 0..2 {
+                let chunk = memory_chunk(&cache, &file, index);
+                let base = u64::from(index) * MIB;
+                let ranges = [137..4233, 4090..4110, 1..16384, 0..16384, 0..MIB];
+                for local in ranges.into_iter().chain((0..64).map(|i| i..i + 73)) {
+                    let range = base + local.start..base + local.end;
+                    let fast = cache
+                        .try_read_memory(b"warm", "v1", size, range.clone(), None)
+                        .unwrap();
+                    let read =
+                        block_on(cache.read(&file, range.clone(), None, &FetchRuns::default()))
+                            .unwrap();
+                    assert!(read.fetches().is_empty());
+                    let pinned = fast.len() >= min;
+                    for bytes in [fast, read.into_bytes().unwrap()] {
+                        assert_eq!(bytes, data[range.start as usize..range.end as usize]);
+                        assert_eq!(bytes.as_ptr() as u64 % PAGE, range.start % PAGE);
+                        if pinned {
+                            assert_eq!(
+                                bytes.as_ptr() as usize,
+                                pool.chunk_addr(chunk) + local.start as usize
+                            );
+                            assert_eq!(pool.caller_pinned_chunks(), 1);
+                        } else {
+                            held.push((range.clone(), bytes));
+                        }
+                    }
+                    assert_eq!(pool.caller_pinned_chunks(), 0);
+                }
+                assert!(cache.tiers.evict_from_memory(chunk));
+            }
+            assert_eq!(pool.free_count(), 2);
+            let other = cache.resolve(b"other", Some("v1"), size).unwrap();
+            read_through(&cache, &other, &vec![0x55; data.len()], 0..size);
+            assert_eq!(pool.free_count(), 0);
+            drop(cache);
+            for (range, bytes) in held {
+                assert_eq!(bytes, data[range.start as usize..range.end as usize]);
+            }
+        }
+    });
+}
+
+#[test]
 fn warm_multi_chunk_and_mixed_tier_reads_preserve_alignment() {
     TestSchedule::once(|| {
         let (cache, _policy) = cache(4, 4);

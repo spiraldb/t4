@@ -27,9 +27,14 @@ use crate::cache::storage::memory::MemoryChunkReader;
 use crate::io::sync::Arc;
 
 impl ObjectCache {
-    /// Synchronously serves `range` if every block it touches is resident in memory (or empty):
-    /// single-block hits return zero-copy bytes when the caller-pin budget allows; multi-block
-    /// hits assemble into a page-aligned `ReadOutput`, skipping round planning and future boxing.
+    pub(in crate::cache) fn with_zero_copy_min_bytes(self, min_bytes: usize) -> Self {
+        self.tiers.memory.set_zero_copy_min_bytes(min_bytes);
+        self
+    }
+
+    /// Serves resident blocks without a read round or a boxed future.
+    /// Single-block hits can use zero-copy output if the size threshold and pin budget permit it.
+    /// Multi-block hits use a page-aligned `ReadOutput`.
     #[inline]
     pub(in crate::cache) fn try_read_resident_block(
         &self,
@@ -47,9 +52,7 @@ impl ObjectCache {
     }
 
     /// Synchronously serves `range` if every block it touches is resident in memory.
-    /// Single-block hits return zero-copy bytes when the caller-pin budget allows; multi-block
-    /// hits assemble into a page-aligned `ReadOutput`. Starts no disk or network I/O and mutates
-    /// neither the path table nor the log.
+    /// This starts no disk or network I/O and changes neither the path table nor the log.
     #[inline]
     pub(in crate::cache) fn try_read_memory(
         &self,

@@ -641,7 +641,7 @@ impl CacheRole {
         let Some(owner) = self.connect_owner(hand_off, true)? else {
             return Ok(false);
         };
-        let owner = Arc::new(owner);
+        let owner = Arc::new(owner.with_zero_copy_min_bytes(hand_off.tiers.zero_copy_min_bytes()));
         let mut ret = self
             .retirements
             .lock()

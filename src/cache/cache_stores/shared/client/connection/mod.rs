@@ -100,6 +100,16 @@ impl OwnerConnection {
         }
     }
 
+    pub(in crate::cache::cache_stores::shared) fn with_zero_copy_min_bytes(
+        mut self,
+        min_bytes: usize,
+    ) -> Self {
+        if let Some(region) = &mut self.region {
+            region.set_zero_copy_min_bytes(min_bytes);
+        }
+        self
+    }
+
     /// A session without a region can still retire paths and query sizes.
     fn admitted(
         file_system: &FileSystem,

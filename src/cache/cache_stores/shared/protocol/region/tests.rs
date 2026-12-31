@@ -48,6 +48,42 @@ fn served_bytes_keep_the_mapping_through_the_reserve_boundary() {
 }
 
 #[test]
+fn zero_copy_minimum_uses_the_result_length_and_preserves_the_protocol_hold() {
+    for min in [16 * 1024, usize::MAX] {
+        let (mut region, _owner) = ClientRegion::heap_pair(16).unwrap();
+        region.set_zero_copy_min_bytes(min);
+        let span = Arc::new(region.span(16 * PAGE).unwrap());
+        let empty = span.into_output_bytes(137..137).unwrap();
+        assert!(empty.is_empty());
+        assert_eq!(region.free_pages(), 16);
+        for asked in [4090..4110, 137..4233, 1..16384, 0..16384, 13..16400] {
+            let mut span = region
+                .span(ReadOutput::padded_len(&asked).unwrap())
+                .unwrap();
+            let at = (asked.start % PAGE) as usize;
+            let data = vec![0x5a; (asked.end - asked.start) as usize];
+            span.copy_in(at, &data);
+            let start = region
+                .mapping
+                .at(span.name())
+                .unwrap()
+                .as_ptr()
+                .wrapping_add(at);
+            let span = Arc::new(span);
+            let lent = region.free_pages();
+            let bytes = Arc::clone(&span).into_output_bytes(asked.clone()).unwrap();
+            assert_eq!(region.free_pages(), lent);
+            drop(span);
+            let shared = data.len() >= min;
+            assert_eq!(region.free_pages(), if shared { lent } else { 16 });
+            assert_eq!(bytes.as_ptr() == start, shared);
+            assert_eq!(bytes.as_ptr() as u64 % PAGE, asked.start % PAGE);
+            assert_eq!(bytes, data);
+        }
+    }
+}
+
+#[test]
 fn miri_retained_outputs_below_the_reserve_release_pages_and_preserve_file_offsets() {
     const READS: usize = if cfg!(miri) { 32 } else { 300 };
     let (region, _owner) = ClientRegion::heap_pair(16).unwrap();
