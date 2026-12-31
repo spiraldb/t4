@@ -193,8 +193,10 @@ impl KnownFile {
     /// Only LIST omits attributes. An absent version in that response adds no evidence.
     fn covers(&self, meta: &ObjectMeta, attributes: Option<&Attributes>) -> bool {
         if attributes.is_none() && meta.e_tag.is_none() && self.has_strong_etag {
-            // A LIST can omit the tag but still identify a different version.
-            return self.meta.size == meta.size && self.compatible_version(meta);
+            // LIST can include fractions of a second that HTTP Last-Modified omits.
+            return self.meta.size == meta.size
+                && self.meta.last_modified.timestamp() == meta.last_modified.timestamp()
+                && self.compatible_version(meta);
         }
         self.meta.last_modified == meta.last_modified
             && self.meta.size == meta.size
@@ -829,7 +831,12 @@ impl KnownFiles {
         if let Some((_, entry)) = &current
             && let Some(file) = entry.duplicate(meta, attributes)
         {
-            writes.note_duplicate_observation(key);
+            if meta.e_tag.is_some() {
+                writes.note_duplicate_observation(key);
+            } else {
+                // LIST can preserve the read snapshot without proof of the write's tag.
+                writes.note_fenced_observation(key);
+            }
             return file;
         }
         if !keep {
