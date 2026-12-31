@@ -464,14 +464,14 @@ fn tagged_admission_promotes_and_reuses_the_last_id() {
         let (immutable, _) = table.stage_read(b"\xffp", "", 64).unwrap();
         table.resume_ids_at(FileVersionId::LIMIT - 1);
         let (pending, _) = table.stage_read(b"p", "v2", 64).unwrap();
-        let admit = || table.admit_committed(b"p", "v2", 64, Some(b"\xffp"), true);
-        let (promoted, retired) = admit();
+        let admit_tagged = || table.admit_committed(b"p", "v2", 64, Some(b"\xffp"), true);
+        let (promoted, retired) = admit_tagged();
         assert_eq!(promoted, Ok(pending));
         assert_eq!(retired.as_slice(), &[immutable.id(), other.id(), old]);
         assert!(!table.commit_provisional(b"p", "v2", other).0);
         assert!(!table.commit_provisional(b"\xffp", "", immutable).0);
         assert!(!table.commit_provisional(b"p", "v2", pending).0);
-        let (hit, retired) = admit();
+        let (hit, retired) = admit_tagged();
         assert_eq!(hit, Ok(pending));
         assert!(retired.as_slice().is_empty());
         assert_eq!(table.find(b"p", "v2", 64), Some(pending));
