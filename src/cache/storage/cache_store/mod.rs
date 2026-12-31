@@ -661,7 +661,7 @@ impl Tiers {
         Some(version)
     }
 
-    fn replace_committed(
+    fn admit_committed(
         &self,
         path: &[u8],
         e_tag: &str,
@@ -671,12 +671,23 @@ impl Tiers {
         // One lock covers both keys. Otherwise two writers can each retire the
         // opposite key before either writer publishes its own version.
         let other = CachePath::opposite_key(path);
-        let changes = self.changes_lock();
-        let (outcome, retired) = self
-            .paths
-            .replace_committed(path, e_tag, size, other.as_deref());
+        let mut changes = self.changes_lock();
+        let tagged = !path.starts_with(CachePath::IMMUTABLE_PREFIX);
+        if tagged {
+            // The log lock excludes other writes and cold reads through publication.
+            self.adopt_matching(&mut changes, path, e_tag, size);
+        }
+        let (outcome, retired) =
+            self.paths
+                .admit_committed(path, e_tag, size, other.as_deref(), tagged);
         let resolved = outcome.map(|version| (version, self.paths.write_hint(version)));
-        self.retire_committed_locked(path, other.as_deref(), retired, changes);
+        self.retire_committed_locked(
+            path,
+            other.as_deref(),
+            outcome.ok().map(|v| v.id()),
+            retired,
+            changes,
+        );
         resolved
     }
 
@@ -687,7 +698,7 @@ impl Tiers {
         let other = CachePath::opposite_key(logical_path);
         let changes = self.changes_lock();
         let retired = self.paths.forget_committed(logical_path, other.as_deref());
-        self.retire_committed_locked(logical_path, other.as_deref(), retired, changes);
+        self.retire_committed_locked(logical_path, other.as_deref(), None, retired, changes);
     }
 
     /// Both keys share one flush, even when the log alone still names a version.
@@ -695,13 +706,14 @@ impl Tiers {
         &self,
         path: &[u8],
         other: Option<&[u8]>,
+        keep: Option<FileVersionId>,
         mut retired: RetiredVersions,
         changes: ChangesGuard<'_>,
     ) {
         if let (Some(log), Some(key)) = (changes.log(), other) {
             log.collect_path_with(key, PathRetirement::All, |id| retired.push_unique(id));
         }
-        self.retire_path_locked(path, PathRetirement::All, None, retired, changes);
+        self.retire_path_locked(path, PathRetirement::All, keep, retired, changes);
     }
 
     #[cfg(any(unix, feature = "object-store"))]

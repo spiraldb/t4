@@ -141,16 +141,20 @@ impl RemoteCache {
     /// It sends no request to [`RemoteStorage`]. The contract for [`ObjectVersion`] also
     /// applies to this file.
     ///
-    /// On the owner, a cacheable write replaces prior versions even if the tag and size match.
-    /// [`ObjectVersion::Uncached`] retires both keys and admits no blocks.
-    /// A shared client only calculates the file size.
+    /// A shared client only calculates the file size. The owner applies the version policy.
+    ///
+    /// - [`ObjectVersion::Tag`] retires the immutable entry and any entry with a different tag or size.
+    ///   If the path, tag, and size match, the cache keeps resident blocks and fills gaps.
+    /// - [`ObjectVersion::Immutable`] replaces both cached entries with a fresh entry, even if the size matches.
+    /// - [`ObjectVersion::Uncached`] and objects over the path, tag, or size limits retire both keys and admit no blocks.
     ///
     /// Admission is best-effort. A later read fetches missing blocks from [`RemoteStorage`].
     /// The cache can skip blocks for these reasons.
     ///
     /// - The [`PlacementPolicy`](crate::policy::PlacementPolicy) bypasses or discards a block.
     /// - A read of the same block is already in flight.
-    /// - `pieces` yields more than 16,384 non-empty pieces.
+    /// - If `pieces` yields more than 16,384 non-empty pieces, the owner admits only metadata.
+    ///   A matching tagged entry keeps its blocks.
     /// - The path or tag exceeds the limit for [`ObjectVersion`].
     /// - The total size exceeds `FileVersion::MAX_SIZE`.
     pub async fn admit_committed(

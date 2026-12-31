@@ -203,6 +203,7 @@ enum RemotePolicyMode {
 #[derive(Clone, Copy, Debug)]
 enum AdmitTarget {
     SameSize { slot: usize },
+    ReadmitTag { slot: usize },
     VersionV3Alpha { slot: usize },
     VersionV3Beta,
 }
@@ -296,7 +297,7 @@ impl<'a> Arbitrary<'a> for RemoteScenario {
             }
         };
 
-        // Slots 0, 3 and 5 keep their keys across same-size overwrites.
+        // Slot 5 can receive a new tag or repeat its current tag and bytes.
         let templates = [
             ("alpha", ObjectVersion::Immutable),
             ("alpha", "v1".into()),
@@ -374,19 +375,22 @@ impl<'a> Arbitrary<'a> for RemoteScenario {
                     ],
                 },
                 7 | 8 => {
-                    let target = match u.choose_index(5)? {
+                    let target = match u.choose_index(6)? {
                         index @ 0..=2 => AdmitTarget::SameSize {
                             slot: [0, 3, 5][index],
                         },
                         3 => AdmitTarget::VersionV3Alpha {
                             slot: u.int_in_range(1usize..=2)?,
                         },
-                        _ => AdmitTarget::VersionV3Beta,
+                        4 => AdmitTarget::VersionV3Beta,
+                        _ => AdmitTarget::ReadmitTag { slot: 5 },
                     };
                     RemoteOp::AdmitCommitted {
                         target,
                         shape: match target {
-                            AdmitTarget::SameSize { .. } => PieceShape::Normal,
+                            AdmitTarget::SameSize { .. } | AdmitTarget::ReadmitTag { .. } => {
+                                PieceShape::Normal
+                            }
                             _ => *u.choose(&[
                                 PieceShape::Normal,
                                 PieceShape::Empty,
@@ -843,7 +847,7 @@ impl RemoteHarness {
                         split_seed,
                     } => {
                         let (slot, path, version, content) = match *target {
-                            AdmitTarget::SameSize { slot } => {
+                            AdmitTarget::SameSize { slot } | AdmitTarget::ReadmitTag { slot } => {
                                 let previous = &active_specs[slot];
                                 // Give the old payload a chance to reach RAM or disk before replacement.
                                 if previous.content.size() > 0 {
@@ -860,12 +864,15 @@ impl RemoteHarness {
                                     };
                                     assert_eq!(old.as_ref(), previous.content.bytes(0..1));
                                 }
-                                (
-                                    slot,
-                                    previous.path.clone(),
-                                    previous.version.clone(),
-                                    RemoteContent::new(200 + step as u64, previous.content.size()),
-                                )
+                                let mut version = previous.version.clone();
+                                let mut content = previous.content;
+                                if matches!(target, AdmitTarget::SameSize { .. }) {
+                                    content = RemoteContent::new(200 + step as u64, content.size());
+                                    if version.as_tag().is_some() {
+                                        version = format!("revision-{step}").into();
+                                    }
+                                }
+                                (slot, previous.path.clone(), version, content)
                             }
                             AdmitTarget::VersionV3Alpha { slot } => (
                                 slot,
@@ -898,6 +905,10 @@ impl RemoteHarness {
                                 RemoteContent::overflow_pieces().collect(),
                             ),
                         };
+                        // A multi-block write can evict a hit to fill a gap in a small cache.
+                        let keep_hit = matches!(target, AdmitTarget::ReadmitTag { .. })
+                            && content.size() <= BLOCK_SIZE
+                            && files[slot].0.try_read_memory(0..1).is_some();
                         source.register(path.clone(), &version, content);
                         superseded.push(files[slot].clone());
                         let admitted = cache
@@ -912,7 +923,16 @@ impl RemoteHarness {
                                 assert!(old.try_read_memory(0..1).is_none());
                             }
                         }
-                        if matches!(target, AdmitTarget::SameSize { .. }) {
+                        if keep_hit {
+                            assert_eq!(
+                                admitted.try_read_memory(0..1).unwrap().as_ref(),
+                                content.bytes(0..1)
+                            );
+                        }
+                        if matches!(
+                            target,
+                            AdmitTarget::SameSize { .. } | AdmitTarget::ReadmitTag { .. }
+                        ) {
                             // Handles with the same key see the latest bytes. Held slices stay intact.
                             for (old, expected) in &mut superseded {
                                 if old.path() == path && old.object_version() == &version {

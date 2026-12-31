@@ -24,22 +24,18 @@ use crate::io::sync::atomic::Ordering;
 use crate::io::sync::cooperative_yield;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(in crate::cache) enum PathRetirementScope<#[cfg(any(unix, test, feature = "object-store"))] S> {
+pub(in crate::cache) enum PathRetirementScope<S> {
     All,
     #[cfg(any(unix, test, feature = "object-store"))]
     OnlyETag(S),
     #[cfg(any(unix, test, feature = "object-store"))]
     ExceptETag(S),
-    #[cfg(any(unix, test, feature = "object-store"))]
     ExceptVersion {
         e_tag: S,
         size: u64,
     },
 }
 
-#[cfg(not(any(unix, test, feature = "object-store")))]
-pub(in crate::cache) type PathRetirement<'a> = PathRetirementScope;
-#[cfg(any(unix, test, feature = "object-store"))]
 pub(in crate::cache) type PathRetirement<'a> = PathRetirementScope<&'a str>;
 
 #[cfg(unix)]
@@ -72,15 +68,12 @@ impl PathRetirement<'_> {
     }
 
     pub(in crate::cache) fn matches_meta(&self, tag: &str, bytes: u64) -> bool {
-        #[cfg(not(any(unix, test, feature = "object-store")))]
-        let _ = (tag, bytes);
         match self {
             Self::All => true,
             #[cfg(any(unix, test, feature = "object-store"))]
             Self::OnlyETag(e_tag) => tag == *e_tag,
             #[cfg(any(unix, test, feature = "object-store"))]
             Self::ExceptETag(e_tag) => tag != *e_tag,
-            #[cfg(any(unix, test, feature = "object-store"))]
             Self::ExceptVersion { e_tag, size } => tag != *e_tag || bytes != *size,
         }
     }
@@ -823,53 +816,78 @@ impl PathTable {
         if !provisional.complete_write(path, ticket) {
             return None;
         }
-        Some(self.replace_locked(&mut provisional, path, e_tag, size, None))
+        Some(self.publish_locked(
+            &mut provisional,
+            path,
+            e_tag,
+            size,
+            false,
+            RetiredVersions::default(),
+        ))
     }
 
-    /// A committed write supersedes even a read with the same tag and size.
-    pub(in crate::cache::storage) fn replace_committed(
+    /// A tagged write can share a committed or staged identity. An immutable write
+    /// must replace both, even when the new bytes have the same size.
+    pub(in crate::cache::storage) fn admit_committed(
         &self,
         path: &[u8],
         e_tag: &str,
         size: u64,
         other_key: Option<&[u8]>,
+        reuse_matching: bool,
     ) -> (Result<FileVersion, UncacheableObject>, RetiredVersions) {
+        let mut provisional = self.lock_provisional();
+        let mut retired = RetiredVersions::default();
+        if let Some(key) = other_key {
+            self.forget_locked(&mut provisional, key, PathRetirement::All, &mut retired);
+        }
         let (version, retired) =
-            self.replace_locked(&mut self.lock_provisional(), path, e_tag, size, other_key);
+            self.publish_locked(&mut provisional, path, e_tag, size, reuse_matching, retired);
         (
             version.ok_or(UncacheableObject::VersionIdsExhausted),
             retired,
         )
     }
 
-    fn replace_locked(
+    fn publish_locked(
         &self,
         provisional: &mut ProvisionalVersions,
         path: &[u8],
         e_tag: &str,
         size: u64,
-        other_key: Option<&[u8]>,
+        reuse_matching: bool,
+        mut retired: RetiredVersions,
     ) -> (Option<FileVersion>, RetiredVersions) {
         assert!(size <= FileVersion::MAX_SIZE);
-        let mut retired = RetiredVersions::default();
-        if let Some(key) = other_key {
-            self.forget_locked(provisional, key, PathRetirement::All, &mut retired);
-        }
-        provisional.forget_with(path, PathRetirement::All, |id| retired.push(id));
-        let version = match self.mint_id() {
-            Some(id) => {
-                let entry = FileEntry::new(id, path, e_tag, size);
-                entry.touch();
-                retired.record(self.paths.mutate(path, |_, _| None::<()>, |_| entry));
-                FileVersion::named(id, size)
-            }
-            None => {
-                if let Some(previous) = self.paths.remove(path) {
-                    retired.push(previous.id);
+        let staged = if reuse_matching {
+            provisional.forget_with(path, PathRetirement::ExceptVersion { e_tag, size }, |id| {
+                retired.push(id)
+            });
+            let staged = provisional.take(path, |entry| entry.is_version(e_tag, size));
+            if let Some(version) = self.find(path, e_tag, size) {
+                // Log adoption can restore a committed ID beside an older pending read.
+                if let Some(unused) = staged {
+                    retired.push(unused.id);
                 }
-                None
+                return (Some(version), retired);
             }
+            staged
+        } else {
+            provisional.forget_with(path, PathRetirement::All, |id| retired.push(id));
+            None
         };
+        let Some(entry) = staged.or_else(|| {
+            self.mint_id()
+                .map(|id| FileEntry::new(id, path, e_tag, size))
+        }) else {
+            if let Some(previous) = self.paths.remove(path) {
+                retired.push(previous.id);
+            }
+            return (None, retired);
+        };
+        entry.touch();
+        let version = FileVersion::named(entry.id, size);
+        retired.record(self.paths.mutate(path, |_, _| None::<()>, |_| entry));
         (version, retired)
     }
 
@@ -980,7 +998,6 @@ impl PathTable {
     ) {
         let removed = match scope {
             PathRetirement::All => self.paths.remove(path),
-            #[cfg(any(unix, test, feature = "object-store"))]
             _ => self.paths.remove_if(path, |entry| scope.matches(entry)),
         };
         provisional.forget_with(path, scope, |id| retired.push(id));
@@ -1032,7 +1049,7 @@ impl PathTable {
         e_tag: &str,
         size: u64,
     ) -> (FileVersion, RetiredVersions) {
-        let (version, retired) = self.replace_committed(path, e_tag, size, None);
+        let (version, retired) = self.admit_committed(path, e_tag, size, None, true);
         (version.unwrap(), retired)
     }
 

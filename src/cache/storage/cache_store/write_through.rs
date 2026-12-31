@@ -50,7 +50,7 @@ impl ObjectCache {
         e_tag: &str,
         size: u64,
     ) -> Option<VersionHint> {
-        let (_, hint) = self.tiers.replace_committed(path, e_tag, size).ok()?;
+        let (_, hint) = self.tiers.admit_committed(path, e_tag, size).ok()?;
         Some(hint)
     }
 
@@ -65,7 +65,7 @@ impl ObjectCache {
         if !Self::pieces_match_size(pieces, size) {
             return None;
         }
-        let (version, hint) = self.tiers.replace_committed(path, e_tag, size).ok()?;
+        let (version, hint) = self.tiers.admit_committed(path, e_tag, size).ok()?;
         self.admit_written_version_checked(path, version, pieces)
             .await;
         Some(hint)
@@ -94,6 +94,9 @@ impl ObjectCache {
         index: u32,
     ) -> Option<(Admit, FetchClaim)> {
         let key = BlockKey::new(version.id(), index);
+        if self.tiers.blocks.get(key).is_some() {
+            return None;
+        }
         let admit = self
             .tiers
             .placement
@@ -430,20 +433,15 @@ mod shuttle_tests {
                     } else {
                         cache.resolve(path, Some("v"), 64).unwrap().version().id()
                     };
-                    assert_eq!(next == disk_key.file_version(), path == b"disk" && !write);
+                    assert_eq!(next == disk_key.file_version(), path == b"disk");
                     assert!(!cache.tiers.paths.contains_id(id));
                     assert_eq!(cache.tiers.blocks.get(key), None);
-                    if path == b"disk" && write {
-                        assert!(!files.log_retains_version(disk_key.file_version()));
-                        assert_eq!(cache.tiers.blocks.get(disk_key), None);
-                        assert!(cache.check_at_rest().unwrap().is_empty());
-                    } else {
-                        assert!(matches!(
-                            cache.tiers.blocks.get(disk_key),
-                            Some(Location::Disk(_))
-                        ));
-                        assert_eq!(cache.check_at_rest().unwrap().len(), 1);
-                    }
+                    assert!(files.log_retains_version(disk_key.file_version()));
+                    assert!(matches!(
+                        cache.tiers.blocks.get(disk_key),
+                        Some(Location::Disk(_))
+                    ));
+                    assert_eq!(cache.check_at_rest().unwrap().len(), 1);
                 }
             }
         });

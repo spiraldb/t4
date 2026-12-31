@@ -7,7 +7,8 @@
 pub enum ObjectVersion {
     /// Cache the file under this tag. [`RemoteStorage::get`](crate::RemoteStorage::get)
     /// receives `Some(tag)` and must validate the tag. The path and tag each
-    /// have a limit of 1,024 bytes.
+    /// have a limit of 1,024 bytes. For a given path and size, the same tag
+    /// must always identify the same bytes, even after a restart.
     Tag(String),
     /// The caller promises that the path always names the same bytes, even after a restart.
     /// The cache reserves one byte for the `0xff` prefix, so the path limit is 1,023 bytes.

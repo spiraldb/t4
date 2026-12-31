@@ -456,12 +456,37 @@ fn provisional_capacity_limits() {
 }
 
 #[test]
+fn tagged_admission_promotes_and_reuses_the_last_id() {
+    TestSchedule::once(|| {
+        let table = PathTable::new();
+        let old = id_of(&table, "p", "v1", 64);
+        let (other, _) = table.stage_read(b"p", "v2", 32).unwrap();
+        let (immutable, _) = table.stage_read(b"\xffp", "", 64).unwrap();
+        table.resume_ids_at(FileVersionId::LIMIT - 1);
+        let (pending, _) = table.stage_read(b"p", "v2", 64).unwrap();
+        let admit = || table.admit_committed(b"p", "v2", 64, Some(b"\xffp"), true);
+        let (promoted, retired) = admit();
+        assert_eq!(promoted, Ok(pending));
+        assert_eq!(retired.as_slice(), &[immutable.id(), other.id(), old]);
+        assert!(!table.commit_provisional(b"p", "v2", other).0);
+        assert!(!table.commit_provisional(b"\xffp", "", immutable).0);
+        assert!(!table.commit_provisional(b"p", "v2", pending).0);
+        let (hit, retired) = admit();
+        assert_eq!(hit, Ok(pending));
+        assert!(retired.as_slice().is_empty());
+        assert_eq!(table.find(b"p", "v2", 64), Some(pending));
+        assert_eq!(table.next_id(), FileVersionId::LIMIT);
+        table.check_at_rest().unwrap();
+    });
+}
+
+#[test]
 fn committed_replacement_retires_matching_reads_even_at_id_exhaustion() {
     TestSchedule::once(|| {
         let table = PathTable::new();
         let original = id_of(&table, "p", "v1", 64);
         let (pending, _) = table.stage_read(b"p", "v2", 64).unwrap();
-        let (new, retired) = table.replace_committed(b"p", "v2", 64, None);
+        let (new, retired) = table.admit_committed(b"p", "v2", 64, None, false);
         let new = new.unwrap();
         assert!(new.id() > pending.id());
         assert_eq!(retired.as_slice(), &[pending.id(), original]);
@@ -469,7 +494,7 @@ fn committed_replacement_retires_matching_reads_even_at_id_exhaustion() {
 
         let (other, _) = table.stage_read(b"p", "v3", 64).unwrap();
         table.resume_ids_at(FileVersionId::LIMIT);
-        let (result, retired) = table.replace_committed(b"p", "v2", 64, None);
+        let (result, retired) = table.admit_committed(b"p", "v2", 64, None, false);
         assert_eq!(result, Err(UncacheableObject::VersionIdsExhausted));
         assert_eq!(retired.as_slice(), &[other.id(), new.id()]);
         assert!(table.find(b"p", "v2", 64).is_none());
@@ -499,7 +524,7 @@ fn mint_id_degrades_gracefully_at_max_file_version_id_without_panicking() {
             table.stage_read(b"overflow", "v1", 64),
             Err(UncacheableObject::VersionIdsExhausted)
         );
-        let (exhausted, retired) = table.replace_committed(b"last", "v2", 64, None);
+        let (exhausted, retired) = table.admit_committed(b"last", "v2", 64, None, true);
         assert_eq!(exhausted, Err(UncacheableObject::VersionIdsExhausted));
         assert_eq!(retired.as_slice(), &[last.id()]);
         assert_eq!(table.find(b"last", "v1", 64), None);

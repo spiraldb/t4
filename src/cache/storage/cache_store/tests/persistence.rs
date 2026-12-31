@@ -353,6 +353,12 @@ fn fifo_miss_recovers_disk_id_and_ram_commit_retires_it_before_restart() {
             );
             cache.resolve(b"c", Some("v1"), MIB).unwrap();
             assert!(!cache.tiers.paths.contains_id(id));
+            let chunk = disk_chunk(&cache, &old, 0);
+            let hint = cache.admit_written_metadata(b"a", "v1", MIB).unwrap();
+            assert_eq!(hint.get(), Some(id));
+            assert_eq!(disk_chunk(&cache, &old, 0), chunk);
+            cache.resolve(b"d", Some("v1"), MIB).unwrap();
+            assert!(!cache.tiers.paths.contains_id(id));
             let (new, lease) = cache.resolve_provisional(b"a", Some("v2"), MIB).unwrap();
             let files = &cache.tiers.disk().files;
             assert!(files.log_retains_version(id));
@@ -777,7 +783,7 @@ fn retirement_modes_reach_fifo_evicted_persisted_versions_and_reject_size_mismat
         Forget,
         ForgetAll,
         WriteNewTag,
-        WriteSameTag,
+        WriteNewSize,
         #[cfg(feature = "object-store")]
         FreshSameTag,
         ProvisionalCommit,
@@ -787,7 +793,7 @@ fn retirement_modes_reach_fifo_evicted_persisted_versions_and_reject_size_mismat
         Mode::Forget,
         Mode::ForgetAll,
         Mode::WriteNewTag,
-        Mode::WriteSameTag,
+        Mode::WriteNewSize,
         #[cfg(feature = "object-store")]
         Mode::FreshSameTag,
         Mode::ProvisionalCommit,
@@ -853,10 +859,10 @@ fn retirement_modes_reach_fifo_evicted_persisted_versions_and_reject_size_mismat
                 Mode::Forget => cache.forget_path(b"a", PathRetirement::All),
                 Mode::ForgetAll => cache.forget_all_paths(),
                 Mode::WriteNewTag => {
-                    cache.tiers.replace_committed(b"a", "v2", MIB).unwrap();
+                    cache.tiers.admit_committed(b"a", "v2", MIB).unwrap();
                 }
-                Mode::WriteSameTag => {
-                    let (new, _) = cache.tiers.replace_committed(b"a", "v1", MIB).unwrap();
+                Mode::WriteNewSize => {
+                    let (new, _) = cache.tiers.admit_committed(b"a", "v1", 2 * MIB).unwrap();
                     assert_ne!(new.id(), old_id);
                 }
                 #[cfg(feature = "object-store")]
