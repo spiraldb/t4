@@ -66,6 +66,7 @@ pub struct SharedSettings {
     processes: usize,
     max_tracked_paths: Option<usize>,
     memory_blocks: u64,
+    zero_copy_min_bytes: usize,
     disk_blocks: u64,
     /// The GETs' bytes in flight, so that more wait in the queue.
     network_blocks: u64,
@@ -324,6 +325,7 @@ impl SharedSettings {
             processes: processes.clamp(1, 4),
             max_tracked_paths: None,
             memory_blocks: 1,
+            zero_copy_min_bytes: 0,
             disk_blocks: 1,
             network_blocks: 1,
             on_disk: false,
@@ -629,6 +631,15 @@ impl SpawnAction {
                     PinnedFile::Retained(handle) => handle,
                 };
                 let result = handle.read(range.clone(), None).await;
+                if let Ok(bytes) = &result
+                    && !bytes.is_empty()
+                {
+                    assert_eq!(
+                        bytes.as_ptr() as u64 % crate::PAGE_SIZE_U64,
+                        range.start % crate::PAGE_SIZE_U64,
+                        "pinned read of {version:?} at {range:?}"
+                    );
+                }
                 let Ok(range) = GetRange::Bounded(range).as_range(version.content().size()) else {
                     assert_eq!(
                         ScenarioRead::classify_error(&result.unwrap_err()),

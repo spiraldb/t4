@@ -69,6 +69,7 @@ use t4_models::PAGE_SIZE;
 use t4_models::PageAlignment;
 use t4_models::ReadOutcome;
 use t4_models::StoreErrorKind;
+use t4_models::TierConfig;
 use t4_models::assert_same_bytes;
 use t4_models::store_error_kind;
 
@@ -355,6 +356,8 @@ impl Step {
 
 #[derive(Arbitrary, Clone, Debug)]
 struct CacheShape {
+    #[ephyra(gen = gens::pick_from(TierConfig::ZERO_COPY_THRESHOLDS.to_vec()))]
+    zero_copy_min_bytes: usize,
     #[ephyra(gen = gens::pick_from(vec![1u64, 2, 15, 16, 17]))]
     memory_blocks: u64,
     #[ephyra(gen = gens::option(gens::int(1u64..=4)))]
@@ -375,6 +378,7 @@ impl CacheShape {
     fn build(&self, store: &Arc<RecordedStore>, dir: &std::path::Path) -> T4Caching {
         let mut builder = T4Caching::builder(Arc::clone(store) as Arc<dyn ObjectStore>)
             .with_memory_capacity(self.memory_blocks * BLOCK_SIZE)
+            .with_zero_copy_min_bytes(self.zero_copy_min_bytes)
             .with_direct_io(false);
         if let Some(blocks) = self.disk_blocks {
             builder = builder
@@ -1751,6 +1755,7 @@ impl CachedStore {
 #[test]
 fn oversized_suffix_after_a_wrong_size_hint_preserves_verified_metadata() {
     let mut cached = CachedStore::new(CacheShape {
+        zero_copy_min_bytes: 0,
         memory_blocks: 1,
         disk_blocks: None,
         disk_write_through: false,

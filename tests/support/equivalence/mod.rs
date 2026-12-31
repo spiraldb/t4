@@ -189,9 +189,14 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
         let mut builder = T4Caching::builder(Arc::clone(&self.store) as Arc<dyn ObjectStore>)
             .with_memory_capacity(config.memory_blocks() * BLOCK_SIZE)
             .with_queue_depth(config.queue_depth())
+            .with_zero_copy_min_bytes(config.zero_copy_min_bytes())
+            .with_bypass_below(config.bypass_below())
             // So the cache files can be on tmpfs (`fuzz/README.md`).
             .with_direct_io(false);
 
+        if let Some(limit) = config.merged_up_to() {
+            builder = builder.with_waiting_gets_merged(limit);
+        }
         if let Some(limit) = config.write_through_limit() {
             builder = if limit == T4CachingBuilder::DEFAULT_WRITE_THROUGH_LIMIT {
                 builder.with_write_through()
@@ -289,6 +294,7 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
         let build = || {
             T4Caching::builder(Arc::<RaceStore>::clone(&harness.store))
                 .with_memory_capacity(16 * BLOCK_SIZE)
+                .with_zero_copy_min_bytes(scenario.config().zero_copy_min_bytes())
                 .with_disk_file(dir.join("cache"), 4 * BLOCK_SIZE)
                 .with_log_file(dir.join("cache.log"))
                 .with_direct_io(false)
