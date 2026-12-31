@@ -651,3 +651,328 @@ fn an_unpolled_read_cannot_overflow_a_client_outbox() {
         run.finish(5);
     });
 }
+
+#[test]
+fn invalid_listed_read_confirms_canceled_open_before_owner_kill() {
+    use SharedOperation::*;
+
+    TestSchedule::once(|| {
+        let settings = SharedSettings::new(2)
+            .with_tiers(4, 4)
+            .on_disk()
+            .congested_ipc();
+        let mut run = ScenarioRun::start(&settings);
+        let path = Remote::path(0);
+        let write = |size| WriteBehind {
+            file: 0,
+            size: Some(size),
+        };
+        run.apply(1, &write(64));
+        run.apply(
+            2,
+            &Read {
+                process: 0,
+                read: ScenarioRead::new(0, None),
+            },
+        );
+        let old = block_on(run.process_store(1).head(&path)).unwrap();
+        assert_eq!(run.known_size(0, 0), Some(64));
+        run.apply(3, &write(128));
+        let new = block_on(run.process_store(1).head(&path)).unwrap();
+
+        let client = run.process_cache(1);
+        assert!(run.cancel(1, client.open(&path), 1).is_none());
+        assert_eq!(client.verified_file(&path).unwrap().meta(), &new);
+        assert_eq!(client.unconfirmed_client_retirements(), 1);
+        let error = block_on(client.open_listed(new).read(128..129, None)).unwrap_err();
+        assert_eq!(ScenarioRead::classify_error(&error), Answer::InvalidRange);
+        assert_eq!(client.unconfirmed_client_retirements(), 0);
+
+        run.apply(4, &Kill { process: 0 });
+        assert_eq!(run.known_size(1, 0), None);
+        assert!(client.cache_store().local_cache().is_some());
+        assert!(matches!(
+            block_on(client.open_listed(old).read(0..64, None)),
+            Err(object_store::Error::Precondition { .. })
+        ));
+        drop(client);
+        run.finish(5);
+    });
+}
+
+#[test]
+fn pinned_ranges_use_the_original_bounds_and_confirm_the_snapshot() {
+    use SharedOperation::*;
+
+    TestSchedule::check(|| {
+        let settings = SharedSettings::new(2).with_tiers(4, 4);
+        let mut run = ScenarioRun::start(&settings);
+        let client = run.process_cache(1);
+        let path = Remote::path(0);
+        let mut step = 0;
+        for size in [0, 64] {
+            for range in [
+                0..0,
+                size..size + 1,
+                u64::MAX..u64::MAX,
+                Range { start: 3, end: 2 },
+                0..65,
+            ] {
+                for retained in [true, false] {
+                    step += 1;
+                    run.apply(
+                        step,
+                        &WriteBehind {
+                            file: 0,
+                            size: Some(size),
+                        },
+                    );
+                    block_on(client.invalidate(&path));
+                    if retained {
+                        step += 1;
+                        run.apply(
+                            step,
+                            &Retain {
+                                process: 1,
+                                file: 0,
+                                listed: true,
+                            },
+                        );
+                    }
+                    let head = block_on(
+                        run.process_store(1)
+                            .get_opts(&path, GetOptions::new().with_head(true)),
+                    )
+                    .unwrap();
+                    client.remember_without_sync(&path, &head);
+                    assert_eq!(client.unconfirmed_client_retirements(), 1);
+                    let read = if retained {
+                        ReadRetained {
+                            process: 1,
+                            file: 0,
+                            range: range.clone(),
+                        }
+                    } else {
+                        ReadListed {
+                            process: 1,
+                            file: 0,
+                            stale: false,
+                            range: range.clone(),
+                        }
+                    };
+                    step += 1;
+                    run.apply(step, &read);
+                    assert_eq!(client.unconfirmed_client_retirements(), 0);
+                }
+            }
+        }
+        drop(client);
+        run.finish(step + 1);
+    });
+}
+
+#[test]
+fn concurrent_invalidations_retire_only_versions_before_each_call() {
+    use SharedOperation::*;
+
+    TestSchedule::check(|| {
+        let settings = SharedSettings::new(2).on_disk().write_through();
+        let mut run = ScenarioRun::start(&settings);
+        let steps = [
+            WriteBehind {
+                file: 0,
+                size: Some(64),
+            },
+            WriteBehind {
+                file: 1,
+                size: Some(80),
+            },
+            Read {
+                process: 1,
+                read: ScenarioRead::new(0, None),
+            },
+            Retain {
+                process: 0,
+                file: 1,
+                listed: true,
+            },
+            WriteBehind {
+                file: 0,
+                size: Some(128),
+            },
+            WriteBehind {
+                file: 1,
+                size: Some(160),
+            },
+            Spawn {
+                process: 1,
+                action: SpawnAction::Invalidate { file: 0 },
+            },
+            Spawn {
+                process: 0,
+                action: SpawnAction::InvalidateAll,
+            },
+            Spawn {
+                process: 0,
+                action: SpawnAction::ReadRetained {
+                    file: 1,
+                    range: 0..8,
+                },
+            },
+            // Join must not advance either call to this later version.
+            WriteBehind {
+                file: 0,
+                size: Some(192),
+            },
+            Join,
+        ];
+        for (index, step) in steps.iter().enumerate() {
+            run.apply(index + 1, step);
+        }
+        assert_eq!(run.model.floor(0), 5);
+        assert_eq!(run.model.floor(1), 6);
+        assert_eq!(run.witnessed(1, 0), 5);
+        assert_eq!(run.process(1).unwrap().unconfirmed(), 0);
+        run.apply(12, &Kill { process: 0 });
+        assert_eq!(run.floor(0), 5);
+        run.apply(13, &InvalidateAll { process: 1 });
+        run.apply(
+            14,
+            &Read {
+                process: 1,
+                read: ScenarioRead::new(0, None),
+            },
+        );
+        assert_eq!(run.local_owner(), Some((1, 0)));
+        assert_eq!(run.floor(0), 10);
+        run.finish(15);
+    });
+}
+
+#[test]
+fn disconnected_invalidation_needs_an_owner_receipt() {
+    use SharedOperation::*;
+
+    TestSchedule::check(|| {
+        let settings = SharedSettings::new(2).on_disk();
+        let mut run = ScenarioRun::start(&settings);
+        run.apply(
+            1,
+            &WriteBehind {
+                file: 0,
+                size: Some(64),
+            },
+        );
+        run.apply(2, &Shutdown { process: 1 });
+        run.apply(3, &Kill { process: 0 });
+        run.apply(
+            4,
+            &Invalidate {
+                process: 1,
+                file: 0,
+            },
+        );
+        assert_eq!(run.witnessed(1, 0), 1);
+        assert_eq!(run.process(1).unwrap().pending[0], 1);
+        assert_eq!(run.floor(0), 0);
+        run.apply(5, &Restart { process: 0 });
+        run.apply(
+            6,
+            &Invalidate {
+                process: 1,
+                file: 1,
+            },
+        );
+        assert_eq!(run.process(1).unwrap().pending[0], 0);
+        assert_eq!(run.floor(0), 1);
+        run.finish(7);
+    });
+}
+
+#[test]
+fn sibling_retirement_cannot_confirm_an_invalidation_across_kill() {
+    use SharedOperation::*;
+
+    TestSchedule::check(|| {
+        let settings = SharedSettings::new(2).with_tiers(4, 4).on_disk();
+        let mut run = ScenarioRun::start(&settings);
+        let write = |size| WriteBehind {
+            file: 0,
+            size: Some(size),
+        };
+        run.apply(1, &write(64));
+        run.apply(
+            2,
+            &Read {
+                process: 0,
+                read: ScenarioRead::new(0, None),
+            },
+        );
+        // A clean restart persists the first version before the next owner dies.
+        run.apply(3, &Restart { process: 0 });
+        assert_eq!(run.known_size(1, 0), Some(64));
+        run.apply(4, &write(128));
+
+        // Keep the listener alive after Kill abandons the log.
+        let owner = run.process_cache(0);
+        let (invalidate, wait) = mpsc::channel();
+        run.before_next_spawn(move |_| wait.recv().unwrap());
+        run.apply(
+            5,
+            &Spawn {
+                process: 1,
+                action: SpawnAction::Invalidate { file: 0 },
+            },
+        );
+        let (forget, wait) = mpsc::channel();
+        run.before_next_spawn(move |_| wait.recv().unwrap());
+        run.apply(
+            6,
+            &Spawn {
+                process: 1,
+                action: SpawnAction::ForgetUnsynced {
+                    file: 1,
+                    all: false,
+                },
+            },
+        );
+        run.apply(7, &Kill { process: 0 });
+        invalidate.send(()).unwrap();
+        let task = run.spawned.remove(0);
+        let (outcome, _) = task.thread.join().unwrap();
+        let Outcome::Invalidate {
+            affected,
+            confirmed: true,
+        } = outcome
+        else {
+            panic!("the old owner did not acknowledge the invalidation");
+        };
+        assert_eq!(block_on(owner.known_size(&Remote::path(0))), None);
+        drop(owner);
+
+        // Model a preemption between the receipt and the outbox sample. Only
+        // the sibling's path is in the outbox when the invalidation resumes.
+        forget.send(()).unwrap();
+        run.apply(8, &Join);
+        assert_eq!(run.process(1).unwrap().unconfirmed(), 1);
+        let client = run.process_cache(1);
+        run.spawned.push(Spawned {
+            start: task.start,
+            thread: thread::spawn(move || (Outcome::invalidated(&client, affected), 8)),
+        });
+        run.join_spawned();
+        assert_eq!(run.witnessed(1, 0), 4);
+        run.apply(9, &Restart { process: 0 });
+        run.sync(1);
+        assert_eq!(run.process(1).unwrap().unconfirmed(), 0);
+        run.apply(
+            10,
+            &KnownSize {
+                process: 0,
+                file: 0,
+            },
+        );
+        assert_eq!(run.floor(0), 0);
+        run.finish(11);
+    });
+}

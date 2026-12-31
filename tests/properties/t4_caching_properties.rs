@@ -14,6 +14,7 @@ use t4_models::Scenario;
 use super::PropertyBudget;
 use super::equivalence::EquivalenceHarness;
 use super::equivalence::WriteIdentity;
+use super::equivalence::script;
 use super::equivalence::{self};
 
 #[cfg(feature = "__fuzz")]
@@ -346,18 +347,29 @@ fn shared_owner_and_client_match_the_reference_model() {
     arbtest(|u| {
         let scenario = Scenario::arbitrary_bounded(u, 1, 16, false)?;
         let file = FileName::new(0);
-        // Force a client overwrite even in a script with no mutations.
-        let mut ops = vec![
-            Op::Put {
+        // Exercise both scopes from both roles even in a script without mutations.
+        let put = || {
+            script::Op::Store(Op::Put {
                 file,
                 size: FileSize::new(PAGE_SIZE),
-            },
-            Op::PutMultipart {
+            })
+        };
+        let mut ops = vec![
+            put(),
+            script::Op::Store(Op::PutMultipart {
                 file,
                 size: FileSize::new(PAGE_SIZE + 1),
-            },
+            }),
+            script::Op::Invalidate { file },
+            put(),
+            script::Op::InvalidateAll,
+            put(),
+            put(),
+            script::Op::Invalidate { file },
+            put(),
+            script::Op::InvalidateAll,
         ];
-        ops.extend_from_slice(scenario.operations());
+        ops.extend(scenario.operations().iter().cloned().map(script::Op::Store));
         block_on(EquivalenceHarness::<ActiveInspector>::run_shared(
             &scenario, &ops,
         ));
@@ -489,4 +501,45 @@ fn offset_get_preserves_page_offsets_across_stream_windows() {
         Op::Get(ReadRequest::new(file, ByteRange::Offset(1))),
     ];
     T4CachingRunner::run_in_memory(&ops);
+}
+
+#[test]
+fn invalidation_after_external_writes_matches_the_reference_model() {
+    use script::Op::Invalidate;
+    use script::Op::InvalidateAll;
+    use script::Op::Store;
+    use t4_models::ByteRange;
+    use t4_models::FileName;
+    use t4_models::FileSize;
+    use t4_models::ReadRequest;
+
+    let mut completed = 0;
+    arbtest(|u| {
+        let scenario = Scenario::arbitrary_bounded(u, 2, 0, true)?;
+        let file = FileName::arbitrary_within(u, scenario.config().active_file_count())?;
+        let other = FileName::new((file.index() + 1) % FileName::COUNT);
+        let size = FileSize::new(u.int_in_range(1..=8192)?);
+        let get = |file| Store(Op::Get(ReadRequest::new(file, ByteRange::Full)));
+        let mut ops = vec![
+            Store(Op::Put { file, size }),
+            Store(Op::Put { file: other, size }),
+            get(file),
+            get(other),
+        ];
+        for invalidation in [Invalidate { file }, InvalidateAll] {
+            for file in [file, other] {
+                let size = FileSize::new(u.int_in_range(0..=8192)?);
+                ops.push(Store(Op::PutBehind { file, size }));
+            }
+            ops.extend([invalidation, get(file), get(other)]);
+        }
+        block_on(EquivalenceHarness::<ActiveInspector>::new(&scenario).run_script(ops));
+        completed += 1;
+        Ok(())
+    })
+    .budget_ms(PropertyBudget::ms(250))
+    .size_min(128)
+    .size_max(512)
+    .run();
+    assert!(completed > 0);
 }

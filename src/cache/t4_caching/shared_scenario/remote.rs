@@ -131,7 +131,7 @@ impl Remote {
             version.step() >= since,
             "open predates the process observation"
         );
-        (meta.size > 0).then(|| version.clone())
+        Some(version.clone())
     }
 
     pub(super) fn listed(
@@ -145,9 +145,7 @@ impl Remote {
             .lock()
             .unwrap()
             .values()
-            .filter(|(index, version, meta)| {
-                *index == file && meta.size > 0 && (version.step() < current) == stale
-            })
+            .filter(|(index, version, _)| *index == file && (version.step() < current) == stale)
             .min_by_key(|(_, version, _)| (version.step() >= floor, version.step()))
             .map(|(_, version, meta)| (version.clone(), meta.clone()))
     }

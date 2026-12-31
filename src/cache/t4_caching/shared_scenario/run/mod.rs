@@ -160,7 +160,7 @@ impl Process {
         let Some(file) = self.cache.verified_file(&meta.location) else {
             return Some(false);
         };
-        if meta.e_tag.is_some() {
+        if meta.e_tag.is_some() || file.strong_etag().is_some() {
             return file.has_bytes_of(&meta).then_some(true);
         }
         // An untagged hint cannot distinguish an older verified entry.
@@ -213,6 +213,7 @@ enum Retirement {
 }
 
 struct ActionStart {
+    first_kill: Option<usize>,
     flush: Flush,
     current: [usize; Model::FILES],
     floor: usize,
@@ -1077,6 +1078,18 @@ impl ScenarioRun<'_> {
             assert_eq!(result.unwrap().meta, expected);
         }
         let observations = store.observations();
+        if !duplicate && expected.e_tag.is_some() && step.is_multiple_of(2) {
+            // This snapshot owns the latest retirement. An unrelated warm hit
+            // need not flush a different path's outstanding requests.
+            let size = expected.size;
+            let handle = cache.open_listed(expected.clone());
+            let error = block_on(handle.read(size..size + 1, None)).unwrap_err();
+            assert_eq!(ScenarioRead::classify_error(&error), Answer::InvalidRange);
+            let proc = self.process(slot).unwrap();
+            if proc.connected() {
+                assert_eq!(proc.unconfirmed(), 0);
+            }
+        }
         assert_eq!(block_on(cache.head(&path)).unwrap(), expected);
         assert_eq!(
             store.observations(),
@@ -1090,6 +1103,39 @@ impl ScenarioRun<'_> {
         // A warm HEAD only waits for its own snapshot. A duplicate can skip an unrelated forget.
         if !flush.was_client || !duplicate {
             self.slots[slot].process.as_mut().unwrap().pending[file] = version;
+            self.confirm(slot);
+        }
+    }
+
+    fn finish_invalidation(
+        &mut self,
+        start: &ActionStart,
+        completed: usize,
+        floors: [usize; Model::FILES],
+        confirmed: bool,
+    ) {
+        let slot = start.flush.slot;
+        // A receipt before Kill survives the owner. A call across Kill can reach
+        // an abandoned log, so its receipt alone proves no durable floor.
+        if confirmed && start.first_kill.is_none_or(|kill| completed < kill) {
+            self.model.retire(floors);
+        }
+        let Some(proc) = self.slots[slot]
+            .process
+            .as_mut()
+            .filter(|p| p.built == start.flush.built)
+        else {
+            return;
+        };
+        for (file, floor) in floors.into_iter().enumerate() {
+            proc.witnessed[file] = proc.witnessed[file].max(floor);
+            // A sibling can refill the outbox after the old owner replies.
+            // Its next receipt proves nothing about a call across Kill.
+            if !confirmed && start.first_kill.is_none() {
+                proc.pending[file] = proc.pending[file].max(floor);
+            }
+        }
+        if !start.concurrent {
             self.confirm(slot);
         }
     }

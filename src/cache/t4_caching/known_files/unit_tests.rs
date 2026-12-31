@@ -162,11 +162,20 @@ fn in_flight_deletes_bound_memory_and_clear_only_on_overflowed_error_or_drop() {
         let pre = Path::from("pre");
         deletes.started(&pre);
         deletes.failed_input();
-        deletes.failed_outputs(1);
+        deletes.finish_batch(&[Err(object_store::Error::NotFound {
+            path: pre.to_string(),
+            source: "forwarded input".into(),
+        })]);
         assert_eq!(deletes.lock_state().pending, 1);
+        assert!(deletes.lock_state().paths.contains_key(&pre));
         deletes.completed(&pre);
+        assert!(!deletes.lock_state().had_input_error);
         deletes.started(&pre);
+        deletes.failed_input();
+        deletes.completed(&pre);
+        assert!(deletes.lock_state().had_input_error);
         deletes.failed_outputs(1);
+        assert!(!deletes.lock_state().had_input_error);
         assert_eq!(deletes.lock_state().pending, 0);
 
         let keep = Path::from("keep");
@@ -202,6 +211,23 @@ fn in_flight_deletes_bound_memory_and_clear_only_on_overflowed_error_or_drop() {
         assert!(
             known.get(&keep).is_none(),
             "cold HEAD started before overflowed error must not install stale entry"
+        );
+        known.remember_meta(&verified("keep"), &known.before(&keep));
+        failing.failed_outputs(1);
+        assert!(
+            known.get(&keep).is_none(),
+            "unresolved overflow still applies"
+        );
+        assert!(failing.lock_state().overflowed);
+        failing.failed_outputs(burst - 2);
+        assert!(!failing.lock_state().overflowed);
+        known.remember_meta(&verified("keep"), &known.before(&keep));
+        failing.started(&pre);
+        failing.failed_outputs(1);
+        drop(failing);
+        assert!(
+            known.get(&keep).is_some(),
+            "the completed burst no longer applies"
         );
     });
 }
@@ -303,7 +329,7 @@ fn clear_and_map_drop_revoke_all_retained_snapshots() {
             retained
         };
         let cleared = populate();
-        known.forget_in_flight(true, []);
+        known.forget_all_paths();
         assert!(cleared.iter().all(|file| !file.is_live_verified()));
         let current = populate();
         assert!(cleared.iter().all(|file| !file.is_live_verified()));
@@ -358,12 +384,15 @@ fn cancelled_and_revoked_writes_release_both_tickets() {
         assert_released();
 
         // A weak tag cannot identify the bytes of a committed write.
+        let origin = object_store::memory::InMemory::new();
         let weak = PutResult {
             e_tag: Some(r#"W/"v1""#.into()),
             version: None,
             extensions: Default::default(),
         };
-        let result = reserve().complete(Ok(weak.clone()), None).now_or_never();
+        let result = reserve()
+            .complete(Ok(weak.clone()), None, &origin, Extensions::default())
+            .now_or_never();
         assert_eq!(result.unwrap().unwrap(), weak);
         assert_eq!(cache.known_size(b"write"), None);
         assert_released();
@@ -376,7 +405,9 @@ fn cancelled_and_revoked_writes_release_both_tickets() {
                 path: path.to_string(),
                 source: "wrong tag".into(),
             };
-            let result = update.complete(Err(failure), Some("v1")).now_or_never();
+            let result = update
+                .complete(Err(failure), Some("v1"), &origin, Extensions::default())
+                .now_or_never();
             assert!(matches!(
                 result,
                 Some(Err(object_store::Error::Precondition { .. }))
@@ -390,7 +421,7 @@ fn cancelled_and_revoked_writes_release_both_tickets() {
         // Independent probes detect a missing clear in either ticket table.
         let local = writes.lock().begin(b"local");
         let owner = cache.begin_write_admission(b"owner");
-        known.forget_in_flight(true, []);
+        known.forget_all_paths();
         assert!(!writes.lock().complete(b"local", local));
         assert!(
             cache
@@ -451,6 +482,321 @@ fn open_listed_retains_live_verified_across_get_opts_attributes_upgrade() {
 
             known.forget_path(path);
             assert!(handles.iter().all(|h| !h.is_live_verified()));
+        }
+    });
+}
+
+#[test]
+fn strong_etags_agree_for_pins_and_if_match_lists() {
+    for tag in [
+        r#""a,b""#,
+        r#""""#,
+        "bare",
+        r#""é""#,
+        r#""never written""#,
+        "\"a\tb\"",
+    ] {
+        assert_eq!(KnownFiles::single_etag(Some(tag)), Some(tag));
+        assert!(EntityTag::matches(
+            &format!("W/\"old\", {tag}, other"),
+            Some(tag)
+        ));
+    }
+    for tag in [
+        "",
+        "*",
+        "a,b",
+        "a b",
+        "a\tb",
+        "a\x7fb",
+        "a\"b",
+        "\"a\"b\"",
+        "W/\"x\"",
+        r#""a", "b""#,
+        " \"x\"",
+        "\"bad\x01tag\"",
+        "\"bad\x7ftag\"",
+        "\"bad\ntag\"",
+    ] {
+        assert_eq!(KnownFiles::single_etag(Some(tag)), None);
+        assert!(!EntityTag::matches(&format!("other, {tag}"), Some(tag)));
+    }
+    assert!(!EntityTag::matches(r#""a,b", "c""#, Some("b")));
+}
+
+#[test]
+fn a_failed_if_match_with_quoted_whitespace_preserves_a_different_verified_tag() {
+    TestSchedule::once(|| {
+        let known = KnownFiles::with_capacity(NonZeroUsize::MIN);
+        let meta = verified("current");
+        let path = &meta.location;
+        let live = known.remember_meta(&meta, &known.before(path));
+        for tag in [r#""never written""#, "\"never\twritten\""] {
+            let options = GetOptions::new().with_if_match(Some(tag));
+            let error = options.check_preconditions(&meta).unwrap_err();
+            assert!(matches!(error, object_store::Error::Precondition { .. }));
+            let before = live.live_observation();
+            assert!(known.forget_on_error(path, &options, &error));
+            assert!(Arc::ptr_eq(&known.get(path).unwrap(), &live));
+            assert!(live.live_observation() > before);
+        }
+    });
+}
+
+#[test]
+fn only_new_observations_cancel_admission() {
+    TestSchedule::once(|| {
+        let store = test_store();
+        let known = KnownFiles::new(NonZeroUsize::MIN, Arc::downgrade(&store));
+        let mut meta = verified("admission");
+        meta.version = Some("1".into());
+        let path = &meta.location;
+        let stale = known.before(path);
+        known.forget_path(path);
+        let attrs = Attributes::default();
+        let live = known.remember(path, &meta, Some(&attrs), &known.before(path));
+        let mut write = known.reserve_write(path, staged(path));
+        let mut changed = meta.clone();
+        changed.e_tag = Some("new".into());
+        known.remember_meta(&changed, &stale);
+        known.remember(path, &meta, Some(&attrs), &known.before(path));
+        let mut omitted = meta.clone();
+        omitted.e_tag = None;
+        known.remember_list_result(&omitted, &known.before_listing());
+        assert!(Arc::ptr_eq(&known.get(path).unwrap(), &live));
+        assert!(
+            write
+                .resolve(Some("write"), Some(PathRetirement::All))
+                .is_some()
+        );
+
+        let mut different_version = omitted.clone();
+        different_version.version = Some("2".into());
+        omitted.size += 1;
+        for different in [different_version, omitted, changed] {
+            let live = known.remember_meta(&meta, &known.before(path));
+            let mut write = known.reserve_write(path, staged(path));
+            known.remember_list_result(&different, &known.before_listing());
+            assert!(!live.is_live_verified());
+            assert_eq!(known.get(path).unwrap().meta(), &different);
+            assert!(
+                write
+                    .resolve(Some("late"), Some(PathRetirement::All))
+                    .is_none()
+            );
+        }
+    });
+}
+
+#[test]
+fn not_found_retires_one_occurrence_and_preserves_other_in_flight_paths() {
+    TestSchedule::once(|| {
+        let known = Arc::new(KnownFiles::with_capacity(NonZeroUsize::new(2).unwrap()));
+        let deletes = InFlightDeletes::new(&known);
+        let [a, b] = ["a", "b"].map(verified);
+        for meta in [&a, &a, &b] {
+            deletes.started(&meta.location);
+            known.remember_meta(meta, &known.before(&meta.location));
+        }
+        deletes.finish_batch(&[Err(object_store::Error::NotFound {
+            path: a.location.to_string(),
+            source: "missing".into(),
+        })]);
+        assert!(known.get(&a.location).is_none());
+        assert!(known.get(&b.location).is_some());
+        known.remember_meta(&a, &known.before(&a.location));
+        drop(deletes);
+        assert!(known.get(&a.location).is_none());
+        assert!(known.get(&b.location).is_none());
+    });
+}
+
+#[test]
+fn continuous_delete_errors_do_not_accumulate_old_paths() {
+    TestSchedule::once(|| {
+        let known = Arc::new(KnownFiles::with_capacity(NonZeroUsize::new(2).unwrap()));
+        let hot = verified("hot");
+        known.remember_meta(&hot, &known.before(&hot.location));
+        let deletes = InFlightDeletes::new(&known);
+        let path = |i: usize| Path::from(format!("missing/{i}"));
+        for i in 0..10 {
+            deletes.started(&path(i));
+        }
+        for i in 0..=InFlightDeletes::MAX_IN_FLIGHT {
+            deletes.finish_batch(&[Err(object_store::Error::NotFound {
+                path: path(i).to_string(),
+                source: "missing".into(),
+            })]);
+            assert_eq!(deletes.lock_state().paths.len(), 9);
+            deletes.started(&path(i + 10));
+        }
+        drop(deletes);
+        assert!(known.get(&hot.location).is_some());
+    });
+}
+
+#[test]
+fn a_late_delete_error_or_drop_forgets_a_refill_after_an_earlier_error() {
+    use std::future::poll_fn;
+
+    use futures_util::FutureExt;
+    use futures_util::task::AtomicWaker;
+
+    // Each gate releases one buffered future.
+    #[derive(Default)]
+    struct Gate {
+        open: AtomicBool,
+        waiter: AtomicWaker,
+    }
+
+    impl Gate {
+        async fn wait(&self) {
+            poll_fn(|cx| {
+                self.waiter.register(cx.waker());
+                if self.open.load(Ordering::Acquire) {
+                    Poll::Ready(())
+                } else {
+                    Poll::Pending
+                }
+            })
+            .await
+        }
+
+        fn open(&self) {
+            self.open.store(true, Ordering::Release);
+            self.waiter.wake();
+        }
+    }
+
+    TestSchedule::once(|| {
+        for (forward_error, drop_early) in
+            [(false, false), (false, true), (true, false), (true, true)]
+        {
+            let known = Arc::new(KnownFiles::with_capacity(NonZeroUsize::MIN));
+            let second = verified("b");
+            let path = &second.location;
+            let mut inputs = vec![Ok(Path::from("a"))];
+            if forward_error {
+                inputs.push(Err(object_store::Error::NotFound {
+                    path: path.to_string(),
+                    source: "input failed".into(),
+                }));
+            }
+            inputs.push(Ok(path.clone()));
+            let inputs = stream::iter(inputs).boxed();
+            let forwarded = Arc::new(Gate::default());
+            let gate = Arc::new(Gate::default());
+            let mut output = InFlightDeletes::wrap_stream(&known, inputs, |paths| {
+                let gate = Arc::clone(&gate);
+                let forwarded = Arc::clone(&forwarded);
+                paths
+                    .map(move |item| {
+                        let gate = Arc::clone(&gate);
+                        let forwarded = Arc::clone(&forwarded);
+                        async move {
+                            match item {
+                                Err(error) => {
+                                    forwarded.wait().await;
+                                    return Err(error);
+                                }
+                                Ok(path) if path.as_ref() == "b" => gate.wait().await,
+                                Ok(_) => {}
+                            }
+                            Err(object_store::Error::Generic {
+                                store: "test",
+                                source: "delete failed".into(),
+                            })
+                        }
+                    })
+                    .buffered(10)
+                    .boxed()
+            });
+            known.remember_meta(&second, &known.before(path));
+            assert!(matches!(
+                output.next().now_or_never(),
+                Some(Some(Err(object_store::Error::Generic { .. })))
+            ));
+            assert!(known.get(path).is_none());
+            if forward_error {
+                // A fails in a separate batch before the input error for B reaches the caller.
+                forwarded.open();
+                assert!(matches!(
+                    output.next().now_or_never(),
+                    Some(Some(Err(object_store::Error::NotFound { .. })))
+                ));
+            }
+            known.remember_meta(&second, &known.before(path));
+            assert!(known.get(path).is_some());
+            if drop_early {
+                drop(output);
+            } else {
+                gate.open();
+                assert!(output.next().now_or_never().unwrap().unwrap().is_err());
+            }
+            assert!(known.get(path).is_none());
+        }
+    });
+}
+
+#[test]
+fn an_untagged_list_after_an_external_revert_prevents_stale_admission() {
+    use object_store::ObjectStoreExt;
+    use object_store::memory::InMemory;
+    #[cfg(not(feature = "shuttle"))]
+    use pollster::block_on;
+    #[cfg(feature = "shuttle")]
+    use shuttle::future::block_on;
+
+    TestSchedule::once(|| {
+        let store = test_store();
+        let known = KnownFiles::new(NonZeroUsize::MIN, Arc::downgrade(&store));
+        let origin = InMemory::new();
+        let path = Path::from("revert");
+        let old = Bytes::from(vec![2; 16]);
+        block_on(origin.put(&path, old.clone().into())).unwrap();
+        let initial = block_on(origin.head(&path)).unwrap();
+        let live = known.remember_meta(&initial, &known.before(&path));
+        let write = known.reserve_write(&path, staged(&path));
+        let committed = block_on(origin.put(&path, Bytes::from(vec![1; 128]).into())).unwrap();
+        let tag = committed.e_tag.clone().unwrap();
+        block_on(origin.put(&path, old.into())).unwrap();
+        let mut listed = block_on(origin.head(&path)).unwrap();
+        listed.e_tag = None;
+        known.remember_list_result(&listed, &known.before_listing());
+        assert!(live.is_live_verified());
+        block_on(write.complete(Ok(committed), None, &origin, Extensions::default())).unwrap();
+        let cache = store.local_cache().unwrap();
+        assert!(
+            cache
+                .try_read_memory(b"revert", &tag, 128, 0..128, None)
+                .is_none()
+        );
+    });
+}
+
+#[test]
+fn a_fenced_answer_after_the_recheck_decision_prevents_admission() {
+    TestSchedule::once(|| {
+        for recheck in [false, true] {
+            let store = test_store();
+            let known = KnownFiles::new(NonZeroUsize::MIN, Arc::downgrade(&store));
+            let old = verified("late");
+            let path = &old.location;
+            let before = known.before(path);
+            known.remember_meta(&old, &before);
+            let mut write = known.reserve_write(path, staged(path));
+            if recheck {
+                known.remember_meta(&old, &known.before(path));
+            }
+            assert_eq!(write.recheck_size("v2"), recheck.then_some(128));
+
+            // The answer can arrive after HEAD samples v2 but before the writer closes its ticket.
+            known.remember_meta(&old, &before);
+            assert!(
+                write
+                    .resolve(Some("v2"), Some(PathRetirement::All))
+                    .is_none()
+            );
         }
     });
 }

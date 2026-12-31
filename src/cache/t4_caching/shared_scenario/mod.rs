@@ -100,6 +100,10 @@ pub enum SharedOperation {
     },
     /// On a thread of its own, answered by the next `Join`.
     Spawn { process: usize, action: SpawnAction },
+    /// Clears this process's metadata and retires all versions of one file.
+    Invalidate { process: usize, file: usize },
+    /// Clears this process's metadata and retires every file.
+    InvalidateAll { process: usize },
     /// Queues a local or client retirement without waiting for an IPC barrier.
     ForgetUnsynced {
         process: usize,
@@ -248,6 +252,10 @@ pub enum SpawnAction {
     KnownSize {
         file: usize,
     },
+    Invalidate {
+        file: usize,
+    },
+    InvalidateAll,
     ForgetUnsynced {
         file: usize,
         all: bool,
@@ -559,6 +567,7 @@ enum PinnedFile {
 
 enum Outcome {
     Read(ScenarioRead, Answer),
+    InvalidPinnedRange,
     Rejected {
         file: usize,
         version: usize,
@@ -566,21 +575,30 @@ enum Outcome {
     Size(usize, Option<u64>),
     List(Vec<ObjectMeta>),
     Write(usize),
+    Invalidate {
+        affected: [bool; Model::FILES],
+        confirmed: bool,
+    },
     Forget {
-        file: usize,
-        all: bool,
+        affected: [bool; Model::FILES],
         connected: bool,
     },
     Shutdown(crate::Result<()>, Option<T4Caching>),
 }
 
-fn connected(store: &CacheStore) -> bool {
-    store.local_cache().is_some() || store.owner_connection().is_some_and(|o| !o.owner_gone())
+impl Outcome {
+    fn invalidated(cache: &T4Caching, affected: [bool; Model::FILES]) -> Self {
+        // A Kill or a slot replacement can precede Join. Sample the outbox now.
+        let store = cache.cache_store();
+        Self::Invalidate {
+            affected,
+            confirmed: store.shared_role().unwrap().unconfirmed_retirements() == 0,
+        }
+    }
 }
 
-fn listed_range(range: &Range<u64>, size: u64) -> Range<u64> {
-    let start = range.start.min(size - 1);
-    start..range.end.clamp(start + 1, size)
+fn connected(store: &CacheStore) -> bool {
+    store.local_cache().is_some() || store.owner_connection().is_some_and(|o| !o.owner_gone())
 }
 
 impl SpawnAction {
@@ -610,8 +628,16 @@ impl SpawnAction {
                     PinnedFile::Listed(meta) => cache.open_listed(meta),
                     PinnedFile::Retained(handle) => handle,
                 };
-                let range = listed_range(&range, version.content().size());
-                match handle.read(range.clone(), None).await {
+                let result = handle.read(range.clone(), None).await;
+                let Ok(range) = GetRange::Bounded(range).as_range(version.content().size()) else {
+                    assert_eq!(
+                        ScenarioRead::classify_error(&result.unwrap_err()),
+                        Answer::InvalidRange,
+                        "invalid range for {version:?}"
+                    );
+                    return Outcome::InvalidPinnedRange;
+                };
+                match result {
                     Ok(bytes) => Outcome::Read(
                         ScenarioRead::pinned(file, range.clone(), version.step()),
                         Answer::Bytes {
@@ -650,6 +676,15 @@ impl SpawnAction {
                 let file = file % Model::FILES;
                 Outcome::Size(file, cache.known_size(&Remote::path(file)).await)
             }
+            Self::Invalidate { file } => {
+                let file = file % Model::FILES;
+                cache.invalidate(&Remote::path(file)).await;
+                Outcome::invalidated(cache, std::array::from_fn(|i| i == file))
+            }
+            Self::InvalidateAll => {
+                cache.invalidate_all().await;
+                Outcome::invalidated(cache, [true; Model::FILES])
+            }
             Self::ForgetUnsynced { file, all } => {
                 let file = file % Model::FILES;
                 let store = cache.cache_store();
@@ -663,8 +698,7 @@ impl SpawnAction {
                 }
                 // The script can drop or reuse this slot before Join.
                 Outcome::Forget {
-                    file,
-                    all,
+                    affected: std::array::from_fn(|i| all || i == file),
                     connected: connected(&store),
                 }
             }

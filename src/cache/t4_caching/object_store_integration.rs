@@ -32,6 +32,7 @@ use object_store::path::Path;
 
 use super::Cache;
 use super::CacheBuilder;
+use super::known_files::EntityTag;
 use super::known_files::ForgetOnDrop;
 use super::known_files::InFlightDeletes;
 use super::known_files::KnownFile;
@@ -101,6 +102,9 @@ impl CacheBuilder<T4Caching> {
     /// zero body `GET`s while blocks remain resident. Concurrent writes to the same path can
     /// displace the mapping and require a `GET`. Subsequent reads issue zero `HEAD`s and zero
     /// `GET`s while metadata and blocks remain cached.
+    ///
+    /// If a probe repeats the previous ETag during a write, the cache can issue a `HEAD` before admission.
+    /// A failed probe skips admission and preserves the result of the write.
     ///
     /// Write-through populates the local cache or the cache in the shared owner process.
     /// Connected shared clients skip payload staging and queue path retirement on the owner.
@@ -191,6 +195,33 @@ impl T4Caching {
             .cache
             .known_size(location.as_ref().as_bytes())
             .await
+    }
+
+    /// Invalidates all cached versions of `location` without a change to the underlying object.
+    ///
+    /// Use this method after an external write or delete.
+    ///
+    /// This instance and its clones discard the metadata and retire the blocks for the path.
+    /// Earlier metadata probes cannot restore the old entry. Pending writes lose admission to the cache.
+    /// Existing handles retain their metadata and their original read conditions.
+    ///
+    /// A connected shared client waits for the owner to confirm retirement.
+    /// If the owner is unavailable, the client retains the request for retry.
+    /// Other instances keep their own metadata.
+    pub async fn invalidate(&self, location: &Path) {
+        self.backend.known.forget_path(location);
+        self.backend.known.sync_forgets().await;
+    }
+
+    /// Invalidates all cached metadata and blocks without a change to the underlying objects.
+    ///
+    /// This method applies the guarantees of [`Self::invalidate`] to every path at once.
+    /// It fences earlier metadata probes and cancels all pending write admissions for this instance.
+    /// A connected shared client waits for the owner to confirm retirement of all blocks.
+    /// Other instances keep their own metadata.
+    pub async fn invalidate_all(&self) {
+        self.backend.known.forget_all_paths();
+        self.backend.known.sync_forgets().await;
     }
 
     /// Drains pending disk writes, closes disk allocation, and flushes the persistence log.
@@ -329,11 +360,12 @@ impl T4Caching {
     pub(super) async fn known_file(
         &self,
         location: &Path,
+        extensions: &Extensions,
     ) -> object_store::Result<(Arc<KnownFile>, bool)> {
         if let Some(file) = self.cached_ready_known_file(location) {
             return Ok((file, true));
         }
-        self.known_file_miss(location).await
+        self.known_file_miss(location, extensions).await
     }
 
     /// A canceled probe can publish metadata before the owner acknowledges its retirement.
@@ -341,19 +373,21 @@ impl T4Caching {
     fn known_file_miss<'a>(
         &'a self,
         location: &'a Path,
+        extensions: &'a Extensions,
     ) -> BoxFuture<'a, object_store::Result<(Arc<KnownFile>, bool)>> {
-        Box::pin(self.resolve_known_file(location))
+        Box::pin(self.resolve_known_file(location, extensions))
     }
 
     async fn resolve_known_file(
         &self,
         location: &Path,
+        extensions: &Extensions,
     ) -> object_store::Result<(Arc<KnownFile>, bool)> {
         let known = &self.backend.known;
         let (file, cached) = match known.get(location) {
             Some(file) => (file, true),
             None => {
-                let told = self.ask_store(location).await?;
+                let told = self.ask_store(location, extensions).await?;
                 (known.get(location).unwrap_or(told), false)
             }
         };
@@ -365,15 +399,22 @@ impl T4Caching {
     fn refresh_metadata<'a>(
         &'a self,
         location: &'a Path,
+        extensions: &'a Extensions,
     ) -> BoxFuture<'a, object_store::Result<Arc<KnownFile>>> {
-        Box::pin(self.ask_store(location))
+        Box::pin(self.ask_store(location, extensions))
     }
 
     /// The store's own answer, whether or not it is kept.
-    async fn ask_store(&self, location: &Path) -> object_store::Result<Arc<KnownFile>> {
+    async fn ask_store(
+        &self,
+        location: &Path,
+        extensions: &Extensions,
+    ) -> object_store::Result<Arc<KnownFile>> {
         let known = &self.backend.known;
         let before = known.before(location);
-        let options = GetOptions::new().with_head(true);
+        let options = GetOptions::new()
+            .with_head(true)
+            .with_extensions(extensions.clone());
         let head = match self.backend.inner.get_opts(location, options).await {
             Ok(head) => head,
             Err(error) => {
@@ -391,7 +432,11 @@ impl T4Caching {
 
     /// `file` once its attributes are known, with a HEAD if nothing told them yet. The store may
     /// answer with another version.
-    async fn with_attributes(&self, file: &Arc<KnownFile>) -> object_store::Result<Arc<KnownFile>> {
+    async fn with_attributes(
+        &self,
+        file: &Arc<KnownFile>,
+        extensions: &Extensions,
+    ) -> object_store::Result<Arc<KnownFile>> {
         if file.attributes().is_some() {
             return Ok(Arc::clone(file));
         }
@@ -400,7 +445,8 @@ impl T4Caching {
             self.backend.sync_retirement(&file).await;
             return Ok(file);
         }
-        self.refresh_metadata(&file.meta().location).await
+        self.refresh_metadata(&file.meta().location, extensions)
+            .await
     }
 
     #[cold]
@@ -416,11 +462,14 @@ impl T4Caching {
             let checked = ready.is_some();
             let (mut file, cached) = match ready {
                 Some(file) => (file, true),
-                None => self.resolve_known_file(location).await?,
+                None => {
+                    self.resolve_known_file(location, &Extensions::default())
+                        .await?
+                }
             };
             let refresh = cached && Self::bounded_crosses_eof(&range, file.meta().size);
             if refresh {
-                file = self.ask_store(location).await?;
+                file = self.ask_store(location, &Extensions::default()).await?;
             }
             if file.strong_etag().is_some()
                 && let Ok(known) = ObjectRead::bounded_bytes_of(range.clone(), file.meta().size)
@@ -571,7 +620,7 @@ impl T4Caching {
         let response = self.backend.inner.get_opts(location, options).await;
         let answer = match response.and_then(|answer| {
             if let Some(condition) = &conditions.if_match
-                && !Self::matches_etag(condition, answer.meta.e_tag.as_deref())
+                && !EntityTag::matches(condition, answer.meta.e_tag.as_deref())
             {
                 return Err(object_store::Error::Precondition {
                     path: location.to_string(),
@@ -610,32 +659,6 @@ impl T4Caching {
         }
         Ok(known.observe_answer_stream(location, conditions, answer))
     }
-
-    /// A comma inside a quoted entity tag is part of the tag. Some stores use bare tags.
-    fn matches_etag(condition: &str, response: Option<&str>) -> bool {
-        if condition.trim_ascii() == "*" {
-            return true;
-        }
-        let Some(tag) = response else {
-            return false;
-        };
-        if let Some(opaque) = tag.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
-            if opaque.bytes().any(|b| b <= b' ' || b == b'"' || b == 127) {
-                return false;
-            }
-        } else if KnownFiles::single_etag(Some(tag)).is_none() || tag.contains('"') {
-            return false;
-        }
-        let mut quoted = false;
-        condition
-            .split(|ch| {
-                if ch == '"' {
-                    quoted = !quoted;
-                }
-                ch == ',' && !quoted
-            })
-            .any(|candidate| candidate.trim_ascii() == tag)
-    }
 }
 
 #[async_trait]
@@ -664,8 +687,16 @@ impl ObjectStore for T4Caching {
             }
             _ => None,
         };
+        let extensions = opts.extensions.clone();
         let result = self.backend.inner.put_opts(location, payload, opts).await;
-        reservation.complete(result, update_etag.as_deref()).await
+        reservation
+            .complete(
+                result,
+                update_etag.as_deref(),
+                self.backend.inner.as_ref(),
+                extensions,
+            )
+            .await
     }
 
     async fn put_multipart_opts(
@@ -673,6 +704,7 @@ impl ObjectStore for T4Caching {
         location: &Path,
         opts: PutMultipartOptions,
     ) -> object_store::Result<Box<dyn MultipartUpload>> {
+        let extensions = opts.extensions.clone();
         let upload = self
             .backend
             .inner
@@ -686,6 +718,8 @@ impl ObjectStore for T4Caching {
             None
         };
         Ok(Box::new(ForgettingUpload {
+            origin: Arc::clone(&self.backend.inner),
+            extensions,
             upload,
             known: Arc::clone(&self.backend.known),
             location: location.clone(),
@@ -702,8 +736,8 @@ impl ObjectStore for T4Caching {
             return self.forward(location, options).await;
         }
         if options.head {
-            let (file, _) = self.known_file(location).await?;
-            let file = self.with_attributes(&file).await?;
+            let (file, _) = self.known_file(location, &options.extensions).await?;
+            let file = self.with_attributes(&file, &options.extensions).await?;
             return Ok(Self::answer(&file, 0..file.meta().size, Bytes::new()));
         }
         let (file, is_listed) = if let Some(expected) = options.if_match.as_deref() {
@@ -722,14 +756,14 @@ impl ObjectStore for T4Caching {
             }
             (file, listed)
         } else {
-            let (mut file, cached) = self.known_file(location).await?;
+            let (mut file, cached) = self.known_file(location, &options.extensions).await?;
             if cached
                 && options
                     .range
                     .as_ref()
                     .is_some_and(|range| Self::range_crosses_eof(range, file.meta().size))
             {
-                file = self.refresh_metadata(location).await?;
+                file = self.refresh_metadata(location, &options.extensions).await?;
             }
             if file.strong_etag().is_none() {
                 return self.forward(location, options).await;
@@ -773,7 +807,7 @@ impl ObjectStore for T4Caching {
             Some(answer) => answer,
             // A caller hint does not require a HEAD for attributes.
             None if is_listed => self.backend.known.refreshed(&file),
-            None => self.with_attributes(&file).await?,
+            None => self.with_attributes(&file, &options.extensions).await?,
         };
         self.backend.sync_retirement(&told).await;
         if !told.has_bytes_of(file.meta()) {
@@ -797,14 +831,16 @@ impl ObjectStore for T4Caching {
             return Ok(Vec::new());
         }
         const MAX_ATTEMPTS: usize = 3;
-        let (mut file, mut cached) = self.known_file(location).await?;
+        let (mut file, mut cached) = self.known_file(location, &Extensions::default()).await?;
         for attempt in 0..MAX_ATTEMPTS {
             if cached
                 && ranges
                     .iter()
                     .any(|range| Self::bounded_crosses_eof(range, file.meta().size))
             {
-                file = self.refresh_metadata(location).await?;
+                file = self
+                    .refresh_metadata(location, &Extensions::default())
+                    .await?;
             }
             cached = false;
             let clamped: Vec<Range<u64>> = ranges
@@ -840,7 +876,9 @@ impl ObjectStore for T4Caching {
                     if !tagged && file.meta().version.is_some() => {}
                 Err(error) => return Err(error),
             }
-            file = self.refresh_metadata(location).await?;
+            file = self
+                .refresh_metadata(location, &Extensions::default())
+                .await?;
         }
         unreachable!("final attempt returns directly")
     }
@@ -909,6 +947,8 @@ impl ObjectStore for T4Caching {
 }
 
 struct ForgettingUpload {
+    origin: Arc<dyn ObjectStore>,
+    extensions: Extensions,
     upload: Box<dyn MultipartUpload>,
     known: Arc<KnownFiles>,
     location: Path,
@@ -959,7 +999,9 @@ impl MultipartUpload for ForgettingUpload {
             .and_then(|staging| staging.take_for_complete());
         let reservation = self.known.reserve_write(&self.location, staged);
         let result = self.upload.complete().await;
-        reservation.complete(result, None).await
+        reservation
+            .complete(result, None, self.origin.as_ref(), self.extensions.clone())
+            .await
     }
 
     async fn abort(&mut self) -> object_store::Result<()> {

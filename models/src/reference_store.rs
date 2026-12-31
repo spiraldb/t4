@@ -106,10 +106,13 @@ impl FileState {
     fn retire_other_blocks(&mut self, log_slot: u64) {
         self.listed_hint = None;
         // A version ID cannot authorize a cache block. Only a strong ETag can.
-        let retired = self
-            .known_versions
-            .iter()
-            .filter(|(tag, _)| Some(tag) != self.current_etag.as_ref());
+        let retired = self.known_versions.iter().filter(|(tag, size)| {
+            Some(tag) != self.current_etag.as_ref()
+                && !self
+                    .stale
+                    .iter()
+                    .any(|old| old.e_tag.as_ref() == Some(tag) && old.content.size() == *size)
+        });
         self.locally_retired_by_slot
             .entry(log_slot)
             .or_default()
@@ -230,13 +233,24 @@ impl ReferenceStore {
             .map(|(index, state)| (FileName::new(index), state))
     }
 
+    /// Retires the cached versions on the active log. The underlying object stays intact.
+    pub fn invalidate(&mut self, file: FileName) {
+        self.files[file.index()].retire_local_on(self.active_log_slot, None);
+    }
+
+    /// Retires all cached versions on the active log.
+    pub fn invalidate_all(&mut self) {
+        for file in &mut self.files {
+            file.retire_local_on(self.active_log_slot, None);
+        }
+    }
+
     /// Records a write performed through `T4Caching`: invalidates all stale versions and ETags
     /// for `file` and marks prior versions as locally retired on the active log slot until
     /// re-established in the backing store.
     pub fn write_through(&mut self, file: FileName, content: Option<ObjectContent>) {
-        let log_slot = self.active_log_slot;
+        self.invalidate(file);
         let state = &mut self.files[file.index()];
-        state.retire_local_on(log_slot, None);
         state.current = content;
         state.current_etag = None;
         state.current_version = None;
@@ -365,15 +379,21 @@ impl ReferenceStore {
     /// A span past EOF forces a metadata refresh.
     pub fn observe_current_ranges(&mut self, file: FileName, spans: &[Range<u64>]) {
         self.observe_current_retaining(file, true, |old| {
-            old.version.is_none() && spans.iter().all(|span| span.end <= old.content.size())
+            old.e_tag.is_none()
+                && old.version.is_none()
+                && spans.iter().all(|span| span.end <= old.content.size())
         });
     }
 
-    /// LIST can omit the version of a verified entry with the same size and timestamp.
+    /// A same-size LIST can omit a verified tag or version.
     pub fn observe_current_listed(&mut self, file: FileName, retires_blocks: bool) {
-        let omits_version = self.file(file).current_version().is_none();
+        let version = self.file(file).current_version.clone();
         self.observe_current_retaining(file, retires_blocks, |old| {
-            omits_version && old.version.is_some()
+            if old.e_tag.is_some() {
+                version.is_none() || old.version.is_none() || old.version == version
+            } else {
+                version.is_none() && old.version.is_some()
+            }
         });
     }
 
@@ -391,10 +411,7 @@ impl ReferenceStore {
         let state = &mut self.files[file.index()];
         let size = state.current.map(ObjectContent::size);
         state.stale.retain(|old| {
-            state.current_etag.is_none()
-                && old.e_tag.is_none()
-                && Some(old.content.size()) == size
-                && compatible(old)
+            state.current_etag.is_none() && Some(old.content.size()) == size && compatible(old)
         });
         if retires_blocks {
             state.retire_other_blocks(self.active_log_slot);
@@ -711,6 +728,57 @@ impl ReferenceStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explicit_invalidation_retires_omitted_tags_only_on_the_active_log() {
+        let mut model = ReferenceStore::with_log_slot(1);
+        let [a, b] = [0, 1].map(FileName::new);
+        for file in [a, b] {
+            let original = model.next_content(FileSize::new(32));
+            model.write_through(file, Some(original));
+            model.bind_current_etag(file, "old");
+            model.mark_observed(file);
+            let current = model.next_content(FileSize::new(32));
+            model.write_behind(file, Some(current));
+            model.observe_current_listed(file, true);
+            assert!(model.allows_opened_etag(file, "old"));
+            assert!(!model.file(file).is_locally_retired_on(1, "old", 32));
+        }
+        model.invalidate(a);
+        assert!(!model.allows_opened_etag(a, "old"));
+        assert!(model.allows_opened_etag(b, "old"));
+        model.invalidate_all();
+        for file in [a, b] {
+            assert!(model.file(file).current().is_some());
+            assert!(!model.allows_opened_etag(file, "old"));
+            assert!(model.file(file).is_locally_retired_on(1, "old", 32));
+            assert!(!model.file(file).is_locally_retired_on(0, "old", 32));
+        }
+    }
+
+    #[test]
+    fn untagged_list_retires_a_verified_tag_on_a_version_conflict() {
+        let file = FileName::new(0);
+        for (old_version, listed_version, keep) in [
+            (Some("1"), Some("2"), false),
+            (Some("1"), Some("1"), true),
+            (Some("1"), None, true),
+            (None, Some("2"), true),
+        ] {
+            let mut model = ReferenceStore::new();
+            let original = model.next_content(FileSize::new(32));
+            model.write_through(file, Some(original));
+            model.bind_current_version(file, old_version.map(str::to_owned));
+            model.bind_current_etag(file, "old");
+            model.mark_observed(file);
+            let current = model.next_content(FileSize::new(32));
+            model.write_behind(file, Some(current));
+            model.bind_current_version(file, listed_version.map(str::to_owned));
+            model.observe_current_listed(file, true);
+            assert_eq!(model.allows_opened_etag(file, "old"), keep);
+            assert_eq!(model.file(file).is_locally_retired_on(0, "old", 32), !keep);
+        }
+    }
 
     #[test]
     fn unversioned_list_can_leave_a_verified_version_for_head_and_ranges() {

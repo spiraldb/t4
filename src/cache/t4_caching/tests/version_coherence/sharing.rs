@@ -590,3 +590,74 @@ fn warm_head_confirms_a_cancelled_probes_retirement() {
         drop(successor);
     });
 }
+
+#[cfg(feature = "shuttle")]
+#[test]
+fn bulk_delete_flushes_the_last_inputs_before_eof() {
+    use std::num::NonZeroUsize;
+
+    use crate::cache::t4_caching::known_files::InFlightDeletes;
+    use crate::cache::t4_caching::known_files::KnownFiles;
+
+    TestSchedule::check(|| {
+        let dir = CacheDirectory::new();
+        let inner = Arc::new(CountingStore::default());
+        let transport = TestTransport::default();
+        let build = || {
+            dir.builder(&inner)
+                .with_test_transport(transport.clone())
+                .with_multiprocess_sharing()
+                .build()
+                .unwrap()
+        };
+        let (owner, client) = (build(), build());
+        let known = Arc::new(KnownFiles::new(
+            NonZeroUsize::new(6).unwrap(),
+            Arc::downgrade(&client.cache_store()),
+        ));
+        let paths: Vec<_> = (0..6).map(|i| Path::from(format!("bulk/{i}"))).collect();
+        for path in &paths {
+            put(inner.as_ref(), path, &file_bytes(64, 1));
+        }
+        let inputs = stream::iter(paths.clone().into_iter().map(Ok)).boxed();
+        let mut output = InFlightDeletes::wrap_stream(&known, inputs, |inputs| {
+            let inner = Arc::clone(&inner);
+            let known = Arc::clone(&known);
+            let owner = owner.clone();
+            inputs
+                .chunks(3)
+                .enumerate()
+                .filter_map(move |(i, batch)| {
+                    // Reads can repopulate both tiers after the store takes each batch.
+                    for path in batch {
+                        let path = path.unwrap();
+                        let meta = head(inner.as_ref(), &path);
+                        known.remember_list_result(&meta, &known.before_listing());
+                        get_range(&owner, &path, 0..64);
+                        assert_eq!(block_on(owner.known_size(&path)), Some(64));
+                    }
+                    // The store reports one bulk error, then ends without another output.
+                    ready((i == 0).then_some(Err(object_store::Error::Generic {
+                        store: "bulk",
+                        source: "chunk failed".into(),
+                    })))
+                })
+                .boxed()
+        });
+        assert!(block_on(output.next()).unwrap().is_err());
+        assert_eq!(client.unconfirmed_client_retirements(), 0);
+        // The first error leaves two inputs with no known result. A read can refill
+        // either path before the store ends its stream.
+        let pending = &paths[1];
+        let meta = head(inner.as_ref(), pending);
+        known.remember_list_result(&meta, &known.before_listing());
+        get_range(&owner, pending, 0..64);
+        assert_eq!(block_on(owner.known_size(pending)), Some(64));
+        assert!(block_on(output.next()).is_none());
+        assert_eq!(client.unconfirmed_client_retirements(), 0);
+        for path in &paths {
+            assert!(known.get(path).is_none());
+            assert_eq!(block_on(owner.known_size(path)), None);
+        }
+    });
+}

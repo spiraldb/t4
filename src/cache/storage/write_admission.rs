@@ -8,15 +8,38 @@ use crate::io::sync::atomic::Ordering;
 #[cfg(all(test, any(loom, feature = "shuttle")))]
 use crate::io::time::Clock;
 
+/// Evidence for the latest ticket must survive eviction of the metadata slot.
+#[cfg(feature = "object-store")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::cache) enum ConcurrentObservation {
+    Duplicate,
+    Fenced,
+    /// A later answer can contradict the decision even if HEAD already read the store.
+    Checking,
+}
+
+#[cfg(feature = "object-store")]
+impl ConcurrentObservation {
+    pub(in crate::cache) fn is_duplicate(self) -> bool {
+        self == Self::Duplicate
+    }
+}
+
 #[derive(Default)]
 struct AdmissionTrack {
     active: usize,
     latest_ticket: u64,
+    #[cfg(feature = "object-store")]
+    observation: Option<ConcurrentObservation>,
 }
 
 impl AdmissionTrack {
+    fn is_current(&self, ticket: u64, last_clear_all: u64) -> bool {
+        last_clear_all < ticket && self.latest_ticket == ticket
+    }
+
     fn complete(&mut self, ticket: u64, last_clear_all: u64, next_ticket: &mut u64) -> bool {
-        let current = last_clear_all < ticket && self.latest_ticket == ticket;
+        let current = self.is_current(ticket, last_clear_all);
         self.active -= 1;
         if self.active != 0 && !current {
             *next_ticket += 1;
@@ -76,6 +99,10 @@ impl AdmissionTickets {
         };
         track.active += 1;
         track.latest_ticket = self.next_ticket;
+        #[cfg(feature = "object-store")]
+        {
+            track.observation = None;
+        }
         self.next_ticket
     }
 
@@ -121,13 +148,45 @@ impl AdmissionTickets {
         })
         .unwrap_or(false)
     }
+}
 
-    #[cfg(feature = "object-store")]
+#[cfg(feature = "object-store")]
+impl AdmissionTickets {
+    pub(in crate::cache) fn note_duplicate_observation(&mut self, path: &[u8]) {
+        self.note_observation(path, ConcurrentObservation::Duplicate);
+    }
+
+    pub(in crate::cache) fn note_fenced_observation(&mut self, path: &[u8]) {
+        self.note_observation(path, ConcurrentObservation::Fenced);
+    }
+
+    fn note_observation(&mut self, path: &[u8], observation: ConcurrentObservation) {
+        self.update(path, |track, next| match track.observation {
+            Some(ConcurrentObservation::Checking) => track.note_mutation(next),
+            Some(ConcurrentObservation::Fenced) => {}
+            _ => track.observation = Some(observation),
+        });
+    }
+
+    /// Take the evidence once. A later answer must prevent admission until the ticket closes.
+    pub(in crate::cache) fn begin_recheck(
+        &mut self,
+        path: &[u8],
+        ticket: u64,
+    ) -> Option<ConcurrentObservation> {
+        let last_clear_all = self.last_clear_all;
+        self.update(path, |track, _| {
+            if !track.is_current(ticket, last_clear_all) {
+                return None;
+            }
+            track.observation.replace(ConcurrentObservation::Checking)
+        })?
+    }
+
     pub(in crate::cache) fn note_mutation(&mut self, path: &[u8]) {
         self.update(path, AdmissionTrack::note_mutation);
     }
 
-    #[cfg(feature = "object-store")]
     pub(in crate::cache) fn note_clear_all(&mut self) {
         debug_assert!(self.inline_track.is_none() || self.tracks.is_empty());
         self.next_ticket += 1;
@@ -219,6 +278,37 @@ mod tests {
         assert!(tickets.inline_track.is_some());
         assert!(tickets.tracks.is_empty());
         assert!(tickets.complete(b"next", next));
+    }
+
+    #[test]
+    fn observations_follow_only_the_latest_live_ticket_for_each_path() {
+        let mut tickets = AdmissionTickets::default();
+        let first = tickets.begin(b"a");
+        tickets.note_fenced_observation(b"a");
+        let latest = tickets.begin(b"a");
+        tickets.note_duplicate_observation(b"a");
+        let other = tickets.begin(b"b");
+        tickets.note_fenced_observation(b"b");
+        tickets.note_duplicate_observation(b"b");
+
+        assert_eq!(tickets.begin_recheck(b"a", first), None);
+        assert_eq!(
+            tickets.begin_recheck(b"a", latest),
+            Some(ConcurrentObservation::Duplicate)
+        );
+        assert_eq!(
+            tickets.begin_recheck(b"b", other),
+            Some(ConcurrentObservation::Fenced)
+        );
+        assert!(tickets.complete(b"a", latest));
+        assert!(!tickets.complete(b"a", first));
+        assert!(tickets.complete(b"b", other));
+
+        let cleared = tickets.begin(b"a");
+        tickets.note_duplicate_observation(b"a");
+        tickets.note_clear_all();
+        assert_eq!(tickets.begin_recheck(b"a", cleared), None);
+        assert!(!tickets.complete(b"a", cleared));
     }
 
     #[test]

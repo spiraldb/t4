@@ -1008,14 +1008,49 @@ fn delayed_write_admission_fenced_by_not_found_failed_condition_and_newer_metada
     });
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RevertProbe {
+    AfterRevert,
+    BeforeWarmup,
+    EvictedBeforeWrite,
+    EvictedDuringWrite,
+}
+
 #[test]
 fn mc29_external_revert_to_matching_etag_during_write_admission_revokes_ticket() {
-    let run = || {
+    RevertProbe::AfterRevert.check();
+}
+
+#[test]
+fn mc29_fenced_duplicate_from_a_cold_probe_prevents_stale_admission() {
+    RevertProbe::BeforeWarmup.check();
+}
+
+#[test]
+fn mc29_probe_after_fifo_eviction_before_the_write_prevents_stale_admission() {
+    RevertProbe::EvictedBeforeWrite.check();
+}
+
+#[test]
+fn mc29_probe_after_fifo_eviction_during_the_write_prevents_stale_admission() {
+    RevertProbe::EvictedDuringWrite.check();
+}
+
+impl RevertProbe {
+    fn check(self) {
+        #[cfg(feature = "shuttle")]
+        TestSchedule::iterations(64, move || self.run());
+        #[cfg(not(feature = "shuttle"))]
+        TestSchedule::once(move || self.run());
+    }
+
+    fn run(self) {
         let dir = CacheDirectory::new();
         let inner = Arc::new(CountingStore::default());
         let store = Arc::new(
             dir.builder(&inner)
                 .with_memory_capacity(16 * MIB)
+                .with_max_tracked_paths(1)
                 .with_direct_io(false)
                 .with_write_through()
                 .build()
@@ -1057,28 +1092,45 @@ fn mc29_external_revert_to_matching_etag_during_write_admission_revokes_ticket()
             })
         });
 
-        // Warm `Verified(v1)` in `KnownFiles` and RAM.
+        let options = GetOptions::new().with_if_none_match(Some("unrelated"));
+        let mut probe = pin!(store.get_opts(&path, options));
+        // Pause after the cache samples the slot, before the store reads the object.
+        let mut pause_probe = || {
+            inner.answer_gets_late(true);
+            assert!(probe.as_mut().now_or_never().is_none());
+            inner.answer_gets_late(false);
+        };
+        if self == Self::BeforeWarmup {
+            pause_probe();
+        }
         assert_eq!(get_range(&store, &path, 0..64), v1.slice(0..64));
+        let (live, _) = block_on(store.known_file(&path, &Extensions::default())).unwrap();
+        if matches!(self, Self::EvictedBeforeWrite | Self::EvictedDuringWrite) {
+            pause_probe();
+        }
+        let evict = || {
+            let sibling = Path::from("sibling");
+            put(inner.as_ref(), &sibling, &v1);
+            block_on(store.head(&sibling)).unwrap();
+            assert!(!live.is_live_verified());
+        };
+        if self == Self::EvictedBeforeWrite {
+            evict();
+        }
 
-        // Start write-through `put(v2)` paused right after remote commit (`ack_writes_late`).
         inner.ack_writes_late(true);
-        let mut put_fut = pin!(store.put_opts(&path, v2.into(), PutOptions::default()));
-        let mut cx = Context::from_waker(Waker::noop());
-        assert!(put_fut.as_mut().poll(&mut cx).is_pending());
+        let mut put_fut = pin!(store.put(&path, v2.into()));
+        assert!(put_fut.as_mut().now_or_never().is_none());
         let v2_meta = block_on(inner.head(&path)).unwrap();
         assert_ne!(v2_meta.e_tag, original.e_tag);
+        if self == Self::EvictedDuringWrite {
+            evict();
+        }
 
-        // External revert restores `v1` with its original content-based ETag and timestamp, and a
-        // forwarded conditional GET observes `v1` while `put(v2)`'s admission is active
-        // (`KnownFiles` already holds `Verified(v1)`, so `remember_answer` must NOT skip `writes`
-        // and leave `put(v2)`'s ticket valid).
+        // Restore the original content tag and timestamp before the probe reads the store.
         block_on(inner.put(&path, v1.clone().into())).unwrap();
         reverted.store(true, Ordering::Release);
-        let opts = GetOptions {
-            if_none_match: Some("unrelated".to_owned()),
-            ..Default::default()
-        };
-        let ans = block_on(store.get_opts(&path, opts)).unwrap();
+        let ans = block_on(probe).unwrap();
         assert_eq!(block_on(ans.bytes()).unwrap(), v1);
 
         inner.ack_writes_late(false);
@@ -1095,11 +1147,7 @@ fn mc29_external_revert_to_matching_etag_during_write_admission_revokes_ticket()
             Err(object_store::Error::Precondition { .. })
         ));
         assert_eq!(get_range(&store, &path, 0..64), v1.slice(0..64));
-    };
-    #[cfg(feature = "shuttle")]
-    TestSchedule::iterations(64, run);
-    #[cfg(not(feature = "shuttle"))]
-    TestSchedule::once(run);
+    }
 }
 
 #[test]
@@ -1134,5 +1182,26 @@ fn reconnect_before_barrier_replays_forgets_to_the_new_owner() {
         assert_eq!(block_on(second.known_size(&Path::from("path"))), Some(64));
         block_on(known.sync_forgets());
         assert_eq!(block_on(second.known_size(&Path::from("path"))), None);
+    });
+}
+
+#[test]
+fn a_duplicate_during_a_write_keeps_admission_if_the_commit_is_current() {
+    TestSchedule::check(|| {
+        let dir = CacheDirectory::new();
+        let inner = Arc::new(CountingStore::default());
+        let store = dir.builder(&inner).with_write_through().build().unwrap();
+        let path = Path::from("overlap");
+        put(inner.as_ref(), &path, &file_bytes(64, 1));
+        let old = block_on(store.head(&path)).unwrap();
+        let listed = store.list(None);
+        inner.ack_writes_late(true);
+        let new = file_bytes(64, 2);
+        let mut write = pin!(store.put(&path, new.clone().into()));
+        assert!(write.as_mut().now_or_never().is_none());
+        assert_eq!(block_on(listed.try_collect::<Vec<_>>()).unwrap(), [old]);
+        block_on(write).unwrap();
+        let current = block_on(inner.head(&path)).unwrap();
+        assert_eq!(store.open_listed(current).try_read_memory(0..64), Some(new));
     });
 }

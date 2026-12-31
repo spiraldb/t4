@@ -20,7 +20,7 @@ impl SharedScenario {
 
 impl<'a> Arbitrary<'a> for SharedScenario {
     fn arbitrary(u: &mut Unstructured<'a>) -> arbitrary::Result<Self> {
-        Self::decode(u, 51)
+        Self::decode(u, 55)
     }
 }
 
@@ -275,6 +275,21 @@ impl SharedScenario {
                     }
                 }
             }
+            51 => Invalidate {
+                process,
+                file: u.choose_index(Self::FILES)?,
+            },
+            52 => InvalidateAll { process },
+            53 => Spawn {
+                process,
+                action: SpawnAction::Invalidate {
+                    file: u.choose_index(Self::FILES)?,
+                },
+            },
+            54 => Spawn {
+                process,
+                action: SpawnAction::InvalidateAll,
+            },
             _ => Settle,
         })
     }
@@ -292,7 +307,15 @@ impl SharedScenario {
 
     fn listed_range(u: &mut Unstructured<'_>) -> arbitrary::Result<Range<u64>> {
         let start = Self::offset(u)?;
-        Ok(start..start + Self::offset(u)? + 1)
+        let len = Self::offset(u)?;
+        // Keep two offsets per request so that old scripts retain their operation boundaries.
+        Ok(match len % 8 {
+            1 => 0..0,
+            2 => u64::MAX..u64::MAX,
+            3 => start..start.saturating_sub(1),
+            4 => 0..len,
+            _ => start..start + len + 1,
+        })
     }
 
     fn action(u: &mut Unstructured<'_>) -> arbitrary::Result<SpawnAction> {

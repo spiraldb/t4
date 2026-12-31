@@ -789,3 +789,42 @@ fn open_listed_pins_conflicting_hints_without_replacing_verified_metadata() {
         );
     });
 }
+
+#[test]
+fn explicit_invalidation_fences_earlier_probes_and_write_admission() {
+    TestSchedule::check(|| {
+        for all in [false, true] {
+            let dir = CacheDirectory::new();
+            let inner = Arc::new(CountingStore::default());
+            let store = dir.builder(&inner).with_write_through().build().unwrap();
+            let path = Path::from("target");
+            let sibling = Path::from("sibling");
+            let old = file_bytes(64, 1);
+            let new = file_bytes(64, 2);
+            put(inner.as_ref(), &path, &old);
+            put(&store, &sibling, &old);
+            let listed = store.list(None);
+            let (captured, release) = inner.gate_next_meta();
+            let reader = store.clone();
+            let key = path.clone();
+            let delayed = thread::spawn(move || head(&reader, &key));
+            captured.recv().unwrap();
+            inner.ack_writes_late(true);
+            let mut write = pin!(store.put(&path, new.clone().into()));
+            assert!(write.as_mut().now_or_never().is_none());
+            if all {
+                block_on(store.invalidate_all());
+            } else {
+                block_on(store.invalidate(&path));
+            }
+            release.send(()).unwrap();
+            delayed.join().unwrap();
+            block_on(listed.try_collect::<Vec<_>>()).unwrap();
+            assert_eq!(block_on(store.known_size(&sibling)), (!all).then_some(64));
+            assert_eq!(store.known_files_len(), usize::from(!all));
+            block_on(write).unwrap();
+            assert_eq!(block_on(store.known_size(&path)), None);
+            assert_eq!(get_range(&store, &path, 0..64), new);
+        }
+    });
+}

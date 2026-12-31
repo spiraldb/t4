@@ -119,6 +119,12 @@ impl ScenarioRun<'_> {
             SharedOperation::Spawn { process, action } => {
                 self.action(step, *process, action.clone(), true)
             }
+            &SharedOperation::Invalidate { process, file } => {
+                self.action(step, process, SpawnAction::Invalidate { file }, false)
+            }
+            &SharedOperation::InvalidateAll { process } => {
+                self.action(step, process, SpawnAction::InvalidateAll, false)
+            }
             &SharedOperation::KnownSize { process, file } => {
                 self.action(step, process, SpawnAction::KnownSize { file }, false)
             }
@@ -318,6 +324,9 @@ impl ScenarioRun<'_> {
                     owner.abandon_persistence();
                     // Confirmed retirements flushed their frees or invalidated the log.
                     self.last_kill = step;
+                    for task in &mut self.spawned {
+                        task.start.first_kill.get_or_insert(step);
+                    }
                 }
                 self.drop_process(process, step);
             }
