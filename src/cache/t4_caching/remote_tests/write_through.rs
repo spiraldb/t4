@@ -530,7 +530,7 @@ fn metadata_only_admission_keeps_matching_blocks_and_retires_other_versions() {
                     .cache_store
                     .local_cache()
                     .unwrap()
-                    .known_size(b"file"),
+                    .known_size(b"file", None),
                 Some(count as u64)
             );
         }
@@ -1049,47 +1049,103 @@ fn concurrent_admit_committed_races_remote_file_read_safely() {
     });
 }
 
+impl TestStorage {
+    fn size_probe_source() -> Arc<Self> {
+        Self::new(|path, version, range| {
+            assert_eq!(path, "file");
+            let bytes = match version {
+                Some("v2") => Bytes::from_static(b"abcdef"),
+                None => Bytes::from_static(b"data"),
+                _ => panic!("unexpected version {version:?}"),
+            };
+            assert_eq!(range, 0..bytes.len() as u64);
+            Ok(Box::pin(stream::iter([Ok(bytes)])))
+        })
+    }
+
+    async fn verify_known_size(&self, owner: &RemoteCache, reader: &RemoteCache) {
+        let v1 = "v1".into();
+        let v2 = "v2".into();
+        let long = ObjectVersion::Tag("x".repeat(PathTable::MAX_ETAG_LEN + 1));
+        assert_eq!(reader.known_size("file", &v1).await, None);
+        owner
+            .admit_committed("file", "v1", [Bytes::from_static(b"tag")])
+            .await;
+        for cache in [owner, reader] {
+            assert_eq!(cache.known_size("file", &v1).await, Some(3));
+            for version in [
+                &v2,
+                &ObjectVersion::Immutable,
+                &ObjectVersion::Uncached,
+                &long,
+            ] {
+                assert_eq!(cache.known_size("file", version).await, None);
+            }
+        }
+        assert!(self.gets.lock().unwrap().is_empty());
+
+        // A stale size here limits the first fetch to three bytes.
+        let size = reader.known_size("file", &v2).await.unwrap_or(6);
+        let file = reader.open("file", "v2", size);
+        assert_eq!(file.read(0..3, None).await.unwrap(), "abc");
+        assert_eq!(owner.known_size("file", &v2).await, Some(6));
+        assert_eq!(reader.known_size("file", &v1).await, None);
+        assert_eq!(
+            reader.open("file", "v2", 6).read(0..6, None).await.unwrap(),
+            "abcdef"
+        );
+        assert_eq!(self.gets.lock().unwrap().len(), 1);
+        self.verify_size_namespaces(owner, reader).await;
+    }
+
+    async fn verify_size_namespaces(&self, owner: &RemoteCache, reader: &RemoteCache) {
+        let empty = ObjectVersion::Tag(String::new());
+        let immutable = ObjectVersion::Immutable;
+        let uncached = ObjectVersion::Uncached;
+        let before = self.gets.lock().unwrap().len();
+        owner
+            .admit_committed("file", "", [Bytes::from_static(b"xy")])
+            .await;
+        assert_eq!(reader.known_size("file", &empty).await, Some(2));
+        assert_eq!(reader.known_size("file", &immutable).await, None);
+        let file = reader.open("file", immutable.clone(), 4);
+        assert_eq!(file.read(0..4, None).await.unwrap(), "data");
+        for cache in [owner, reader] {
+            assert_eq!(cache.known_size("file", &empty).await, Some(2));
+            assert_eq!(cache.known_size("file", &immutable).await, Some(4));
+            assert_eq!(cache.known_size("file", &uncached).await, None);
+        }
+        owner
+            .admit_committed("file", immutable.clone(), [Bytes::from_static(b"data")])
+            .await;
+        assert_eq!(reader.known_size("file", &empty).await, None);
+        assert_eq!(reader.known_size("file", &immutable).await, Some(4));
+        owner.admit_committed("file", uncached, []).await;
+        assert_eq!(reader.known_size("file", &immutable).await, None);
+        assert_eq!(self.gets.lock().unwrap().len(), before + 1);
+    }
+}
+
 #[test]
-fn known_size_uses_the_live_path_in_each_namespace() {
+fn known_size_matches_the_version_in_each_namespace() {
     #[cfg(feature = "shuttle")]
     use shuttle::future::block_on;
 
     TestSchedule::once(|| {
-        let source = TestStorage::new(|_, version, range| {
-            assert_eq!(version, None);
-            assert_eq!(range, 0..4);
-            Ok(Box::pin(stream::iter([Ok(Bytes::from_static(b"data"))])))
-        });
+        let source = TestStorage::size_probe_source();
         let cache = RemoteCache::builder(Arc::<TestStorage>::clone(&source))
             .with_memory_capacity(2 << 20)
             .build()
             .unwrap();
-        let sizes = || {
-            [
-                "other".into(),
-                ObjectVersion::Immutable,
-                ObjectVersion::Uncached,
-            ]
-            .map(|version| block_on(cache.known_size("file", &version)))
-        };
-        assert_eq!(sizes(), [None, None, None]);
-        block_on(cache.admit_committed("file", "v1", [Bytes::from_static(b"tag")]));
-        assert_eq!(sizes(), [Some(3), None, None]);
-        assert!(source.gets.lock().unwrap().is_empty());
-        let immutable = cache.open("file", ObjectVersion::Immutable, 4);
-        assert_eq!(block_on(immutable.read(0..4, None)).unwrap(), "data");
-        assert_eq!(sizes(), [Some(3), Some(4), None]);
-        block_on(cache.admit_committed("file", ObjectVersion::Uncached, []));
-        assert_eq!(sizes(), [None, None, None]);
-        assert_eq!(source.gets.lock().unwrap().len(), 1);
+        block_on(source.verify_known_size(&cache, &cache));
     });
 }
 
 #[cfg(all(unix, not(feature = "shuttle")))]
 #[test]
-fn known_size_queries_the_shared_owner_without_a_remote_read() {
+fn known_size_queries_the_shared_owner_for_the_requested_version() {
     let dir = tempfile::tempdir().unwrap();
-    let source = TestStorage::new(|_, _, _| panic!("unexpected remote read"));
+    let source = TestStorage::size_probe_source();
     let build = || {
         source
             .disk_builder(&dir)
@@ -1100,16 +1156,16 @@ fn known_size_queries_the_shared_owner_without_a_remote_read() {
     let owner = build();
     let client = build();
     assert!(client.inner.local_cache().is_none());
-    for (version, sizes) in [
-        ("v1".into(), [Some(3), None]),
-        (ObjectVersion::Immutable, [None, Some(3)]),
-        (ObjectVersion::Uncached, [None, None]),
-    ] {
-        block_on(owner.admit_committed("file", version, [Bytes::from_static(b"abc")]));
-        for cache in [&owner, &client] {
-            let actual = ["v2".into(), ObjectVersion::Immutable]
-                .map(|key| block_on(cache.known_size("file", &key)));
-            assert_eq!(actual, sizes);
-        }
-    }
+    let connection = client.inner.cache_store().owner_connection().unwrap();
+    let tag = "x".repeat(PathTable::MAX_ETAG_LEN);
+    block_on(owner.admit_committed("limit", tag.clone(), [Bytes::from_static(b"x")]));
+    assert_eq!(
+        block_on(client.known_size("limit", &tag.clone().into())),
+        Some(1)
+    );
+    let before = connection.socket_bytes().0;
+    let over_limit = ObjectVersion::Tag(tag + "x");
+    assert_eq!(block_on(client.known_size("limit", &over_limit)), None);
+    assert_eq!(connection.socket_bytes().0, before);
+    block_on(source.verify_known_size(&owner, &client));
 }

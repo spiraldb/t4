@@ -178,8 +178,8 @@ impl<'c> ClientReads<'c> {
                 self.reads.insert(read, inbox);
                 Ok(())
             }
-            ClientFrame::KnownSize { call, path } => {
-                let size = self.cache.known_size(&path);
+            ClientFrame::KnownSize { call, path, e_tag } => {
+                let size = self.cache.known_size(&path, e_tag.as_deref());
                 self.outbox.send(OwnerFrame::KnownSize { call, size });
                 Ok(())
             }

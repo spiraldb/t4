@@ -106,26 +106,23 @@ impl RemoteCache {
         }
     }
 
-    /// Returns the size in the cache path index without a request to [`RemoteStorage`].
+    /// This method returns the cached size without a request to [`RemoteStorage`].
     /// A shared client queries the owner. A missing entry or an unavailable owner yields `None`.
     ///
-    /// - [`ObjectVersion::Tag`] selects the tagged entry for `path`, regardless of the tag value.
-    /// - [`ObjectVersion::Immutable`] selects the separate immutable entry for `path`.
+    /// - [`ObjectVersion::Tag`] returns a size only if the cached tagged entry for `path` has the same tag.
+    /// - [`ObjectVersion::Immutable`] checks the separate immutable entry for `path`.
     /// - [`ObjectVersion::Uncached`] always returns `None`.
     pub async fn known_size(&self, path: &str, version: &ObjectVersion) -> Option<u64> {
         let immutable;
-        let key = match version {
-            ObjectVersion::Tag(_) => path.as_bytes(),
+        let (key, e_tag) = match version {
+            ObjectVersion::Tag(tag) => (path.as_bytes(), Some(tag.as_str())),
             ObjectVersion::Immutable => {
                 immutable = CachePath::encode_immutable(path);
-                &immutable
+                (immutable.as_ref(), Some(""))
             }
             ObjectVersion::Uncached => return None,
         };
-        if let Some(cache) = &self.inner.direct_local_cache {
-            return cache.known_size(key);
-        }
-        self.inner.cache_store.known_size(key).await
+        self.inner.known_size(key, e_tag).await
     }
 
     /// Drains pending disk writes, closes disk allocation, and flushes the persistence log.

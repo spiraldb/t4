@@ -947,10 +947,10 @@ impl SharedCacheStore {
         }
     }
 
-    pub(super) async fn known_size(&self, path: &[u8]) -> Option<u64> {
+    pub(super) async fn known_size(&self, path: &[u8], e_tag: Option<&str>) -> Option<u64> {
         match self.role.server(Probe::Size).await {
-            Server::Owned(store) => store.local_cache().known_size(path),
-            Server::Owner(owner) => owner.known_size(path).await.ok().flatten(),
+            Server::Owned(store) => store.local_cache().known_size(path, e_tag),
+            Server::Owner(owner) => owner.known_size(path, e_tag).await.ok().flatten(),
             Server::NoOwner => None,
         }
     }

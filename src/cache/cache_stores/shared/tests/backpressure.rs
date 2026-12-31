@@ -325,5 +325,5 @@ fn a_shared_claim_outlives_the_waiting_clients_call_timeout() {
         };
         assert_eq!(output.into_bytes().unwrap(), "x");
     }
-    assert_eq!(block_on(waiting.known_size(b"a")).unwrap(), Some(1));
+    assert_eq!(block_on(waiting.known_size(b"a", None)).unwrap(), Some(1));
 }

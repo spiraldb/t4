@@ -365,13 +365,17 @@ impl OwnerConnection {
     pub(in crate::cache::cache_stores::shared) async fn known_size(
         &self,
         path: &[u8],
+        e_tag: Option<&str>,
     ) -> Result<Option<u64>> {
-        if path.len() > PathTable::MAX_PATH_LEN {
+        if path.len() > PathTable::MAX_PATH_LEN
+            || e_tag.is_some_and(|tag| tag.len() > PathTable::MAX_ETAG_LEN)
+        {
             return Ok(None);
         }
         self.size_request(|call| ClientFrame::KnownSize {
             call,
             path: Bytes::copy_from_slice(path),
+            e_tag: e_tag.map(Into::into),
         })
         .await
     }

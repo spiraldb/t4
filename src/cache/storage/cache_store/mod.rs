@@ -316,8 +316,8 @@ impl ObjectCache {
         }
     }
 
-    pub(in crate::cache) fn known_size(&self, path: &[u8]) -> Option<u64> {
-        self.tiers.paths.known_size(path)
+    pub(in crate::cache) fn known_size(&self, path: &[u8], e_tag: Option<&str>) -> Option<u64> {
+        self.tiers.paths.known_size(path, e_tag)
     }
 
     /// Cleanly drains pending disk writes, closes the disk tier for new writes, and flushes

@@ -138,6 +138,7 @@ impl RawClient {
         self.send(&ClientFrame::KnownSize {
             call: u64::MAX,
             path: Bytes::new(),
+            e_tag: None,
         });
         matches!(self.answer(), OwnerFrame::KnownSize { call: u64::MAX, .. })
     }

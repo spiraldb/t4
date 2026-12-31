@@ -40,7 +40,7 @@ fn only_matching_reads_and_writes_earn_a_second_chance() {
             [(b"a".as_slice(), "v1", version_a), (b"b", "v1", version_b)].into_iter(),
         );
         #[cfg(any(unix, feature = "object-store"))]
-        assert_eq!(table.known_size(b"a"), Some(64));
+        assert_eq!(table.known_size(b"a", None), Some(64));
         assert_eq!(table.find(b"a", "v2", 64), None);
         assert_eq!(table.find(b"a", "v1", 65), None);
         let (version_c, retired) = table.name(b"c", "v1", 64);
@@ -316,7 +316,7 @@ fn provisional_stage_preserves_committed_coalesces_misses_and_honors_forget() {
         assert_ne!(v1_a.id(), v2.id());
         assert_eq!(table.find(b"a", "v2", 200), Some(v2));
         #[cfg(any(unix, feature = "object-store"))]
-        assert_eq!(table.known_size(b"a"), Some(200));
+        assert_eq!(table.known_size(b"a", None), Some(200));
 
         table.release_provisional(b"a", "v1", v1_a);
         table.release_provisional(b"a", "v1", v1_b);
@@ -341,7 +341,7 @@ fn provisional_stage_preserves_committed_coalesces_misses_and_honors_forget() {
         assert!(!table.commit_provisional(b"a", "v3", v3).0);
         assert_eq!(table.find(b"a", "v3", 300), Some(v3));
         #[cfg(any(unix, feature = "object-store"))]
-        assert_eq!(table.known_size(b"a"), Some(300));
+        assert_eq!(table.known_size(b"a", None), Some(300));
 
         // `forget` with `only_e_tag` preserves non-matching versions; `None` retires committed
         // and invalidates in-flight provisional entries so late commits are ignored.

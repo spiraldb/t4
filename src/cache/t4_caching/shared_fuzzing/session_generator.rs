@@ -179,6 +179,11 @@ impl FuzzedSession {
             9 => FuzzedStep::KnownSize {
                 call: Self::call(u)?,
                 path: Self::path(u)?,
+                e_tag: if u.arbitrary()? {
+                    Some(Self::e_tag(u)?)
+                } else {
+                    None
+                },
             },
             10 => match u.int_in_range(0..=3)? {
                 0 => FuzzedStep::Hello {
@@ -277,6 +282,15 @@ impl FuzzedSession {
             true => None,
             false => Some(u.int_in_range(0..=2 * MIB as u32 + 4096)?),
         })
+    }
+
+    fn e_tag(u: &mut Unstructured<'_>) -> arbitrary::Result<String> {
+        match u.int_in_range(0..=3)? {
+            0 => Ok(String::new()),
+            1 => Ok("e".repeat(1024)),
+            2 => Ok("e".repeat(1025)),
+            _ => u.arbitrary(),
+        }
     }
 
     fn path(u: &mut Unstructured<'_>) -> arbitrary::Result<FuzzedPath> {

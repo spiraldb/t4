@@ -96,13 +96,13 @@ impl CacheStore {
         }
     }
 
-    pub(super) async fn known_size(&self, path: &[u8]) -> Option<u64> {
+    pub(super) async fn known_size(&self, path: &[u8], e_tag: Option<&str>) -> Option<u64> {
         if let Some(cache) = self.local_cache() {
-            return cache.known_size(path);
+            return cache.known_size(path, e_tag);
         }
         #[cfg(unix)]
         if let Self::Shared(store) = self {
-            return store.known_size(path).await;
+            return store.known_size(path, e_tag).await;
         }
         None
     }
