@@ -1,6 +1,9 @@
 use shuttle::rand::Rng;
 
 use super::*;
+use crate::cache::CacheMode;
+use crate::cache::CacheStats;
+use crate::cache::stats::NetworkStats;
 use crate::io::error as io_error;
 use crate::io::sync::Barrier;
 use crate::io::sync::thread;
@@ -904,6 +907,62 @@ fn retirement_modes_reach_fifo_evicted_persisted_versions_and_reject_size_mismat
     });
 }
 
+impl ObjectCache {
+    pub(super) fn cache_stats(&self) -> CacheStats {
+        CacheStats::new(
+            CacheMode::InProcess,
+            self.stats(),
+            NetworkStats {
+                bytes_in_flight: 0,
+                gets_waiting: 0,
+                remote_gets: 0,
+                remote_bytes_read: 0,
+            },
+        )
+    }
+}
+
+#[test]
+fn sealed_log_retirement_preserves_disk_health_and_starts_cold() {
+    TestSchedule::check(|| {
+        let fixture = TruncationFixture::new(1);
+        let (cache, _) = fixture.open_drives(&["cache"]);
+        let file = cache.resolve(b"a", Some("v1"), 64).unwrap();
+        read_through(&cache, &file, &[7; 64], 0..64);
+        disk_chunk(&cache, &file, 0);
+        block_on(cache.shutdown()).unwrap();
+        assert!(cache.cache_stats().disk_healthy());
+        assert!(cache.cache_stats().persistence_healthy());
+
+        cache.forget_path(b"a", PathRetirement::All);
+        assert!(cache.cache_stats().disk_healthy());
+        assert!(!cache.cache_stats().persistence_healthy());
+        assert!(cache.check_at_rest().unwrap().is_empty());
+        assert!(block_on(cache.shutdown()).is_err());
+        assert!(cache.cache_stats().disk_healthy());
+        assert!(!cache.cache_stats().persistence_healthy());
+        drop(cache);
+
+        fixture.assert_cold_restart_refetch(&["cache"], b"a", &[9; 64], 0..64, "retired");
+    });
+}
+
+#[cfg(all(unix, feature = "object-store"))]
+#[test]
+fn failed_sealed_log_truncation_marks_the_disk_unhealthy() {
+    TestSchedule::once(|| {
+        let fixture = TruncationFixture::new(1);
+        let (cache, _) = fixture.open_drives(&["cache"]);
+        let file = cache.resolve(b"a", Some("v1"), 64).unwrap();
+        read_through(&cache, &file, &[7; 64], 0..64);
+        block_on(cache.shutdown()).unwrap();
+        fixture.invalidate_open_files();
+        cache.forget_path(b"a", PathRetirement::All);
+        assert!(!cache.cache_stats().disk_healthy());
+        assert!(!cache.cache_stats().persistence_healthy());
+    });
+}
+
 #[test]
 fn chunk_close_stays_in_lockstep_with_seal_compact_failure_and_retire_failure() {
     TestSchedule::check(|| {
@@ -961,41 +1020,52 @@ fn chunk_close_stays_in_lockstep_with_seal_compact_failure_and_retire_failure() 
     });
 }
 
+impl TruncationFixture {
+    fn with_one_path(mut self) -> Self {
+        self.max_paths = Some(NonZeroUsize::MIN);
+        self
+    }
+}
+
 #[test]
-fn fifo_evicted_persisted_version_still_demotes_remaining_memory_block_to_disk() {
-    TestSchedule::check(|| {
-        let mut fixture = TruncationFixture::new(2);
-        fixture.max_paths = Some(NonZeroUsize::MIN);
-        let data = file_bytes(2 * MIB);
-        let (cache, policy) = fixture.seed_blocks(b"a", &data, 1);
-        let file_a = cache.resolve(b"a", Some("v1"), 2 * MIB).unwrap();
-        let id_a = file_a.version().id();
+fn a_log_retained_version_counts_memory_evictions_after_fifo_path_removal() {
+    for action in [VictimAction::Drop, VictimAction::ToDisk] {
+        TestSchedule::check(move || {
+            let fixture = TruncationFixture::new(2).with_one_path();
+            let data = file_bytes(2 * MIB);
+            let (cache, policy) = fixture.seed_blocks(b"a", &data, 1);
+            let file_a = cache.resolve(b"a", Some("v1"), 2 * MIB).unwrap();
+            let id_a = file_a.version().id();
 
-        // Admit block 1 of `"a"` into the sole memory chunk, then FIFO-evict `"a"` from
-        // `PathTable` by resolving `"b"`. `<log>` still knows `id_a` from persisted block 0.
-        policy.set_admit(Admit::Memory);
-        assert_eq!(
-            read_through(&cache, &file_a, &data, MIB..2 * MIB).0,
-            &data[MIB as usize..]
-        );
-        assert!(matches!(
-            location(&cache, &file_a, 1),
-            Some(Location::Memory(_))
-        ));
+            // Block 0 keeps the version in the log after path b displaces path a.
+            policy.set_admit(Admit::Memory);
+            assert_eq!(
+                read_through(&cache, &file_a, &data, MIB..2 * MIB).0,
+                &data[MIB as usize..]
+            );
+            assert!(matches!(
+                location(&cache, &file_a, 1),
+                Some(Location::Memory(_))
+            ));
 
-        let file_b = cache.resolve(b"b", Some("v1"), MIB).unwrap();
-        assert!(!cache.tiers.paths.contains_id(id_a));
-        assert!(cache.tiers.disk().files.log_retains_version(id_a));
+            let file_b = cache.resolve(b"b", Some("v1"), MIB).unwrap();
+            assert_eq!(cache.known_size(b"a", Some("v1")), None);
 
-        // Admitting `"b"` into memory evicts `"a"` block 1 with `VictimAction::ToDisk`; because
-        // `<log>` already knows `id_a`, `can_persist_version` permits demotion to disk.
-        read_through(&cache, &file_b, &vec![9u8; MIB as usize], 0..MIB);
-        assert!(
-            matches!(location(&cache, &file_a, 1), Some(Location::Disk(_))),
-            "FIFO-evicted version known to <log> must still demote its memory block to disk"
-        );
-        cache.check_at_rest().unwrap();
-    });
+            policy.set_victim_action(action);
+            read_through(&cache, &file_b, &vec![9u8; MIB as usize], 0..MIB);
+            assert_eq!(cache.cache_stats().evicted_blocks(), 1);
+            match action {
+                VictimAction::Drop => assert_eq!(location(&cache, &file_a, 1), None),
+                VictimAction::ToDisk => {
+                    disk_chunk(&cache, &file_a, 1);
+                }
+            }
+            let readopted = cache.resolve(b"a", Some("v1"), 2 * MIB).unwrap();
+            assert_eq!(readopted.version().id(), id_a);
+            assert!(read_through(&cache, &readopted, &data, 0..MIB).1.is_empty());
+            cache.check_at_rest().unwrap();
+        });
+    }
 }
 
 #[test]
@@ -1053,7 +1123,15 @@ fn foreground_promotion_and_retirement_survive_online_compaction() {
 }
 
 impl TruncationFixture {
-    fn open_with_optional_log(&self, logged: bool) -> (Arc<ObjectCache>, Arc<TestPolicy>) {
+    #[cfg(all(unix, feature = "object-store"))]
+    fn invalidate_open_files(&self) {
+        self.file_system.rotate_boot_id();
+    }
+
+    pub(super) fn open_with_optional_log(
+        &self,
+        logged: bool,
+    ) -> (Arc<ObjectCache>, Arc<TestPolicy>) {
         if logged {
             let (cache, policy) = self.open_with_max_log_bytes(2, 512, Admit::Disk);
             return (Arc::new(cache), policy);

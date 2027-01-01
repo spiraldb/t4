@@ -397,9 +397,14 @@ impl CacheFiles {
 
     pub(in crate::cache::storage) fn seal(&self) -> Result<()> {
         self.chunks.close();
-        if let Some(log) = &self.log {
-            log.finish_and_seal()
-                .inspect_err(|_| self.failed.store(true, Ordering::Relaxed))?;
+        if let Some(log) = &self.log
+            && let Err(error) = log.finish_and_seal()
+        {
+            // An invalidated log also rejects shutdown. Both error states are terminal.
+            if log.changes().is_failed() {
+                self.failed.store(true, Ordering::Relaxed);
+            }
+            return Err(error.into());
         }
         Ok(())
     }
@@ -453,9 +458,13 @@ impl CacheFiles {
         if log.is_failed() && self.is_closed() {
             return Ok(false);
         }
-        log.retire_versions(paths, retired)
-            .inspect_err(|_| self.fail_closed())
-            .map_err(Into::into)
+        // Both invalidation and failure require a scan for blocks that lost their last name.
+        // Only a failure closes the disk tier with an error.
+        let result = log.retire_versions(paths, retired);
+        if result.is_err() && log.is_failed() {
+            self.fail_closed();
+        }
+        result.map_err(Into::into)
     }
 
     pub(in crate::cache::storage) fn can_persist_version(
