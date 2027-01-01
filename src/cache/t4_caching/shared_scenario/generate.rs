@@ -13,6 +13,7 @@ const PAGE: u64 = crate::PAGE_SIZE_U64;
 
 impl SharedScenario {
     const MOST_OPERATIONS: usize = 32;
+    const PINNED_OPERATIONS: usize = 58;
     const FILES: usize = Model::FILES;
     const CACHE_FILES: usize = 3;
     const PROCESSES: usize = 4;
@@ -20,9 +21,23 @@ impl SharedScenario {
 
 impl<'a> Arbitrary<'a> for SharedScenario {
     fn arbitrary(u: &mut Unstructured<'a>) -> arbitrary::Result<Self> {
+        Self::decode_selected(u, 64)
+    }
+}
+
+impl SharedScenario {
+    #[cfg(test)]
+    pub(super) fn decode_pinned(u: &mut Unstructured<'_>) -> arbitrary::Result<Self> {
+        Self::decode_selected(u, Self::PINNED_OPERATIONS)
+    }
+
+    fn decode_selected(
+        u: &mut Unstructured<'_>,
+        operation_count: usize,
+    ) -> arbitrary::Result<Self> {
         // The low two bits select the compact script. Reuse the next three for the threshold.
         let selector = u.peek_bytes(1).map_or(0, |bytes| bytes[0]);
-        let mut scenario = Self::decode(u, 58)?;
+        let mut scenario = Self::decode(u, operation_count)?;
         scenario.settings.zero_copy_min_bytes = match (selector >> 2) % 8 {
             5 => 16 << 10,
             6 => 64 << 10,
@@ -43,9 +58,11 @@ impl<'a> Arbitrary<'a> for SharedScenario {
         }
         if !scenario.settings.on_disk {
             scenario.settings.bypass_below = [0, 0, 8192, 65536][usize::from(selector >> 6)];
-            if selector & 32 != 0 {
-                scenario.settings.merged_up_to = if selector & 16 == 0 { 0 } else { BLOCK };
-            }
+        }
+        if selector & 32 != 0
+            && (!scenario.settings.on_disk || operation_count > Self::PINNED_OPERATIONS)
+        {
+            scenario.settings.merged_up_to = if selector & 16 == 0 { 0 } else { BLOCK };
         }
         Ok(scenario)
     }
@@ -58,10 +75,32 @@ impl SharedScenario {
         u: &mut Unstructured<'_>,
         operation_count: usize,
     ) -> arbitrary::Result<Self> {
-        if u.ratio(1, 4)? {
-            return Self::compact(u);
+        let compact = u.ratio(1, 4)?;
+        let current = operation_count > Self::PINNED_OPERATIONS;
+        // These choices precede the script so even a short input can reach them.
+        let list = ListFormat {
+            omit_tag: current && u.arbitrary()?,
+            subsecond: current && u.arbitrary()?,
+        };
+        let regionless = current && u.choose_index(4)? == 3;
+        let mut scenario = if compact {
+            Self::compact(u)?
+        } else {
+            let settings = Self::settings(u, current)?;
+            Self::general(u, settings, operation_count)?
+        };
+        scenario.settings.list = list;
+        if regionless {
+            scenario.settings.region_bytes = Some(0);
         }
-        let settings = Self::settings(u)?;
+        Ok(scenario)
+    }
+
+    fn general(
+        u: &mut Unstructured<'_>,
+        settings: SharedSettings,
+        operation_count: usize,
+    ) -> arbitrary::Result<Self> {
         let mut operations = (0..Self::FILES)
             .map(|file| {
                 Ok(WriteBehind {
@@ -81,7 +120,7 @@ impl SharedScenario {
     /// Tiers that hold every block a script fetches, so its fetches are counted; a memory tier
     /// of 16 chunks, the least that writes the disk in batches of 16; or small ones, so that
     /// eviction, moves to disk and promotions start within a few reads.
-    fn settings(u: &mut Unstructured<'_>) -> arbitrary::Result<SharedSettings> {
+    fn settings(u: &mut Unstructured<'_>, current: bool) -> arbitrary::Result<SharedSettings> {
         let (memory_blocks, disk_blocks) = match u.int_in_range(0..=2)? {
             0 => (64, 64),
             1 => (16, 64),
@@ -97,18 +136,18 @@ impl SharedScenario {
             settings = settings.coalescing_frames();
         }
         settings = settings.with_region_bytes(*u.choose(&[1 << 30, 2 * BLOCK, BLOCK])?);
-        if u.arbitrary()? {
-            settings = settings.write_through();
-        }
-        if u.arbitrary()? {
-            settings = settings.congested_ipc();
-        }
-        if u.arbitrary()? {
-            settings = settings.with_poll_lock_executor();
-        }
-        if u.arbitrary()? {
-            settings = settings.with_custom_reads();
-        }
+        // Pack four independent flags to offset the three new choices before the script.
+        [
+            settings.write_through,
+            settings.congested_ipc,
+            settings.poll_lock_executor,
+            settings.custom_reads,
+        ] = if current {
+            let flags = u.arbitrary::<u8>()?;
+            std::array::from_fn(|bit| flags & (1 << bit) != 0)
+        } else {
+            u.arbitrary()?
+        };
         if let Some(timeout) = *u.choose(&[
             None,
             Some(Duration::from_millis(500)),
@@ -202,7 +241,7 @@ impl SharedScenario {
                 file: u.choose_index(Self::FILES)?,
                 all: u.arbitrary()?,
             },
-            25 => List {
+            25 | 58 => List {
                 process,
                 delimiter: u.arbitrary()?,
             },
@@ -216,15 +255,29 @@ impl SharedScenario {
                 stale: u.arbitrary()?,
                 range: Self::listed_range(u)?,
             },
-            29 => ConditionalRead {
+            29 | 59..=63 => ConditionalRead {
                 process,
                 file: u.choose_index(Self::FILES)?,
-                kind: *u.choose(&[
-                    Condition::Match,
-                    Condition::Mismatch,
-                    Condition::NoneMatch,
-                    Condition::NoneMismatch,
-                ])?,
+                kind: {
+                    let kinds = [
+                        Condition::Match,
+                        Condition::Mismatch,
+                        Condition::NoneMatch,
+                        Condition::NoneMismatch,
+                        Condition::MatchAny,
+                        Condition::MatchList,
+                        Condition::NoneMatchAny,
+                        Condition::NoneMatchList,
+                        Condition::UnmodifiedSince,
+                        Condition::ModifiedAfter,
+                        Condition::Historical,
+                    ];
+                    *u.choose(if operation_count <= Self::PINNED_OPERATIONS {
+                        &kinds[..4]
+                    } else {
+                        &kinds
+                    })?
+                },
                 head: u.arbitrary()?,
             },
             30 => Shutdown { process },

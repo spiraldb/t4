@@ -226,6 +226,7 @@ struct ActionStart {
     current: [usize; Model::FILES],
     floor: usize,
     size_pending: [usize; Model::FILES],
+    strong_before_list: [Option<String>; Model::FILES],
     connected: bool,
     owner: Option<(usize, usize)>,
     barrier: Option<ShutdownBarrier>,
@@ -258,7 +259,7 @@ impl<'s> ScenarioRun<'s> {
     const MOST_FILE_BYTES: u64 = 72 * BLOCK_SIZE_U64;
 
     /// Rounds that settle the processes' threads; a wait past them hangs.
-    const SETTLE_ROUNDS: usize = 10_000;
+    const SETTLE_ROUNDS: usize = 2_048;
     /// PCT runs the others while the script's thread yields, as it lowers the yielder's
     /// priority below theirs.
     const SETTLE_STEPS: usize = 32;
@@ -282,7 +283,7 @@ impl<'s> ScenarioRun<'s> {
                 .with_partial_direct_sends()
                 .with_sender_limits(64, 2 * crate::cache::BLOCK_SIZE + 65_536);
         }
-        let remote = Remote::default();
+        let remote = Remote::new(settings.list);
         let slots = (0..settings.processes)
             .map(|_| Slot {
                 store: Arc::new(remote.process_store()),
@@ -533,6 +534,7 @@ impl<'s> ScenarioRun<'s> {
                 settings.network_blocks * BLOCK_SIZE_U64,
                 Duration::from_secs(1),
             )
+            .with_waiting_gets_merged(settings.merged_up_to)
             .with_multiprocess_sharing()
             .with_test_transport(self.transport.clone())
             .with_test_file_system(self.file_system.clone());
@@ -544,9 +546,7 @@ impl<'s> ScenarioRun<'s> {
             true => {
                 builder.with_placement_policy(|sizes| FixedPlacementPolicy::new(sizes, Admit::Disk))
             }
-            false => builder
-                .with_bypass_below(settings.bypass_below)
-                .with_waiting_gets_merged(settings.merged_up_to),
+            false => builder.with_bypass_below(settings.bypass_below),
         };
         let mut builder = builder.with_read_policy(ScriptedReads::new(self.wide_gets.clone()));
         if settings.is_write_through() {
@@ -714,17 +714,54 @@ impl<'s> ScenarioRun<'s> {
     /// explains.
     fn check_quiet(&mut self, step: usize, after: &SharedOperation) {
         self.check_model();
-        let mut unsettled = None;
         self.ticker.progressed();
+        // Eager forgets and canceled reads can outlive the last client call.
+        // Require consecutive quiet samples without a barrier that confirms the outbox.
+        let drain = self
+            .slots
+            .iter()
+            .filter_map(|s| s.process.as_ref())
+            .any(|p| p.unsynced && p.cache.cache_store().owner_connection().is_some());
+        let required = if drain { Self::SETTLE_STEPS } else { 1 };
+        let mut quiet = 0;
+        let mut last_reason = String::new();
         for _ in 0..Self::SETTLE_ROUNDS {
-            unsettled = self.unsettled();
-            if unsettled.is_none() {
+            if let Some(reason) = self.unsettled() {
+                last_reason = reason;
+                quiet = 0;
+            } else {
+                quiet += 1;
+            }
+            if quiet == required {
                 break;
             }
             thread::yield_now();
         }
-        if let Some(unsettled) = unsettled {
-            panic!("after step {step}, {after:?}, the processes never settle: {unsettled}");
+        assert_eq!(
+            quiet, required,
+            "after step {step}, {after:?}, the processes never settle: {last_reason}"
+        );
+        // A canceled read can release chunks after the last call. The scan also
+        // spans several locks and can see half of a retirement. Retry only on error.
+        for (slot, entry) in self.slots.iter().enumerate() {
+            let Some(process) = &entry.process else {
+                continue;
+            };
+            let store = process.cache.cache_store();
+            let Some(cache) = store.local_cache() else {
+                continue;
+            };
+            const RETRIES: usize = 16;
+            for attempt in 0..=RETRIES {
+                let Err(error) = cache.check_at_rest() else {
+                    break;
+                };
+                assert!(
+                    attempt < RETRIES,
+                    "after step {step}, {after:?}, owner {slot}: {error}"
+                );
+                thread::yield_now();
+            }
         }
         self.short_reads.clear();
         self.refresh_outboxes(step, true);
@@ -816,9 +853,12 @@ impl<'s> ScenarioRun<'s> {
         });
         for (slot, process) in live() {
             let store = process.cache.cache_store();
+            let stats = process.cache.stats();
+            if stats.in_flight_blocks() != 0 {
+                return Some(format!("process {slot} still has blocks in flight"));
+            }
             #[cfg(test)]
             {
-                let stats = process.cache.stats();
                 assert_eq!(
                     stats.metadata_capacity(),
                     expected_capacity,
@@ -826,6 +866,9 @@ impl<'s> ScenarioRun<'s> {
                 );
                 assert!(stats.metadata_entries() <= expected_capacity);
                 if let Some(owner) = store.local_cache() {
+                    // Test builds yield inside retirement under the log lock.
+                    // Wait for that critical section before we sample the chunks.
+                    let _ = owner.pending_log_metadata_counts();
                     assert_eq!(owner.tracked_paths_capacity(), expected_capacity);
                     assert!(owner.tracked_paths_len() <= expected_capacity);
                 }
@@ -875,14 +918,6 @@ impl<'s> ScenarioRun<'s> {
             return Some(format!(
                 "the owner serves {serving} sessions, for {clients} clients"
             ));
-        }
-        // Scan every chunk only after the clients and sessions settle.
-        for (slot, process) in live() {
-            if let Some(cache) = process.cache.cache_store().local_cache()
-                && let Err(error) = cache.check_at_rest()
-            {
-                return Some(format!("the owner, process {slot}: {error}"));
-            }
         }
         None
     }

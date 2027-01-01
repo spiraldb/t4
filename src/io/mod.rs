@@ -59,7 +59,7 @@ cfg_if::cfg_if! {
     }
 }
 
-#[cfg(any(test, all(feature = "shuttle", t4_simulated)))]
+#[cfg(any(test, all(unix, feature = "shuttle", t4_simulated)))]
 pub(crate) mod test_schedule;
 
 pub(crate) mod time;

@@ -288,8 +288,11 @@ fn sparse_tiers_stay_within_the_shuttle_step_limit() {
     ] {
         arbtest::arbtest(|u| {
             let schedule = u.arbitrary()?;
-            let scenario: SharedScenario = u.arbitrary()?;
+            let scenario = SharedScenario::decode_pinned(u)?;
             assert_eq!(scenario.settings.disk_blocks, 16_388);
+            assert_eq!(scenario.settings.merged_up_to, 4 * MIB);
+            assert!(!scenario.settings.list.omit_tag);
+            assert_ne!(scenario.settings.region_bytes(), Some(0));
             assert!(scenario.settings.max_tracked_paths.is_none());
             for operation in scenario.operations() {
                 if let MoveFiles { files } = operation {
@@ -307,7 +310,48 @@ fn sparse_tiers_stay_within_the_shuttle_step_limit() {
 }
 
 #[test]
+fn retries_and_owner_loss_across_concurrent_reads() {
+    for (seed, schedule) in [
+        // A timeout retry precedes a reboot and a fresh fill.
+        (0x6460_0c54_0000_0080, 0xdaa6_6d2c_7ddf_743f),
+        // Two pinned reads fall back after a spawned LIST releases the old owner.
+        (0xef66_0fa6_0000_0080, 0x7c3c_1188_e50e_6b1e),
+        // A lost wake hides EOF from the old session at reboot.
+        (0x4e32_fe0a_0000_0080, 0x1fe6_8f0a_f33c_b97a),
+    ] {
+        arbtest::arbtest(|u| {
+            let _: u64 = u.arbitrary()?;
+            // The original decoder took no extra choices after these three scripts.
+            let scenario = SharedScenario::decode_pinned(u)?;
+            assert!(u.is_empty());
+            TestSchedule::fuzzed(schedule, move || scenario.play());
+            Ok(())
+        })
+        .seed(seed)
+        .run();
+    }
+}
+
+#[test]
 fn arbtest_general_shared_scenarios() {
+    for seed in [
+        // A canceled client read can leave a block in flight after the last call.
+        0xe822_05c7_0000_0080,
+        // A cold 76-byte read must leave the path table empty.
+        0x86ca_2f96_0000_0080,
+    ] {
+        arbtest::arbtest(|u| {
+            let schedule = u.arbitrary()?;
+            let scenario = SharedScenario::decode_pinned(u)?;
+            if seed == 0x86ca_2f96_0000_0080 {
+                assert_eq!(scenario.settings.region_bytes(), Some(4096));
+            }
+            TestSchedule::check_with_default_seeds(&[schedule], 1, move || scenario.play());
+            Ok(())
+        })
+        .seed(seed)
+        .run();
+    }
     let run_seed = |seed: u64, pct: bool| {
         arbtest::arbtest(|u| {
             let schedule = u.arbitrary()?;
@@ -322,8 +366,6 @@ fn arbtest_general_shared_scenarios() {
         .seed(seed)
         .run();
     };
-    // A cold 76-byte read must leave the path table empty.
-    run_seed(0x86ca_2f96_0000_0080, false);
     // Mix `T4_SHUTTLE_SEED` into the high 32 bits only: `arbtest` reads the low 32 bits as the
     // entropy buffer size.
     let env_mix = std::env::var("T4_SHUTTLE_SEED").ok().map_or(0_u32, |raw| {
@@ -333,8 +375,12 @@ fn arbtest_general_shared_scenarios() {
     });
     let count = std::env::var("T4_SHARED_SCENARIOS").map_or(32, |s| s.parse::<u32>().unwrap());
     for count in 1..=count {
-        let seed = u64::from(count.wrapping_mul(0x85eb_ca6b) ^ env_mix) << 32 | 128;
-        run_seed(seed, count <= 16);
+        let seed = u64::from(count.wrapping_mul(0x85eb_ca6b) ^ env_mix) << 32;
+        run_seed(seed | 128, count <= 16);
+        // Also exercise scripts that reach the operation limit.
+        if count.is_multiple_of(4) {
+            run_seed(seed | 256, count <= 16);
+        }
     }
 }
 
@@ -417,4 +463,17 @@ fn handoff_retries_listener_and_cancels_shutdown_during_handshake() {
         ],
     );
     TestSchedule::once(move || scenario.play());
+}
+
+#[test]
+fn empty_streaming_list_does_not_flush_queued_forgets() {
+    arbtest::arbtest(|u| {
+        let schedule: u64 = u.arbitrary()?;
+        let scenario: SharedScenario = u.arbitrary()?;
+        // This script uses the general decoder and the original scheduler mask.
+        TestSchedule::fuzzed(schedule ^ 0xa1, move || scenario.play());
+        Ok(())
+    })
+    .seed(0xd54b_e803_0000_0080)
+    .run();
 }

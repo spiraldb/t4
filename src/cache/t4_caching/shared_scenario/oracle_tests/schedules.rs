@@ -648,3 +648,313 @@ fn retained_reads_decode_and_charge_each_direct_get_after_shutdown() {
         run.finish(scenario.operations().len() + 1);
     });
 }
+
+#[test]
+fn a_quiet_fill_expires_earlier_disruptions_for_that_block() {
+    TestSchedule::once_panics("fetched 2 times, 0 extra GETs and 0 disruptions", || {
+        let settings = SharedSettings::new(2).with_tiers(4, 4);
+        let mut run = ScenarioRun::start(&settings);
+        run.apply(1, &write_behind(0, 64));
+        run.apply(
+            2,
+            &Forget {
+                process: 0,
+                file: 0,
+            },
+        );
+        run.apply(3, &whole(1, 0));
+        assert_eq!(run.fetch_counts(), [1]);
+        // Force an extra GET without a disruption in the script.
+        run.process_cache(0).cache_store().forget_all_paths();
+        run.apply(4, &whole(1, 0));
+    });
+}
+
+#[test]
+fn a_regionless_client_retires_owner_bytes_and_takes_over() {
+    TestSchedule::check(|| {
+        let mut settings = SharedSettings::new(2).with_tiers(4, 4).on_disk();
+        settings.region_bytes = Some(0);
+        settings.merged_up_to = 0;
+        let mut run = ScenarioRun::start(&settings);
+        let connection = run
+            .process_cache(1)
+            .cache_store()
+            .owner_connection()
+            .unwrap();
+        assert_eq!(connection.region_free_pages(), None);
+        drop(connection);
+        run.apply(1, &write_behind(0, 64));
+        run.apply(2, &whole(0, 0));
+        assert_eq!(run.known_size(1, 0), Some(64));
+        let listed = ReadListed {
+            process: 1,
+            file: 0,
+            stale: false,
+            range: 0..64,
+        };
+        run.apply(3, &listed);
+        run.apply(4, &listed);
+        assert_eq!(run.fetch_counts(), [3]);
+        assert_eq!(run.extra_gets(), 2);
+        run.apply(5, &write_behind(0, 128));
+        run.apply(
+            6,
+            &Invalidate {
+                process: 1,
+                file: 0,
+            },
+        );
+        assert_eq!(run.floor(0), 5);
+        assert_eq!(run.known_size(0, 0), None);
+        run.apply(7, &whole(1, 0));
+        run.apply(8, &Kill { process: 0 });
+        run.apply(9, &whole(1, 0));
+        assert!(run.process_cache(1).cache_store().local_cache().is_some());
+        run.apply(10, &whole(1, 0));
+        assert_eq!(run.fetch_counts(), [3, 1]);
+        run.finish(11);
+    });
+}
+
+#[test]
+fn a_tagged_subsecond_list_and_whole_second_head_pin_the_same_bytes() {
+    TestSchedule::once(|| {
+        let mut settings = SharedSettings::new(2).with_tiers(4, 4);
+        settings.list.subsecond = true;
+        let mut run = ScenarioRun::start(&settings);
+        run.apply(1, &write_behind(0, 64));
+        run.apply(
+            2,
+            &List {
+                process: 1,
+                delimiter: false,
+            },
+        );
+        let path = Remote::path(0);
+        let known = run.process_cache(1).verified_file(&path).unwrap();
+        let head = block_on(run.process_store(1).head(&path)).unwrap();
+        assert!(known.has_bytes_of(&head));
+        assert_eq!(known.meta().last_modified.timestamp_subsec_millis(), 250);
+        assert_eq!(head.last_modified.timestamp_subsec_millis(), 0);
+        run.apply(
+            3,
+            &Retain {
+                process: 1,
+                file: 0,
+                listed: false,
+            },
+        );
+        run.apply(
+            4,
+            &ReadRetained {
+                process: 1,
+                file: 0,
+                range: 0..64,
+            },
+        );
+        run.apply(5, &whole(1, 0));
+        assert_eq!(run.fetch_counts(), [1]);
+        run.finish(6);
+    });
+}
+
+#[test]
+fn tagless_list_preserves_a_warm_snapshot_with_whole_second_dates() {
+    TestSchedule::once(|| {
+        let mut settings = SharedSettings::new(2).with_tiers(4, 4);
+        settings.list = ListFormat {
+            omit_tag: true,
+            subsecond: true,
+        };
+        let mut run = ScenarioRun::start(&settings);
+        run.apply(1, &write_behind(0, 64));
+        run.apply(2, &whole(1, 0));
+        let path = Remote::path(0);
+        let store = run.process_store(1);
+        let meta = block_on(store.head(&path)).unwrap();
+        let list = block_on(store.list_with_delimiter(None)).unwrap();
+        let listed = &list.objects[0];
+        assert!(listed.e_tag.is_none());
+        assert!(meta.e_tag.is_some());
+        assert_eq!(meta.last_modified.timestamp_subsec_millis(), 0);
+        assert_ne!(listed.last_modified.timestamp_subsec_millis(), 0);
+        assert_eq!(
+            listed.last_modified.timestamp(),
+            meta.last_modified.timestamp()
+        );
+        let before = store.observations();
+        for (step, delimiter) in [(3, false), (5, true)] {
+            run.apply(
+                step,
+                &List {
+                    process: 1,
+                    delimiter,
+                },
+            );
+            run.apply(step + 1, &whole(1, 0));
+            assert_eq!(run.process_store(1).observations(), before);
+            assert_eq!(run.fetch_counts(), [1]);
+        }
+        run.finish(7);
+    });
+}
+
+#[test]
+fn an_earlier_list_entry_can_evict_a_warm_snapshot() {
+    TestSchedule::once(|| {
+        let mut settings = SharedSettings::new(2).with_max_tracked_paths(1);
+        settings.list = ListFormat {
+            omit_tag: true,
+            subsecond: true,
+        };
+        let mut run = ScenarioRun::start(&settings);
+        run.apply(1, &write_behind(0, 64));
+        run.apply(2, &write_behind(1, 64));
+        run.apply(3, &whole(0, 1));
+        run.apply(
+            4,
+            &List {
+                process: 0,
+                delimiter: true,
+            },
+        );
+        run.finish(5);
+    });
+}
+
+#[test]
+fn a_spawned_tagless_list_preserves_a_warm_block_for_a_peer() {
+    TestSchedule::check(|| {
+        let mut settings = SharedSettings::new(3).with_tiers(4, 4);
+        settings.list = ListFormat {
+            omit_tag: true,
+            subsecond: true,
+        };
+        let mut run = ScenarioRun::start(&settings);
+        run.apply(1, &write_behind(0, 64));
+        run.apply(2, &whole(1, 0));
+        run.apply(
+            3,
+            &Spawn {
+                process: 1,
+                action: SpawnAction::List { delimiter: false },
+            },
+        );
+        run.apply(4, &Join);
+        run.apply(5, &whole(2, 0));
+        assert_eq!(run.fetch_counts(), [1]);
+        run.finish(6);
+    });
+}
+
+#[test]
+fn conditional_and_historical_reads_across_takeover() {
+    TestSchedule::once(|| {
+        let settings = SharedSettings::new(2).with_tiers(4, 4);
+        let mut run = ScenarioRun::start(&settings);
+        run.apply(1, &write_behind(0, 64));
+        run.apply(2, &write_behind(0, 128));
+        let mut step = 3;
+        for head in [false, true] {
+            for kind in [
+                Condition::MatchAny,
+                Condition::NoneMatchAny,
+                Condition::MatchList,
+                Condition::NoneMatchList,
+                Condition::UnmodifiedSince,
+                Condition::ModifiedAfter,
+                Condition::Historical,
+            ] {
+                run.apply(
+                    step,
+                    &ConditionalRead {
+                        process: 1,
+                        file: 0,
+                        kind,
+                        head,
+                    },
+                );
+                step += 1;
+            }
+            run.apply(step, &whole(1, 0));
+            assert_eq!(run.witnessed(1, 0), 2);
+            step += 1;
+            if !head {
+                run.apply(step, &Kill { process: 0 });
+                step += 1;
+                run.apply(
+                    step,
+                    &KnownSize {
+                        process: 1,
+                        file: 0,
+                    },
+                );
+                assert!(run.process_cache(1).cache_store().local_cache().is_some());
+                step += 1;
+            }
+        }
+        run.finish(step);
+    });
+}
+
+#[test]
+fn a_cold_tagless_list_can_retire_another_clients_fill() {
+    TestSchedule::once(|| {
+        let mut settings = SharedSettings::new(3).with_tiers(4, 4);
+        settings.list = ListFormat {
+            omit_tag: true,
+            subsecond: true,
+        };
+        let mut run = ScenarioRun::start(&settings);
+        run.apply(1, &write_behind(0, 64));
+        run.apply(2, &whole(1, 0));
+        run.apply(
+            3,
+            &List {
+                process: 2,
+                delimiter: false,
+            },
+        );
+        assert_eq!(run.known_size(0, 0), None);
+        run.apply(4, &whole(2, 0));
+        run.apply(5, &whole(1, 0));
+        assert_eq!(run.fetch_counts(), [2]);
+        run.finish(6);
+    });
+}
+
+#[test]
+fn a_spawned_tagless_list_invalidation_allows_cold_retirement() {
+    for seed in 0..16 {
+        TestSchedule::fuzzed(seed, || {
+            let mut settings = SharedSettings::new(3).with_tiers(4, 4);
+            settings.list = ListFormat {
+                omit_tag: true,
+                subsecond: true,
+            };
+            let mut run = ScenarioRun::start(&settings);
+            run.apply(1, &write_behind(0, 64));
+            run.apply(2, &whole(0, 0));
+            run.apply(3, &whole(1, 0));
+            run.apply(
+                4,
+                &Spawn {
+                    process: 0,
+                    action: SpawnAction::List { delimiter: false },
+                },
+            );
+            run.apply(
+                5,
+                &Invalidate {
+                    process: 0,
+                    file: 0,
+                },
+            );
+            run.apply(6, &whole(1, 0));
+            run.apply(7, &Join);
+            run.apply(8, &whole(1, 0));
+            run.finish(9);
+        });
+    }
+}

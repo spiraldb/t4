@@ -9,6 +9,7 @@ use super::KnownFiles;
 use super::Model;
 use super::Outcome;
 use super::PinnedFile;
+use super::Remote;
 use super::Retirement;
 use super::ScenarioRun;
 use super::SpawnAction;
@@ -111,6 +112,8 @@ impl ScenarioRun<'_> {
             | SpawnAction::ReadRetained { .. } => self.begin_read(slot),
             SpawnAction::ForgetUnsynced { .. } => self.begin_flush_with(slot, connected),
             SpawnAction::KnownSize { .. } => self.begin_flush_with(slot, !closed_client),
+            // A streamed LIST only flushes once it yields an object.
+            SpawnAction::List { delimiter } => self.begin_flush_with(slot, delimiter),
             _ => self.begin_flush(slot),
         }
         .unwrap();
@@ -170,8 +173,20 @@ impl ScenarioRun<'_> {
             }
             _ => {}
         }
+        let concurrent = spawn || !self.spawned.is_empty();
+        // A faulty LIST can erase a strong snapshot. Its result cannot justify that loss.
+        let strong_before_list = if matches!(action, SpawnAction::List { .. }) {
+            std::array::from_fn(|file| {
+                cache
+                    .verified_file(&Remote::path(file))
+                    .and_then(|known| known.strong_etag().map(str::to_owned))
+            })
+        } else {
+            Default::default()
+        };
         let start = ActionStart {
-            concurrent: spawn || !self.spawned.is_empty(),
+            concurrent,
+            strong_before_list,
             flush,
             started: step,
             first_kill: None,
@@ -240,7 +255,10 @@ impl ScenarioRun<'_> {
         clippy::cognitive_complexity,
         reason = "The assertions follow one scenario in execution order."
     )]
-    fn complete(&mut self, start: ActionStart, outcome: Outcome, completed: usize) {
+    fn complete(&mut self, mut start: ActionStart, outcome: Outcome, completed: usize) {
+        if let Outcome::List(objects) = &outcome {
+            start.flush.can_flush |= !objects.is_empty();
+        }
         self.finish_flush(&start.flush);
         if matches!(
             outcome,
@@ -263,6 +281,15 @@ impl ScenarioRun<'_> {
             owner,
             ..
         } = start;
+        // One invalid span rejects all of get_ranges. An unpinned handle reads directly.
+        if matches!(
+            outcome,
+            Outcome::Ranges(_, _, Err(_)) | Outcome::Unpinned(..)
+        ) {
+            for read in self.reads.iter_mut().filter(|read| read.started == started) {
+                read.can_fill = false;
+            }
+        }
         if let Outcome::Read(read, answer) = outcome {
             let bounds = model::ReadBounds {
                 since: built.max(witnessed),
@@ -277,12 +304,10 @@ impl ScenarioRun<'_> {
             Outcome::Head(file, result) => {
                 match result {
                     Ok(meta) => {
-                        let (index, step) = self.remote.metadata_step(meta, &[0; Model::FILES]);
+                        let earliest = self.model.steps_at(built.max(witnessed));
+                        let (index, step) = self.remote.metadata_step(meta, &earliest);
                         assert_eq!(index, *file);
-                        assert!(
-                            (self.model.steps_at(built.max(witnessed))[*file]..=completed)
-                                .contains(&step)
-                        );
+                        assert!((earliest[*file]..=completed).contains(&step));
                     }
                     Err(object_store::Error::NotFound { .. }) => {
                         self.model.check_absence(*file, started, completed)
@@ -355,6 +380,11 @@ impl ScenarioRun<'_> {
         // A dropped sender can still retire the owner's blocks before Join.
         let flush = &start.flush;
         let mut listed = Vec::new();
+        let mut warm = [false; Model::FILES];
+        let all_paths_fit = self
+            .settings
+            .max_tracked_paths
+            .is_none_or(|limit| limit >= Model::FILES);
         match &outcome {
             Outcome::Invalidate { affected, .. } | Outcome::Forget { affected, .. } => {
                 if flush.was_client {
@@ -386,14 +416,34 @@ impl ScenarioRun<'_> {
                 listed = self
                     .remote
                     .check_list(&self.model, objects, &current, completed);
-                self.note_client_paths(
-                    flush,
-                    started,
-                    completed,
-                    concurrent,
-                    listed.iter().map(|&(file, _)| file),
-                    false,
-                );
+                if !flush.can_flush {
+                    // An empty stream leaves earlier retirements in the outbox.
+                    return;
+                }
+                // A concurrent fill or an earlier cold entry in this LIST can evict
+                // a strong snapshot before the store processes its path.
+                let mut eviction_possible = concurrent && !all_paths_fit;
+                for (meta, &(file, step)) in objects.iter().zip(&listed) {
+                    let disrupted = self
+                        .disruptions
+                        .iter()
+                        .any(|&(at, mask)| at >= started && mask[file])
+                        || self.process(slot).is_none_or(|proc| {
+                            proc.built != built || proc.unsynced || proc.pending[file] != 0
+                        });
+                    warm[file] = !eviction_possible
+                        && (!concurrent || (current[file] == step && !disrupted))
+                        && start.strong_before_list[file]
+                            .as_deref()
+                            .is_some_and(|tag| self.remote.step_of_etag(file, tag) == Some(step));
+                    eviction_possible |= !all_paths_fit && !warm[file];
+                    let forget = meta.e_tag.is_none() && !warm[file];
+                    self.note_client_paths(flush, started, completed, concurrent, [file], forget);
+                    if forget && !flush.was_client {
+                        self.disrupt_file(completed, file);
+                        self.allow_uncached(started, |read| read.file == file);
+                    }
+                }
             }
             _ => {}
         }
@@ -444,11 +494,16 @@ impl ScenarioRun<'_> {
             }
             Outcome::List(objects) => {
                 for (meta, (file, step)) in objects.into_iter().zip(listed) {
-                    let uncontested = !concurrent
-                        && self
-                            .settings
-                            .max_tracked_paths
-                            .is_none_or(|limit| limit >= Model::FILES);
+                    if !concurrent && warm[file] {
+                        let entry = proc.cache.verified_file(&meta.location);
+                        let kept = if all_paths_fit {
+                            entry.is_some_and(|known| known.strong_etag().is_some())
+                        } else {
+                            entry.is_none_or(|known| known.strong_etag().is_some())
+                        };
+                        assert!(kept, "LIST degraded warm strong snapshot for file {file}");
+                    }
+                    let uncontested = !concurrent && all_paths_fit;
                     let Some(verified) = proc.list_entry(meta, uncontested) else {
                         continue;
                     };

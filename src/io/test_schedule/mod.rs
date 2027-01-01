@@ -119,8 +119,8 @@ impl TestSchedule {
         });
     }
 
-    /// `T4_SHUTTLE_SEED` (hex) replaces the corpus's seeds, and `T4_SHUTTLE_BUDGET` multiplies
-    /// the iterations: the nightly run's fresh seeds, at a higher budget.
+    /// Each default seed uses the same XOR mask from `T4_SHUTTLE_SEED` (hex).
+    /// `T4_SHUTTLE_BUDGET` multiplies the iterations per seed.
     #[cfg(all(test, feature = "shuttle"))]
     pub(crate) fn iterations(iterations: usize, test: impl Fn() + Send + Sync + 'static) {
         Self::run_seeded(&Self::SEEDS, iterations, test, |seed, count| {
@@ -144,19 +144,16 @@ impl TestSchedule {
                 .run(test);
             return;
         }
-        let seeds = match std::env::var("T4_SHUTTLE_SEED") {
-            Ok(seed) => vec![Self::parsed_seed(&seed)],
-            Err(_) => default_seeds.to_vec(),
-        };
+        let mask = std::env::var("T4_SHUTTLE_SEED").map_or(0, |seed| Self::parsed_seed(&seed));
         let budget = std::env::var("T4_SHUTTLE_BUDGET").map_or(1, |budget| {
             (budget.trim().parse())
                 .unwrap_or_else(|_| panic!("T4_SHUTTLE_BUDGET={budget}: not a count"))
         });
         let iterations = iterations * budget;
         let test = std::sync::Arc::new(test);
-        for seed in seeds {
+        for &seed in default_seeds {
             let test = std::sync::Arc::clone(&test);
-            shuttle::Runner::new(make_scheduler(seed, iterations), Self::config())
+            shuttle::Runner::new(make_scheduler(seed ^ mask, iterations), Self::config())
                 .run(move || test());
         }
     }

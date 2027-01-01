@@ -40,6 +40,7 @@ use object_store::GetRange;
 use object_store::ObjectMeta;
 use object_store::ObjectStore;
 use object_store::ObjectStoreExt;
+use remote::ListFormat;
 use remote::Remote;
 use run::ScenarioRun;
 
@@ -77,7 +78,9 @@ pub struct SharedSettings {
     /// Every fetched block to disk, so the owner serves its clients from disk.
     on_disk: bool,
     loses_wakeups: bool,
+    // Zero makes ClientRegion::with_bytes fail before the handshake.
     region_bytes: Option<u64>,
+    list: ListFormat,
     coalesces_frames: bool,
     congested_ipc: bool,
     write_through: bool,
@@ -141,7 +144,7 @@ pub enum SharedOperation {
         stale: bool,
         range: Range<u64>,
     },
-    /// Issues a conditional `get_opts` (`If-Match` / `If-None-Match` / `HEAD`) against the cache.
+    /// Issues a conditional or historical GET or HEAD against the cache.
     ConditionalRead {
         process: usize,
         file: usize,
@@ -286,6 +289,13 @@ pub enum Condition {
     Mismatch,
     NoneMatch,
     NoneMismatch,
+    MatchAny,
+    MatchList,
+    NoneMatchAny,
+    NoneMatchList,
+    UnmodifiedSince,
+    ModifiedAfter,
+    Historical,
 }
 
 #[doc(hidden)]
@@ -349,6 +359,7 @@ impl SharedSettings {
             on_disk: false,
             loses_wakeups: false,
             region_bytes: None,
+            list: ListFormat::default(),
             coalesces_frames: false,
             congested_ipc: false,
             write_through: false,

@@ -36,6 +36,7 @@ pub(super) struct PendingRead {
     pub(super) was_client: bool,
     pub(super) allowance: Allowance,
     pub(super) held_region: bool,
+    pub(super) can_fill: bool,
     pub(super) earliest_timeout: Option<Duration>,
 }
 
@@ -190,6 +191,15 @@ impl<'a> ReadWindow<'a> {
                 self.uncached.start = self.uncached.start.min(first);
             }
         }
+    }
+
+    pub(super) fn cached(&self, content: Content, block: u64) -> bool {
+        self.content == content
+            && matches!(self.allowance, Allowance::Cached)
+            && self.read.can_fill
+            && !self.range.is_empty()
+            && self.blocks().contains(&block)
+            && !self.uncached.contains(&block)
     }
 
     #[cfg(test)]
@@ -369,6 +379,7 @@ mod tests {
                 was_client: false,
                 allowance: Allowance::Cached,
                 held_region: false,
+                can_fill: true,
                 earliest_timeout: None,
             };
             let mut empty = ReadWindow::new(&read, content, 10..10);
