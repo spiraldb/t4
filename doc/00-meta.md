@@ -80,7 +80,7 @@ Related crate and harness guides:
 | Layer | Scope | Local command |
 | --- | --- | --- |
 | **Verus** | Formal proofs of arithmetic, bounds, bitmap, plan, and log-replay invariants | `cargo verus focus --features verus` |
-| **Loom** | Weak-memory model checking of `ChunkTable`, `CallerPins`, `MemoryPool`, `AdmissionGate`, `BellLatch`, `TaskCompletion` / `PendingCompletion`, `SubmissionBell`, and `WakerRelay` atomics (30 tests) | `RUSTFLAGS="--cfg loom" cargo test --locked --no-default-features --lib ::loom_` |
+| **Loom** | Weak-memory model checking of `ChunkTable`, `CallerPins`, `MemoryPool`, `AdmissionGate`, `BellLatch`, `TaskCompletion` / `PendingCompletion`, `SubmissionBell`, and `WakerRelay` atomics (33 tests) | `RUSTFLAGS="--cfg loom" cargo test --locked --no-default-features --lib ::loom_` |
 | **Miri** | Undefined behavior checks on pure-Rust unit tests (CI-only via `.github/miri-nextest.toml`) | CI-only (`nix develop .#miri`) |
 | **Shuttle** | Seeded PCT concurrency schedules over simulated disk, sockets, and clocks (run with no name filter) | `cargo test --locked --features shuttle` |
 | **Deterministic simulation (`t4::sim`)** | Zero-thread virtual clock, I/O reordering, fault injection, crash, and reboot testing | `cargo test --locked --features simulation --test simulation_dst` |
