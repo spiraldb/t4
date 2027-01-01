@@ -5,7 +5,7 @@ use std::ops::Deref;
 use std::ops::DerefMut;
 use std::sync::Arc;
 use std::sync::PoisonError;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicBool as StdAtomicBool;
 use std::sync::atomic::AtomicU64 as StdAtomicU64;
 
 use bbtree::BBTreeMap;
@@ -23,6 +23,7 @@ use crate::cache::bounded_path_map::SlotIndex;
 use crate::cache::storage::write_admission::AdmissionTickets;
 use crate::io::sync::Mutex;
 use crate::io::sync::MutexGuard;
+use crate::io::sync::atomic::AtomicBool;
 use crate::io::sync::atomic::AtomicU64;
 use crate::io::sync::atomic::AtomicUsize;
 use crate::io::sync::atomic::Ordering;
@@ -114,7 +115,7 @@ pub(in crate::cache) enum UncacheableObject {
 }
 
 type CommittedAdmission<'a> = (
-    Result<(FileVersion, bool), UncacheableObject>,
+    Result<FileVersion, UncacheableObject>,
     RetiredVersions,
     Option<Cow<'a, [u8]>>,
 );
@@ -260,7 +261,7 @@ struct LiveVersionIds {
     entries: BBTreeMap<u64, Arc<FileEntry>>,
     eviction_pass: StdAtomicU64,
     // The eviction callback runs under a tree latch. Shuttle must not yield here.
-    has_evicted: AtomicBool,
+    has_evicted: StdAtomicBool,
 }
 
 #[cfg(target_pointer_width = "64")]
@@ -353,7 +354,7 @@ pub(in crate::cache::storage) struct FileEntry {
     bytes: IdentityBytes,
     path_len: u16,
     // Shuttle atomics can yield under the tree latch. This bit only guides eviction.
-    referenced: AtomicBool,
+    referenced: StdAtomicBool,
 }
 
 #[cfg(target_pointer_width = "64")]
@@ -371,7 +372,7 @@ impl FileEntry {
             fifo_gen: 0,
             bytes: IdentityBytes::new(path, e_tag.as_bytes()),
             path_len: u16::try_from(path.len()).expect("cacheable path"),
-            referenced: AtomicBool::new(false),
+            referenced: StdAtomicBool::new(false),
         })
     }
 
@@ -699,7 +700,7 @@ impl PathTable {
                 LiveVersionIds {
                     entries: BBTreeMap::new(),
                     eviction_pass: Default::default(),
-                    has_evicted: AtomicBool::new(false),
+                    has_evicted: StdAtomicBool::new(false),
                 },
             ),
             provisional: Mutex::new(ProvisionalVersions::with_capacity(max_paths.get())),
@@ -967,7 +968,7 @@ impl PathTable {
         }
         let mut retired = RetiredVersions::default();
         let version = self.publish_locked(&mut provisional, path, e_tag, size, false, &mut retired);
-        Some((version.map(|(version, _)| version), retired))
+        Some((version, retired))
     }
 
     fn kind_flag(&self, immutable: bool) -> &AtomicBool {
@@ -1025,7 +1026,6 @@ impl PathTable {
         )
     }
 
-    /// Only a newly allocated ID has no previous block claims.
     #[expect(
         clippy::expect_used,
         reason = "The provisional lock excludes other ID allocations."
@@ -1038,7 +1038,7 @@ impl PathTable {
         size: u64,
         reuse_matching: bool,
         retired: &mut RetiredVersions,
-    ) -> Option<(FileVersion, bool)> {
+    ) -> Option<FileVersion> {
         assert!(size <= FileVersion::MAX_SIZE);
         self.note_kind(path);
         let mut staged = if reuse_matching {
@@ -1066,23 +1066,22 @@ impl PathTable {
             }) {
                 retired.push(previous.id);
             }
-            return hit.map(|version| (version, false));
+            return hit;
         }
-        let fresh_version = staged.is_none();
         let mut published = None;
         let hit = retired.record(self.paths.mutate(path, reuse, |_| {
             let entry = staged.take().unwrap_or_else(|| {
                 FileEntry::new(self.mint_id().expect("available ID"), path, e_tag, size)
             });
             entry.touch();
-            published = FileVersion::named(entry.id, size).map(|version| (version, fresh_version));
+            published = FileVersion::named(entry.id, size);
             entry
         }));
         // Log adoption can restore a committed ID beside an older pending read.
         if let Some(unused) = staged {
             retired.push(unused.id);
         }
-        hit.map(|version| (version, false)).or(published)
+        hit.or(published)
     }
 
     /// Resolves a read without replacing an existing committed version in `paths`: if `(e_tag,
@@ -1252,7 +1251,7 @@ impl PathTable {
     ) -> (FileVersion, RetiredVersions) {
         let (version, retired, _) =
             self.admit_committed(path, e_tag, size, self.opposite_key_if_seen(path));
-        (version.unwrap().0, retired)
+        (version.unwrap(), retired)
     }
 
     pub(in crate::cache::storage) fn known_size(

@@ -689,12 +689,12 @@ fn admission_reuses_adopted_id_and_retires_matching_stage() {
         let (pending, _) = table.stage_read(b"p", "v", 64).unwrap();
         assert_eq!(table.adopt(b"p", "v", logged), Some((logged, None)));
         let (hit, retired, opposite) = table.admit_committed(b"p", "v", 64, None);
-        assert_eq!(hit, Ok((logged, false)));
+        assert_eq!(hit, Ok(logged));
         assert_eq!(retired.as_slice(), &[pending.id()]);
         assert!(opposite.is_none());
         assert_eq!(table.next_id(), 2);
         let (new, retired, opposite) = table.admit_committed(b"\xffp", "", 64, None);
-        assert!(new.unwrap().1);
+        assert_eq!(new.unwrap().id(), FileVersionId::new(2));
         assert_eq!(retired.as_slice(), &[logged.id()]);
         assert_eq!(opposite.as_deref(), Some(b"p".as_slice()));
     });
@@ -716,7 +716,7 @@ fn admission_checks_the_opposite_key_even_after_replay_overflow() {
             }),
         );
         let (admitted, retired, opposite) = table.admit_committed(b"\xffp", "", 64, None);
-        assert!(admitted.unwrap().1);
+        assert_eq!(admitted.unwrap().id(), FileVersionId::new(3));
         assert!(retired.as_slice().is_empty());
         assert_eq!(opposite.as_deref(), Some(b"p".as_slice()));
     });
@@ -735,23 +735,65 @@ fn first_immutable_admission_fences_an_outstanding_tagged_ticket() {
 
 #[cfg(feature = "shuttle")]
 #[test]
-fn first_opposite_stage_and_commit_share_the_admission_lock() {
+fn first_opposite_commits_keep_only_the_later_version() {
     TestSchedule::check(|| {
         let table = PathTable::new();
         thread::scope(|scope| {
-            let reader = scope.spawn(|| table.stage_read(b"\xffp", "", 64).unwrap().0);
             let writer = scope.spawn(|| table.name(b"\xffp", "", 64).0);
             let (tagged, _) = table.name(b"p", "v", 64);
-            let staged = reader.join().unwrap();
             let immutable = writer.join().unwrap();
             assert_eq!(table.contains_id(tagged.id()), tagged.id() > immutable.id());
             assert_eq!(
                 table.contains_id(immutable.id()),
                 immutable.id() > tagged.id()
             );
-            if staged.id() < tagged.id() {
-                assert!(!table.commit_provisional(b"\xffp", "", staged).0);
+        });
+        table.check_at_rest().unwrap();
+    });
+}
+
+#[cfg(feature = "shuttle")]
+#[test]
+fn first_opposite_stage_and_commit_share_the_admission_lock() {
+    TestSchedule::check(|| {
+        let table = PathTable::new();
+        thread::scope(|scope| {
+            let reader = scope.spawn(|| table.stage_read(b"\xffp", "", 64).unwrap().0);
+            let prepared = table.opposite_key_if_seen(b"p");
+            let (tagged, _, _) = table.admit_committed(b"p", "v", 64, prepared);
+            let staged = reader.join().unwrap();
+            assert_eq!(
+                table.commit_provisional(b"\xffp", "", staged).0,
+                staged.id() > tagged.unwrap().id()
+            );
+        });
+        table.check_at_rest().unwrap();
+    });
+}
+
+#[cfg(all(feature = "shuttle", feature = "object-store"))]
+#[test]
+fn first_immutable_commit_fences_only_an_earlier_tagged_ticket() {
+    TestSchedule::check(|| {
+        let table = PathTable::new();
+        thread::scope(|scope| {
+            let writer = scope.spawn(|| {
+                let before = table.next_id();
+                let ticket = table.begin_write_admission(b"p");
+                (before, ticket, table.next_id())
+            });
+            let prepared = table.opposite_key_if_seen(b"\xffp");
+            let (immutable, _, opposite) = table.admit_committed(b"\xffp", "", 64, prepared);
+            let id = immutable.unwrap().id().get();
+            let (before, ticket, after) = writer.join().unwrap();
+            let published = table.replace_for_write(b"p", "v", 64, ticket).is_some();
+            // Only the immutable commit allocates an ID during the race.
+            if after == id {
+                assert!(!published);
+            } else if before > id {
+                assert!(published);
             }
+            assert_eq!(published, opposite.is_none());
         });
         table.check_at_rest().unwrap();
     });
@@ -770,7 +812,7 @@ fn tagged_admission_promotes_and_reuses_the_last_id() {
         let (pending, _) = table.stage_read(b"p", "v2", 64).unwrap();
         let (promoted, retired, other_key) = table.admit_committed(b"p", "v2", 64, prepared);
         assert_eq!(other_key.as_deref(), Some(b"\xffp".as_slice()));
-        assert_eq!(promoted, Ok((pending, false)));
+        assert_eq!(promoted, Ok(pending));
         assert_eq!(retired.as_slice(), &[immutable.id(), other.id(), old]);
         assert!(!table.commit_provisional(b"p", "v2", other).0);
         assert!(!table.commit_provisional(b"\xffp", "", immutable).0);
@@ -779,7 +821,7 @@ fn tagged_admission_promotes_and_reuses_the_last_id() {
         let allocation = prepared.as_ptr();
         let (hit, retired, other_key) = table.admit_committed(b"p", "v2", 64, Some(prepared));
         assert_eq!(other_key.unwrap().as_ptr(), allocation);
-        assert_eq!(hit, Ok((pending, false)));
+        assert_eq!(hit, Ok(pending));
         assert!(retired.as_slice().is_empty());
         assert_eq!(table.find(b"p", "v2", 64), Some(pending));
         assert_eq!(table.next_id(), FileVersionId::LIMIT);
@@ -794,8 +836,7 @@ fn committed_replacement_retires_matching_reads_even_at_id_exhaustion() {
         let original = table.resolve(b"\xffp", Some("v1"), 64).unwrap().id();
         let (pending, _) = table.stage_read(b"\xffp", "v2", 64).unwrap();
         let (new, retired, _) = table.admit_committed(b"\xffp", "v2", 64, None);
-        let (new, fresh) = new.unwrap();
-        assert!(fresh);
+        let new = new.unwrap();
         assert!(new.id() > pending.id());
         assert_eq!(retired.as_slice(), &[pending.id(), original]);
         assert!(!table.commit_provisional(b"\xffp", "v2", pending).0);

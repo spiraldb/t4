@@ -50,8 +50,8 @@ impl ObjectCache {
         e_tag: &str,
         size: u64,
     ) -> Option<VersionHint> {
-        let (_, admission) = self.tiers.admit_committed(path, e_tag, size).ok()?;
-        Some(admission.hint)
+        let (_, hint) = self.tiers.admit_committed(path, e_tag, size).ok()?;
+        Some(hint)
     }
 
     /// Admit committed bytes directly for a single memory block. Other writes use [`FetchedBlocks`].
@@ -65,10 +65,10 @@ impl ObjectCache {
         if !Self::pieces_match_size(pieces, size) {
             return None;
         }
-        let (version, admission) = self.tiers.admit_committed(path, e_tag, size).ok()?;
-        self.admit_written_version_checked(path, version, admission.fresh_version, pieces)
+        let (version, hint) = self.tiers.admit_committed(path, e_tag, size).ok()?;
+        self.admit_written_version_checked(path, version, pieces)
             .await;
-        Some(admission.hint)
+        Some(hint)
     }
 
     /// Admits committed bytes directly under a pre-resolved `version` without touching `PathTable`
@@ -83,8 +83,7 @@ impl ObjectCache {
         if !Self::pieces_match_size(pieces, version.size()) {
             return;
         }
-        // A current write ticket always allocates a new version.
-        self.admit_written_version_checked(path, version, true, pieces)
+        self.admit_written_version_checked(path, version, pieces)
             .await;
     }
 
@@ -92,11 +91,10 @@ impl ObjectCache {
         &self,
         path: &[u8],
         version: FileVersion,
-        fresh_version: bool,
         index: u32,
     ) -> Option<(Admit, FetchClaim)> {
         let key = BlockKey::new(version.id(), index);
-        if !fresh_version && self.tiers.blocks.get(key).is_some() {
+        if self.tiers.blocks.get(key).is_some() {
             return None;
         }
         let admit = self
@@ -107,7 +105,6 @@ impl ObjectCache {
             return None;
         }
         let claim = self.in_flight.claim(key, admit).ok()?;
-        // A concurrent reader can fill even a fresh version before this claim.
         if let Some(cached) = self.tiers.blocks.get(key) {
             claim.ended(Some(cached));
             return None;
@@ -124,7 +121,6 @@ impl ObjectCache {
         &self,
         path: &[u8],
         version: FileVersion,
-        fresh_version: bool,
         pieces: &[Bytes],
     ) {
         const WRITE_WINDOW_BLOCKS: u32 = 64;
@@ -136,8 +132,7 @@ impl ObjectCache {
             return;
         }
         if block_count == 1 {
-            let Some((admit, claim)) = self.claim_write_block(path, version, fresh_version, 0)
-            else {
+            let Some((admit, claim)) = self.claim_write_block(path, version, 0) else {
                 return;
             };
             let fallback = if matches!(admit, Admit::Memory) {
@@ -190,7 +185,7 @@ impl ObjectCache {
             let mut scheduled = Vec::with_capacity((end_block - first) as usize);
             let mut any_due = false;
             for index in first..end_block {
-                let claimed = self.claim_write_block(path, version, fresh_version, index);
+                let claimed = self.claim_write_block(path, version, index);
                 any_due |= claimed.is_some();
                 scheduled.push(claimed);
             }

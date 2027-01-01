@@ -98,11 +98,6 @@ pub(in crate::cache) struct ObjectCache {
     writer: Option<DiskWriter>,
 }
 
-struct WriteAdmission {
-    hint: VersionHint,
-    fresh_version: bool,
-}
-
 /// The index and the two tiers it names: what reads and the disk writer share.
 struct Tiers {
     paths: PathTable,
@@ -742,7 +737,7 @@ impl Tiers {
         path: &[u8],
         e_tag: &str,
         size: u64,
-    ) -> std::result::Result<(FileVersion, WriteAdmission), UncacheableObject> {
+    ) -> std::result::Result<(FileVersion, VersionHint), UncacheableObject> {
         let e_tag = PathTable::cacheable(path, Some(e_tag), size)?;
         let prepared = self.paths.opposite_key_if_seen(path);
         let mut changes = self.changes_lock();
@@ -751,19 +746,11 @@ impl Tiers {
             self.adopt_matching(&mut changes, path, e_tag, size);
         }
         let (outcome, retired, other) = self.paths.admit_committed(path, e_tag, size, prepared);
-        let resolved = outcome.map(|(version, fresh_version)| {
-            (
-                version,
-                WriteAdmission {
-                    hint: self.paths.write_hint(version),
-                    fresh_version,
-                },
-            )
-        });
+        let resolved = outcome.map(|version| (version, self.paths.write_hint(version)));
         self.retire_committed_locked(
             path,
             other.as_deref(),
-            outcome.ok().map(|(v, _)| v.id()),
+            outcome.ok().map(|v| v.id()),
             retired,
             changes,
         );
