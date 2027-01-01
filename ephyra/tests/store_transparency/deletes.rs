@@ -10,16 +10,25 @@ pub(super) enum DeleteFault {
     None,
     NotFound,
     Batch,
+    PartialBatch,
 }
 
 impl DeleteFault {
+    fn batch(self) -> bool {
+        matches!(self, Self::Batch | Self::PartialBatch)
+    }
+
+    fn refuses_alternate_keys(self) -> bool {
+        matches!(self, Self::NotFound | Self::PartialBatch)
+    }
+
     fn check_output(
         self,
         chunk: &[Option<Path>],
         started: usize,
         result: object_store::Result<Path>,
     ) {
-        if self == DeleteFault::Batch {
+        if self.batch() {
             assert!(matches!(result, Err(Error::Generic { store: "batch", .. })));
             ephyra::label("batch delete error");
             ephyra::classify(started >= OVERFLOW_PATHS, "delete tracker overflow");
@@ -62,7 +71,7 @@ impl RecordedStore {
             let mut state = started.lock().unwrap();
             state.started.push(path.clone());
             // Refuse alternate keys without a mutation. The other keys succeed.
-            if fault == DeleteFault::NotFound && state.started.len() % 2 == 1 {
+            if fault.refuses_alternate_keys() && state.started.len() % 2 == 1 {
                 Err(Error::NotFound {
                     path: path.to_string(),
                     source: "delete refused".into(),
@@ -75,7 +84,7 @@ impl RecordedStore {
             .memory
             .delete_stream(paths.boxed())
             .inspect_ok(move |path| deleted.lock().unwrap().deleted.push(path.clone()));
-        if fault == DeleteFault::Batch {
+        if fault.batch() {
             // A lost response hides all successful deletes in the chunk.
             return results
                 .chunks(batch_size)
@@ -107,6 +116,8 @@ impl CachedStore {
         let (fault, batch_size) = if overflow {
             inputs.extend((0..OVERFLOW_PATHS).map(|i| Some(Path::from(format!("extra/{i}")))));
             (DeleteFault::Batch, inputs.len())
+        } else if fault == DeleteFault::PartialBatch {
+            (fault, 2)
         } else if fault == DeleteFault::Batch {
             (fault, 3)
         } else {
@@ -117,26 +128,9 @@ impl CachedStore {
             batch_size,
             ..Deletes::default()
         };
-        let paths = stream::iter(inputs.clone()).map(|path| {
-            path.ok_or_else(|| Error::Generic {
-                store: "input",
-                source: "delete input".into(),
-            })
-        });
-        let mut results = self.cache().delete_stream(paths.boxed());
-        let mut expected = Vec::new();
-        for chunk in inputs
-            .chunks(batch_size)
-            .take(drop_after.unwrap_or(usize::MAX))
-        {
-            let result = results.next().await.expect("one result per chunk");
-            expected.extend(chunk.iter().flatten().cloned());
-            fault.check_output(chunk, expected.len(), result);
-        }
-        if drop_after.is_none() {
-            assert!(results.next().await.is_none());
-        }
-        drop(results);
+        let mut expected = self
+            .check_delete_outputs(&inputs, fault, batch_size, drop_after)
+            .await;
         let deletes = std::mem::take(&mut *self.store.deletes.lock().unwrap());
         assert_eq!(deletes.started, expected);
         if fault != DeleteFault::None && !expected.is_empty() {
@@ -149,7 +143,7 @@ impl CachedStore {
                 "partial delete after error",
             );
         }
-        if fault == DeleteFault::NotFound {
+        if fault.refuses_alternate_keys() {
             expected = expected.into_iter().skip(1).step_by(2).collect();
         }
         assert_eq!(deletes.deleted, expected);
@@ -163,5 +157,58 @@ impl CachedStore {
                 self.reference.delete(&path).await.unwrap();
             }
         }
+    }
+
+    async fn check_delete_outputs(
+        &mut self,
+        inputs: &[Option<Path>],
+        fault: DeleteFault,
+        batch_size: usize,
+        drop_after: Option<usize>,
+    ) -> Vec<Path> {
+        let paths = stream::iter(inputs.to_vec()).map(|path| {
+            path.ok_or_else(|| Error::Generic {
+                store: "input",
+                source: "delete input".into(),
+            })
+        });
+        let cache = self.cache().clone();
+        let mut results = cache.delete_stream(paths.boxed());
+        let mut expected = Vec::new();
+        let mut refilled = None;
+        let mut chunks = inputs
+            .chunks(batch_size)
+            .take(drop_after.unwrap_or(usize::MAX));
+        while let Some(chunk) = chunks.next() {
+            let result = results.next().await.expect("one result per chunk");
+            expected.extend(chunk.iter().flatten().cloned());
+            fault.check_output(chunk, expected.len(), result);
+            // Check before EOF or Drop can hide a missed invalidation.
+            if let Some(entries) = refilled.take() {
+                assert!(self.cache().stats().metadata_entries() < entries);
+                assert_eq!(self.cache().known_size(&expected[0]).await, None);
+            }
+            // A bulk error hides the refused keys. Refill one before the next error.
+            if fault == DeleteFault::PartialBatch && chunks.len() > 0 {
+                let path = &expected[0];
+                let stored = self.store.memory.get(path).await;
+                let before = self.cache().stats().metadata_entries();
+                let cached = self.cache().get(path).await;
+                if let Some((stored, cached)) = Self::both_succeed(stored, cached) {
+                    assert_eq!(stored.meta, cached.meta);
+                    assert_same_bytes(&Self::body(cached).await, &Self::body(stored).await);
+                    let entries = self.cache().stats().metadata_entries();
+                    if entries > before {
+                        refilled = Some(entries);
+                        ephyra::label("refill between bulk delete errors");
+                    }
+                }
+                self.apply_recorded_gets().await;
+            }
+        }
+        if drop_after.is_none() {
+            assert!(results.next().await.is_none());
+        }
+        expected
     }
 }

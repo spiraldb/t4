@@ -808,7 +808,7 @@ impl PathTable {
     }
 
     #[cfg(any(test, feature = "__fuzz", feature = "simulation"))]
-    pub(in crate::cache::storage) fn check_at_rest(&self) -> Result<(), String> {
+    pub(in crate::cache::storage) fn check_at_rest(&self) -> Result<usize, String> {
         if self.lock_provisional().path_count() != self.provisional_paths.load(Ordering::Acquire) {
             return Err("provisional path count differs from the staged paths".into());
         }
@@ -832,7 +832,7 @@ impl PathTable {
                 "path IDs {expected:?} differ from live IDs {actual:?}"
             ));
         }
-        Ok(())
+        Ok(expected.len())
     }
 
     /// Only capacity eviction or replay overflow can leave a live path solely in the log.

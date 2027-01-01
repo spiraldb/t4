@@ -22,6 +22,7 @@ use arbtest::arbitrary::{self};
 use arbtest::arbtest;
 use async_trait::async_trait;
 use bytes::Bytes;
+use futures_util::TryStreamExt;
 use futures_util::future::join_all;
 use futures_util::stream;
 use pollster::block_on;
@@ -31,20 +32,11 @@ use t4::RemoteCache;
 use t4::RemoteFile;
 use t4::RemoteResult;
 use t4::RemoteStorage;
+#[cfg(unix)]
 use t4::policy::Admit;
-use t4::policy::BlockKey;
-use t4::policy::BlockRead;
-use t4::policy::BlockWrite;
-use t4::policy::ChunkId;
-use t4::policy::DiskHit;
 #[cfg(unix)]
 use t4::policy::FixedPlacementPolicy;
-use t4::policy::MemoryVictim;
-use t4::policy::PlacementPolicy;
 use t4::policy::ReadIntent;
-use t4::policy::Tier;
-use t4::policy::TierSizes;
-use t4::policy::VictimAction;
 use t4_models::BLOCK_SIZE;
 use t4_models::ByteRange;
 use t4_models::ByteScript;
@@ -54,113 +46,19 @@ use t4_models::PageAlignment;
 use t4_models::TierConfig;
 
 use super::PropertyBudget;
-
-#[derive(Clone, Copy, Debug)]
-enum SpillMode {
-    Never,
-    WhenDiskAvailable,
-    Scripted,
-}
-
-struct ScriptedPlacement {
-    sizes: TierSizes,
-    script: ByteScript,
-    spill: SpillMode,
-    /// Counts each answer to a remote read other than `Admit::Bypass`. Only such a block can
-    /// commit a path. Every policy of one run shares the count.
-    kept_reads: Arc<AtomicUsize>,
-}
-
-impl ScriptedPlacement {
-    fn new(
-        sizes: TierSizes,
-        script: Vec<u8>,
-        spill: SpillMode,
-        kept_reads: Arc<AtomicUsize>,
-    ) -> Self {
-        Self {
-            sizes,
-            script: ByteScript::new(script),
-            spill,
-            kept_reads,
-        }
-    }
-
-    fn pick_chunks(&self, tier_chunks: u32, count: usize) -> Vec<ChunkId> {
-        if tier_chunks == 0 || count == 0 {
-            return Vec::new();
-        }
-        let take = usize::from(self.script.next_byte() % (count as u8 + 1));
-        (0..take)
-            .map(|_| ChunkId::new(u32::from(self.script.next_byte()) % tier_chunks))
-            .collect()
-    }
-}
-
-impl PlacementPolicy for ScriptedPlacement {
-    fn on_memory_hit(&self, _chunk: ChunkId, _read: &BlockRead<'_>) {}
-
-    fn on_disk_hit(&self, _chunk: ChunkId, _read: &BlockRead<'_>) -> DiskHit {
-        if self.script.next_byte().is_multiple_of(2) {
-            DiskHit::Stay
-        } else {
-            DiskHit::Promote
-        }
-    }
-
-    fn on_remote_read(&self, _read: &BlockRead<'_>) -> Admit {
-        let admit = match self.script.next_byte() % 4 {
-            0 => Admit::Memory,
-            1 => Admit::Disk,
-            2 => Admit::Discard,
-            _ => Admit::Bypass,
-        };
-        if admit != Admit::Bypass {
-            self.kept_reads.fetch_add(1, Ordering::Relaxed);
-        }
-        admit
-    }
-
-    fn on_write(&self, _write: &BlockWrite<'_>) -> Admit {
-        match self.script.next_byte() % 4 {
-            0 => Admit::Memory,
-            1 => Admit::Disk,
-            2 => Admit::Discard,
-            _ => Admit::Bypass,
-        }
-    }
-
-    fn on_admit(&self, _tier: Tier, _chunk: ChunkId, _block: BlockKey) {}
-
-    fn pick_memory_victims(&self, count: usize) -> Vec<MemoryVictim> {
-        self.pick_chunks(self.sizes.memory_chunks().get(), count)
-            .into_iter()
-            .map(|chunk| {
-                let action = if self.script.next_byte().is_multiple_of(2) {
-                    VictimAction::ToDisk
-                } else {
-                    VictimAction::Drop
-                };
-                MemoryVictim::new(chunk, action)
-            })
-            .collect()
-    }
-
-    fn pick_disk_victims(&self, count: usize) -> Vec<ChunkId> {
-        self.pick_chunks(self.sizes.disk_chunks().map_or(0, |n| n.get()), count)
-    }
-
-    fn spill_to_disk_when_memory_full(&self) -> bool {
-        if self.sizes.disk_chunks().is_none() {
-            return false;
-        }
-        match self.spill {
-            SpillMode::Never => false,
-            SpillMode::WhenDiskAvailable => true,
-            SpillMode::Scripted => self.script.next_byte().is_multiple_of(2),
-        }
-    }
-}
+#[cfg(feature = "object-store")]
+use super::equivalence::scripted_policies;
+#[cfg(not(feature = "object-store"))]
+#[path = "../support/equivalence/scripted_policies.rs"]
+#[allow(
+    dead_code,
+    reason = "Only the object store harness uses scripted read plans."
+)]
+mod scripted_policies;
+use scripted_policies::CacheCounters;
+use scripted_policies::PickableChunks;
+use scripted_policies::ScriptedPolicy;
+use scripted_policies::SpillMode;
 
 #[derive(Clone, Copy, Debug)]
 enum RemoteContent {
@@ -815,14 +713,44 @@ impl HeldSlice {
     }
 }
 
+// Each cache keeps its own network counters, even when a client takes ownership.
+struct ActorSource {
+    origin: Arc<VersionedRemoteSource>,
+    counters: Arc<CacheCounters>,
+}
+
+#[async_trait]
+impl RemoteStorage for ActorSource {
+    async fn get(
+        &self,
+        path: &str,
+        version: Option<&str>,
+        range: Range<u64>,
+    ) -> RemoteResult<RemoteByteStream> {
+        self.counters.start_get();
+        let stream = self.origin.get(path, version, range).await?;
+        let counters = Arc::clone(&self.counters);
+        Ok(Box::pin(
+            stream.inspect_ok(move |piece| counters.receive(piece)),
+        ))
+    }
+}
+
 struct RemoteActor {
+    counters: Arc<CacheCounters>,
+    pickable: Arc<PickableChunks>,
     cache: RemoteCache,
     files: Vec<(RemoteFile, RemoteContent)>,
     superseded: Vec<(RemoteFile, RemoteContent)>,
 }
 
 impl RemoteActor {
-    fn new(cache: RemoteCache, specs: &[RemoteHandleSpec]) -> Self {
+    fn new(
+        cache: RemoteCache,
+        specs: &[RemoteHandleSpec],
+        counters: Arc<CacheCounters>,
+        pickable: Arc<PickableChunks>,
+    ) -> Self {
         let files = specs
             .iter()
             .map(|spec| {
@@ -833,10 +761,17 @@ impl RemoteActor {
             })
             .collect();
         Self {
+            counters,
+            pickable,
             cache,
             files,
             superseded: Vec::new(),
         }
+    }
+
+    fn check_counters(&self, scripted: bool) {
+        self.counters
+            .check(|| self.cache.stats(), scripted.then_some(&self.pickable));
     }
 
     async fn known(&self, file: &RemoteFile) -> Option<u64> {
@@ -900,7 +835,7 @@ impl RemoteHarness {
     fn make_base_builder(
         scenario: &RemoteScenario,
         source: Arc<dyn RemoteStorage>,
-        kept_reads: &Arc<AtomicUsize>,
+        pickable: &Arc<PickableChunks>,
     ) -> t4::RemoteCacheBuilder {
         let mut builder = RemoteCache::builder(source)
             .with_memory_capacity(scenario.memory_blocks * BLOCK_SIZE)
@@ -922,28 +857,12 @@ impl RemoteHarness {
         if let RemotePolicyMode::SpilloverScripted { script, spill } = &scenario.policy {
             let script = script.clone();
             let spill = *spill;
-            let kept_reads = Arc::clone(kept_reads);
+            let pickable = Arc::clone(pickable);
             builder = builder.with_placement_policy(move |sizes| {
-                ScriptedPlacement::new(sizes, script, spill, kept_reads)
+                ScriptedPolicy::new(sizes, script, pickable, spill)
             });
         }
         builder
-    }
-
-    #[cfg(unix)]
-    fn open_disk_cache(
-        scenario: &RemoteScenario,
-        source: Arc<dyn RemoteStorage>,
-        kept_reads: &Arc<AtomicUsize>,
-        dir: &std::path::Path,
-        disk_blocks: u64,
-    ) -> t4::Result<RemoteCache> {
-        let mut builder = Self::make_base_builder(scenario, source, kept_reads)
-            .with_disk_file(dir.join("remote.cache"), disk_blocks * BLOCK_SIZE);
-        if scenario.with_log {
-            builder = builder.with_log_file(dir.join("remote.log"));
-        }
-        builder.build()
     }
 
     fn split_into_pieces(mut bytes: Bytes, pieces: u8, split_seed: u8) -> Vec<Bytes> {
@@ -1064,32 +983,36 @@ impl RemoteHarness {
             RemotePolicyMode::Clock => (false, vec![1, 2, 3]),
             RemotePolicyMode::SpilloverScripted { script, .. } => (true, script.clone()),
         };
-        let kept_reads = Arc::new(AtomicUsize::new(0));
         let mut scripted_bypasses = 0;
         let source = VersionedRemoteSource::new(&scenario.handles, chunk_script);
-        let source_dyn: Arc<dyn RemoteStorage> = Arc::<VersionedRemoteSource>::clone(&source);
         #[cfg(unix)]
         let dir = scenario.disk_blocks.map(|_| tempfile::tempdir().unwrap());
-        let build = || {
+        let build = |specs: &[RemoteHandleSpec]| {
+            let counters = Arc::new(CacheCounters::default());
+            let pickable = Arc::new(PickableChunks::default());
+            let origin: Arc<dyn RemoteStorage> = Arc::new(ActorSource {
+                origin: Arc::clone(&source),
+                counters: Arc::clone(&counters),
+            });
+            let builder = Self::make_base_builder(scenario, origin, &pickable);
             #[cfg(unix)]
-            if let (Some(dir), Some(blocks)) = (&dir, scenario.disk_blocks) {
-                return Self::open_disk_cache(
-                    scenario,
-                    Arc::clone(&source_dyn),
-                    &kept_reads,
-                    dir.path(),
-                    blocks,
-                )
-                .unwrap();
-            }
-            Self::make_base_builder(scenario, Arc::clone(&source_dyn), &kept_reads)
-                .build()
-                .unwrap()
+            let builder = if let (Some(dir), Some(blocks)) = (&dir, scenario.disk_blocks) {
+                let builder =
+                    builder.with_disk_file(dir.path().join("remote.cache"), blocks * BLOCK_SIZE);
+                if scenario.with_log {
+                    builder.with_log_file(dir.path().join("remote.log"))
+                } else {
+                    builder
+                }
+            } else {
+                builder
+            };
+            RemoteActor::new(builder.build().unwrap(), specs, counters, pickable)
         };
         let mut active_specs = scenario.handles.clone();
-        let mut actors = vec![RemoteActor::new(build(), &active_specs)];
+        let mut actors = vec![build(&active_specs)];
         if scenario.shared {
-            actors.push(RemoteActor::new(build(), &active_specs));
+            actors.push(build(&active_specs));
         }
         let mut held = HeldSlices::default();
         let mut logged = LoggedVersions::default();
@@ -1118,10 +1041,7 @@ impl RemoteHarness {
                         let can_cache_nothing =
                             invalid || (can_bypass && actor.known(file).await.is_none());
                         let previous = if can_cache_nothing {
-                            Some((
-                                actor.known_sizes().await,
-                                kept_reads.load(Ordering::Relaxed),
-                            ))
+                            Some((actor.known_sizes().await, actors[0].pickable.kept_reads()))
                         } else {
                             None
                         };
@@ -1141,7 +1061,7 @@ impl RemoteHarness {
                         }
                         // Only the scripted policy counts. Under CLOCK the count stays at zero.
                         if let Some((previous, kept_before)) = previous
-                            && kept_reads.load(Ordering::Relaxed) == kept_before
+                            && actors[0].pickable.kept_reads() == kept_before
                         {
                             // The read must not commit its own path or evict another path.
                             // Only a valid read of a version that the log adopts again can do both.
@@ -1426,14 +1346,14 @@ impl RemoteHarness {
                         } else {
                             Self::shutdown(&actors).await;
                             actors.clear();
-                            actors.push(RemoteActor::new(build(), &active_specs));
+                            actors.push(build(&active_specs));
                         }
                         for spec in source.retired() {
                             logged.add(&spec);
                         }
                         source.check_retired(&actors[0].cache).await;
                         if scenario.shared {
-                            actors.push(RemoteActor::new(build(), &active_specs));
+                            actors.push(build(&active_specs));
                         }
                     }
                     RemoteOp::ReleasePins => held.release_pins(),
@@ -1441,6 +1361,9 @@ impl RemoteHarness {
                 Self::verify_known_sizes(&actors, &source).await;
                 #[cfg(feature = "__fuzz")]
                 held.check_actors(&actors);
+                for actor in &actors {
+                    actor.check_counters(scripted);
+                }
             }
             for actor in &actors {
                 for (old, content) in &actor.superseded {
@@ -1467,10 +1390,94 @@ impl RemoteHarness {
             for slice in &held.copied_below_threshold {
                 slice.verify_intact();
             }
+            for actor in &actors {
+                actor.check_counters(scripted);
+            }
             Self::shutdown(&actors).await;
         });
         scripted_bypasses
     }
+}
+
+#[test]
+fn eviction_counters_cover_drops_demotions_and_disk_replacement() {
+    // The same byte selects memory, a live victim, and demotion when disk exists.
+    // The next byte value selects direct disk admission instead.
+    for (disk, byte) in [(false, 36), (true, 36), (true, 37)] {
+        if disk && !cfg!(unix) {
+            continue;
+        }
+        let (stats, pickable) = scripted_reads(u64::from(disk), vec![byte], &[0, 1, 2, 3, 4], 0);
+        // No path retires and no block returns. Each admission either survives or costs one eviction.
+        pickable.check_single_pass(stats);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn disk_replacement_then_memory_admission_costs_one_eviction() {
+    for (disk_blocks, script, reads) in [
+        (1, vec![37, 37, 37, 37, 36], &[0, 1, 0][..]),
+        (2, vec![37, 37, 37, 37, 0, 36, 36, 36], &[0, 1, 2, 0, 1, 2]),
+    ] {
+        let (stats, _) = scripted_reads(disk_blocks, script, reads, disk_blocks as usize + 1);
+        assert_eq!(stats.remote_gets(), disk_blocks + 2);
+        assert_eq!(stats.memory_used_bytes(), BLOCK_SIZE);
+        assert_eq!(stats.evicted_blocks(), 1);
+    }
+}
+
+fn scripted_reads(
+    disk_blocks: u64,
+    script: Vec<u8>,
+    reads: &[u64],
+    disk_fills: usize,
+) -> (t4::CacheStats, Arc<PickableChunks>) {
+    let spec = RemoteHandleSpec {
+        path: "pressure".into(),
+        version: ObjectVersion::Immutable,
+        content: RemoteContent::new(1, 5 * BLOCK_SIZE),
+    };
+    let counters = Arc::new(CacheCounters::default());
+    let pickable = Arc::new(PickableChunks::default());
+    let policy = Arc::clone(&pickable);
+    let builder = RemoteCache::builder(Arc::new(ActorSource {
+        origin: VersionedRemoteSource::new(std::slice::from_ref(&spec), vec![2]),
+        counters: Arc::clone(&counters),
+    }))
+    .with_memory_capacity(BLOCK_SIZE)
+    .with_placement_policy(move |sizes| {
+        ScriptedPolicy::new(sizes, script, policy, SpillMode::Never)
+    });
+    #[cfg(unix)]
+    let dir = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    let builder = if disk_blocks > 0 {
+        builder
+            .with_disk_file(dir.path().join("cache"), disk_blocks * BLOCK_SIZE)
+            .with_direct_io(false)
+            .with_queue_depth(1)
+    } else {
+        builder
+    };
+    let cache = builder.build().unwrap();
+    assert_eq!(
+        cache.stats().disk_capacity_bytes(),
+        disk_blocks * BLOCK_SIZE
+    );
+    let file = cache.open(spec.path, spec.version, spec.content.size());
+    for (step, &index) in reads.iter().enumerate() {
+        let start = index * BLOCK_SIZE;
+        drop(block_on(file.read(start..start + 1, None)).unwrap());
+        // Wait for the initial disk fills and replacement before the repeat reads.
+        if step < disk_fills {
+            pickable.wait_for_disk_blocks(step + 1);
+        }
+        counters.check(|| cache.stats(), Some(&pickable));
+    }
+    block_on(cache.shutdown()).unwrap();
+    counters.check(|| cache.stats(), Some(&pickable));
+    (cache.stats(), pickable)
 }
 
 #[test]

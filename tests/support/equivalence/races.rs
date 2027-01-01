@@ -134,7 +134,7 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
     async fn race_untagged_rewrite(&mut self, file: FileName, content: ObjectContent) {
         let path = StoreAdapter::path(file);
         let size = content.size().clamp(1, PAGE_SIZE);
-        let a = ObjectContent::new(content.id(), size);
+        let a = ObjectContent::new((content.id() & 1) | (size << 1), size);
         let b = ObjectContent::new(a.id() ^ 1, size);
         let cache = self.cache().clone();
         cache.invalidate(&path).await;

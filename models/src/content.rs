@@ -167,7 +167,7 @@ impl FileSize {
         let size = current
             .filter(|_| self.reuse_size)
             .map_or(self.bytes, ObjectContent::size);
-        ObjectContent::new(u64::from(self.alternate), size)
+        ObjectContent::new(u64::from(self.alternate) | (size << 1), size)
     }
 
     pub fn bytes(self) -> u64 {

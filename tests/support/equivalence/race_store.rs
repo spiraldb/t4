@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
@@ -12,6 +13,7 @@ use object_store::CopyOptions;
 use object_store::GetOptions;
 use object_store::GetRange;
 use object_store::GetResult;
+use object_store::GetResultPayload;
 use object_store::ListResult;
 use object_store::MultipartUpload;
 use object_store::ObjectMeta;
@@ -24,6 +26,12 @@ use object_store::PutResult;
 use object_store::memory::InMemory;
 use object_store::path::Path;
 use t4::T4Caching;
+use t4::policy::Io;
+use t4::policy::IoEvent;
+use t4::policy::IoPhase;
+use t4::policy::LocatedRead;
+use t4::policy::ReadPlan;
+use t4::policy::ReadPolicy;
 use t4_models::ByteRange;
 use t4_models::FileName;
 use t4_models::ObjectContent;
@@ -33,6 +41,8 @@ use t4_models::ReadOutcome;
 use t4_models::ReadRequest;
 use t4_models::ReferenceStore;
 use t4_models::store_error_kind;
+
+use super::scripted_policies::CacheCounters;
 
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) enum WriteIdentity {
@@ -75,13 +85,42 @@ impl WriteIdentity {
     }
 }
 
+struct RecordedReads<P> {
+    planner: P,
+    counters: Arc<CacheCounters>,
+    store: Arc<RaceStore>,
+}
+
+impl<P: ReadPolicy> ReadPolicy for RecordedReads<P> {
+    fn plan(&self, read: &LocatedRead<'_>) -> ReadPlan {
+        self.planner.plan(read)
+    }
+
+    fn on_io(&self, event: &IoEvent<'_>) {
+        if let Io::Get { .. } = event.io() {
+            match event.phase() {
+                // The scheduler starts all racers, even those that lose before their first poll.
+                IoPhase::Started => self.counters.start_get(),
+                IoPhase::Answered { .. } => {
+                    // InMemory delivers one ready piece in the same poll as the headers.
+                    // Direct adapter forwards and reference reads have no Answered event.
+                    let mut next = self.store.next_piece.lock().unwrap();
+                    assert!(next.replace(Arc::clone(&self.counters)).is_none());
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
 /// A marked PUT and each multipart step suspend once before the store can commit.
 /// The fuzz crate lacks async-trait, so these methods use the trait's boxed signatures.
 #[derive(Debug, Default)]
 pub(super) struct RaceStore {
     inner: InMemory,
     // InMemory assigns a fresh ETag to every commit, including copies.
-    identities: Mutex<BTreeMap<String, PutResult>>,
+    identities: Mutex<BTreeMap<String, (Path, PutResult)>>,
+    next_piece: Arc<Mutex<Option<Arc<CacheCounters>>>>,
     pause_reads: AtomicBool,
     omit_list_tag: AtomicBool,
     #[cfg(test)]
@@ -108,6 +147,18 @@ impl std::fmt::Display for RaceStore {
 }
 
 impl RaceStore {
+    pub(super) fn record_reads<P: ReadPolicy>(
+        self: &Arc<Self>,
+        planner: P,
+        counters: &Arc<CacheCounters>,
+    ) -> impl ReadPolicy + use<P> {
+        RecordedReads {
+            planner,
+            counters: Arc::clone(counters),
+            store: Arc::clone(self),
+        }
+    }
+
     pub(super) fn put_options(after_commit: bool) -> PutOptions {
         let mut opts = PutOptions::default();
         opts.extensions.insert(YieldAfterCommit(after_commit));
@@ -165,13 +216,27 @@ impl RaceStore {
         self.inner.fork()
     }
 
-    fn expose(identities: &BTreeMap<String, PutResult>, meta: &mut ObjectMeta) {
-        let raw = meta.e_tag.as_ref().unwrap();
+    fn timestamp(raw: &str) -> std::time::SystemTime {
         let seq = raw.trim_matches('"').parse::<u64>().unwrap();
-        meta.last_modified = (std::time::UNIX_EPOCH
-            + std::time::Duration::from_millis((seq / 3) * 5500 + (seq % 3) * 250))
-        .into();
-        if let Some(identity) = identities.get(raw) {
+        std::time::UNIX_EPOCH + std::time::Duration::from_millis((seq / 3) * 5500 + (seq % 3) * 250)
+    }
+
+    pub(super) fn committed_time(&self, meta: &ObjectMeta) -> bool {
+        self.identities
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(raw, (path, identity))| {
+                path == &meta.location
+                    && identity.e_tag == meta.e_tag
+                    && Self::timestamp(raw) == meta.last_modified.into()
+            })
+    }
+
+    fn expose(identities: &BTreeMap<String, (Path, PutResult)>, meta: &mut ObjectMeta) {
+        let raw = meta.e_tag.as_ref().unwrap();
+        meta.last_modified = Self::timestamp(raw).into();
+        if let Some((_, identity)) = identities.get(raw) {
             meta.e_tag.clone_from(&identity.e_tag);
             meta.version.clone_from(&identity.version);
         }
@@ -230,7 +295,10 @@ impl ObjectStore for RaceStore {
                 if let Some(identity) = identity {
                     let tag = result.e_tag.clone().unwrap();
                     identity.apply(&mut result, &payload);
-                    self.identities.lock().unwrap().insert(tag, result.clone());
+                    self.identities
+                        .lock()
+                        .unwrap()
+                        .insert(tag, (path.clone(), result.clone()));
                 }
                 Ok(result)
             };
@@ -318,6 +386,18 @@ impl ObjectStore for RaceStore {
             if self.pause_reads.load(Ordering::Relaxed) {
                 Self::pause().await;
             }
+            let next = Arc::clone(&self.next_piece);
+            answer.payload = match answer.payload {
+                GetResultPayload::Stream(stream) => {
+                    GetResultPayload::Stream(Box::pin(stream.inspect_ok(move |piece| {
+                        if let Some(counters) = next.lock().unwrap().take() {
+                            counters.receive(piece);
+                        }
+                    })))
+                }
+                #[allow(unreachable_patterns, reason = "The fs feature adds a file payload.")]
+                _ => unreachable!("InMemory returns a stream"),
+            };
             Ok(answer)
         })
     }
