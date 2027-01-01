@@ -151,3 +151,62 @@ fn waker_spawn_failure_fails_closed_without_inline_deadlock_or_starving_waiters(
     drop((polled(&mut w1).unwrap(), polled(&mut w2).unwrap()));
     assert_eq!(queue.in_flight(), 0);
 }
+
+#[test]
+fn validated_bytes_wake_the_joiner_before_the_sender_commits() {
+    use super::late_race::Fetch;
+    use super::late_race::MergedReader;
+    use crate::cache::policy::IoPhase;
+    use crate::cache::policy::PlannedGet;
+
+    for cancel in [true, false] {
+        let reader = Arc::new(MergedReader::new(2 * MIB));
+        let network = reader.network(Clock::default());
+        let commit = TaskCompletion::new();
+        let busy = network.hold_capacity(2 * MIB);
+        let mut low = network
+            .fetch(&*reader, Fetch::new(PlannedGet::once(0..1)))
+            .boxed();
+        let mut high = network
+            .fetch(
+                &*reader,
+                Fetch::new(PlannedGet::once(1..2)).with_commit(&commit),
+            )
+            .boxed();
+        assert!(polled(&mut low).is_none());
+        assert!(polled(&mut high).is_none());
+        drop(busy);
+        let (waker, wakes) = SignalWaker::channel();
+        assert!(
+            low.as_mut()
+                .poll(&mut Context::from_waker(&waker))
+                .is_pending()
+        );
+        assert!(polled(&mut high).is_none());
+        assert!(wakes.try_recv().is_err());
+        reader.release_eof();
+        assert!(polled(&mut high).is_none());
+        wakes.recv_timeout(Duration::from_secs(2)).unwrap();
+        if cancel {
+            drop(high);
+            polled(&mut low).unwrap().unwrap();
+            assert!(matches!(
+                reader.phases().as_slice(),
+                [
+                    IoPhase::Started,
+                    IoPhase::Answered { .. },
+                    IoPhase::Cancelled { .. }
+                ]
+            ));
+        } else {
+            polled(&mut low).unwrap().unwrap();
+            commit.complete(Err(crate::Error::Busy));
+            assert!(matches!(polled(&mut high), Some(Err(crate::Error::Busy))));
+            assert!(matches!(
+                reader.phases().last(),
+                Some(IoPhase::Failed { .. })
+            ));
+        }
+        assert_eq!(reader.requests(), std::slice::from_ref(&(0..2 * MIB)));
+    }
+}

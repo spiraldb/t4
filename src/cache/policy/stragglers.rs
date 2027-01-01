@@ -95,6 +95,11 @@ impl ReadPolicy for RaceStragglers {
         plan
     }
 
+    fn merged_late_race(&self, merged_bytes: u64, earliest: Duration) -> Duration {
+        let _ = earliest;
+        self.trigger_for(merged_bytes)
+    }
+
     fn on_io(&self, event: &IoEvent<'_>) {
         let Io::Get { .. } = event.io() else { return };
         if let IoPhase::Landed {
@@ -424,21 +429,26 @@ mod tests {
                     answered
                 });
                 let base = estimate(&bases);
+                let expected = |size| match base {
+                    None => START_US,
+                    Some(us) if rate.is_none() && size >= RATE_THRESHOLD => {
+                        START_US.max(us + body(size))
+                    }
+                    Some(us) => us + body(size),
+                };
+                let span = MIB + bytes;
+                assert_eq!(
+                    policy.merged_late_race(span, Duration::from_micros(expected(MIB))),
+                    Duration::from_micros(expected(span))
+                );
                 for size in [4097, RATE_THRESHOLD, MIB] {
-                    let expected = match base {
-                        None => START_US,
-                        Some(us) if rate.is_none() && size >= RATE_THRESHOLD => {
-                            START_US.max(us + body(size))
-                        }
-                        Some(us) => us + body(size),
-                    };
                     let sources = [BlockSource::Remote];
                     let read = LocatedRead::new(b"f", size, 0..size, None, 0, &sources);
                     let plan = policy.plan(&read);
                     assert_eq!(plan.gets().len(), 1);
                     assert_eq!(
                         plan.gets()[0].late_race(),
-                        Some(Duration::from_micros(expected)),
+                        Some(Duration::from_micros(expected(size))),
                         "step={step}, size={size}, percentile={percentile}"
                     );
                 }

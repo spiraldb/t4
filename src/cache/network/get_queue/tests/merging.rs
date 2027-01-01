@@ -1,4 +1,8 @@
+use super::late_race::Fetch;
+use super::late_race::MergedReader;
 use super::*;
+use crate::cache::policy::IoPhase;
+use crate::cache::policy::PlannedGet;
 
 #[test]
 fn waiting_gets_of_adjacent_bytes_go_as_one() {
@@ -268,5 +272,98 @@ fn tiny_fragments_switch_to_one_contiguous_buffer() {
             .unwrap()
             .unwrap();
         assert_eq!(received, [expected.slice(0..900)]);
+    });
+}
+
+#[test]
+fn abandoned_senders_cost_at_most_one_extra_transfer_per_block() {
+    let check = |count: u32, prefix: u32| {
+        let size = u64::from(count) * MIB;
+        let reader = Arc::new(MergedReader::new(size));
+        reader.expose(u64::from(prefix) * MIB);
+        let network = reader.network(Clock::default());
+        let busy = network.hold_capacity(size);
+        let mut reads: Vec<_> = (0..count)
+            .map(|i| {
+                let mut read = network
+                    .fetch(&*reader, Fetch::new(PlannedGet::once(i..i + 1)))
+                    .boxed();
+                assert!(polled(&mut read).is_none());
+                read
+            })
+            .collect();
+        drop(busy);
+        while let Some(mut sender) = reads.pop() {
+            assert!(polled(&mut sender).is_none());
+            // Keep the queue full across cancellation so all retries can queue together.
+            let mut blocker = network.reserve_capacity(size);
+            assert!(polled(&mut blocker).is_none());
+            drop(sender);
+            for read in &mut reads {
+                assert!(polled(read).is_none());
+            }
+            drop(blocker);
+        }
+        let requests = reader.requests();
+        assert_eq!(requests[0], 0..size);
+        assert_eq!(requests.len(), count as usize);
+        assert_eq!(
+            reader
+                .phases()
+                .iter()
+                .filter(|phase| matches!(phase, IoPhase::Cancelled { .. }))
+                .count(),
+            requests.len()
+        );
+        assert_eq!(
+            requests.iter().map(|r| r.end - r.start).sum::<u64>(),
+            size + (size - MIB)
+        );
+    };
+    TestSchedule::once(move || check(17, 17));
+    arbtest::arbtest(|u| {
+        let count = u.int_in_range(2..=10)?;
+        let prefix = u.int_in_range(0..=count)?;
+        TestSchedule::once(move || check(count, prefix));
+        Ok(())
+    })
+    .budget_ms(100)
+    .run();
+}
+
+#[cfg(all(unix, feature = "shuttle"))]
+#[test]
+fn retry_wait_counts_both_permit_waits_and_excludes_the_handoff() {
+    TestSchedule::once(|| {
+        let clock = Clock::default();
+        let reader = Arc::new(MergedReader::new(2 * MIB));
+        let network = reader.network(clock.clone());
+        let busy = network.hold_capacity(2 * MIB);
+        let fetch = |i| {
+            network
+                .fetch(&*reader, Fetch::new(PlannedGet::once(i..i + 1)))
+                .boxed()
+        };
+        let mut low = fetch(0);
+        let mut high = fetch(1);
+        assert!(polled(&mut low).is_none());
+        assert!(polled(&mut high).is_none());
+        clock.advance(Duration::from_millis(5));
+        drop(busy);
+        assert!(polled(&mut low).is_none());
+        assert!(polled(&mut high).is_none());
+        clock.advance(Duration::from_millis(100));
+        drop(high);
+        let busy = network.hold_capacity(2 * MIB);
+        assert!(polled(&mut low).is_none());
+        clock.advance(Duration::from_millis(7));
+        drop(busy);
+        reader.release_eof();
+        polled(&mut low).unwrap().unwrap();
+        assert_eq!(reader.requests(), [0..2 * MIB, 0..MIB]);
+        let Some(IoPhase::Landed { waited, .. }) = reader.phases().last().copied() else {
+            panic!("the retry did not land");
+        };
+        assert_eq!(waited, Duration::from_millis(12));
     });
 }

@@ -45,6 +45,17 @@ pub trait ReadPolicy: Send + Sync {
     /// If the returned plan is invalid, the cache falls back to [`FetchRuns::default`].
     fn plan(&self, read: &LocatedRead<'_>) -> ReadPlan;
 
+    /// Returns the delay for a merged GET of `merged_bytes` bytes.
+    ///
+    /// The cache calls this method only when all members request a late race.
+    /// The default keeps the earliest fixed delay among those members.
+    /// A wrapper that delegates [`Self::plan`] to a size-dependent policy must also delegate
+    /// this method to preserve that policy's delay for the full span.
+    fn merged_late_race(&self, merged_bytes: u64, earliest: Duration) -> Duration {
+        let _ = merged_bytes;
+        earliest
+    }
+
     /// Observes lifecycle events ([`IoEvent`]) for remote GETs and local disk reads.
     ///
     /// In shared mode, the task that polls the read delivers its disk events in wire order.
@@ -419,8 +430,7 @@ impl PlannedGet {
     }
 
     /// Sends one additional request for bytes still missing `after` the initial request starts.
-    /// The scheduler uses the shortest configured delay when it merges GETs that permit late
-    /// races.
+    /// By default, the scheduler uses the shortest configured delay for merged GETs.
     /// This option requires a timer from [`crate::CacheBuilder::with_sleep`] or
     /// `CacheBuilder::with_simulation`.
     #[must_use]
@@ -449,7 +459,8 @@ impl PlannedGet {
     }
 
     /// Returns the configured delay before an extra racer starts, if set.
-    /// Merged GETs use the shortest configured delay among the merged requests.
+    /// By default, merged GETs use the shortest configured delay.
+    /// [`crate::policy::RaceStragglers`] computes a new delay for the merged size.
     pub fn late_race(&self) -> Option<Duration> {
         self.late
     }

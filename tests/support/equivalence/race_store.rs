@@ -4,6 +4,7 @@ use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 use std::task::Poll;
+use std::time::Duration;
 
 use bytes::Bytes;
 use futures_util::future::BoxFuture;
@@ -96,7 +97,12 @@ impl<P: ReadPolicy> ReadPolicy for RecordedReads<P> {
         self.planner.plan(read)
     }
 
+    fn merged_late_race(&self, merged_bytes: u64, earliest: Duration) -> Duration {
+        self.planner.merged_late_race(merged_bytes, earliest)
+    }
+
     fn on_io(&self, event: &IoEvent<'_>) {
+        self.planner.on_io(event);
         if let Io::Get { .. } = event.io() {
             match event.phase() {
                 // The scheduler starts all racers, even those that lose before their first poll.
@@ -218,7 +224,7 @@ impl RaceStore {
 
     fn timestamp(raw: &str) -> std::time::SystemTime {
         let seq = raw.trim_matches('"').parse::<u64>().unwrap();
-        std::time::UNIX_EPOCH + std::time::Duration::from_millis((seq / 3) * 5500 + (seq % 3) * 250)
+        std::time::UNIX_EPOCH + Duration::from_millis((seq / 3) * 5500 + (seq % 3) * 250)
     }
 
     pub(super) fn committed_time(&self, meta: &ObjectMeta) -> bool {
