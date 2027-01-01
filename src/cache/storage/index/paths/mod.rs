@@ -692,7 +692,6 @@ impl PathTable {
         self.paths.capacity()
     }
 
-    #[cfg(test)]
     pub(in crate::cache) fn len(&self) -> usize {
         self.paths.len()
     }

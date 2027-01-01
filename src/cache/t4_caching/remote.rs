@@ -85,6 +85,12 @@ impl RemoteCache {
         })
     }
 
+    /// This method returns a lock-free snapshot of this cache and its clones without I/O or IPC.
+    /// [`CacheStats`](crate::CacheStats) describes the scope and cost of the snapshot.
+    pub fn stats(&self) -> crate::CacheStats {
+        self.inner.stats()
+    }
+
     /// Open a file with caller-supplied metadata. This call sends no HEAD request.
     /// [`ObjectVersion`] defines the tag and path limits and the contract for untagged files.
     pub fn open(

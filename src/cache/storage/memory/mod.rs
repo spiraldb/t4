@@ -110,7 +110,6 @@ impl MemoryPool {
         self.inner.table.is_published(chunk)
     }
 
-    #[cfg(test)]
     pub(in crate::cache) fn free_count(&self) -> u32 {
         self.inner.table.free_count()
     }
@@ -120,7 +119,6 @@ impl MemoryPool {
         self.inner.memory.chunk_start(chunk).as_ptr() as usize
     }
 
-    #[cfg(test)]
     pub(in crate::cache) fn caller_pinned_chunks(&self) -> u32 {
         self.inner.caller_pins.pinned_chunks()
     }

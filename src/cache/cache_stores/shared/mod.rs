@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::OnceLock;
 use std::sync::PoisonError;
+use std::sync::atomic::AtomicBool as StdAtomicBool;
 use std::task::Poll;
 use std::task::Waker;
 use std::time::Duration;
@@ -185,6 +186,7 @@ pub(in crate::cache) struct CacheRole {
     clock: Clock,
     owned: OnceLock<OwnedCache>,
     client: RwLock<Option<Arc<OwnerConnection>>>,
+    connected: Arc<StdAtomicBool>,
     hand_off: Mutex<HandOff>,
     state: Mutex<HandoffState>,
     #[cfg(test)]
@@ -236,6 +238,7 @@ impl SharedCacheStore {
             clock,
             owned: OnceLock::new(),
             client: RwLock::new(None),
+            connected: Arc::default(),
             retirements,
             confirmed_generation,
             state: Mutex::default(),
@@ -631,6 +634,7 @@ impl CacheRole {
             .unwrap_or_else(PoisonError::into_inner);
         owner.flush_retirements(&mut ret);
         let mut client = self.client.write().unwrap_or_else(PoisonError::into_inner);
+        owner.track_connection(&self.connected);
         *client = Some(owner);
         Ok(true)
     }
@@ -899,6 +903,10 @@ impl ClientRetirements {
 }
 
 impl SharedCacheStore {
+    pub(in crate::cache) fn connected(&self) -> bool {
+        self.role.connected.load(Ordering::Relaxed)
+    }
+
     pub(super) fn local_cache(&self) -> Option<&ObjectCache> {
         self.role
             .local_store()

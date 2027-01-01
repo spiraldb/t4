@@ -423,6 +423,16 @@ impl T4Caching {
         .with_write_through_limit(0)
     }
 
+    /// This method returns a lock-free snapshot of this cache and its clones without I/O or IPC.
+    /// [`CacheStats`](crate::CacheStats) describes the scope and cost of the snapshot.
+    pub fn stats(&self) -> crate::CacheStats {
+        let known = &self.backend.known;
+        self.backend
+            .cache
+            .stats()
+            .with_metadata(known.len(), known.capacity().get())
+    }
+
     /// Reads `range` of `location`, without fetching [`Attributes`](object_store::Attributes) that `get_range` discards
     /// (avoiding the extra `HEAD` that [`object_store::ObjectStoreExt::get_range`] incurs via
     /// [`ObjectStore::get_opts`] when metadata came from a listing).
@@ -551,11 +561,6 @@ impl T4Caching {
     #[cfg(all(unix, test))]
     pub(super) fn known_files_queue_len(&self) -> usize {
         self.backend.known.queue_len()
-    }
-
-    #[cfg(all(unix, test))]
-    pub(super) fn known_files_capacity(&self) -> usize {
-        self.backend.known.capacity().get()
     }
 
     #[cfg(all(unix, test))]

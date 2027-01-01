@@ -54,6 +54,10 @@ impl Network {
         }
     }
 
+    pub(super) fn stats(&self) -> super::stats::NetworkStats {
+        self.gets.stats()
+    }
+
     #[cfg(all(test, not(feature = "shuttle")))]
     pub(super) fn bytes_in_flight(&self) -> u64 {
         self.gets.in_flight()
@@ -177,7 +181,9 @@ impl RangeCollector {
         let mut output = ReadOutput::new(at..range.end - base).map_err(R::cache_error)?;
         let mut bounds = BodyBounds::new(&range);
         let mismatch = |error: BodyError| R::wrong_length(error.to_string());
+        let mut received = place.received_bytes();
         while let Some(piece) = body.try_next().await? {
+            received.record(&piece);
             bounds.step(piece.len()).map_err(mismatch)?;
             if !piece.is_empty() {
                 place.note_progress();

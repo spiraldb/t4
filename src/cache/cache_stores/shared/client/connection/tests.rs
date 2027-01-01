@@ -32,6 +32,7 @@ impl Default for CallTable {
             #[cfg(not(feature = "shuttle"))]
             outgoing: Default::default(),
             owner_gone: AtomicBool::new(false),
+            connected: Default::default(),
             calls: Mutex::default(),
         }
     }

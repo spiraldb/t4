@@ -2,6 +2,8 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::num::NonZeroU8;
 use std::pin::Pin;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
 use std::task::Context;
 use std::task::Poll;
 use std::task::Waker;
@@ -141,12 +143,15 @@ impl WakerSlots {
 
 #[repr(align(64))]
 #[derive(Debug, Default)]
-struct FetchShard(Mutex<HashMap<u64, Arc<BlockFetch>>>);
+struct FetchShard {
+    fetches: Mutex<HashMap<u64, Arc<BlockFetch>>>,
+    count: AtomicUsize,
+}
 
 impl FetchShard {
     fn lock(&self) -> MutexGuard<'_, HashMap<u64, Arc<BlockFetch>>> {
         // Each change is one insert or remove. A panic leaves the map whole.
-        self.0
+        self.fetches
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
@@ -183,6 +188,13 @@ impl InFlight {
             .sum()
     }
 
+    pub(in crate::cache::storage) fn count(&self) -> usize {
+        self.shards
+            .iter()
+            .map(|shard| shard.count.load(Ordering::Relaxed))
+            .sum()
+    }
+
     pub(in crate::cache) fn get(&self, key: BlockKey) -> Option<Arc<BlockFetch>> {
         Self::live(&self.shard(key).lock(), key).cloned()
     }
@@ -192,7 +204,8 @@ impl InFlight {
         key: BlockKey,
         admit: Admit,
     ) -> Result<FetchClaim, Arc<BlockFetch>> {
-        let mut fetches = self.shard(key).lock();
+        let shard = self.shard(key);
+        let mut fetches = shard.lock();
         if let Some(fetch) = Self::live(&fetches, key) {
             return Err(Arc::clone(fetch));
         }
@@ -207,6 +220,7 @@ impl InFlight {
             }),
         });
         fetches.insert(key.packed(), Arc::clone(&fetch));
+        shard.count.store(fetches.len(), Ordering::Relaxed);
         Ok(FetchClaim {
             in_flight: Arc::clone(self),
             fetch,
@@ -247,12 +261,15 @@ impl InFlight {
     }
 
     /// A retry can replace an ended or stalled fetch.
-    fn remove(fetches: &mut HashMap<u64, Arc<BlockFetch>>, fetch: &Arc<BlockFetch>) {
+    fn remove(&self, fetches: &mut HashMap<u64, Arc<BlockFetch>>, fetch: &Arc<BlockFetch>) {
         if fetches
             .get(&fetch.key.packed())
             .is_some_and(|in_flight| Arc::ptr_eq(in_flight, fetch))
         {
             fetches.remove(&fetch.key.packed());
+            self.shard(fetch.key)
+                .count
+                .store(fetches.len(), Ordering::Relaxed);
         }
     }
 
@@ -349,7 +366,7 @@ impl BlockFetch {
         if let Some(end) = state.ready_end() {
             return end;
         }
-        InFlight::remove(&mut fetches, self);
+        in_flight.remove(&mut fetches, self);
         FetchEnd::Abandoned
     }
 
@@ -387,7 +404,7 @@ impl BlockFetch {
             state.waiters.take_all()
         };
         if let Some(in_flight) = in_flight {
-            InFlight::remove(&mut in_flight.shard(self.key).lock(), self);
+            in_flight.remove(&mut in_flight.shard(self.key).lock(), self);
         }
         WakerSlots::wake_all(waiters);
     }
@@ -673,7 +690,8 @@ impl FetchClaim {
     /// The shard lock excludes new waiters. Only the map and this claim can own the fetch.
     pub(in crate::cache::storage) fn finish_if_unshared(&mut self) -> bool {
         let key = self.fetch.key.packed();
-        let mut fetches = self.in_flight.shard(self.fetch.key).lock();
+        let shard = self.in_flight.shard(self.fetch.key);
+        let mut fetches = shard.lock();
         if Arc::strong_count(&self.fetch) != 2
             || !fetches
                 .get(&key)
@@ -682,6 +700,7 @@ impl FetchClaim {
             return false;
         }
         let removed = fetches.remove(&key);
+        shard.count.store(fetches.len(), Ordering::Relaxed);
         drop(fetches);
         drop(removed);
 
@@ -697,7 +716,7 @@ impl FetchClaim {
     pub(super) fn pass_if_shared(mut self, bytes: &[u8]) {
         // Detach before the count so no new reader can join. Even an unpolled
         // waiter owns an Arc, and a timeout can already have removed the map entry.
-        InFlight::remove(
+        self.in_flight.remove(
             &mut self.in_flight.shard(self.fetch.key).lock(),
             &self.fetch,
         );

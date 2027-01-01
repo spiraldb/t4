@@ -16,6 +16,8 @@ pub mod sim;
 use std::num::NonZeroU32;
 
 pub use cache::CacheBuilder;
+pub use cache::CacheMode;
+pub use cache::CacheStats;
 #[cfg(feature = "object-store")]
 pub use cache::FileHandle;
 pub use cache::ObjectVersion;

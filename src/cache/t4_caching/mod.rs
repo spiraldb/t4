@@ -16,6 +16,8 @@ use futures_util::future::join;
 use futures_util::future::join_all;
 
 use super::BLOCK_SIZE_U64;
+use super::CacheMode;
+use super::CacheStats;
 #[cfg(any(
     all(test, feature = "shuttle"),
     feature = "__fuzz",
@@ -592,6 +594,25 @@ impl<T> fmt::Debug for CacheBuilder<T> {
 }
 
 impl Cache {
+    fn stats(&self) -> CacheStats {
+        let store = self.cache_store.as_ref();
+        let local = store.local_cache();
+        let mode = match store {
+            CacheStore::InProcess(_) => CacheMode::InProcess,
+            #[cfg(unix)]
+            CacheStore::Shared(_) if local.is_some() => CacheMode::SharedOwner,
+            #[cfg(unix)]
+            CacheStore::Shared(shared) if shared.connected() => CacheMode::SharedClient,
+            #[cfg(unix)]
+            CacheStore::Shared(_) => CacheMode::SharedDisconnected,
+        };
+        CacheStats::new(
+            mode,
+            local.map(|cache| cache.stats()).unwrap_or_default(),
+            self.network.stats(),
+        )
+    }
+
     pub(super) async fn known_size(&self, path: &[u8], e_tag: Option<&str>) -> Option<u64> {
         if let Some(cache) = &self.direct_local_cache {
             return cache.known_size(path, e_tag);

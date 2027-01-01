@@ -3,6 +3,7 @@
 use std::num::NonZeroU32;
 use std::num::NonZeroUsize;
 use std::ops::Range;
+use std::sync::atomic::AtomicU64 as StdAtomicU64;
 use std::time::Duration;
 
 use disk_writer::DiskTier;
@@ -37,6 +38,7 @@ use crate::cache::policy::ReadPolicy;
 use crate::cache::policy::Tier;
 #[cfg(unix)]
 use crate::cache::read_output::ReadOutput;
+use crate::cache::stats::LocalStats;
 #[cfg(all(unix, test, feature = "object-store"))]
 use crate::io::backend_loop::ReadPause;
 use crate::io::error::Result;
@@ -98,6 +100,7 @@ pub(in crate::cache) struct ObjectCache {
 /// The index and the two tiers it names: what reads and the disk writer share.
 struct Tiers {
     paths: PathTable,
+    evicted_blocks: StdAtomicU64,
     blocks: BlockTable,
     memory: Arc<MemoryPool>,
     disk: Option<DiskTier>,
@@ -249,6 +252,7 @@ impl ObjectCache {
         let tiers = Arc::new(Tiers {
             paths,
             blocks: BlockTable::new(),
+            evicted_blocks: Default::default(),
             memory: Arc::new(MemoryPool::new(memory_chunks)?),
             disk: disk.map(|files| {
                 DiskTier::new(
@@ -315,6 +319,25 @@ impl ObjectCache {
     pub(in crate::cache) fn abandon_persistence(&self) {
         if let Some(disk) = &self.tiers.disk {
             disk.files.abandon_log();
+        }
+    }
+
+    pub(in crate::cache) fn stats(&self) -> LocalStats {
+        let memory = &self.tiers.memory;
+        let disk = self.tiers.disk.as_ref().map(|tier| &tier.files);
+        LocalStats {
+            memory_chunks: memory.chunk_count(),
+            memory_free: memory.free_count(),
+            pinned_chunks: memory.caller_pinned_chunks(),
+            disk_chunks: disk.map_or(0, CacheFiles::chunk_count),
+            disk_free: disk.map_or(0, CacheFiles::free_chunk_count),
+            disk_failed: disk.is_some_and(CacheFiles::failed),
+            persistence_failed: disk.is_some_and(CacheFiles::persistence_failed),
+            persistence_throttled: disk.is_some_and(CacheFiles::persistence_throttled),
+            tracked_paths: self.tiers.paths.len(),
+            tracked_paths_capacity: self.tiers.paths.capacity().get(),
+            in_flight_blocks: self.in_flight.count(),
+            evicted_blocks: self.tiers.evicted_blocks.load(Ordering::Relaxed),
         }
     }
 
@@ -882,7 +905,7 @@ impl Tiers {
             match location {
                 Location::Memory(chunk) => {
                     if let Some(held) = self.memory.read_from_table(chunk, block) {
-                        self.evict_memory_reader(held);
+                        publication::PinnedBlock::Memory(&held).evict(&self.blocks);
                     }
                 }
                 Location::Disk(chunk) => {
