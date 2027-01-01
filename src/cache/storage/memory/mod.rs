@@ -658,7 +658,8 @@ impl PoolMemory {
                 };
                 NonNull::new(ptr.cast::<u8>()).ok_or_else(std::io::Error::last_os_error)?
             };
-            let skip = mapping.as_ptr().align_offset(Self::HUGE_PAGE);
+            const _: () = assert!(PoolMemory::HUGE_PAGE.is_power_of_two());
+            let skip = mapping.as_ptr().addr().wrapping_neg() & (Self::HUGE_PAGE - 1);
             // SAFETY: the mapping is a huge page longer than the chunks, and `skip` is less than one.
             let start = unsafe { mapping.add(skip) };
             Self {
