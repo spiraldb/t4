@@ -433,6 +433,7 @@ jobs:
         env:
           SUITE: ${{ inputs.suite || 'all' }}
           SEPARATE_ANCHOR: ${{ steps.resolve.outputs.run_separate_anchor }}
+          INCLUDE_COMPETITORS: ${{ inputs.include_competitors && 'true' || 'false' }}
         run: |
           set -Eeuo pipefail
           IFS=':' read -r -a raw_dirs <<< "$T4_BENCH_NVME_DIRS"
@@ -484,19 +485,21 @@ jobs:
           if [[ "$SEPARATE_ANCHOR" == "true" ]]; then
             retention_args=(--runs 3)
           fi
+          if [[ "$INCLUDE_COMPETITORS" == "true" && ( "$SUITE" == "all" || "$SUITE" == "nvme" ) ]]; then
+            retention_args+=(--include-competitors)
+          fi
           if (( ${#precondition_dirs[@]} )); then
             retention_args+=(--include-preconditioning)
           fi
-          keep_temp_dirs="$(python3 "$RUNNER_TEMP/bench-ci/run-suite.py" check-paired-retention \
+          python3 "$RUNNER_TEMP/bench-ci/run-suite.py" check-paired-retention \
             --nvme-dirs "$(IFS=':'; echo "${resolved_dirs[*]}")" \
-            "${retention_args[@]}")"
+            "${retention_args[@]}" >> "$GITHUB_ENV"
           {
             echo "T4_BENCH_BASE_DIRS=$(IFS=':'; echo "${base_dirs[*]}")"
             echo "T4_BENCH_HEAD_DIRS=$(IFS=':'; echo "${head_dirs[*]}")"
             echo "T4_BENCH_ANCHOR_DIRS=$(IFS=':'; echo "${anchor_dirs[*]+"${anchor_dirs[*]}"}")"
             echo "T4_BENCH_PRECONDITION_DIRS=$(IFS=':'; echo "${precondition_dirs[*]+"${precondition_dirs[*]}"}")"
             echo "T4_BENCH_PAIRED_CLEANUP_DIRS=$(IFS=':'; echo "${cleanup_dirs[*]}")"
-            echo "T4_BENCH_KEEP_TEMP_DIRS=$keep_temp_dirs"
           } >> "$GITHUB_ENV"
           trap - EXIT
 
@@ -504,13 +507,10 @@ jobs:
         if: needs.plan.outputs.paired == 'true' && env.T4_BENCH_NVME_BACKED == 'true' && (inputs.suite || 'all') != 'micro' && env.T4_BENCH_PRECONDITION_DIRS != ''
         run: |
           set -Eeuo pipefail
-          extra=(--require-preconditioned)
-          if [[ "${T4_BENCH_KEEP_TEMP_DIRS:-false}" != "true" ]]; then
-            extra+=(--min-free-after-gib 100)
-          fi
           sudo -E python3 "$RUNNER_TEMP/bench-ci/run-suite.py" precondition-nvme \
             --nvme-dirs "$T4_BENCH_PRECONDITION_DIRS" \
-            "${extra[@]}"
+            --require-preconditioned \
+            --min-free-after-gib "$T4_BENCH_MIN_FREE_AFTER_GIB"
 
       - name: Run anchor benchmarks (cumulative drift)
         if: steps.resolve.outputs.run_separate_anchor == 'true'

@@ -19,6 +19,8 @@ from inventory import SINGLE_MOUNT_STRIPE_COUNT
 MIN_KEEP_TEMP_FREE_GIB = 100
 MIN_PAIRED_KEEP_TEMP_FREE_GIB = 550
 EXTRA_RUN_KEEP_TEMP_GIB = 215
+# Per-run competitor footprint: foyer-tuned (18.06 GiB) + kismet (16 GiB payload + metadata headroom).
+COMPETITORS_PER_RUN_GIB = 40
 PRECONDITION_TEMP_GIB = 64
 PRECONDITION_TOTAL_MIB = PRECONDITION_TEMP_GIB * 1024
 PRECONDITION_CHUNK_BYTES = 16 << 20
@@ -180,11 +182,20 @@ def resolve_striped_dirs(phase_dirs: list[Path], stripe_count: int = SINGLE_MOUN
     return subdirs
 
 
-def can_retain_paired_runs(nvme_dirs: list[Path], runs: int = 2, *, include_preconditioning: bool = False) -> bool:
+def paired_retention_gib(runs: int, *, include_competitors: bool) -> int:
     if runs < 2:
         raise ValueError(f"--runs must be >= 2, got {runs}")
-    # Reserve the full allocation on each filesystem. Several paths can share one device.
     required_gib = MIN_PAIRED_KEEP_TEMP_FREE_GIB + (runs - 2) * EXTRA_RUN_KEEP_TEMP_GIB
+    if include_competitors:
+        required_gib += runs * COMPETITORS_PER_RUN_GIB
+    return required_gib
+
+
+def can_retain_paired_runs(
+    nvme_dirs: list[Path], runs: int = 2, *, include_preconditioning: bool = False, include_competitors: bool = False
+) -> bool:
+    # Reserve the full allocation on each filesystem. Several paths can share one device.
+    required_gib = paired_retention_gib(runs, include_competitors=include_competitors)
     if include_preconditioning:
         required_gib += PRECONDITION_TEMP_GIB
     return has_enough_free_space(nvme_dirs, required_gib)
@@ -194,6 +205,18 @@ def cmd_check_paired_retention(args: argparse.Namespace) -> int:
     nvme_dirs = [Path(d) for d in args.nvme_dirs.split(":") if d]
     if not nvme_dirs:
         raise ValueError("--nvme-dirs must list at least one directory")
-    retain = can_retain_paired_runs(nvme_dirs, args.runs, include_preconditioning=args.include_preconditioning)
-    print("true" if retain else "false")
+    retain = can_retain_paired_runs(
+        nvme_dirs,
+        args.runs,
+        include_preconditioning=args.include_preconditioning,
+        include_competitors=args.include_competitors,
+    )
+    keep = "true" if retain else "false"
+    floor = (
+        paired_retention_gib(args.runs, include_competitors=args.include_competitors)
+        if retain
+        else MIN_KEEP_TEMP_FREE_GIB
+    )
+    print(f"T4_BENCH_KEEP_TEMP_DIRS={keep}")
+    print(f"T4_BENCH_MIN_FREE_AFTER_GIB={floor}")
     return 0

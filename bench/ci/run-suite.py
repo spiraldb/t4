@@ -55,6 +55,7 @@ def build_parser() -> argparse.ArgumentParser:
     pair_p = sub.add_parser("check-paired-retention")
     pair_p.add_argument("--nvme-dirs", required=True)
     pair_p.add_argument("--runs", type=int, default=2)
+    pair_p.add_argument("--include-competitors", action="store_true")
     pair_p.add_argument(
         "--include-preconditioning",
         action="store_true",
