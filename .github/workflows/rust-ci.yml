@@ -55,6 +55,9 @@ jobs:
           cargo check --locked -p t4 --lib --no-default-features
           cargo check --locked -p t4 --lib
           cargo check --locked -p t4 --lib --no-default-features --features simulation
+          cargo check --locked -p t4 --lib --features simulation
+          cargo check --locked -p t4 --lib --no-default-features --features object-store
+          cargo check --locked -p t4 --lib --no-default-features --features io-uring
 
       - name: Install pinned stable Rust toolchain
         uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31  # master
@@ -71,8 +74,14 @@ jobs:
           cargo package --locked --allow-dirty --no-verify -p t4
           unpacked=$(mktemp -d)
           tar -xzf "target/package/t4-${version}.crate" -C "$unpacked" --strip-components=1
-          CARGO_TARGET_DIR="$PWD/target" cargo check --manifest-path "$unpacked/Cargo.toml" --tests --locked
-          CARGO_TARGET_DIR="$PWD/target" cargo check --manifest-path "$unpacked/Cargo.toml" --no-default-features --tests --locked
+          export CARGO_TARGET_DIR="$PWD/target"
+          cargo check --manifest-path "$unpacked/Cargo.toml" --tests --locked
+          cargo check --manifest-path "$unpacked/Cargo.toml" --tests --locked --no-default-features
+          cargo check --manifest-path "$unpacked/Cargo.toml" --tests --locked --features simulation
+          cargo check --manifest-path "$unpacked/Cargo.toml" --tests --locked --features shuttle
+
+      - name: Check dependency advisories
+        run: nix develop .#ci -c cargo deny --config deny.toml --workspace check advisories
 
   # Runs on PRs, merge_group batches, and `push` to `main` so batched merges cannot break macOS.
   # Loom and Verus proofs are OS-independent and run in `ci` on Linux.
@@ -90,6 +99,14 @@ jobs:
         timeout-minutes: 15
         run: nix build -L --max-jobs auto .#clippy .#tests
 
+      - name: Install the minimum supported Rust version
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31  # master
+        with:
+          toolchain: "1.95.0"
+
+      - name: Check the library on the minimum supported Rust version
+        run: cargo check --locked -p t4 --lib
+
   # Runs on PRs, merge_group batches, and `push` to `main` so batched merges cannot break Windows.
   windows:
     strategy:
@@ -101,6 +118,14 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
+      - name: Install the minimum supported Rust version
+        if: matrix.suite == 'tests'
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31  # master
+        with:
+          toolchain: "1.95.0"
+      - name: Check the library on the minimum supported Rust version
+        if: matrix.suite == 'tests'
+        run: cargo check --locked -p t4 --lib
       - name: Install pinned Rust toolchain
         uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31  # master
         with:
@@ -114,8 +139,7 @@ jobs:
         run: cargo clippy --locked -p t4 --no-default-features --tests -- -D warnings
       - name: Run Clippy (shuttle)
         if: matrix.suite == 'tests'
-        run: cargo clippy --locked -p t4 --no-default-features --features shuttle --lib -- -D warnings
-      # Shuttle persistence tests call forget_path and forget_all_paths, which require object-store on Windows.
+        run: cargo clippy --locked -p t4 --no-default-features --features shuttle --tests -- -D warnings
       - name: Run Clippy (shuttle with default features)
         if: matrix.suite == 'tests'
         run: cargo clippy --locked -p t4 --features shuttle --tests -- -D warnings
@@ -137,6 +161,9 @@ jobs:
       - name: Run tests (no default features)
         if: matrix.suite == 'tests'
         run: cargo test --locked -p t4 --no-default-features
+      - name: Run simulation tests without default features
+        if: matrix.suite == 'tests'
+        run: cargo test --locked -p t4 --no-default-features --features simulation --lib --test simulation_dst
       - name: Run Simulation unit tests
         if: matrix.suite == 'tests'
         run: cargo test --locked -p t4 --features simulation,__fuzz --lib
@@ -146,6 +173,9 @@ jobs:
       - name: Run property tests (simulation + __fuzz)
         if: matrix.suite == 'tests'
         run: cargo test --locked -p t4 --features simulation,__fuzz --test properties
+      - name: Run Shuttle tests without default features
+        if: matrix.suite == 'shuttle'
+        run: cargo test --locked -p t4 --no-default-features --features shuttle --lib
       - name: Run Shuttle tests
         if: matrix.suite == 'shuttle'
         run: cargo test --locked -p t4 --features shuttle --lib
@@ -259,7 +289,7 @@ jobs:
           fi
 
           # Always check pushes and manual runs. If the base or diff fails, run the checks.
-          paths=(Cargo.lock '*Cargo.toml' clippy.toml deny.toml src models bench ephyra fuzz tests/support 'flake.*' .github)
+          paths=(Cargo.lock '*Cargo.toml' clippy.toml deny.toml src models bench ephyra fuzz tests 'flake.*' .github)
           if [ -z "$base" ] || ! git diff --quiet "$base" HEAD -- "${paths[@]}"; then
             echo workspace=true >> "$GITHUB_OUTPUT"
           fi

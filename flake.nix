@@ -375,6 +375,9 @@
                     cargoWithProfile clippy ${commonArgs.cargoExtraArgs} --no-default-features --features simulation --all-targets -- -D warnings
                     cargoWithProfile clippy ${commonArgs.cargoExtraArgs} --features simulation --all-targets -- -D warnings
                     cargoWithProfile clippy ${commonArgs.cargoExtraArgs} --no-default-features --features shuttle --all-targets -- -D warnings
+                    cargoWithProfile clippy ${commonArgs.cargoExtraArgs} --no-default-features --features object-store --all-targets -- -D warnings
+                    RUSTDOCFLAGS="-D warnings" cargo doc --locked --offline --no-deps --package t4 --no-default-features
+                    RUSTDOCFLAGS="-D warnings" cargo doc --locked --offline --no-deps --package t4 --features simulation
                   '' + pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
                     cargoWithProfile clippy ${commonArgs.cargoExtraArgs} --no-default-features --features io-uring --all-targets -- -D warnings
                   '';
@@ -495,7 +498,6 @@
                   buildPhaseCargoCommand = ''
                     cargoWithProfile clippy --locked --offline --workspace --all-targets --all-features -- -D warnings
                     cargoWithProfile test --locked --offline --package t4-bench --features query-bench --all-targets
-                    cargoWithProfile clippy --locked --offline --package t4 --no-default-features --features object-store --all-targets -- -D warnings
                     cargoWithProfile test --locked --offline --package t4 --no-default-features --features object-store --lib
                     RUSTFLAGS="--cfg t4_simulated" cargoWithProfile clippy --locked --offline --package t4-fuzz --all-targets -- -D warnings
                     EPHYRA_SEED=1 EPHYRA_TESTS=20000 cargoWithProfile test --locked --offline --package t4-ephyra

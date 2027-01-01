@@ -474,12 +474,12 @@ impl ObjectCache {
         self.tiers.forget_committed(logical_path);
     }
 
-    #[cfg(any(unix, feature = "object-store"))]
+    #[cfg(any(unix, feature = "object-store", all(test, feature = "shuttle")))]
     pub(in crate::cache) fn forget_path(&self, path: &[u8], scope: PathRetirement<'_>) {
         self.tiers.forget_path(path, scope);
     }
 
-    #[cfg(any(unix, feature = "object-store"))]
+    #[cfg(any(unix, feature = "object-store", all(test, feature = "shuttle")))]
     pub(in crate::cache) fn forget_all_paths(&self) {
         self.tiers.forget_all_paths();
     }
@@ -782,14 +782,14 @@ impl Tiers {
         self.retire_path_locked(path, PathRetirement::All, keep, retired, changes);
     }
 
-    #[cfg(any(unix, feature = "object-store"))]
+    #[cfg(any(unix, feature = "object-store", all(test, feature = "shuttle")))]
     fn forget_path(&self, path: &[u8], scope: PathRetirement<'_>) {
         let changes = self.changes_lock();
         let retired = self.paths.forget(path, scope);
         self.retire_path_locked(path, scope, None, retired, changes);
     }
 
-    #[cfg(any(unix, feature = "object-store"))]
+    #[cfg(any(unix, feature = "object-store", all(test, feature = "shuttle")))]
     fn forget_all_paths(&self) {
         let changes = self.changes_lock();
         let mut retired = self.paths.clear();
