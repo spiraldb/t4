@@ -88,10 +88,17 @@ fn assert_generic_err<T>(res: object_store::Result<T>) {
 }
 
 fn shared_pair() -> (CacheDirectory, Arc<CountingStore>, T4Caching, T4Caching) {
+    shared_pair_with_transport(
+        #[cfg(feature = "shuttle")]
+        TestTransport::default(),
+    )
+}
+
+fn shared_pair_with_transport(
+    #[cfg(feature = "shuttle")] transport: TestTransport,
+) -> (CacheDirectory, Arc<CountingStore>, T4Caching, T4Caching) {
     let dir = CacheDirectory::new();
     let inner = Arc::new(CountingStore::default());
-    #[cfg(feature = "shuttle")]
-    let transport = TestTransport::default();
     let build = |cap| {
         let builder = dir
             .builder(&inner)

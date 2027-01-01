@@ -271,7 +271,8 @@ fn range_reads_refresh_on_growth_and_crossing_eof_while_pinned_clamps() {
         assert_eq!(block_on(ans.bytes()).unwrap(), v2.slice(50..200));
         assert!(!inner.take_asked().contains(&Asked::Head));
 
-        for size in [0, 100] {
+        // A large hint can put the entire suffix beyond the real EOF.
+        for size in [0, 100, 2 * MIB] {
             let path = Path::from(format!("listed-suffix-{size}"));
             put(inner.as_ref(), &path, &v2);
             let mut hint = head(inner.as_ref(), &path);
@@ -312,6 +313,208 @@ fn range_reads_refresh_on_growth_and_crossing_eof_while_pinned_clamps() {
             store.get_opts(&p_pin, if_match_opts(tag_v1, 400..500)),
         ));
         assert_eq!(inner.take_asked(), Vec::<Asked>::new());
+    });
+}
+
+#[test]
+fn if_match_uses_the_origin_when_a_caller_hint_has_the_wrong_size() {
+    TestSchedule::check(|| {
+        let (_dir, store, inner) = t4_caching();
+        let path = Path::from("wrong-size");
+        let bytes = file_bytes(128, 1);
+        put(inner.as_ref(), &path, &bytes);
+        let current = head(inner.as_ref(), &path);
+        let mut hint = current.clone();
+        hint.size = 64;
+        store.open_listed(hint);
+        inner.take_asked();
+
+        let opts = if_match_opts(current.e_tag.clone(), 8..16);
+        let answer = block_on(store.get_opts(&path, opts)).unwrap();
+        assert_eq!(answer.meta, current);
+        assert_eq!(block_on(answer.bytes()).unwrap(), bytes.slice(8..16));
+        assert_eq!(inner.take_asked(), [bounded(0..64), bounded(8..16)]);
+    });
+}
+
+impl CountingStore {
+    fn listed_if_match(
+        &self,
+        store: &T4Caching,
+        path: &Path,
+        bytes: &Bytes,
+        size: u64,
+    ) -> GetOptions {
+        put(self, path, bytes);
+        let mut hint = head(self, path);
+        let opts = GetOptions::new().with_if_match(hint.e_tag.clone());
+        hint.size = size;
+        store.open_listed(hint);
+        self.take_asked();
+        opts
+    }
+}
+
+#[test]
+fn listed_range_for_an_empty_object_retries_the_unranged_request() {
+    TestSchedule::check(|| {
+        let (_dir, store, inner) = t4_caching();
+        let path = Path::from("empty");
+        let opts = inner.listed_if_match(&store, &path, &Bytes::new(), 64);
+        let answer = block_on(store.get_opts(&path, opts)).unwrap();
+        assert_eq!(answer.range, 0..0);
+        assert_eq!(block_on(answer.bytes()).unwrap(), Bytes::new());
+        assert_eq!(inner.take_asked(), [bounded(0..64), Asked::Get(None)]);
+    });
+}
+
+#[test]
+fn listed_range_past_eof_can_fail_before_the_first_get_returns_headers() {
+    TestSchedule::once(|| {
+        let inner = Arc::new(CountingStore::default());
+        let store = T4Caching::builder(Arc::<CountingStore>::clone(&inner))
+            .with_memory_capacity(6 * MIB)
+            .with_network_rate(1 << 30, Duration::from_millis(100))
+            .build()
+            .unwrap();
+        let path = Path::from("split");
+        let bytes = file_bytes(100, 1);
+        let opts = inner.listed_if_match(&store, &path, &bytes, 5 * MIB);
+        inner.on_get(|mem, path, opts| {
+            if opts.range == Some(GetRange::Bounded(0..4 * MIB)) {
+                return Box::pin(pending());
+            }
+            mem.get_opts(path, opts)
+        });
+        let answer = store.get_opts(&path, opts).now_or_never().unwrap().unwrap();
+        assert_eq!(block_on(answer.bytes()).unwrap(), bytes);
+        assert_eq!(inner.gets_out_now(), 0);
+        assert_eq!(
+            inner.take_asked(),
+            [
+                bounded(0..4 * MIB),
+                bounded(4 * MIB..5 * MIB),
+                Asked::Get(None)
+            ]
+        );
+    });
+}
+
+#[test]
+fn listed_range_error_reports_the_requested_offset_and_evicts_the_hint() {
+    TestSchedule::check(|| {
+        let (_dir, store, inner) = t4_caching();
+        let path = Path::from("offset");
+        let range = MIB + 17..MIB + 33;
+        let opts = inner
+            .listed_if_match(&store, &path, &file_bytes(100, 1), 2 * MIB)
+            .with_range(Some(GetRange::Bounded(range.clone())));
+        let expected = block_on(inner.get_opts(&path, opts.clone())).unwrap_err();
+        inner.take_asked();
+        let actual = block_on(store.get_opts(&path, opts)).unwrap_err();
+        assert_eq!(actual.to_string(), expected.to_string());
+        assert_eq!(store.known_files_len(), 0);
+        assert_eq!(inner.take_asked(), [bounded(MIB..2 * MIB), bounded(range)]);
+    });
+}
+
+#[test]
+fn listed_reads_preserve_errors_after_valid_headers() {
+    TestSchedule::once(|| {
+        let (_dir, store, inner) = t4_caching();
+        let path = Path::from("fault");
+        let opts = inner.listed_if_match(&store, &path, &file_bytes(64, 1), 64);
+        let error = object_store::Error::Generic {
+            store: "origin",
+            source: "reset".into(),
+        };
+        let expected = error.to_string();
+        inner.next_body(move |_| stream::once(ready(Err(error))).boxed());
+        let actual = block_on(store.get_opts(&path, opts)).unwrap_err();
+        assert_eq!(actual.to_string(), expected);
+        assert_eq!(inner.take_asked(), [bounded(0..64)]);
+    });
+}
+
+#[test]
+fn listed_retry_preserves_warm_disk_blocks_after_restart() {
+    TestSchedule::check(|| {
+        let dir = CacheDirectory::new();
+        let inner = Arc::new(CountingStore::default());
+        let build = || {
+            dir.builder(&inner)
+                .with_direct_io(false)
+                .with_placement_policy(|sizes| FixedPlacementPolicy::new(sizes, Admit::Disk))
+                .build()
+                .unwrap()
+        };
+        let path = Path::from("transient");
+        let bytes = file_bytes(MIB + 32, 7);
+        put(inner.as_ref(), &path, &bytes);
+        let meta = head(inner.as_ref(), &path);
+        assert_eq!(get_range(&build(), &path, 0..32), bytes.slice(..32));
+
+        let store = build();
+        store.open_listed(meta.clone());
+        inner.take_asked();
+        inner.script_get_errors([Some(object_store::Error::Generic {
+            store: "origin",
+            source: "503".into(),
+        })]);
+        let opts = if_match_opts(meta.e_tag.clone(), MIB + 1..MIB + 8);
+        let answer = block_on(store.get_opts(&path, opts)).unwrap();
+        assert_eq!(
+            block_on(answer.bytes()).unwrap(),
+            bytes.slice(MIB as usize + 1..MIB as usize + 8)
+        );
+        assert_eq!(
+            inner.take_asked(),
+            [bounded(MIB..meta.size), bounded(MIB + 1..MIB + 8)]
+        );
+        assert_eq!(head(&store, &path), meta);
+        assert_eq!(get_range(&store, &path, 0..32), bytes.slice(..32));
+        assert!(inner.take_asked().is_empty());
+    });
+}
+
+#[test]
+fn failed_listed_retry_keeps_a_concurrent_head_with_the_same_version() {
+    TestSchedule::check(|| {
+        let (_dir, store, inner) = t4_caching();
+        let path = Path::from("concurrent-head");
+        inner.on_get(|mem, path, opts| {
+            Box::pin(async move {
+                let mut answer = mem.get_opts(path, opts).await?;
+                answer.meta.version = Some("v1".into());
+                Ok(answer)
+            })
+        });
+        let opts = inner.listed_if_match(&store, &path, &file_bytes(64, 1), 64);
+        let failure = |store| {
+            Some(object_store::Error::Generic {
+                store,
+                source: "503".into(),
+            })
+        };
+        // An origin can also use "t4" as its error label.
+        inner.script_get_errors([failure("t4"), failure("retry")]);
+        let (entered, release) = inner.gate_next_get_signaled();
+        let caller = store.clone();
+        let key = path.clone();
+        let read = thread::spawn(move || block_on(caller.get_opts(&key, opts)));
+        entered.recv().unwrap();
+        let verified = head(&store, &path);
+        release.send(()).unwrap();
+        assert!(matches!(
+            read.join().unwrap(),
+            Err(object_store::Error::Generic { store: "retry", .. })
+        ));
+        assert_eq!(
+            inner.take_asked(),
+            [bounded(0..64), Asked::Head, Asked::Get(None)]
+        );
+        assert_eq!(head(&store, &path), verified);
+        assert!(inner.take_asked().is_empty());
     });
 }
 
@@ -507,6 +710,35 @@ impl CountingStore {
             .boxed()
         });
     }
+}
+
+#[test]
+fn untagged_handle_extent_mismatch_evicts_the_head_that_verified_its_hint() {
+    arbtest::arbtest(|u| {
+        // The start remains valid, so the store returns a shorter range with headers.
+        let size = u.int_in_range(1..=63u64)?;
+        let start = u.int_in_range(0..=size - 1)?;
+        let end = u.int_in_range(size + 1..=64)?;
+        TestSchedule::check(move || {
+            let (_dir, store, inner) = t4_caching();
+            let path = Path::from("untagged-shrink");
+            inner.serve_untagged(None);
+            put(inner.as_ref(), &path, &file_bytes(64, 1));
+            let handle = store.open_listed(head(inner.as_ref(), &path));
+            inner.take_asked();
+            assert_eq!(head(&store, &path), *handle.meta());
+            assert_eq!(inner.take_asked(), [Asked::Head]);
+
+            put(inner.as_ref(), &path, &file_bytes(size, 2));
+            assert_precondition(block_on(handle.read(start..end, None)));
+            assert_eq!(head(&store, &path).size, size);
+            assert_eq!(inner.take_asked(), [bounded(start..end), Asked::Head]);
+        });
+        Ok(())
+    })
+    .size_min(3)
+    .budget_ms(100)
+    .run();
 }
 
 #[test]

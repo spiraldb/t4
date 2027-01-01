@@ -661,3 +661,60 @@ fn bulk_delete_flushes_the_last_inputs_before_eof() {
         }
     });
 }
+
+#[test]
+fn verified_empty_reads_skip_data_requests_across_takeover() {
+    TestSchedule::check(|| {
+        let (_dir, inner, owner, client) = shared_pair();
+        let (_local_dir, local, local_inner) = t4_caching();
+        let check = |store: &T4Caching, cache: &T4Caching, origin: &CountingStore| {
+            let tiers = cache.cache_store();
+            let cache = tiers.local_cache().unwrap();
+            #[cfg(not(feature = "shuttle"))]
+            let before = cache.next_version_id();
+            for size in [0, 32] {
+                let path = Path::from(format!("empty-{size}"));
+                put(origin, &path, &file_bytes(size, 1));
+                let meta = head(store, &path);
+                origin.take_asked();
+                for pinned in [false, true] {
+                    let opts = GetOptions {
+                        if_match: pinned.then(|| meta.e_tag.clone().unwrap()),
+                        range: (size != 0).then_some(GetRange::Suffix(0)),
+                        ..Default::default()
+                    };
+                    let answer = store.get_opts(&path, opts).now_or_never().unwrap().unwrap();
+                    assert_eq!(answer.meta, meta);
+                    assert_eq!(answer.range, size..size);
+                    assert!(block_on(answer.bytes()).unwrap().is_empty());
+                }
+                assert!(origin.take_asked().is_empty());
+                assert_eq!(cache.tracked_paths_len(), 0);
+            }
+            #[cfg(not(feature = "shuttle"))]
+            assert_eq!(cache.next_version_id(), before);
+        };
+        check(&local, &local, &local_inner);
+        check(&owner, &owner, &inner);
+        check(&client, &owner, &inner);
+        drop(owner);
+        let probe = Path::from("probe");
+        wait_until(
+            || {
+                let _ = block_on(client.known_size(&probe));
+                client.cache_store().local_cache().is_some()
+            },
+            "client takes over ownership",
+        );
+        check(&client, &client, &inner);
+
+        #[cfg(feature = "shuttle")]
+        {
+            let (_dir, inner, owner, client) =
+                shared_pair_with_transport(TestTransport::default().with_region_bytes(0));
+            let connection = client.cache_store().owner_connection().unwrap();
+            assert_eq!(connection.region_free_pages(), None);
+            check(&client, &owner, &inner);
+        }
+    });
+}

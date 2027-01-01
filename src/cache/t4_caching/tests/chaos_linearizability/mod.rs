@@ -1432,7 +1432,7 @@ impl AtRestCheck {
 }
 
 #[test]
-fn repro_synthetic_412_from_wrong_size_hint_raises_the_meta_floor() {
+fn a_wrong_size_hint_retries_without_raising_the_meta_floor() {
     TestSchedule::once(|| {
         let catalog = VersionCatalog::build_with_paths(vec![Path::from("key")]);
         let oracle = LinearizabilityOracle::new(Arc::clone(&catalog));
@@ -1461,10 +1461,13 @@ fn repro_synthetic_412_from_wrong_size_hint_raises_the_meta_floor() {
         entered.recv().unwrap();
         let verified = block_on(store.head(path)).unwrap();
         release.send(()).unwrap();
-        assert!(matches!(
-            read.join().unwrap(),
-            Err(object_store::Error::Precondition { .. })
-        ));
+        let answer = read.join().unwrap().unwrap();
+        assert_eq!(answer.meta, verified);
+        assert_eq!(answer.range, 0..1024);
+        assert_eq!(
+            block_on(answer.bytes()).unwrap(),
+            catalog.payload(0, 1).slice(..1024)
+        );
         chaos.write_behind(path, catalog.payload(0, 2).clone());
         oracle.note_precondition(0, 0, &opts);
         assert_eq!(oracle.floors(0, 0).1, 1);

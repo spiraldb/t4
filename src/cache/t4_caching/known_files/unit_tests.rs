@@ -576,6 +576,9 @@ fn only_new_observations_cancel_admission() {
         known.remember_meta(&changed, &stale);
         known.remember(path, &meta, Some(&attrs), &known.before(path));
         let mut omitted = meta.clone();
+        omitted.last_modified += Duration::from_millis(750);
+        known.remember_list_result(&omitted, &known.before_listing());
+        assert!(Arc::ptr_eq(&known.get(path).unwrap(), &live));
         omitted.e_tag = None;
         known.remember_list_result(&omitted, &known.before_listing());
         assert!(Arc::ptr_eq(&known.get(path).unwrap(), &live));
@@ -893,6 +896,34 @@ fn a_later_untagged_list_refreshes_head_and_get_after_a_same_size_overwrite() {
             assert_eq!(answer.meta, listed);
             assert_eq!(answer.bytes().await.unwrap(), new);
         });
+    });
+}
+
+#[test]
+fn tagged_lists_distinguish_two_precise_timestamps() {
+    TestSchedule::once(|| {
+        let known = KnownFiles::with_capacity(NonZeroUsize::MIN);
+        let whole = verified("tagged");
+        let path = &whole.location;
+        let mut listed = whole.clone();
+        listed.last_modified += Duration::from_millis(250);
+        let first = known.remember_list_result(&listed, &known.before_listing());
+        assert!(first.covers(&whole, None));
+        assert!(!first.covers(&whole, Some(&Attributes::default())));
+        listed.last_modified += Duration::from_millis(500);
+        known.remember_list_result(&listed, &known.before_listing());
+        assert_eq!(known.get(path).unwrap().meta(), &listed);
+
+        let attrs = Attributes::default();
+        let live = known.remember(path, &whole, Some(&attrs), &known.before(path));
+        assert!(live.covers(&listed, None));
+        listed.version = Some("one".into());
+        assert!(!live.covers(&listed, None));
+        known.remember_list_result(&listed, &known.before_listing());
+        assert_eq!(known.get(path).unwrap().meta(), &listed);
+        listed.version = None;
+        listed.last_modified += Duration::from_secs(1);
+        assert!(!live.covers(&listed, None));
     });
 }
 
