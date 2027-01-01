@@ -774,6 +774,22 @@ impl RemoteActor {
             .check(|| self.cache.stats(), scripted.then_some(&self.pickable));
     }
 
+    async fn check_post_shutdown_retirements(&self) {
+        assert!(self.cache.stats().disk_healthy());
+        for (file, _) in &self.files {
+            self.cache
+                .admit_committed(file.path(), ObjectVersion::Uncached, [])
+                .await;
+        }
+        let after = self.cache.stats();
+        assert!(after.disk_healthy());
+        assert_eq!(
+            self.cache.shutdown().await.is_ok(),
+            after.persistence_healthy()
+        );
+        assert!(self.cache.stats().disk_healthy());
+    }
+
     async fn known(&self, file: &RemoteFile) -> Option<u64> {
         self.cache
             .known_size(file.path(), file.object_version())
@@ -1394,6 +1410,9 @@ impl RemoteHarness {
                 actor.check_counters(scripted);
             }
             Self::shutdown(&actors).await;
+            for actor in &actors {
+                actor.check_post_shutdown_retirements().await;
+            }
         });
         scripted_bypasses
     }

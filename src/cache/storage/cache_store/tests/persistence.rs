@@ -1,6 +1,9 @@
 use shuttle::rand::Rng;
 
 use super::*;
+use crate::cache::CacheMode;
+use crate::cache::CacheStats;
+use crate::cache::stats::NetworkStats;
 use crate::io::error as io_error;
 use crate::io::sync::Barrier;
 use crate::io::sync::thread;
@@ -904,6 +907,62 @@ fn retirement_modes_reach_fifo_evicted_persisted_versions_and_reject_size_mismat
     });
 }
 
+impl ObjectCache {
+    fn cache_stats(&self) -> CacheStats {
+        CacheStats::new(
+            CacheMode::InProcess,
+            self.stats(),
+            NetworkStats {
+                bytes_in_flight: 0,
+                gets_waiting: 0,
+                remote_gets: 0,
+                remote_bytes_read: 0,
+            },
+        )
+    }
+}
+
+#[test]
+fn sealed_log_retirement_preserves_disk_health_and_starts_cold() {
+    TestSchedule::check(|| {
+        let fixture = TruncationFixture::new(1);
+        let (cache, _) = fixture.open_drives(&["cache"]);
+        let file = cache.resolve(b"a", Some("v1"), 64).unwrap();
+        read_through(&cache, &file, &[7; 64], 0..64);
+        disk_chunk(&cache, &file, 0);
+        block_on(cache.shutdown()).unwrap();
+        assert!(cache.cache_stats().disk_healthy());
+        assert!(cache.cache_stats().persistence_healthy());
+
+        cache.forget_path(b"a", PathRetirement::All);
+        assert!(cache.cache_stats().disk_healthy());
+        assert!(!cache.cache_stats().persistence_healthy());
+        assert!(cache.check_at_rest().unwrap().is_empty());
+        assert!(block_on(cache.shutdown()).is_err());
+        assert!(cache.cache_stats().disk_healthy());
+        assert!(!cache.cache_stats().persistence_healthy());
+        drop(cache);
+
+        fixture.assert_cold_restart_refetch(&["cache"], b"a", &[9; 64], 0..64, "retired");
+    });
+}
+
+#[cfg(all(unix, feature = "object-store"))]
+#[test]
+fn failed_sealed_log_truncation_marks_the_disk_unhealthy() {
+    TestSchedule::once(|| {
+        let fixture = TruncationFixture::new(1);
+        let (cache, _) = fixture.open_drives(&["cache"]);
+        let file = cache.resolve(b"a", Some("v1"), 64).unwrap();
+        read_through(&cache, &file, &[7; 64], 0..64);
+        block_on(cache.shutdown()).unwrap();
+        fixture.invalidate_open_files();
+        cache.forget_path(b"a", PathRetirement::All);
+        assert!(!cache.cache_stats().disk_healthy());
+        assert!(!cache.cache_stats().persistence_healthy());
+    });
+}
+
 #[test]
 fn chunk_close_stays_in_lockstep_with_seal_compact_failure_and_retire_failure() {
     TestSchedule::check(|| {
@@ -1053,6 +1112,11 @@ fn foreground_promotion_and_retirement_survive_online_compaction() {
 }
 
 impl TruncationFixture {
+    #[cfg(all(unix, feature = "object-store"))]
+    fn invalidate_open_files(&self) {
+        self.file_system.rotate_boot_id();
+    }
+
     fn open_with_optional_log(&self, logged: bool) -> (Arc<ObjectCache>, Arc<TestPolicy>) {
         if logged {
             let (cache, policy) = self.open_with_max_log_bytes(2, 512, Admit::Disk);

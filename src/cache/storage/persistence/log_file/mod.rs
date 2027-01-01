@@ -319,11 +319,11 @@ impl PersistenceLog {
         prepared: io::Result<LogAppend>,
         paths_capacity: usize,
     ) -> io::Result<Option<LogAppend>> {
-        if append.state.is_closed_cleanly() {
-            return Ok(None);
-        }
         if append.state == AppendState::Failed {
             return Err(io::Error::other("The persistence log failed."));
+        }
+        if append.state != AppendState::Active {
+            return Ok(None);
         }
         // On failure the live log still owns both pending and flushed frees.
         let delta = append.compaction.as_ref().unwrap();
@@ -374,13 +374,13 @@ impl PersistenceLog {
         let Some(append) = guard.current_mut() else {
             return Ok(None);
         };
-        if append.state.is_closed_cleanly() {
-            return Ok(None);
-        }
         if append.state == AppendState::Failed {
             return Err(io::Error::other(
                 "the persistence log failed; disk writes are closed",
             ));
+        }
+        if append.state != AppendState::Active {
+            return Ok(None);
         }
         let paths_cap = paths.capacity().get();
         if !append.needs_compaction(self.max_log_bytes.get(), paths_cap) {
@@ -490,7 +490,7 @@ impl PersistenceLog {
     /// pending entries to `<log>` when the disk writer fails or stops uncleanly.
     pub(in crate::cache::storage) fn mark_failed(&self) {
         if let Some(append) = self.changes().current_mut()
-            && !matches!(append.state, AppendState::Sealed | AppendState::Failed)
+            && append.accepts_entries()
         {
             append.mark_failed(&self.cache_files);
         }
@@ -502,7 +502,7 @@ impl PersistenceLog {
     #[cfg(feature = "simulation")]
     pub(in crate::cache::storage) fn abandon_unflushed(&self) {
         if let Some(append) = self.changes().current_mut()
-            && !matches!(append.state, AppendState::Sealed | AppendState::Failed)
+            && append.accepts_entries()
         {
             append.seal();
             self.failed.store(true, Ordering::Relaxed);
@@ -884,7 +884,7 @@ impl LogChanges<'_> {
         }
         // A sealed log cannot accept frees. Invalidate it only for a persisted ID.
         if append.state == AppendState::Sealed {
-            append.mark_failed(cache_files);
+            append.invalidate(cache_files, AppendState::Invalidated)?;
             return Err(io::Error::other(
                 "A persisted version retired after shutdown.",
             ));
@@ -984,6 +984,8 @@ struct PathStamp {
 enum AppendState {
     Active,
     Sealed,
+    /// The sealed log lost its versions after a successful truncation.
+    Invalidated,
     #[cfg(all(feature = "object-store", any(all(unix, test), feature = "__fuzz")))]
     Abandoned,
     Failed,
@@ -991,11 +993,11 @@ enum AppendState {
 
 impl AppendState {
     fn accepts_entries(self) -> bool {
-        !matches!(self, Self::Sealed | Self::Failed)
+        !matches!(self, Self::Sealed | Self::Invalidated | Self::Failed)
     }
 
     fn is_closed_cleanly(self) -> bool {
-        !matches!(self, Self::Active | Self::Failed)
+        !matches!(self, Self::Active | Self::Invalidated | Self::Failed)
     }
 }
 
@@ -1254,14 +1256,21 @@ impl LogAppend {
     }
 
     fn mark_failed(&mut self, cache_files: &[OpenFile]) {
-        // Later mutations cannot record frees. Invalidate the prefix through the open
-        // descriptor because another file can now occupy the same path; if truncating the log
-        // descriptor fails, clear the leading cache-file owner stamps so replay starts cold.
-        if self.file.set_size(0).is_err() {
+        drop(self.invalidate(cache_files, AppendState::Failed));
+    }
+
+    fn invalidate(&mut self, cache_files: &[OpenFile], on_success: AppendState) -> io::Result<()> {
+        // Another file can occupy the same path. The open descriptor still names the log.
+        let truncated = self.file.set_size(0).inspect_err(|_| {
             CacheFileOwner::clear_leading_owners(cache_files);
-        }
-        self.state = AppendState::Failed;
+        });
+        self.state = if truncated.is_ok() {
+            on_success
+        } else {
+            AppendState::Failed
+        };
         self.clear_metadata();
+        truncated
     }
 
     const MAX_RECORD_BODY_BYTES: usize = 16 << 20;
@@ -1275,7 +1284,7 @@ impl LogAppend {
         max_body_bytes: usize,
         cache_files: &[OpenFile],
     ) -> io::Result<()> {
-        if self.state == AppendState::Failed {
+        if matches!(self.state, AppendState::Failed | AppendState::Invalidated) {
             return Err(io::Error::other(
                 "the persistence log failed; disk writes are closed",
             ));
