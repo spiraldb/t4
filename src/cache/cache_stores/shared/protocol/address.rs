@@ -25,6 +25,11 @@ pub(in crate::cache::cache_stores::shared) struct OwnerAddress {
 
 impl OwnerAddress {
     pub(in crate::cache::cache_stores::shared) fn of(file: FileIdentity) -> io::Result<Self> {
+        // The owner must identify peers before it can share the cache.
+        #[cfg(not(target_os = "linux"))]
+        if !Self::HAS_PEER_CREDENTIALS {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
         let (device, inode) = (file.device(), file.inode());
         Ok(Self {
             #[cfg(target_os = "linux")]
@@ -63,7 +68,57 @@ impl OwnerAddress {
 
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     fn user_temp_dir() -> io::Result<PathBuf> {
-        Ok(std::env::temp_dir())
+        let uid = rustix::process::geteuid().as_raw();
+        let path = std::env::temp_dir().join(format!("t4-{uid}"));
+        Self::ensure_private_dir(&path)?;
+        Ok(path)
+    }
+
+    #[cfg(any(
+        all(test, feature = "object-store"),
+        not(any(target_os = "linux", target_os = "macos"))
+    ))]
+    pub(in crate::cache::cache_stores::shared) fn ensure_private_dir(
+        path: &std::path::Path,
+    ) -> io::Result<()> {
+        use std::os::unix::fs::DirBuilderExt;
+        use std::os::unix::fs::MetadataExt;
+
+        // A final slash makes symlink_metadata follow the last symlink.
+        let path = path.components().as_path();
+        match std::fs::DirBuilder::new().mode(0o700).create(path) {
+            Err(error) if error.kind() != io::ErrorKind::AlreadyExists => return Err(error),
+            _ => {}
+        }
+        let metadata = std::fs::symlink_metadata(path)?;
+        if !metadata.is_dir()
+            || metadata.uid() != rustix::process::geteuid().as_raw()
+            || metadata.mode() & 0o077 != 0
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "the socket directory must be private to the current user",
+            ));
+        }
+        Ok(())
+    }
+
+    /// A blocked socket address does not invalidate the cache file lock.
+    pub(in crate::cache::cache_stores::shared) fn unavailable(error: &io::Error) -> bool {
+        use io::ErrorKind;
+        if cfg!(target_os = "linux") {
+            return error.kind() == ErrorKind::AddrInUse;
+        }
+        !cfg!(target_os = "macos")
+            && matches!(
+                error.kind(),
+                ErrorKind::PermissionDenied
+                    | ErrorKind::Unsupported
+                    | ErrorKind::AddrInUse
+                    | ErrorKind::NotFound
+                    | ErrorKind::NotADirectory
+                    | ErrorKind::ReadOnlyFilesystem
+            )
     }
 
     /// The owner holds the files' lock, so a socket file here is one a dead owner left.
@@ -129,15 +184,52 @@ impl OwnerAddress {
         Ok(socket_peercred(stream)?.uid)
     }
 
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(any(
+        target_vendor = "apple",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "dragonfly"
+    ))]
+    const HAS_PEER_CREDENTIALS: bool = true;
+
+    #[cfg(any(
+        target_vendor = "apple",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "dragonfly"
+    ))]
     fn peer_user(stream: &UnixStream) -> io::Result<Uid> {
         use std::os::fd::AsRawFd;
         let (mut user, mut group) = (0, 0);
-        // SAFETY: `stream`'s descriptor is open; the call writes only `user` and `group`.
+        // SAFETY: The stream owns the descriptor. The call writes only `user` and `group`.
         if unsafe { libc::getpeereid(stream.as_raw_fd(), &raw mut user, &raw mut group) } == -1 {
             return Err(io::Error::last_os_error());
         }
         Ok(Uid::from_raw(user))
+    }
+
+    #[cfg(not(any(
+        target_os = "linux",
+        target_vendor = "apple",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "dragonfly"
+    )))]
+    const HAS_PEER_CREDENTIALS: bool = false;
+
+    #[cfg(not(any(
+        target_os = "linux",
+        target_vendor = "apple",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "dragonfly"
+    )))]
+    fn peer_user(_: &UnixStream) -> io::Result<Uid> {
+        Err(io::ErrorKind::Unsupported.into())
     }
 
     #[cfg(target_os = "linux")]

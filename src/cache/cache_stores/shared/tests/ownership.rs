@@ -61,6 +61,47 @@ fn an_owner_whose_address_is_held_still_owns_its_cache() {
     assert_eq!(read, data.slice(..MIB as usize));
 }
 
+#[cfg(not(any(feature = "shuttle", target_os = "linux", target_os = "macos")))]
+#[test]
+fn untrusted_socket_directories_leave_the_owner_local_and_the_client_disconnected() {
+    use std::os::unix::fs::symlink;
+
+    // Only the child uses these temporary directories.
+    const CHILD: &str = "T4_PRIVATE_SOCKET_DIR_TEST";
+    if std::env::var_os(CHILD).is_none() {
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        let socket_dir = temp.path().join(format!("t4-{}", geteuid().as_raw()));
+        symlink(temp.path(), socket_dir).unwrap();
+        let runtime = temp.path().join("runtime");
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", thread::current().name().unwrap()])
+            .env(CHILD, "1")
+            .env("TMPDIR", temp.path())
+            .env("XDG_RUNTIME_DIR", &runtime)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert!(!runtime.exists());
+        return;
+    }
+
+    let dir = TestDirectory::new();
+    let inner = Arc::new(InMemory::new());
+    let (bytes, meta) = put_file(&inner, &Path::from("a"), 64);
+    let owner = shared(&inner, &dir).build().unwrap();
+    assert!(owner.cache_store().local_cache().is_some());
+    assert_eq!(read_listed(&owner, &meta, 0..64).unwrap(), bytes);
+    let connection = OwnerConnection::connect(
+        &FileSystem::default(),
+        &dir.path().join("cache"),
+        ClientRetirements::new(16),
+        1,
+        false,
+    )
+    .unwrap();
+    assert!(connection.is_none());
+}
+
 #[cfg(feature = "shuttle")]
 #[test]
 fn an_absent_owner_exhausts_the_builders_wait_on_the_manual_clock() {

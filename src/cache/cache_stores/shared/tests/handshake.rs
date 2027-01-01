@@ -73,6 +73,41 @@ fn the_owner_admits_only_a_writer_of_its_first_cache_file() {
 
 #[cfg(not(feature = "shuttle"))]
 #[test]
+fn the_socket_directory_must_be_private_and_cannot_be_a_symlink() {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::symlink;
+
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().join("private");
+    OwnerAddress::ensure_private_dir(&dir).unwrap();
+    OwnerAddress::ensure_private_dir(&dir).unwrap();
+    assert_eq!(
+        fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+
+    let refused = |path: &std::path::Path| {
+        let error = OwnerAddress::ensure_private_dir(path).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+    };
+    let file = temp.path().join("file");
+    fs::write(&file, b"occupied").unwrap();
+    refused(&file);
+    assert_eq!(fs::read(&file).unwrap(), b"occupied");
+
+    let link = temp.path().join("link");
+    symlink(&dir, &link).unwrap();
+    refused(&link);
+    refused(&link.join(""));
+    for mode in [0o710, 0o701, 0o777] {
+        fs::set_permissions(&dir, fs::Permissions::from_mode(mode)).unwrap();
+        refused(&dir);
+    }
+}
+
+#[cfg(not(feature = "shuttle"))]
+#[test]
 fn a_client_connects_only_to_an_owner_of_its_user() {
     let dir = TestDirectory::new();
     let inner = Arc::new(InMemory::new());

@@ -122,8 +122,18 @@ impl OwnerConnection {
             cache_file.identity()?,
             #[cfg(all(feature = "shuttle", any(test, t4_simulated)))]
             transport,
-        )?;
-        let socket = FrameSocket::new(address.connect(rustix::process::geteuid())?)?;
+        );
+        let stream = address
+            .map_err(Error::from)
+            .and_then(|address| address.connect(rustix::process::geteuid()));
+        #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
+        let stream = stream.map_err(|error| match error {
+            Error::Io(error) if OwnerAddress::unavailable(&error) => {
+                Error::Io(io::Error::new(io::ErrorKind::ConnectionRefused, error))
+            }
+            other => other,
+        });
+        let socket = FrameSocket::new(stream?)?;
         socket.set_read_timeout(Some(Hello::WAIT))?;
         let region = if include_region {
             #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
