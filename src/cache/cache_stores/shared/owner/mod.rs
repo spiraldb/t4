@@ -75,17 +75,14 @@ impl OwnerListener {
             first_file,
             #[cfg(all(feature = "shuttle", any(test, t4_simulated)))]
             transport,
-        )?;
+        );
         #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
         let (wake, bell) = ShutdownWake::pair()?;
-        let listener = match address.listen() {
-            Ok(listener) => listener,
-            // A different user can claim the Linux abstract name before the file owner.
-            #[cfg(all(
-                target_os = "linux",
-                not(all(feature = "shuttle", any(test, t4_simulated)))
-            ))]
-            Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => return Ok(None),
+        let (listener, address) = match address.and_then(|address| Ok((address.listen()?, address)))
+        {
+            Ok(bound) => bound,
+            #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
+            Err(error) if OwnerAddress::unavailable(&error) => return Ok(None),
             Err(error) => return Err(error.into()),
         };
         let address = Arc::new(address);

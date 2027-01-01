@@ -250,12 +250,6 @@ impl ClientRegion {
     /// Pages take memory only once touched.
     pub(in crate::cache::cache_stores::shared) const BYTES: u64 = 1 << 30;
 
-    #[cfg(all(
-        not(target_os = "linux"),
-        not(all(feature = "shuttle", any(test, t4_simulated)))
-    ))]
-    const NAME_TRIES: u32 = 16;
-
     fn new(
         mapping: Arc<SharedMapping>,
         #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))] backing: RegionBacking,
@@ -336,7 +330,7 @@ impl ClientRegion {
     }
 
     #[cfg(all(
-        target_os = "linux",
+        any(target_os = "linux", target_os = "freebsd"),
         not(all(feature = "shuttle", any(test, t4_simulated)))
     ))]
     fn shared_memory() -> io::Result<OwnedFd> {
@@ -350,19 +344,29 @@ impl ClientRegion {
         Ok(memory)
     }
 
+    // Android lacks POSIX shared memory.
+    #[cfg(all(
+        target_os = "android",
+        not(all(feature = "shuttle", any(test, t4_simulated)))
+    ))]
+    fn shared_memory() -> io::Result<OwnedFd> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
     /// Unlinked once open, so no other process opens it by name.
     #[cfg(all(
-        not(target_os = "linux"),
+        not(any(target_os = "linux", target_os = "freebsd", target_os = "android")),
         not(all(feature = "shuttle", any(test, t4_simulated)))
     ))]
     fn shared_memory() -> io::Result<OwnedFd> {
         use rustix::fs::Mode;
         use rustix::shm::OFlags;
         use rustix::shm::{self};
+        const NAME_TRIES: u32 = 16;
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |since| since.subsec_nanos());
-        for attempt in 0..Self::NAME_TRIES {
+        for attempt in 0..NAME_TRIES {
             // macOS keeps a name to 31 bytes: this one is 25 at most.
             let name = format!("/t4-{}-{now:x}-{attempt}", std::process::id());
             let flags = OFlags::CREATE | OFlags::EXCL | OFlags::RDWR;
@@ -734,11 +738,9 @@ impl OwnerRegion {
         usize::try_from(bytes).map_err(|_| Self::refused("of a size no region has"))
     }
 
-    /// Confirms `F_SEAL_SHRINK` and tmpfs backing (rejecting `MFD_HUGETLB` hugetlbfs, whose
-    /// unreserved hugepage faults raise `SIGBUS`) *before* reading `st_size` so a peer cannot
-    /// shrink and seal between `fstat` and `fcntl_get_seals`.
+    /// Check the seal before `fstat`. A peer can shrink the region before it adds the seal.
     #[cfg(all(
-        target_os = "linux",
+        any(target_os = "linux", target_os = "freebsd"),
         not(all(feature = "shuttle", any(test, t4_simulated)))
     ))]
     fn verified_size(memory: &OwnedFd) -> Result<usize> {
@@ -748,9 +750,13 @@ impl OwnerRegion {
         if !seals.contains(SealFlags::SHRINK) {
             return Err(Self::refused("not sealed against shrinking"));
         }
-        let fs = rustix::fs::fstatfs(memory).map_err(io::Error::from)?;
-        if i128::from(fs.f_type) != i128::from(libc::TMPFS_MAGIC) {
-            return Err(Self::refused("not backed by regular tmpfs"));
+        // Unreserved huge pages on hugetlbfs can cause SIGBUS.
+        #[cfg(target_os = "linux")]
+        {
+            let fs = rustix::fs::fstatfs(memory).map_err(io::Error::from)?;
+            if i128::from(fs.f_type) != i128::from(libc::TMPFS_MAGIC) {
+                return Err(Self::refused("not backed by regular tmpfs"));
+            }
         }
         Self::checked_size(memory)
     }
@@ -758,7 +764,7 @@ impl OwnerRegion {
     /// A sized POSIX shared memory object refuses any `ftruncate`, even to its own size,
     /// which a regular file takes; to its own size it changes nothing either way.
     #[cfg(all(
-        not(target_os = "linux"),
+        not(any(target_os = "linux", target_os = "freebsd")),
         not(all(feature = "shuttle", any(test, t4_simulated)))
     ))]
     fn verified_size(memory: &OwnedFd) -> Result<usize> {

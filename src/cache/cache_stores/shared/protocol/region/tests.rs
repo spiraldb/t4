@@ -241,7 +241,7 @@ fn the_owner_refuses_memory_that_could_shrink() {
     assert_eq!(file.metadata().unwrap().len(), PAGE, "left as it was");
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 #[test]
 fn the_owner_refuses_an_unsealed_memfd() {
     use rustix::fs::MemfdFlags;

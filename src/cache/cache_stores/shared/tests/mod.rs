@@ -280,8 +280,11 @@ impl TestDirectory {
         let builder = builder
             .with_memory_capacity(4 * MIB)
             .with_disk_file(self.path().join("cache"), 8 * MIB)
-            .with_log_file(self.path().join("cache.log"))
             .with_multiprocess_sharing();
+        #[cfg(any(feature = "shuttle", target_os = "linux", target_os = "macos"))]
+        let builder = builder.with_log_file(self.path().join("cache.log"));
+        #[cfg(not(any(feature = "shuttle", target_os = "linux", target_os = "macos")))]
+        let builder = builder.with_direct_io(false);
         #[cfg(feature = "shuttle")]
         let builder = (builder.with_test_transport(self.transport.clone()))
             .with_test_file_system(self.file_system.clone());
