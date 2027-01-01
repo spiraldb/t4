@@ -1,9 +1,15 @@
+use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::num::NonZeroU8;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::MutexGuard;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
+use std::sync::atomic::fence;
 
+use bytes::Bytes;
+use t4::CacheStats;
 use t4::policy::Admit;
 use t4::policy::BlockKey;
 use t4::policy::BlockRead;
@@ -11,6 +17,7 @@ use t4::policy::BlockSource;
 use t4::policy::BlockWrite;
 use t4::policy::ChunkId;
 use t4::policy::DiskHit;
+use t4::policy::FileVersionId;
 use t4::policy::IoEvent;
 use t4::policy::LocatedRead;
 use t4::policy::MemoryVictim;
@@ -21,18 +28,142 @@ use t4::policy::ReadPolicy;
 use t4::policy::Tier;
 use t4::policy::TierSizes;
 use t4::policy::VictimAction;
+use t4_models::BLOCK_SIZE;
 use t4_models::ByteScript;
 
-pub(super) struct ScriptedPolicy {
+#[derive(Clone, Copy, Debug)]
+#[allow(
+    dead_code,
+    reason = "The fuzz crate only uses scripted spill decisions."
+)]
+pub(crate) enum SpillMode {
+    Never,
+    WhenDiskAvailable,
+    Scripted,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct CacheCounters {
+    gets: AtomicU64,
+    bytes: AtomicU64,
+    last_evicted: AtomicU64,
+}
+
+impl CacheCounters {
+    pub(crate) fn start_get(&self) {
+        self.gets.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn receive(&self, piece: &Bytes) {
+        self.bytes.fetch_add(piece.len() as u64, Ordering::Relaxed);
+    }
+
+    pub(crate) fn check(
+        &self,
+        snapshot: impl FnOnce() -> CacheStats,
+        policy: Option<&PickableChunks>,
+    ) {
+        // Sample admissions before the counters and picks after them. Disk writes can still finish.
+        let versions = policy.map(|policy| policy.versions.lock().unwrap());
+        let stats = snapshot();
+        assert_eq!(
+            stats.remote_gets(),
+            self.gets.load(Ordering::Relaxed),
+            "{stats:?}"
+        );
+        assert_eq!(
+            stats.remote_bytes_read(),
+            self.bytes.load(Ordering::Relaxed),
+            "{stats:?}"
+        );
+        let evicted = stats.evicted_blocks();
+        assert!(
+            evicted >= self.last_evicted.swap(evicted, Ordering::Relaxed),
+            "{stats:?}"
+        );
+        if let (Some(policy), Some(versions)) = (policy, versions) {
+            fence(Ordering::SeqCst);
+            let minimum: u64 = versions.values().map(|v| v.minimum_evictions(stats)).sum();
+            // A stale selection or a returned victim costs no eviction.
+            let picks = policy.picks.load(Ordering::Acquire);
+            assert!(
+                (minimum..=picks).contains(&evicted),
+                "expected {minimum}..={picks} evictions, got {stats:?}"
+            );
+        }
+    }
+}
+
+pub(crate) struct ScriptedPolicy {
+    spill: SpillMode,
     sizes: TierSizes,
     script: ByteScript,
     pickable: Arc<PickableChunks>,
 }
 
+// Retirement ends a version's lifetime. Each ID can leave a full tier at retirement.
+// A returned victim repeats its admission, so only distinct block indices count.
 #[derive(Default)]
-pub(super) struct PickableChunks {
+struct VersionAdmissions {
+    memory: BTreeSet<u32>,
+    disk: BTreeSet<u32>,
+    left_memory: BTreeSet<u32>,
+    disk_reads: BTreeSet<u32>,
+}
+
+impl VersionAdmissions {
+    fn minimum_evictions(&self, stats: CacheStats) -> u64 {
+        let memory =
+            (self.memory.len() as u64).saturating_sub(stats.memory_capacity_bytes() / BLOCK_SIZE);
+        // A promotion or failed read can remove a disk block without a counted eviction.
+        let unread = self.disk.difference(&self.disk_reads).count() as u64;
+        let disk = unread.saturating_sub(stats.disk_capacity_bytes() / BLOCK_SIZE);
+        // A known memory departure can also explain one admission beyond capacity.
+        memory.max(self.left_memory.len() as u64) + disk
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct PickableChunks {
+    versions: Mutex<BTreeMap<FileVersionId, VersionAdmissions>>,
+    disk_admitted: std::sync::Condvar,
+    kept_reads: AtomicU64,
+    picks: AtomicU64,
     memory: Mutex<BTreeSet<u32>>,
     disk: Mutex<BTreeSet<u32>>,
+}
+
+#[allow(dead_code, reason = "Only the remote properties use these probes.")]
+impl PickableChunks {
+    pub(crate) fn wait_for_disk_blocks(&self, count: usize) {
+        let (versions, _) = self
+            .disk_admitted
+            .wait_timeout_while(
+                self.versions.lock().unwrap(),
+                std::time::Duration::from_secs(5),
+                |versions| !versions.values().any(|v| v.disk.len() >= count),
+            )
+            .unwrap();
+        assert!(
+            versions.values().any(|v| v.disk.len() >= count),
+            "expected {count} disk admissions"
+        );
+    }
+
+    pub(crate) fn check_single_pass(&self, stats: CacheStats) {
+        let versions = self.versions.lock().unwrap();
+        assert_eq!(versions.len(), 1);
+        let version = versions.values().next().unwrap();
+        assert!(version.disk_reads.is_empty());
+        let admissions = (version.memory.len() + version.disk.len()) as u64;
+        let resident = (stats.memory_used_bytes() + stats.disk_used_bytes()) / BLOCK_SIZE;
+        assert!(stats.evicted_blocks() > 0, "{stats:?}");
+        assert_eq!(stats.evicted_blocks() + resident, admissions, "{stats:?}");
+    }
+
+    pub(crate) fn kept_reads(&self) -> u64 {
+        self.kept_reads.load(Ordering::Relaxed)
+    }
 }
 
 impl PickableChunks {
@@ -45,8 +176,14 @@ impl PickableChunks {
 }
 
 impl ScriptedPolicy {
-    pub(super) fn new(sizes: TierSizes, script: Vec<u8>, pickable: Arc<PickableChunks>) -> Self {
+    pub(crate) fn new(
+        sizes: TierSizes,
+        script: Vec<u8>,
+        pickable: Arc<PickableChunks>,
+        spill: SpillMode,
+    ) -> Self {
         Self {
+            spill,
             sizes,
             script: ByteScript::new(script),
             pickable,
@@ -84,6 +221,9 @@ impl ScriptedPolicy {
                 .checked_rem(count)
                 .map_or(0, |extra| 1 + extra),
         };
+        self.pickable
+            .picks
+            .fetch_add(wanted as u64, Ordering::Release);
         (0..wanted)
             .map(|_| {
                 let byte = self.next_byte();
@@ -116,8 +256,17 @@ impl PlacementPolicy for ScriptedPolicy {
         self.heard(Tier::Memory, chunk);
     }
 
-    fn on_disk_hit(&self, chunk: ChunkId, _read: &BlockRead<'_>) -> DiskHit {
+    fn on_disk_hit(&self, chunk: ChunkId, read: &BlockRead<'_>) -> DiskHit {
         self.heard(Tier::Disk, chunk);
+        let block = read.block();
+        self.pickable
+            .versions
+            .lock()
+            .unwrap()
+            .entry(block.file_version())
+            .or_default()
+            .disk_reads
+            .insert(block.index());
         if self.next_byte().is_multiple_of(2) {
             DiskHit::Stay
         } else {
@@ -126,16 +275,37 @@ impl PlacementPolicy for ScriptedPolicy {
     }
 
     fn on_remote_read(&self, _read: &BlockRead<'_>) -> Admit {
-        self.next_admit()
+        let admit = self.next_admit();
+        if admit != Admit::Bypass {
+            self.pickable.kept_reads.fetch_add(1, Ordering::Relaxed);
+        }
+        admit
     }
 
     fn on_write(&self, _write: &BlockWrite<'_>) -> Admit {
         self.next_admit()
     }
 
-    fn on_admit(&self, tier: Tier, chunk: ChunkId, _block: BlockKey) {
+    fn on_admit(&self, tier: Tier, chunk: ChunkId, block: BlockKey) {
         self.heard(tier, chunk);
         self.pickable.of(tier).insert(chunk.index());
+        let mut versions = self.pickable.versions.lock().unwrap();
+        let version = versions.entry(block.file_version()).or_default();
+        let index = block.index();
+        match tier {
+            Tier::Memory => {
+                version.memory.insert(index);
+            }
+            Tier::Disk => {
+                // Only a later disk admission proves that the block left memory.
+                // A disk read can race this callback and promote the block first.
+                if version.memory.contains(&index) && !version.disk_reads.contains(&index) {
+                    version.left_memory.insert(index);
+                }
+                version.disk.insert(index);
+                self.pickable.disk_admitted.notify_all();
+            }
+        }
     }
 
     fn pick_memory_victims(&self, count: usize) -> Vec<MemoryVictim> {
@@ -157,7 +327,12 @@ impl PlacementPolicy for ScriptedPolicy {
     }
 
     fn spill_to_disk_when_memory_full(&self) -> bool {
-        self.sizes.disk_chunks().is_some() && self.next_byte().is_multiple_of(2)
+        self.sizes.disk_chunks().is_some()
+            && match self.spill {
+                SpillMode::Never => false,
+                SpillMode::WhenDiskAvailable => true,
+                SpillMode::Scripted => self.next_byte().is_multiple_of(2),
+            }
     }
 }
 

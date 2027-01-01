@@ -8,7 +8,7 @@
 mod race_store;
 mod races;
 pub(super) mod script;
-mod scripted_policies;
+pub(super) mod scripted_policies;
 
 use std::collections::BTreeSet;
 use std::marker::PhantomData;
@@ -35,13 +35,16 @@ pub(super) use race_store::PathReadResult;
 use race_store::RaceStore;
 use race_store::StoreAdapter;
 pub(super) use race_store::WriteIdentity;
+use scripted_policies::CacheCounters;
 use scripted_policies::PickableChunks;
 use scripted_policies::ScriptedPolicy;
 use scripted_policies::ScriptedReads;
+use scripted_policies::SpillMode;
 use t4::FileHandle;
 use t4::T4Caching;
 use t4::T4CachingBuilder;
 use t4::policy::ChunkId;
+use t4::policy::FetchRuns;
 use t4::policy::Tier;
 use t4_models::BLOCK_SIZE;
 use t4_models::ByteRange;
@@ -120,6 +123,7 @@ pub(super) struct EquivalenceHarness<I: CacheInspector> {
     store: Arc<RaceStore>,
     cache: Option<T4Caching>,
     model: ReferenceStore,
+    counters: Arc<CacheCounters>,
     pickable: Option<Arc<PickableChunks>>,
     pinned: Vec<PinnedHandle>,
     short_reads: Vec<Bytes>,
@@ -166,6 +170,7 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
             store: Arc::new(RaceStore::default()),
             cache: None,
             model: ReferenceStore::with_log_slot(scenario.config().disk_files().primary()),
+            counters: Arc::default(),
             pickable: None,
             pinned: Vec::new(),
             short_reads: Vec::new(),
@@ -236,17 +241,26 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
             }
         }
 
-        if let ReadsChoice::Scripted(script) = config.reads() {
-            builder = builder.with_read_policy(ScriptedReads::new(script.clone()));
-        }
+        self.counters = Arc::default();
+        builder = match config.reads() {
+            ReadsChoice::Default => builder.with_read_policy(
+                self.store
+                    .record_reads(FetchRuns::default(), &self.counters),
+            ),
+            ReadsChoice::Scripted(script) => builder.with_read_policy(
+                self.store
+                    .record_reads(ScriptedReads::new(script.clone()), &self.counters),
+            ),
+        };
         let (builder, pickable) = match config.policy() {
             PolicyChoice::Clock => (builder, None),
             PolicyChoice::Scripted(script) => {
                 let script = script.clone();
                 let pickable = Arc::new(PickableChunks::default());
                 let shared = Arc::clone(&pickable);
-                let builder = builder
-                    .with_placement_policy(move |sizes| ScriptedPolicy::new(sizes, script, shared));
+                let builder = builder.with_placement_policy(move |sizes| {
+                    ScriptedPolicy::new(sizes, script, shared, SpillMode::Scripted)
+                });
                 (builder, Some(pickable))
             }
         };
@@ -269,7 +283,13 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
         if let Some(in_use) = self.at_rest(operation) {
             self.check_policy_can_pick(&in_use, operation);
         }
+        self.check_counters();
         self.short_reads.clear();
+    }
+
+    fn check_counters(&self) {
+        self.counters
+            .check(|| self.cache().stats(), self.pickable.as_deref());
     }
 
     pub(super) async fn run(&mut self, operations: &[Op]) {
@@ -307,8 +327,10 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
     ) {
         let mut harness = Self::unbuilt(scenario, writes);
         let dir = harness.dir.as_ref().unwrap().path();
-        let build = || {
+        let counters = [Arc::default(), Arc::default()];
+        let build = |counter| {
             let mut builder = T4Caching::builder(Arc::<RaceStore>::clone(&harness.store))
+                .with_read_policy(harness.store.record_reads(FetchRuns::default(), counter))
                 .with_bypass_below(scenario.config().bypass_below())
                 .with_memory_capacity(16 * BLOCK_SIZE)
                 .with_zero_copy_min_bytes(scenario.config().zero_copy_min_bytes())
@@ -322,8 +344,14 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
             }
             builder.build().unwrap()
         };
-        let roles = [build(), build()];
+        let roles = [build(&counters[0]), build(&counters[1])];
+        let check_counters = || {
+            for (counter, cache) in counters.iter().zip(&roles) {
+                counter.check(|| cache.stats(), None);
+            }
+        };
         for (step, op) in operations.iter().enumerate() {
+            check_counters();
             let writer = step % 2;
             harness.cache = Some(roles[writer].clone());
             let script::Op::Store(op) = op else {
@@ -418,6 +446,7 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
             }
             harness.check_short_reads(&roles[0], op);
         }
+        check_counters();
         roles[1].shutdown().await.unwrap();
         roles[0].shutdown().await.unwrap();
     }
@@ -583,6 +612,10 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
             && got.e_tag == expected.e_tag
         {
             assert!(got.last_modified <= expected.last_modified);
+            assert!(
+                self.store.committed_time(got),
+                "unknown time for content tag: {got:?}"
+            );
             assert_eq!(
                 (got.location.as_ref(), got.size, &got.e_tag, &got.version),
                 (
@@ -746,6 +779,7 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
             PageAlignment::assert_offset(&bytes, start, "warm replay");
             assert_eq!(bytes, expected);
         }
+        self.check_counters();
         self.cache = None;
         let dir = self.dir.as_ref().unwrap().path();
         let mut builder = T4Caching::builder(Arc::<RaceStore>::clone(&self.store))
@@ -787,6 +821,7 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
             self.conditional(file, &ByteRange::Full, false, false, true)
                 .await;
         }
+        self.check_counters();
         self.pinned.clear();
         self.cache = None;
         if let Some(on) = on {

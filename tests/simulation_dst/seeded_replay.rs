@@ -164,6 +164,7 @@ struct ReplayTranscript {
     log_appends: u64,
     bytes_read: u64,
     bytes_written: u64,
+    bytes_before_faults: u64,
     boot_id: String,
     now: Duration,
     log_bytes: Vec<u8>,
@@ -217,6 +218,7 @@ impl ReplayTranscript {
         let build = || {
             let builder = RemoteCache::builder(Arc::<ReplayStore>::clone(&replay))
                 .with_memory_capacity(memory_blocks * BLOCK)
+                .with_direct_io(seed & 2 != 0)
                 .with_disk_file("nvme0.cache", 2 * BLOCK)
                 .with_disk_file("nvme1.cache", 2 * BLOCK)
                 .with_log_file("t4.log")
@@ -403,6 +405,7 @@ impl ReplayTranscript {
         // Each queued fault affects one append. Unused faults survive a crash
         // or reboot, so use the absolute append index across cache lifetimes.
         let mut faults = Vec::<u64>::new();
+        let bytes_before_faults = sim.io_stats().bytes_written();
         let shutdown = |cache: &RemoteCache, fault_at: Option<u64>| {
             let result = exec.drive(cache.shutdown());
             if fault_at.is_some_and(|at| sim.io_stats().log_appends() > at) {
@@ -498,10 +501,12 @@ impl ReplayTranscript {
                         sim.short_read_next_chunk(256);
                     }
                 }
-                8 => {
-                    // Inject a one-shot chunk write EIO.
-                    sim.fail_next_chunk_write(io::ErrorKind::Other);
-                }
+                8 => match (op / 14) % 4 {
+                    0 => sim.fail_next_chunk_write(io::ErrorKind::Other),
+                    1 => sim.short_write_next_chunk(0),
+                    2 => sim.short_write_next_chunk(137),
+                    _ => sim.short_write_next_chunk(4096),
+                },
                 9 => {
                     let next = sim.io_stats().log_appends();
                     faults.push(faults.last().map_or(next, |last| next.max(last + 1)));
@@ -512,7 +517,13 @@ impl ReplayTranscript {
                     }
                 }
                 10 => {
-                    // Advance virtual clock and step background work.
+                    // Cross the reserve and carry the override through crashes and reboots.
+                    // Keep room for log appends so only the explicit log faults can fail them.
+                    sim.set_free_space(match (op / 14) % 3 {
+                        0 => Some(2 * BLOCK),
+                        1 => Some(80 * BLOCK),
+                        _ => None,
+                    });
                     sim.advance_time(Duration::from_millis(u64::from(op) + 1));
                     let _ = sim.run_until_idle();
                 }
@@ -560,6 +571,7 @@ impl ReplayTranscript {
             }
         }
 
+        sim.set_free_space(None);
         drop((handles, dead_caches));
         // Final shutdown + restart pass verifying every active path/version remains readable.
         shutdown(&cache, faults.first().copied());
@@ -597,6 +609,7 @@ impl ReplayTranscript {
             log_appends: stats.log_appends(),
             bytes_read: stats.bytes_read(),
             bytes_written: stats.bytes_written(),
+            bytes_before_faults,
             boot_id: sim.boot_id(),
             now: sim.now(),
             log_bytes: sim.read_file("t4.log").unwrap_or_default(),
@@ -630,6 +643,7 @@ fn seeded_replay_is_bit_for_bit_deterministic_across_seeded_workloads() {
 
     let mut total_chunk_writes = 0u64;
     let mut total_failed_chunk_writes = 0u64;
+    let mut partial_write = false;
     let mut total_chunk_reads = 0u64;
     let mut total_log_appends = 0u64;
     let mut total_v2_reads = 0usize;
@@ -651,6 +665,8 @@ fn seeded_replay_is_bit_for_bit_deterministic_across_seeded_workloads() {
         );
         total_chunk_writes += first.chunk_writes;
         total_failed_chunk_writes += first.failed_chunk_writes;
+        // Only full blocks follow the small warm-up probes. EIO and zero-byte writes add no bytes.
+        partial_write |= !(first.bytes_written - first.bytes_before_faults).is_multiple_of(BLOCK);
         total_chunk_reads += first.chunk_reads;
         total_log_appends += first.log_appends;
         total_v2_reads += first.v2_reads;
@@ -658,6 +674,10 @@ fn seeded_replay_is_bit_for_bit_deterministic_across_seeded_workloads() {
 
     if seeds.len() >= SEEDS.len() {
         assert!(total_chunk_writes > 24);
+        assert!(
+            partial_write,
+            "the seeds must trigger a nonzero short write"
+        );
         assert!(
             total_failed_chunk_writes > 0,
             "seeded replay must trigger injected chunk-write faults"

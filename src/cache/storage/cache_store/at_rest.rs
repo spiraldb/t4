@@ -6,8 +6,11 @@ use crate::PAGE_SIZE;
 use crate::PAGE_SIZE_U64;
 use crate::cache::BLOCK_SIZE;
 use crate::cache::BLOCK_SIZE_U64;
+use crate::cache::CacheMode;
+use crate::cache::CacheStats;
 use crate::cache::ChunkId;
 use crate::cache::policy::Tier;
+use crate::cache::stats::NetworkStats;
 use crate::cache::storage::chunks::ChunkAtRestError;
 #[cfg(all(
     feature = "object-store",
@@ -175,7 +178,8 @@ impl ObjectCache {
         if self.tiers.paths.has_provisional_reads() {
             return Err(AtRestError::ProvisionalRead);
         }
-        self.tiers
+        let live = self
+            .tiers
             .paths
             .check_at_rest()
             .map_err(AtRestError::Invariant)?;
@@ -268,10 +272,41 @@ impl ObjectCache {
                 )));
             }
         }
-        #[cfg(any(test, feature = "__fuzz", feature = "simulation"))]
         self.check_policy_occupied_at_rest(&in_use)
             .map_err(AtRestError::Invariant)?;
+        self.check_gauges(&in_use, live)?;
         Ok(in_use)
+    }
+
+    fn check_gauges(&self, in_use: &[(Tier, ChunkId)], live: usize) -> Result<(), AtRestError> {
+        // ObjectCache owns only local counters. Exercise the public conversions too.
+        let stats = CacheStats::new(
+            CacheMode::InProcess,
+            self.stats(),
+            NetworkStats {
+                bytes_in_flight: 0,
+                gets_waiting: 0,
+                remote_gets: 0,
+                remote_bytes_read: 0,
+            },
+        );
+        let memory = in_use
+            .iter()
+            .filter(|(tier, _)| *tier == Tier::Memory)
+            .count();
+        let disk = in_use.len() - memory;
+        // The chunk scan rejects all held readers before this check.
+        if stats.in_flight_blocks() != 0
+            || stats.memory_used_bytes() != memory as u64 * BLOCK_SIZE_U64
+            || stats.disk_used_bytes() != disk as u64 * BLOCK_SIZE_U64
+            || stats.tracked_paths() != live
+            || stats.memory_pinned_bytes() != 0
+        {
+            return Err(AtRestError::Invariant(format!(
+                "at rest expected {memory} memory chunks, {disk} disk chunks, no pins, {live} paths and no claims, got {stats:?}"
+            )));
+        }
+        Ok(())
     }
 
     /// Verifies that every live chunk in `in_use` is marked occupied in `PlacementPolicy` (no
