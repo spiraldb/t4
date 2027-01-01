@@ -291,6 +291,95 @@ fn regression_caller_pins_exhaustion_and_interleaved_reads() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn a_stopped_writer_counts_only_live_queued_victims() {
+    use std::sync::Mutex;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    use t4::ObjectVersion;
+    use t4::policy::Admit;
+    use t4::policy::BlockKey;
+    use t4::policy::BlockRead;
+    use t4::policy::ChunkId;
+    use t4::policy::ClockPolicy;
+    use t4::policy::DiskHit;
+    use t4::policy::MemoryVictim;
+    use t4::policy::PlacementPolicy;
+    use t4::policy::Tier;
+
+    struct PausedWriter {
+        clock: ClockPolicy,
+        entered: mpsc::Sender<()>,
+        release: Mutex<mpsc::Receiver<()>>,
+    }
+
+    const TIMEOUT: Duration = Duration::from_secs(5);
+
+    impl PlacementPolicy for PausedWriter {
+        fn on_memory_hit(&self, _: ChunkId, _: &BlockRead<'_>) {}
+
+        fn on_disk_hit(&self, _: ChunkId, _: &BlockRead<'_>) -> DiskHit {
+            DiskHit::Stay
+        }
+
+        fn on_remote_read(&self, _: &BlockRead<'_>) -> Admit {
+            Admit::Disk
+        }
+
+        fn on_admit(&self, tier: Tier, chunk: ChunkId, block: BlockKey) {
+            if tier == Tier::Disk {
+                self.entered.send(()).unwrap();
+                self.release.lock().unwrap().recv_timeout(TIMEOUT).unwrap();
+                panic!("stop the writer with a queued victim");
+            }
+            self.clock.on_admit(tier, chunk, block);
+        }
+
+        fn pick_memory_victims(&self, count: usize) -> Vec<MemoryVictim> {
+            self.clock.pick_memory_victims(count)
+        }
+
+        fn pick_disk_victims(&self, _: usize) -> Vec<ChunkId> {
+            Vec::new()
+        }
+    }
+
+    for retire in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let source = SingleObjectSource::new(ObjectContent::new(1, 17));
+        let (entered, ready) = mpsc::channel();
+        let (release, wait) = mpsc::channel();
+        let cache = RemoteCache::builder(source)
+            .with_memory_capacity(BLOCK_SIZE)
+            .with_disk_file(dir.path().join("cache"), 2 * BLOCK_SIZE)
+            .with_direct_io(false)
+            .with_queue_depth(1)
+            .with_placement_policy(move |sizes| PausedWriter {
+                clock: ClockPolicy::new(sizes.memory_chunks(), sizes.disk_chunks()),
+                entered,
+                release: Mutex::new(wait),
+            })
+            .build()
+            .unwrap();
+        block_on(cache.open("disk", "v1", 17).read(0..17, None)).unwrap();
+        ready.recv_timeout(TIMEOUT).unwrap();
+        for path in ["victim", "pressure"] {
+            block_on(cache.admit_committed(path, "v1", [Bytes::from_static(b"x")]));
+        }
+        assert_eq!(cache.stats().memory_used_bytes(), BLOCK_SIZE);
+        assert_eq!(cache.stats().evicted_blocks(), 0);
+        if retire {
+            block_on(cache.admit_committed("victim", ObjectVersion::Uncached, []));
+        }
+        release.send(()).unwrap();
+        assert!(block_on(cache.shutdown()).is_err());
+        assert_eq!(cache.stats().memory_used_bytes(), 0);
+        assert_eq!(cache.stats().evicted_blocks(), u64::from(!retire));
+    }
+}
+
 #[cfg(feature = "object-store")]
 #[test]
 fn regression_alternating_v1_v2_path_replacements() {
