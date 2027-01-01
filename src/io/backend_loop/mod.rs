@@ -126,6 +126,10 @@ enum InflightRequestKind {
 }
 
 impl InflightRequest {
+    fn is_cancelled_read(&self) -> bool {
+        matches!(&self.kind, InflightRequestKind::Read { completion, .. } if completion.is_cancelled())
+    }
+
     #[expect(
         clippy::mem_forget,
         reason = "The kernel can still access these buffers after a failed drain."
@@ -611,7 +615,8 @@ impl<D: IoDriver> BackendLoop<D> {
                 continue;
             };
             let request = slot.get_mut();
-            if request.error.is_some() {
+            // The driver no longer owns the buffer after a short read.
+            if request.error.is_some() || request.is_cancelled_read() {
                 self.pending_resubmits.pop_front();
                 if let Some(done) = InflightRequest::finish_op(slot, None) {
                     self.defer_inflight(done);
