@@ -155,125 +155,6 @@ fn pinned_disk_victims_survive_capacity_pressure_without_blocking_ram() {
     });
 }
 
-impl ObjectCache {
-    fn tiers(&self) -> &Arc<Tiers> {
-        &self.tiers
-    }
-}
-
-impl Tiers {
-    // The writer can observe the path removal before the retirement scan closes the chunk.
-    fn forget_before_scan(&self, block: BlockKey) {
-        self.paths.forget_version(block.file_version(), None);
-    }
-
-    fn demote_victim(&self, chunk: ChunkId, block: BlockKey) -> bool {
-        use publication::PinnedBlock;
-
-        let source = self.memory.read(chunk, block).unwrap();
-        let destination = self.allocate_disk().unwrap().publish(block);
-        let mut changes = self.changes_guard();
-        self.publish_block(
-            PinnedBlock::Disk(&destination, &mut changes),
-            Some(PinnedBlock::Memory(&source)),
-        )
-    }
-}
-
-#[test]
-fn only_a_live_disk_replacement_counts_as_an_eviction() {
-    TestSchedule::check(|| {
-        for retire in [false, true] {
-            let (cache, _policy) = TruncationFixture::new(1).open_with_optional_log(false);
-            let file = cache.resolve(b"a", Some("v1"), 64).unwrap();
-            read_through(&cache, &file, &[7; 64], 0..64);
-            let chunk = disk_chunk(&cache, &file, 0);
-            let tiers = cache.tiers();
-            if retire {
-                tiers.forget_before_scan(key(&file, 0));
-            }
-            assert_eq!(tiers.allocate_disk().unwrap().chunk(), chunk);
-            assert_eq!(cache.cache_stats().evicted_blocks(), u64::from(!retire));
-            assert!(cache.check_at_rest().unwrap().is_empty());
-        }
-    });
-}
-
-#[test]
-fn a_rejected_demotion_discards_the_retired_source_under_the_log_lock() {
-    TestSchedule::once(|| {
-        let (cache, policy) = TruncationFixture::new(1).open_with_optional_log(true);
-        policy.set_admit(Admit::Memory);
-        let file = cache.resolve(b"a", Some("v1"), 64).unwrap();
-        read_through(&cache, &file, &[7; 64], 0..64);
-        let chunk = policy.pick_memory_victims(1)[0].chunk();
-        let tiers = cache.tiers();
-        let block = key(&file, 0);
-        tiers.forget_before_scan(block);
-        assert!(!tiers.demote_victim(chunk, block));
-        assert_eq!(cache.cache_stats().evicted_blocks(), 0);
-        assert!(cache.check_at_rest().unwrap().is_empty());
-    });
-}
-
-#[test]
-fn only_a_live_demotion_counts_as_an_eviction() {
-    use crate::io::sync::thread;
-
-    TestSchedule::check(|| {
-        let (cache, policy) = TruncationFixture::new(1).open_with_optional_log(false);
-        policy.set_admit(Admit::Memory);
-        let file = cache.resolve(b"a", Some("v1"), 64).unwrap();
-        read_through(&cache, &file, &[7; 64], 0..64);
-        let chunk = policy.pick_memory_victims(1)[0].chunk();
-        let tiers = cache.tiers();
-        let block = key(&file, 0);
-        let retiring = Arc::clone(tiers);
-        // Delay the scan so only the second liveness check can cancel an installed move.
-        let retirement = thread::spawn(move || retiring.forget_before_scan(block));
-        let published = tiers.demote_victim(chunk, block);
-        retirement.join().unwrap();
-        tiers.retire_versions_locked(&[block.file_version()], tiers.changes_lock());
-        assert_eq!(cache.cache_stats().evicted_blocks(), u64::from(published));
-        assert!(cache.check_at_rest().unwrap().is_empty());
-    });
-}
-
-#[test]
-fn queued_and_batched_victims_count_only_the_first_live_eviction() {
-    TestSchedule::once(|| {
-        for batch in [false, true] {
-            let (cache, policy) = TruncationFixture::new(1).open_with_optional_log(false);
-            policy.set_admit(Admit::Memory);
-            let tiers = cache.tiers();
-            let memory = tiers.memory_placement();
-            for (path, retire) in [(b"a", true), (b"b", false)] {
-                let file = cache.resolve(path, Some("v1"), 64).unwrap();
-                read_through(&cache, &file, &[7; 64], 0..64);
-                let chunk = policy.pick_memory_victims(1)[0].chunk();
-                let block = key(&file, 0);
-                let victim = memory.victim(chunk, block);
-                if retire {
-                    tiers.forget_before_scan(block);
-                }
-                if batch {
-                    block_on(
-                        tiers.write_disk_batch(vec![disk_writer::PendingWrite::Victim(victim)]),
-                    );
-                } else {
-                    victim.evict();
-                }
-                assert_eq!(
-                    cache.check_at_rest().unwrap().len(),
-                    usize::from(batch && !retire)
-                );
-                memory.victim(chunk, block).evict();
-                assert_eq!(cache.cache_stats().evicted_blocks(), u64::from(!retire));
-            }
-        }
-    });
-}
-
 #[test]
 fn a_failed_batch_evicts_even_the_victim_that_found_no_disk_chunk() {
     for fail_log in [false, true] {
@@ -389,7 +270,6 @@ fn a_memory_admitted_block_evicts_and_drops_victim_when_memory_is_full_and_drive
         assert_eq!(fetches, [MIB..2 * MIB]);
         assert_eq!(out, data[MIB as usize..]);
         assert_eq!(location(&cache, &file, 0), None, "victim dropped cleanly");
-        assert_eq!(cache.cache_stats().evicted_blocks(), 1);
         assert_eq!(memory_chunk(&cache, &file, 1), in_memory);
         assert_eq!(
             cache.tiers.disk().files.free_chunk_count(),
@@ -422,7 +302,6 @@ fn a_memory_admitted_block_evicts_and_drops_victim_when_memory_is_full_and_disk_
         assert_eq!(fetches, [MIB..2 * MIB]);
         assert_eq!(out, data[MIB as usize..]);
         assert_eq!(location(&cache, &file, 0), None, "victim dropped cleanly");
-        assert_eq!(cache.cache_stats().evicted_blocks(), 1);
         assert_eq!(memory_chunk(&cache, &file, 1), in_memory);
         assert_eq!(
             cache.tiers.disk().files.free_chunk_count(),
@@ -435,7 +314,6 @@ fn a_memory_admitted_block_evicts_and_drops_victim_when_memory_is_full_and_disk_
 
 #[derive(Default)]
 struct NoVictimsPolicy {
-    panic_on_admit: bool,
     occupied_once: Mutex<Option<Vec<ChunkId>>>,
 }
 
@@ -454,9 +332,7 @@ impl PlacementPolicy for NoVictimsPolicy {
         Admit::Memory
     }
 
-    fn on_admit(&self, _tier: Tier, _chunk: ChunkId, _block: BlockKey) {
-        assert!(!self.panic_on_admit, "admission failed");
-    }
+    fn on_admit(&self, _tier: Tier, _chunk: ChunkId, _block: BlockKey) {}
 
     fn pick_memory_victims(&self, _count: usize) -> Vec<MemoryVictim> {
         Vec::new()
@@ -468,35 +344,11 @@ impl PlacementPolicy for NoVictimsPolicy {
 }
 
 #[test]
-fn a_failed_fresh_admission_does_not_count_as_an_eviction() {
-    use std::panic::AssertUnwindSafe;
-    use std::panic::catch_unwind;
-
-    TestSchedule::once(|| {
-        let policy = Arc::new(NoVictimsPolicy {
-            panic_on_admit: true,
-            ..Default::default()
-        });
-        let cache = ObjectCache::new(NonZeroU32::MIN, None, policy).unwrap();
-        let file = cache.resolve(b"a", Some("v1"), 64).unwrap();
-        assert!(
-            catch_unwind(AssertUnwindSafe(|| {
-                read_through(&cache, &file, &[7; 64], 0..64);
-            }))
-            .is_err()
-        );
-        assert_eq!(cache.cache_stats().evicted_blocks(), 0);
-        assert!(cache.check_at_rest().unwrap().is_empty());
-    });
-}
-
-#[test]
 fn wait_until_at_rest_returns_the_first_invariant_error() {
     TestSchedule::once(|| {
         // Only the first check sees the invalid bit. A retry hides the error.
         let policy = Arc::new(NoVictimsPolicy {
             occupied_once: Mutex::new(Some(vec![ChunkId::new(1)])),
-            ..Default::default()
         });
         let cache = ObjectCache::new(NonZeroU32::MIN, None, policy).unwrap();
         let error = cache

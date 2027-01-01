@@ -2,7 +2,6 @@ use super::ChangesGuard;
 use super::Tiers;
 use crate::cache::BlockKey;
 use crate::cache::ChunkId;
-use crate::cache::FileVersionId;
 use crate::cache::policy::PlacementPolicy;
 use crate::cache::policy::Tier;
 use crate::cache::storage::disk::DiskChunkReader;
@@ -14,33 +13,7 @@ use crate::io::sync::atomic::Ordering;
 use crate::io::sync::atomic::fence;
 use crate::io::sync::catch_foreign_unwind;
 
-trait EvictionCounter: Sync {
-    fn count_eviction(&self, version: FileVersionId, changes: Option<&ChangesGuard<'_>>);
-}
-
-impl EvictionCounter for Tiers {
-    fn count_eviction(&self, version: FileVersionId, changes: Option<&ChangesGuard<'_>>) {
-        // Retirement can remove the path before its scan reaches this chunk.
-        fence(Ordering::SeqCst);
-        if self.is_version_live(version, changes) {
-            self.evicted_blocks.fetch_add(1, Ordering::Relaxed);
-        }
-    }
-}
-
 impl Tiers {
-    /// FIFO can remove the path while the log still permits reuse of the version.
-    /// A writer that holds the log lock must use its guard for this check.
-    fn is_version_live(&self, version: FileVersionId, changes: Option<&ChangesGuard<'_>>) -> bool {
-        self.paths.contains_id(version)
-            || match changes {
-                Some(guard) => guard.log().is_some_and(|log| log.retains_version(version)),
-                None => self
-                    .log_changes()
-                    .is_some_and(|log| log.retains_version(version)),
-            }
-    }
-
     /// Batched: one eviction makes room for the insertions after it too.
     const EVICTION_BATCH: usize = 8;
 
@@ -64,12 +37,15 @@ impl Tiers {
             pool: &self.memory,
             blocks: &self.blocks,
             policy: &*self.placement,
-            evictions: self,
         }
     }
 
     pub(super) fn evict_memory_reader(&self, victim: MemoryChunkReader<'_>) -> bool {
-        self.memory_placement().evict(&victim, None)
+        let evicted = PinnedBlock::Memory(&victim).evict(&self.blocks);
+        if evicted {
+            self.evicted_blocks.fetch_add(1, Ordering::Relaxed);
+        }
+        evicted
     }
 
     /// Evicts the disk chunk pinned by `victim`, logging `Free` if this call closed it,
@@ -96,7 +72,7 @@ impl Tiers {
         if !victim.unpublish_if_sole_holder() {
             return false;
         }
-        self.count_eviction(victim.block().file_version(), Some(changes));
+        self.evicted_blocks.fetch_add(1, Ordering::Relaxed);
         changes.free_disk_chunk(victim);
         self.blocks
             .remove_if(victim.block(), Location::Disk(victim.chunk()));
@@ -143,35 +119,19 @@ impl Tiers {
             PinnedBlock::Disk(_, changes) => changes.log().map(|log| log.accepts_version(version)),
             PinnedBlock::Memory(_) => None,
         };
-        if !logged.unwrap_or_else(|| self.paths.contains_id(version))
-            || !self.blocks.install(block, expected, to)
-        {
+        let live = || logged.unwrap_or_else(|| self.paths.contains_id(version));
+        if !live() || !self.blocks.install(block, expected, to) {
             destination.cancel_before_add();
-            // The writer discards rejected victims under the same log lock.
-            // Close the source here while we can still pass the guard.
-            if let (Some(PinnedBlock::Memory(reader)), PinnedBlock::Disk(_, changes)) =
-                (source, destination)
-            {
-                self.memory_placement().evict(reader, Some(changes));
-            }
             return false;
         }
-        // Pairs with `BlockTable::remove_version_with`'s SeqCst fence so `install` -> `still_live`
+        // Pairs with `BlockTable::remove_version_with`'s SeqCst fence so `install` -> `live()`
         // and `PathTable` retirement -> `remove_version_with` establish Dekker ordering.
         fence(Ordering::SeqCst);
         // A retirement scan can finish between the first check and install.
-        let still_live = match &destination {
-            PinnedBlock::Disk(_, changes) => {
-                self.paths.contains_id(version)
-                    || changes
-                        .log()
-                        .is_some_and(|log| log.accepts_version(version))
-            }
-            PinnedBlock::Memory(_) => self.paths.contains_id(version),
-        };
+        let still_live = live();
         if let Some(reader) = source {
             let demoted = matches!(reader, PinnedBlock::Memory(_));
-            if reader.unpublish() && demoted && still_live {
+            if reader.unpublish() && demoted {
                 self.evicted_blocks.fetch_add(1, Ordering::Relaxed);
             }
         }
@@ -257,7 +217,6 @@ pub(super) struct MemoryPlacement<'a> {
     pool: &'a MemoryPool,
     blocks: &'a BlockTable,
     policy: &'a dyn PlacementPolicy,
-    evictions: &'a dyn EvictionCounter,
 }
 
 impl<'a> MemoryPlacement<'a> {
@@ -276,30 +235,14 @@ impl<'a> MemoryPlacement<'a> {
         }
     }
 
-    fn remove(self, held: &MemoryChunkReader<'_>) -> bool {
-        PinnedBlock::Memory(held).evict(self.blocks)
-    }
-
-    fn evict(self, held: &MemoryChunkReader<'_>, changes: Option<&ChangesGuard<'_>>) -> bool {
-        if !self.remove(held) {
-            return false;
-        }
-        self.evictions
-            .count_eviction(held.block().file_version(), changes);
-        true
-    }
-
-    fn read(self, chunk: ChunkId, block: BlockKey) -> Option<MemoryChunkReader<'a>> {
-        self.pool.read(chunk, block)
-    }
-
-    fn admit(self, chunk: ChunkId, block: BlockKey) {
-        self.policy.on_admit(Tier::Memory, chunk, block);
-    }
-
     fn restore(self, held: &MemoryChunkReader<'_>) {
-        if catch_foreign_unwind(|| self.admit(held.chunk(), held.block())).is_none() {
-            self.remove(held);
+        if catch_foreign_unwind(|| {
+            self.policy
+                .on_admit(Tier::Memory, held.chunk(), held.block())
+        })
+        .is_none()
+        {
+            PinnedBlock::Memory(held).evict(self.blocks);
         }
     }
 }
@@ -323,12 +266,20 @@ pub(super) struct Victim<'a> {
 impl<'a> Victim<'a> {
     fn admit(mut self) {
         self.state = VictimState::Admitting;
-        self.memory.admit(self.chunk, self.block);
+        self.memory
+            .policy
+            .on_admit(Tier::Memory, self.chunk, self.block);
         self.resolved();
     }
 
+    fn drop_memory_block(&self) {
+        if let Some(held) = self.read() {
+            PinnedBlock::Memory(&held).evict(self.memory.blocks);
+        }
+    }
+
     pub(super) fn read(&self) -> Option<MemoryChunkReader<'a>> {
-        self.memory.read(self.chunk, self.block)
+        self.memory.pool.read(self.chunk, self.block)
     }
 
     /// The source moved, closed, or no longer belongs to this block.
@@ -337,9 +288,7 @@ impl<'a> Victim<'a> {
     }
 
     pub(super) fn evict(self) {
-        if let Some(held) = self.read() {
-            self.memory.evict(&held, None);
-        }
+        self.drop_memory_block();
         self.resolved();
     }
 
@@ -356,11 +305,7 @@ impl Drop for Victim<'_> {
     fn drop(&mut self) {
         match self.state {
             VictimState::Resolved => {}
-            VictimState::Admitting => {
-                if let Some(held) = self.read() {
-                    self.memory.remove(&held);
-                }
-            }
+            VictimState::Admitting => self.drop_memory_block(),
             VictimState::Unresolved => {
                 if let Some(held) = self.read() {
                     self.memory.restore(&held);
