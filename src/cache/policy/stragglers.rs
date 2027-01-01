@@ -452,8 +452,13 @@ mod tests {
 
     #[test]
     fn arbtest_trigger_is_monotonic_in_size_and_isolates_small_transfer_rates() {
-        TestSchedule::once(|| {
-            arbtest::arbtest(|u| {
+        use arbtest::arbitrary;
+
+        if TestSchedule::concurrent_only() {
+            return;
+        }
+        arbtest::arbtest(|u| {
+            fn check_case(u: &mut arbitrary::Unstructured<'_>) -> arbitrary::Result<()> {
                 let quantile = f64::from(u.int_in_range(1u8..=99)?) / 100.0;
                 let policy = RaceStragglers::at(quantile);
                 let fast_small_only = RaceStragglers::at(quantile);
@@ -519,13 +524,13 @@ mod tests {
                     let small_bytes = if is_large { 4096 } else { bytes };
                     fast_small_only.on_io(&landed_get(small_bytes, fast_ttfb, fast_ttfb));
 
-                    let a = u.int_in_range(0u64..=16 * BLOCK_SIZE_U64)?;
-                    let b = u.int_in_range(a..=16 * BLOCK_SIZE_U64)?;
+                    let smaller = u.int_in_range(0u64..=16 * BLOCK_SIZE_U64)?;
+                    let larger = u.int_in_range(smaller..=16 * BLOCK_SIZE_U64)?;
                     assert!(
-                        policy.trigger_for(a) <= policy.trigger_for(b),
-                        "non-monotonic trigger: {a} -> {:?} > {b} -> {:?}",
-                        policy.trigger_for(a),
-                        policy.trigger_for(b),
+                        policy.trigger_for(smaller) <= policy.trigger_for(larger),
+                        "non-monotonic trigger: {smaller} -> {:?} > {larger} -> {:?}",
+                        policy.trigger_for(smaller),
+                        policy.trigger_for(larger),
                     );
                     assert!(
                         fast_small_only.trigger_for(4 * BLOCK_SIZE_U64) >= RaceStragglers::START,
@@ -533,9 +538,21 @@ mod tests {
                     );
                 }
                 Ok(())
-            })
-            .budget_ms(200)
-            .run();
-        });
+            }
+
+            // Each case gets its own Shuttle step budget and the original arbtest input.
+            use std::sync::Arc as StdArc;
+            use std::sync::Mutex as StdMutex;
+
+            let input = u.bytes(u.len())?.to_vec();
+            let result = StdArc::new(StdMutex::new(Ok(())));
+            let out = StdArc::clone(&result);
+            TestSchedule::once(move || {
+                *out.lock().unwrap() = check_case(&mut arbitrary::Unstructured::new(&input));
+            });
+            *result.lock().unwrap()
+        })
+        .budget_ms(200)
+        .run();
     }
 }

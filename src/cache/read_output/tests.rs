@@ -345,6 +345,26 @@ fn incomplete_fills_are_rejected_in_all_builds() {
     });
 }
 
+// The schedule needs owned input. Preserve the bytes so that each arbtest seed replays.
+pub(super) struct ScheduledCase(
+    pub(super) fn(&mut arbitrary::Unstructured<'_>) -> arbitrary::Result<()>,
+);
+
+impl ScheduledCase {
+    pub(super) fn run(&self, u: &mut arbitrary::Unstructured<'_>) -> arbitrary::Result<()> {
+        use std::sync::Mutex as StdMutex;
+
+        let check = self.0;
+        let input = u.bytes(u.len())?.to_vec();
+        let result = Arc::new(StdMutex::new(Ok(())));
+        let out = Arc::clone(&result);
+        TestSchedule::once(move || {
+            *out.lock().unwrap() = check(&mut arbitrary::Unstructured::new(&input));
+        });
+        *result.lock().unwrap()
+    }
+}
+
 pub(super) fn check_padded_len_and_pages_over(
     u: &mut arbitrary::Unstructured<'_>,
 ) -> arbitrary::Result<()> {
@@ -525,18 +545,19 @@ pub(super) fn check_fragmented_copy_in_and_lend_fills(
 
 #[test]
 fn seeded_properties_hold_without_host_clock() {
-    TestSchedule::once(|| {
-        for seed in [
-            0x5eed_0001_0000_0100,
-            0x5eed_0002_0000_0200,
-            0x5eed_0003_0000_0400,
-        ] {
-            arbtest::arbtest(check_padded_len_and_pages_over)
-                .budget_ms(1)
-                .seed(seed);
-            arbtest::arbtest(check_fragmented_copy_in_and_lend_fills)
-                .budget_ms(1)
-                .seed(seed);
-        }
-    });
+    if TestSchedule::concurrent_only() {
+        return;
+    }
+    for seed in [
+        0x5eed_0001_0000_0100,
+        0x5eed_0002_0000_0200,
+        0x5eed_0003_0000_0400,
+    ] {
+        arbtest::arbtest(|u| ScheduledCase(check_padded_len_and_pages_over).run(u))
+            .budget_ms(1)
+            .seed(seed);
+        arbtest::arbtest(|u| ScheduledCase(check_fragmented_copy_in_and_lend_fills).run(u))
+            .budget_ms(1)
+            .seed(seed);
+    }
 }
