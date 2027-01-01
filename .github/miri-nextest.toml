@@ -12,12 +12,13 @@ package(t4) & (
     test(/^cache::bounded_path_map::tests::/)
   | test(/^cache::read_output::tests::/)
   | test(/^cache::storage::cache_store::disk_writer::landed_block::tests::/)
-  | test(/^cache::storage::chunks::chunk_table::tests::concurrent_pins_and_owned_holds_delay_reuse$/)
+  | test(/^cache::storage::chunks::chunk_table::tests::/)
   | test(/^cache::storage::chunks::free_chunks::tests::masked_allocation_resumes_at_the_selected_word_after_restore$/)
   | test(/^cache::storage::chunks::free_chunks::tests::allocate_masked_gates_skip_mask_reads$/)
   | test(/^cache::storage::in_flight::tests::waker_slots_/)
   | test(/^cache::storage::in_flight::tests::panicking_waker_/)
   | test(/^cache::storage::in_flight::tests::dropped_fetch_wait_/)
+  | test(/^cache::storage::memory::caller_pins::stripe_word_tests::/)
   | test(/^cache::storage::memory::caller_pins::tests::/)
   | test(/^cache::storage::memory::tests::/)
   | test(/^cache::storage::persistence::log::tests::miri_/)
@@ -40,7 +41,8 @@ package(t4) & (
 [profile.simulation]
 default-filter = """
 package(t4) & (
-    test(/^io::file_system::simulated::tests::/)
+    test(/^io::backend_loop::scripted_tests::/)
+  | test(/^io::file_system::simulated::tests::/)
   | test(/^sim::driver::tests::/)
 )
 """

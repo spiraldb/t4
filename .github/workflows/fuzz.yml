@@ -123,14 +123,12 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
 
       - name: Install Nix
-        uses: DeterminateSystems/nix-installer-action@3138316df39ed29be04236d7ffc686fa525866aa  # v23
-        with:
-          source-tag: v3.24.5
+        uses: ./.github/actions/nix
 
       - name: Build DST, property, and chaos harnesses
         run: |
-          nix develop -c cargo test --locked --release -p t4 --features simulation,__fuzz --test properties --test simulation_dst --no-run
-          nix develop -c cargo test --locked --release -p t4 --features __fuzz --lib --no-run
+          nix develop .#ci -c cargo test --locked --release -p t4 --features simulation,__fuzz --test properties --test simulation_dst --no-run
+          nix develop .#ci -c cargo test --locked --release -p t4 --features __fuzz --lib --no-run
 
       - name: Run simulation DST sweep
         env:
@@ -139,7 +137,7 @@ jobs:
           dst_seed=0x$(od -An -N8 -tx8 /dev/urandom | tr -d " ")
           echo "T4_DST_SEED_START=$dst_seed T4_DST_SEED_COUNT=$T4_DST_SEED_COUNT"
           if ! T4_DST_SEED_START="$dst_seed" \
-            nix develop -c cargo test --locked --release -p t4 --features simulation,__fuzz --test simulation_dst; then
+            nix develop .#ci -c cargo test --locked --release -p t4 --features simulation,__fuzz --test simulation_dst; then
             echo "::error::simulation_dst failed on T4_DST_SEED_START=$dst_seed T4_DST_SEED_COUNT=$T4_DST_SEED_COUNT"
             exit 1
           fi
@@ -147,7 +145,7 @@ jobs:
       - name: Run extended property-test sweep
         env:
           ARBTEST_BUDGET_MS: "30000"
-        run: nix develop -c cargo test --locked --release -p t4 --features simulation,__fuzz --test properties
+        run: nix develop .#ci -c cargo test --locked --release -p t4 --features simulation,__fuzz --test properties
 
       - name: Run 32-seed chaos linearizability sweep
         run: |
@@ -155,7 +153,7 @@ jobs:
           chaos_seed=0x$(od -An -N8 -tx8 /dev/urandom | tr -d " ")
           echo "T4_CHAOS_WORKLOAD_SEEDS=${chaos_seed}+32"
           if ! T4_CHAOS_WORKLOAD_SEEDS="${chaos_seed}+32" \
-            nix develop -c cargo test --locked --release -p t4 --features __fuzz --lib cache::t4_caching::tests::chaos_linearizability::chaos_multi_actor_linearizability |
+            nix develop .#ci -c cargo test --locked --release -p t4 --features __fuzz --lib cache::t4_caching::tests::chaos_linearizability::chaos_multi_actor_linearizability |
             tee "$RUNNER_TEMP/chaos.log" ||
             ! grep -Eq '^test result: ok\. [1-9][0-9]* passed;' "$RUNNER_TEMP/chaos.log"; then
             echo "::error::chaos_linearizability failed on T4_CHAOS_WORKLOAD_SEEDS=${chaos_seed}+32"
@@ -175,16 +173,14 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
 
       - name: Install Nix
-        uses: DeterminateSystems/nix-installer-action@3138316df39ed29be04236d7ffc686fa525866aa  # v23
-        with:
-          source-tag: v3.24.5
+        uses: ./.github/actions/nix
 
       - name: Build
-        run: nix develop -c cargo test --locked --release -p t4 --features shuttle --lib --no-run
+        run: nix develop .#ci -c cargo test --locked --release -p t4 --features shuttle --lib --no-run
 
       - name: Seeded shuttle tests on fresh seeds for 25 minutes
         run: |
-          nix develop -c bash -o pipefail -c '
+          nix develop .#ci -c bash -o pipefail -c '
             unset T4_SHUTTLE_CONCURRENT_ONLY
             end=$((SECONDS + 1500))
             while [ "$SECONDS" -lt "$end" ]; do
@@ -212,12 +208,10 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
 
       - name: Install Nix
-        uses: DeterminateSystems/nix-installer-action@3138316df39ed29be04236d7ffc686fa525866aa  # v23
-        with:
-          source-tag: v3.24.5
+        uses: ./.github/actions/nix
 
       - name: Build
-        run: nix develop -c cargo test --locked --release -p t4-ephyra --no-run
+        run: nix develop .#ci -c cargo test --locked --release -p t4-ephyra --no-run
 
       - name: Every ephyra test on a fresh seed for 25 minutes
         env:
@@ -228,7 +222,7 @@ jobs:
         run: |
           export EPHYRA_SEED=$(od -An -N8 -tu8 /dev/urandom | tr -d ' ')
           echo "EPHYRA_SEED=$EPHYRA_SEED"
-          nix develop -c cargo test --locked --release -p t4-ephyra
+          nix develop .#ci -c cargo test --locked --release -p t4-ephyra
 
       - name: Upload ephyra regressions
         if: failure()

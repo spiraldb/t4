@@ -171,11 +171,17 @@ jobs:
           cargo check --locked -p t4 --lib --no-default-features
           cargo check --locked -p t4 --lib
           cargo check --locked -p t4 --lib --no-default-features --features simulation
+          cargo check --locked -p t4 --lib --features simulation
+          cargo check --locked -p t4 --lib --no-default-features --features object-store
+          cargo check --locked -p t4 --lib --no-default-features --features io-uring
 
       - name: Install pinned stable Rust toolchain
         uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31  # master
         with:
           toolchain: "1.100.1"
+
+      - name: Check dependency advisories
+        run: nix develop .#ci -c cargo deny --config deny.toml --exclude-dev check -A advisory-not-detected advisories
 
       - name: Stamp crate version
         env:

@@ -13,6 +13,7 @@ exclude = [
     "/.deslop-please.allow",
     "/.envrc",
     "/.github",
+    "/.gitignore",
     "/.yamllint.yaml",
     "/AGENTS.md",
     "/_typos.toml",
@@ -102,6 +103,9 @@ verify = true
 
 [lints]
 workspace = true
+
+[workspace.lints.rustdoc]
+broken_intra_doc_links = "deny"
 
 [workspace.lints.rust]
 let_underscore_drop = "deny"
