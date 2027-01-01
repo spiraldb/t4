@@ -204,3 +204,49 @@ fn non_unix_builder_rejects_disk_and_log_files() {
         .unwrap_err();
     assert!(matches!(log_err, Error::InvalidArgument(_)), "{log_err:?}");
 }
+
+#[test]
+fn stats_count_whole_chunks_and_distinct_caller_pins() {
+    pollster::block_on(async {
+        let source = MemorySource::new(Bytes::from(vec![7; 3 * BLOCK as usize]));
+        let cache = RemoteCache::builder(source)
+            .with_memory_capacity(2 * BLOCK)
+            .with_max_tracked_paths(3)
+            .build()
+            .unwrap();
+        let empty: t4::CacheStats = cache.stats();
+        assert_eq!(empty.mode(), t4::CacheMode::InProcess);
+        assert_eq!(empty.memory_capacity_bytes(), 2 * BLOCK);
+        assert_eq!(empty.memory_used_bytes(), 0);
+        assert_eq!(empty.disk_capacity_bytes(), 0);
+        assert_eq!(empty.disk_used_bytes(), 0);
+        assert!(empty.disk_healthy());
+        assert!(empty.persistence_healthy());
+        assert!(!empty.persistence_throttled());
+        assert_eq!(empty.tracked_paths_capacity(), 3);
+        assert_eq!(empty.tracked_paths(), 0);
+        assert_eq!(empty.metadata_capacity(), 0);
+        assert_eq!(empty.metadata_entries(), 0);
+
+        let file = cache.open("data", "v1", 3 * BLOCK);
+        drop(file.read(0..16, None).await.unwrap());
+        let cold = cache.stats();
+        assert_eq!(cold.tracked_paths(), 1);
+        assert_eq!(cold.memory_used_bytes(), BLOCK);
+        assert_eq!(cold.remote_gets(), 1);
+        assert_eq!(cold.remote_bytes_read(), BLOCK);
+        let first = file.try_read_memory(0..8192).unwrap();
+        let second = file.read(4096..16384, None).await.unwrap();
+        assert_eq!(cache.stats().memory_pinned_bytes(), BLOCK);
+        drop(first);
+        assert_eq!(cache.stats().memory_pinned_bytes(), BLOCK);
+        drop(second);
+        assert_eq!(cache.stats(), cold);
+
+        drop(file.read(BLOCK..3 * BLOCK, None).await.unwrap());
+        let full = cache.stats();
+        assert_eq!(full.memory_used_bytes(), 2 * BLOCK);
+        assert_eq!(full.evicted_blocks(), 1);
+        assert_eq!(full.remote_bytes_read(), 3 * BLOCK);
+    });
+}

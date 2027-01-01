@@ -179,7 +179,7 @@ fn bounded_builder_rejects_zero_max_tracked_paths_and_checks_defaults_and_debug(
             .build()
             .unwrap();
         assert_eq!(
-            default_store.known_files_capacity(),
+            default_store.stats().metadata_capacity(),
             T4CachingBuilder::DEFAULT_MIN_TRACKED_PATHS
         );
         assert_eq!(
@@ -1647,10 +1647,10 @@ fn known_files_scale_with_tier_chunks_unless_the_builder_sets_a_limit() {
                 .with_direct_io(false)
         };
         let store = builder().build().unwrap();
-        assert_eq!(store.known_files_capacity(), 4 * (16_384 + 2));
+        assert_eq!(store.stats().metadata_capacity(), 4 * (16_384 + 2));
         drop(store);
         let limited = builder().with_max_tracked_paths(3).build().unwrap();
-        assert_eq!(limited.known_files_capacity(), 3);
+        assert_eq!(limited.stats().metadata_capacity(), 3);
     });
 }
 
@@ -1678,9 +1678,9 @@ fn shared_client_keeps_the_same_path_limit_across_takeover() {
         let client = build();
         let store = client.cache_store();
         let expected = limit.unwrap_or(4 * (2 * 8_192 + 2));
-        assert_eq!(owner.known_files_capacity(), expected);
+        assert_eq!(owner.stats().metadata_capacity(), expected);
         assert!(store.local_cache().is_none());
-        assert_eq!(client.known_files_capacity(), expected);
+        assert_eq!(client.stats().metadata_capacity(), expected);
 
         drop(owner);
         let probe = Path::from("probe");
@@ -1691,7 +1691,7 @@ fn shared_client_keeps_the_same_path_limit_across_takeover() {
             },
             "client takes over ownership",
         );
-        assert_eq!(client.known_files_capacity(), expected);
+        assert_eq!(client.stats().metadata_capacity(), expected);
         assert_eq!(
             store.local_cache().unwrap().tracked_paths_capacity(),
             expected

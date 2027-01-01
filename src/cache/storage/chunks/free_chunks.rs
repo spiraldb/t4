@@ -594,7 +594,6 @@ mod proofs {
 } // verus!
 
 impl FreeChunks {
-    #[cfg(test)]
     pub(super) fn free_count(&self) -> u32 {
         self.free_count
     }

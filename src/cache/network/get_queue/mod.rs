@@ -7,6 +7,8 @@ use std::future::poll_fn;
 use std::num::NonZeroU8;
 use std::num::NonZeroU64;
 use std::ops::Range;
+use std::sync::atomic::AtomicU64 as StdAtomicU64;
+use std::sync::atomic::AtomicUsize as StdAtomicUsize;
 use std::task::Context;
 use std::task::Poll;
 use std::task::Waker;
@@ -17,6 +19,7 @@ use futures_util::future::BoxFuture;
 
 use super::Sleep;
 use crate::cache::cache_stores::FileVersionKey;
+use crate::cache::stats::NetworkStats;
 use crate::io::io_task::TaskCompletion;
 use crate::io::sync::Arc;
 use crate::io::sync::Mutex;
@@ -31,6 +34,10 @@ pub(super) struct GetQueue {
     merged_up_to: u64,
     track_stalls: bool,
     state: Mutex<QueueState>,
+    active_bytes: StdAtomicU64,
+    queued: StdAtomicUsize,
+    remote_gets: StdAtomicU64,
+    remote_bytes: StdAtomicU64,
     wakers: Arc<WakerRelay>,
 }
 
@@ -76,6 +83,10 @@ impl GetQueue {
             merged_up_to,
             track_stalls,
             state: Mutex::default(),
+            active_bytes: Default::default(),
+            queued: Default::default(),
+            remote_gets: Default::default(),
+            remote_bytes: Default::default(),
             wakers: Arc::new(wakers),
         }
     }
@@ -193,6 +204,7 @@ impl GetQueue {
                 late_race,
                 turn: Arc::clone(&slot),
             });
+            self.queued.store(state.waiting.len(), Ordering::Relaxed);
             WaitingTurn {
                 armed: true,
                 queue: Arc::clone(self),
@@ -207,6 +219,7 @@ impl GetQueue {
 
     fn start_place(self: &Arc<Self>, state: &mut QueueState, cost: u64) -> GetPlace {
         state.unfrozen += u128::from(cost);
+        self.publish_active(state);
         let active = if self.track_stalls {
             ActivePermit::Tracked(state.start_active(cost))
         } else {
@@ -253,7 +266,29 @@ impl GetQueue {
             let place = self.start_place(state, cost);
             turns.extend(self.sent(state, group, place));
         }
+        self.publish_active(state);
+        self.queued.store(state.waiting.len(), Ordering::Relaxed);
         turns
+    }
+
+    fn publish_active(&self, state: &QueueState) {
+        self.active_bytes.store(
+            u64::try_from(state.unfrozen).unwrap_or(u64::MAX),
+            Ordering::Relaxed,
+        );
+    }
+
+    pub(super) fn start_get(&self) {
+        self.remote_gets.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(super) fn stats(&self) -> NetworkStats {
+        NetworkStats {
+            bytes_in_flight: self.active_bytes.load(Ordering::Relaxed),
+            gets_waiting: self.queued.load(Ordering::Relaxed),
+            remote_gets: self.remote_gets.load(Ordering::Relaxed),
+            remote_bytes_read: self.remote_bytes.load(Ordering::Relaxed),
+        }
     }
 
     fn recover_on_stall(self: &Arc<Self>, window: u64) {
@@ -772,7 +807,36 @@ pub(super) struct GetPlace {
     active: ActivePermit,
 }
 
+// A nonempty body costs one counter update, even on error or cancellation.
+pub(super) struct ReceivedBytes<'a> {
+    queue: &'a GetQueue,
+    bytes: u64,
+}
+
+impl ReceivedBytes<'_> {
+    pub(super) fn record(&mut self, piece: &Bytes) {
+        self.bytes += piece.len() as u64;
+    }
+}
+
+impl Drop for ReceivedBytes<'_> {
+    fn drop(&mut self) {
+        if self.bytes > 0 {
+            self.queue
+                .remote_bytes
+                .fetch_add(self.bytes, Ordering::Relaxed);
+        }
+    }
+}
+
 impl GetPlace {
+    pub(super) fn received_bytes(&self) -> ReceivedBytes<'_> {
+        ReceivedBytes {
+            queue: &self.queue,
+            bytes: 0,
+        }
+    }
+
     pub(super) fn note_progress(&self) {
         if let ActivePermit::Tracked(active) = &self.active
             && let Some(frozen) = active.note_progress()
@@ -782,6 +846,7 @@ impl GetPlace {
             let mut state = self.queue.state();
             if active.thaw(frozen) {
                 state.unfrozen += u128::from(active.cost);
+                self.queue.publish_active(&state);
             }
         }
     }

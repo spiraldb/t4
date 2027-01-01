@@ -13,6 +13,7 @@ mod read_output;
     any(test, all(feature = "__fuzz", t4_simulated))
 ))]
 mod seeded_bytes;
+mod stats;
 mod storage;
 mod t4_caching;
 #[cfg(all(
@@ -43,6 +44,8 @@ pub use network::RemoteByteStream;
 pub use network::RemoteError;
 pub use network::RemoteResult;
 pub use object_version::ObjectVersion;
+pub use stats::CacheMode;
+pub use stats::CacheStats;
 #[cfg(all(unix, feature = "__fuzz"))]
 pub use storage::FuzzedLogBase;
 #[cfg(all(unix, feature = "__fuzz"))]

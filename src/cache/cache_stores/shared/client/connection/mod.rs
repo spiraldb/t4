@@ -5,6 +5,7 @@ use std::io;
 use std::path::Path;
 use std::pin::Pin;
 use std::sync::PoisonError;
+use std::sync::atomic::AtomicBool as StdAtomicBool;
 use std::task::Context;
 use std::task::Poll;
 use std::task::Waker;
@@ -214,6 +215,7 @@ impl OwnerConnection {
             #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
             outgoing: Arc::downgrade(&outgoing),
             owner_gone: AtomicBool::new(false),
+            connected: Default::default(),
             calls: Mutex::default(),
         });
         let lent = Arc::new(LentSpans::default());
@@ -415,6 +417,18 @@ impl OwnerConnection {
         self.lent.keep_until_ended(read, spans);
     }
 
+    // The reader can fail before the role publishes this connection. In that case
+    // fail_all installs None first. Private retirement sessions never publish a flag.
+    pub(in crate::cache::cache_stores::shared) fn track_connection(
+        &self,
+        connected: &Arc<StdAtomicBool>,
+    ) {
+        self.calls.connected.get_or_init(|| {
+            connected.store(true, Ordering::Relaxed);
+            Some(Arc::clone(connected))
+        });
+    }
+
     pub(in crate::cache) fn owner_gone(&self) -> bool {
         self.calls.owner_gone()
     }
@@ -503,6 +517,7 @@ struct CallTable {
     #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
     outgoing: std::sync::Weak<FrameSender>,
     owner_gone: AtomicBool,
+    connected: std::sync::OnceLock<Option<Arc<StdAtomicBool>>>,
     calls: Mutex<CallState>,
 }
 
@@ -782,6 +797,12 @@ impl CallTable {
     fn fail_all(&self) {
         let waiting = {
             let mut calls = self.calls();
+            // Clear once, before a successor can replace this connection.
+            if !calls.owner_gone
+                && let Some(connected) = self.connected.get_or_init(|| None)
+            {
+                connected.store(false, Ordering::Relaxed);
+            }
             calls.owner_gone = true;
             self.owner_gone.store(true, Ordering::Release);
             let waiting = &mut calls.waiting;

@@ -1,5 +1,6 @@
 use std::num::NonZeroU32;
 use std::sync::PoisonError;
+use std::sync::atomic::AtomicU32 as StdAtomicU32;
 
 use super::free_chunks::FreeChunks;
 use crate::cache::BLOCK_SIZE;
@@ -27,6 +28,7 @@ pub(in crate::cache::storage) enum ChunkAtRestError {
 
 pub(in crate::cache::storage) struct ChunkTable {
     free: Mutex<FreeChunks>,
+    free_count: StdAtomicU32,
     slots: Box<[ChunkSlot]>,
 }
 
@@ -44,6 +46,7 @@ impl ChunkTable {
     pub(in crate::cache::storage) fn new(chunk_count: u32) -> Self {
         Self {
             free: Mutex::new(FreeChunks::new(chunk_count)),
+            free_count: StdAtomicU32::new(chunk_count),
             slots: (0..chunk_count).map(|_| ChunkSlot::new()).collect(),
         }
     }
@@ -57,9 +60,8 @@ impl ChunkTable {
         self.slots.len() as u32
     }
 
-    #[cfg(test)]
     pub(in crate::cache::storage) fn free_count(&self) -> u32 {
-        self.free_chunks().free_count()
+        self.free_count.load(Ordering::Relaxed)
     }
 
     #[cfg(any(
@@ -119,6 +121,7 @@ impl ChunkTable {
             slot.state
                 .store(Self::PUBLISHED | Self::ACTIVE, Ordering::Release);
         }
+        self.free_count.store(free.free_count(), Ordering::Relaxed);
     }
 
     pub(in crate::cache::storage) fn close(&self) {
@@ -155,6 +158,7 @@ impl ChunkTable {
             .slot(chunk)
             .state
             .fetch_add(Self::ACTIVE | 1, Ordering::Relaxed);
+        self.free_count.store(free.free_count(), Ordering::Relaxed);
         drop(free);
         assert_eq!(prev & !Self::READERS, 0, "{chunk:?} allocated while active");
         assert!(
@@ -335,6 +339,7 @@ impl ChunkTable {
                 .is_ok()
             {
                 free.free(chunk);
+                self.free_count.store(free.free_count(), Ordering::Relaxed);
             }
         }
     }

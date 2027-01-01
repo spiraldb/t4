@@ -864,7 +864,6 @@ impl CallerPins {
     }
 
     /// Number of distinct chunks currently held by at least one live caller slice.
-    #[cfg(test)]
     #[expect(
         clippy::cast_possible_truncation,
         reason = "The tier limits chunk indices and counts to u32."
@@ -873,17 +872,21 @@ impl CallerPins {
         (0..self.ctrls.len() as u32)
             .map(ChunkId::new)
             .filter(|&chunk| {
-                let unstriped = self.ctrls[chunk.index() as usize]
-                    .token_owners
-                    .load(Ordering::Acquire)
-                    & UNSTRIPED_OWNER
-                    != 0;
-                unstriped
-                    || (0..Self::STRIPE_COUNT).any(|stripe| {
-                        let word = self.stripe_word(stripe, chunk).load(Ordering::Acquire);
-                        (word & (STRIPE_ENABLED | STRIPE_DRAINING)) != 0
-                            && (word & STRIPE_COUNT_MASK) > 0
-                    })
+                let ctrl = &self.ctrls[chunk.index() as usize];
+                let owners = ctrl.token_owners.load(Ordering::Acquire);
+                if owners & UNSTRIPED_OWNER != 0 {
+                    return true;
+                }
+                // The striped owner holds its token from before the first stripe opens
+                // until the last stripe drains.
+                if owners & STRIPED_OWNER == 0 {
+                    return false;
+                }
+                (0..Self::STRIPE_COUNT).any(|stripe| {
+                    let word = self.stripe_word(stripe, chunk).load(Ordering::Acquire);
+                    (word & (STRIPE_ENABLED | STRIPE_DRAINING)) != 0
+                        && (word & STRIPE_COUNT_MASK) > 0
+                })
             })
             .count() as u32
     }

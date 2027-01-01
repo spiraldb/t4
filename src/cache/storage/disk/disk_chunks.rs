@@ -48,7 +48,6 @@ impl DiskChunks {
         self.table.is_published(chunk)
     }
 
-    #[cfg(all(test, feature = "shuttle"))]
     pub(super) fn free_count(&self) -> u32 {
         self.table.free_count()
     }

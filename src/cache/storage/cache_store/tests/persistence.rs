@@ -452,6 +452,8 @@ fn temporary_log_enospc_preserves_disk_writes_and_retries_after_retirement() {
             assert!(files.replay_log().is_some());
         }
         assert!(fixture.size("cache.log") > 512);
+        assert!(files.persistence_throttled());
+        assert!(!files.persistence_failed());
         fixture
             .file_system
             .allow_writes_to(Path::new("cache.log.tmp"));
@@ -467,6 +469,8 @@ fn temporary_log_enospc_preserves_disk_writes_and_retries_after_retirement() {
         cache.forget_path(last, PathRetirement::All);
         cache.wait_for_disk_writes();
         assert_ne!(fixture.file_system.file_identity(live).unwrap(), original);
+        assert!(!files.persistence_throttled());
+        assert!(!files.failed());
         let base = files.replay_log().unwrap();
         assert!(base.versions().iter().all(|version| version.path() != last));
         assert!(!files.is_closed());
@@ -919,6 +923,8 @@ fn chunk_close_stays_in_lockstep_with_seal_compact_failure_and_retire_failure() 
             assert!(!files.is_closed());
             files.compact_log_if_needed(&cache.tiers.paths);
             assert!(files.is_closed());
+            assert!(files.failed());
+            assert!(files.persistence_failed());
         }
 
         // The temporary write races with removal of the live log.

@@ -82,6 +82,8 @@ fn fault_injection_chunk_write_eio_and_enospc_preserve_correctness() {
         let fa = cache.open("a", "v1", BLOCK);
         assert_eq!(fa.read(0..8192, None).await.unwrap(), data_a.slice(0..8192));
         assert_eq!(store.gets(), 1);
+        assert!(cache.stats().disk_healthy());
+        assert_eq!(cache.stats().disk_used_bytes(), 0);
         // Because write failed, next read fetches again (never serves stale/zero chunk).
         assert_eq!(fa.read(0..8192, None).await.unwrap(), data_a.slice(0..8192));
         assert_eq!(store.gets(), 2);
@@ -98,6 +100,9 @@ fn fault_injection_chunk_write_eio_and_enospc_preserve_correctness() {
         assert_eq!(store.gets(), 3);
         assert_eq!(sim.io_stats().chunk_writes(), writes + 1);
         assert_eq!(sim.free_space(), Some(BLOCK));
+
+        assert_eq!(cache.stats().evicted_blocks(), 1);
+        assert_eq!(cache.stats().disk_used_bytes(), BLOCK);
 
         // After space returns, c can use a sparse slot. The overwrite displaced a.
         sim.set_free_space(None);

@@ -818,12 +818,13 @@ impl<'s> ScenarioRun<'s> {
             let store = process.cache.cache_store();
             #[cfg(test)]
             {
+                let stats = process.cache.stats();
                 assert_eq!(
-                    process.cache.known_files_capacity(),
+                    stats.metadata_capacity(),
                     expected_capacity,
                     "process {slot}"
                 );
-                assert!(process.cache.known_files_len() <= expected_capacity);
+                assert!(stats.metadata_entries() <= expected_capacity);
                 if let Some(owner) = store.local_cache() {
                     assert_eq!(owner.tracked_paths_capacity(), expected_capacity);
                     assert!(owner.tracked_paths_len() <= expected_capacity);

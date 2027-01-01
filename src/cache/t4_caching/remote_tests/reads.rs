@@ -197,6 +197,10 @@ fn bypassed_scan_preserves_hot_paths_in_a_bounded_cache() {
         );
     }
     assert_eq!(source.get_count(), 18);
+    let stats = cache.stats();
+    assert_eq!(stats.tracked_paths(), 2);
+    assert_eq!(stats.remote_gets(), 18);
+    assert_eq!(stats.remote_bytes_read(), 2 * size + 16 * 512);
     for file in hot {
         assert_eq!(file.try_read_memory(0..size).unwrap(), data);
         assert_eq!(block_on(file.read(0..size, None)).unwrap(), data);
@@ -411,8 +415,16 @@ fn shared_cache_preserves_immutable_keys_across_restart() {
         let cache = store.local_cache().unwrap();
         cache.wait_for_disk_writes();
         assert_eq!(cache.waiting_reads(), 0);
+        assert_eq!(owner.stats().mode(), crate::CacheMode::SharedOwner);
+        assert_eq!(client.stats().mode(), crate::CacheMode::SharedClient);
+        assert_eq!(client.stats().remote_gets(), cases.len() as u64);
     }
     let again = build();
+    assert_eq!(again.stats().tracked_paths(), cases.len());
+    assert_eq!(
+        again.stats().disk_used_bytes(),
+        cases.len() as u64 * crate::cache::BLOCK_SIZE_U64
+    );
     for (path, version, expected) in &cases {
         assert_eq!(
             block_on(again.open(*path, version.clone(), 4).read(0..4, None)).unwrap(),
@@ -516,6 +528,7 @@ fn short_and_oversized_remote_bodies_fail_fast() {
     let file = cache.open("x".repeat(1024), ObjectVersion::Immutable, 4);
     assert!(block_on(file.read(0..4, None)).is_err());
     assert_eq!(polls.load(Ordering::Relaxed), 1);
+    assert_eq!(cache.stats().remote_bytes_read(), 2);
 
     // Oversized first chunk must fail without polling the trailing chunk.
     polls.store(0, Ordering::Relaxed);
@@ -525,6 +538,8 @@ fn short_and_oversized_remote_bodies_fail_fast() {
     ];
     assert!(block_on(file.read(0..4, None)).is_err());
     assert_eq!(polls.load(Ordering::Relaxed), 1);
+    assert_eq!(cache.stats().remote_gets(), 2);
+    assert_eq!(cache.stats().remote_bytes_read(), 7);
 }
 
 struct RecordingPlacement {
@@ -1198,4 +1213,6 @@ fn streaming_late_racer_keeps_hung_primary_place_unfrozen() {
     ));
     assert_eq!(cache.inner.network.bytes_in_flight(), 0);
     assert_eq!(cache.inner.network.stalled_bytes_in_flight(), 0);
+    assert_eq!(cache.stats().remote_gets(), 3);
+    assert_eq!(cache.stats().remote_bytes_read(), 2 * mib);
 }

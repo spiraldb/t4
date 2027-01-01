@@ -330,6 +330,7 @@ fn t4_caching_online_log_compaction_recovers_warm_after_abrupt_drop() {
             .local_cache()
             .unwrap()
             .abandon_persistence();
+        assert!(!cache.stats().persistence_healthy());
         drop(cache);
         inner.take_asked();
 
@@ -525,6 +526,8 @@ fn replaced_log_snapshot_detected_during_compaction_forces_cold_restart() {
             .unwrap()
             .wait_for_disk_writes();
     }
+    assert!(!store.stats().persistence_healthy());
+    assert!(!store.stats().disk_healthy());
     drop(store);
 
     inner.take_asked();
@@ -535,4 +538,42 @@ fn replaced_log_snapshot_detected_during_compaction_forces_cold_restart() {
         [Asked::Head, bounded(0..MIB)],
         "detected log replacement must clear owner stamps so restart fetches A cold"
     );
+}
+
+#[test]
+fn stats_follow_disk_admission_invalidation_and_clean_shutdown() {
+    TestSchedule::check(|| {
+        let inner = Arc::new(CountingStore::default());
+        let dir = CacheDirectory::new();
+        let store = dir
+            .builder(&inner)
+            .with_max_tracked_paths(3)
+            .with_placement_policy(|sizes| FixedPlacementPolicy::new(sizes, Admit::Disk))
+            .build()
+            .unwrap();
+        let path = Path::from("data");
+        let data = file_bytes(64, 1);
+        put(inner.as_ref(), &path, &data);
+        assert_eq!(get_range(&store, &path, 0..64), data);
+        let warm = store.stats();
+        assert_eq!(warm.disk_capacity_bytes(), 8 * MIB);
+        assert_eq!(warm.disk_used_bytes(), MIB);
+        assert_eq!(warm.memory_used_bytes(), 0);
+        assert_eq!(warm.tracked_paths(), 1);
+        assert_eq!(warm.metadata_entries(), 1);
+        assert_eq!(warm.metadata_capacity(), 3);
+        assert_eq!(warm.remote_gets(), 1);
+        assert_eq!(warm.remote_bytes_read(), 64);
+        block_on(store.invalidate(&path));
+        let empty = store.stats();
+        assert_eq!(empty.metadata_entries(), 0);
+        assert_eq!(empty.tracked_paths(), 0);
+        assert_eq!(empty.disk_used_bytes(), 0);
+        assert_eq!(empty.evicted_blocks(), 0);
+        block_on(store.shutdown()).unwrap();
+        let closed = store.stats();
+        assert!(closed.disk_healthy());
+        assert!(closed.persistence_healthy());
+        assert!(!closed.persistence_throttled());
+    });
 }

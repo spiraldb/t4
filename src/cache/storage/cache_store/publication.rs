@@ -41,7 +41,11 @@ impl Tiers {
     }
 
     pub(super) fn evict_memory_reader(&self, victim: MemoryChunkReader<'_>) -> bool {
-        PinnedBlock::Memory(&victim).evict(&self.blocks)
+        let evicted = PinnedBlock::Memory(&victim).evict(&self.blocks);
+        if evicted {
+            self.evicted_blocks.fetch_add(1, Ordering::Relaxed);
+        }
+        evicted
     }
 
     /// Evicts the disk chunk pinned by `victim`, logging `Free` if this call closed it,
@@ -68,6 +72,7 @@ impl Tiers {
         if !victim.unpublish_if_sole_holder() {
             return false;
         }
+        self.evicted_blocks.fetch_add(1, Ordering::Relaxed);
         changes.free_disk_chunk(victim);
         self.blocks
             .remove_if(victim.block(), Location::Disk(victim.chunk()));
@@ -125,7 +130,10 @@ impl Tiers {
         // A retirement scan can finish between the first check and install.
         let still_live = live();
         if let Some(reader) = source {
-            reader.unpublish();
+            let demoted = matches!(reader, PinnedBlock::Memory(_));
+            if reader.unpublish() && demoted {
+                self.evicted_blocks.fetch_add(1, Ordering::Relaxed);
+            }
         }
         if !still_live {
             destination.cancel_before_add();
