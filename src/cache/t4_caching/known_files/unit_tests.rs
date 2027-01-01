@@ -1028,7 +1028,8 @@ fn a_tagged_duplicate_cannot_clear_an_untagged_list_fence() {
             }
             known.remember_list_result(&listed, &known.before_listing());
             answer.join().unwrap();
-            assert_eq!(write.recheck_size(tag), omit_tag.then_some(128));
+            let size = write.recheck_size(&mut write.stripe.writes.lock(), tag);
+            assert_eq!(size, omit_tag.then_some(128));
         }
     });
 }
@@ -1066,6 +1067,42 @@ fn an_untagged_list_after_an_external_revert_prevents_stale_admission() {
 }
 
 #[test]
+fn a_duplicate_races_the_write_decision_and_ticket_close() {
+    TestSchedule::check(|| {
+        let store = test_store();
+        let known = Arc::new(KnownFiles::new(NonZeroUsize::MIN, Arc::downgrade(&store)));
+        let mut old = verified("race");
+        old.size = 128;
+        let path = &old.location;
+        let all = Some(PathRetirement::All);
+        for tag in ["v1", "v2"] {
+            known.remember_meta(&old, &known.before(path));
+            let mut write = known.reserve_write(path, staged(path));
+            let before = known.before(path);
+            let reader = Arc::clone(&known);
+            let duplicate = old.clone();
+            let observer = thread::spawn(move || reader.remember_meta(&duplicate, &before));
+            let decision = write.try_resolve(Some(tag), all);
+            observer.join().unwrap();
+
+            // Only a duplicate before the decision can require HEAD. A later
+            // answer cannot slip between the decision and ticket close.
+            let fill = match decision {
+                Ok(fill) => fill,
+                Err(expected) => {
+                    assert_eq!(expected, ("v2", 128));
+                    assert_eq!(tag, "v2");
+                    write.resolve(Some(tag), all)
+                }
+            };
+            assert_eq!(fill.unwrap().version.size(), 128);
+            assert!(known.get(path).is_none());
+            assert!(write.stripe.writes.no_active_admissions());
+        }
+    });
+}
+
+#[test]
 fn a_fenced_answer_after_the_recheck_decision_prevents_admission() {
     TestSchedule::once(|| {
         for recheck in [false, true] {
@@ -1079,7 +1116,8 @@ fn a_fenced_answer_after_the_recheck_decision_prevents_admission() {
             if recheck {
                 known.remember_meta(&old, &known.before(path));
             }
-            assert_eq!(write.recheck_size("v2"), recheck.then_some(128));
+            let size = write.recheck_size(&mut write.stripe.writes.lock(), "v2");
+            assert_eq!(size, recheck.then_some(128));
 
             // The answer can arrive after HEAD samples v2 but before the writer closes its ticket.
             known.remember_meta(&old, &before);

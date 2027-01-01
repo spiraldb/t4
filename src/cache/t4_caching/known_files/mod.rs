@@ -921,12 +921,11 @@ impl KnownFiles {
         location: &'a Path,
         staged: Option<StagedWrite>,
     ) -> WriteReservation<'a> {
+        let key = Self::key(location);
+        let stripe = self.stripe_for(key);
         let pending = staged
             .and_then(|staged| {
                 let store = self.cache_store.upgrade()?;
-                let key = Self::key(location);
-                let stripe_idx = Self::stripe(key);
-                let stripe = &self.stripes[stripe_idx];
                 let mut writes = stripe.writes.lock();
                 let cache_ticket = store.local_cache()?.begin_write_admission(key);
                 let previous = self.get(location);
@@ -934,7 +933,6 @@ impl KnownFiles {
                 stripe.writes.started(&writes);
                 Some(PendingWrite::Admit {
                     previous,
-                    stripe_idx,
                     store,
                     known_ticket,
                     cache_ticket,
@@ -945,6 +943,7 @@ impl KnownFiles {
         WriteReservation {
             known: self,
             location,
+            stripe,
             pending: Some(pending),
         }
     }
@@ -1373,6 +1372,7 @@ impl<const N: usize> Drop for ForgetOnDrop<'_, N> {
 pub(super) struct WriteReservation<'a> {
     known: &'a KnownFiles,
     location: &'a Path,
+    stripe: &'a PathStripe,
     pending: Option<PendingWrite>,
 }
 
@@ -1380,7 +1380,6 @@ enum PendingWrite {
     Invalidate,
     Admit {
         previous: Option<Arc<KnownFile>>,
-        stripe_idx: usize,
         store: Arc<CacheStore>,
         known_ticket: u64,
         cache_ticket: u64,
@@ -1410,24 +1409,24 @@ impl WriteReservation<'_> {
             }
             _ => Some(PathRetirement::All),
         };
-        let mut tag = result
+        let tag = result
             .as_ref()
             .ok()
             .and_then(|put| KnownFiles::single_etag(put.e_tag.as_deref()));
-        if let Some(expected) = tag
-            && let Some(size) = self.recheck_size(expected)
-        {
-            let options = GetOptions::new()
-                .with_head(true)
-                .with_extensions(extensions);
-            let current = origin.get_opts(self.location, options).await;
-            if !current.is_ok_and(|answer| {
-                answer.meta.e_tag.as_deref() == Some(expected) && answer.meta.size == size
-            }) {
-                tag = None;
+        let fill = match self.try_resolve(tag, retirement) {
+            Ok(fill) => fill,
+            Err((expected, size)) => {
+                let options = GetOptions::new()
+                    .with_head(true)
+                    .with_extensions(extensions);
+                let current = origin.get_opts(self.location, options).await;
+                let confirmed = current.is_ok_and(|answer| {
+                    answer.meta.e_tag.as_deref() == Some(expected) && answer.meta.size == size
+                });
+                self.resolve(confirmed.then_some(expected), retirement)
             }
-        }
-        if let Some(fill) = self.resolve(tag, retirement) {
+        };
+        if let Some(fill) = fill {
             fill.store
                 .local_cache()
                 .expect("only a local owner reserves a write")
@@ -1443,21 +1442,33 @@ impl WriteReservation<'_> {
         result
     }
 
+    /// Leave both tickets in the reservation only if HEAD must run outside the lock.
+    fn try_resolve<'a>(
+        &mut self,
+        tag: Option<&'a str>,
+        retirement: Option<PathRetirement<'_>>,
+    ) -> Result<Option<WriteFill>, (&'a str, u64)> {
+        let mut writes = self.stripe.writes.lock();
+        if let Some(expected) = tag
+            && let Some(size) = self.recheck_size(&mut writes, expected)
+        {
+            return Err((expected, size));
+        }
+        Ok(self.resolve_locked(writes, tag, retirement))
+    }
+
     /// A duplicate or fenced answer can predate the commit or follow an external overwrite.
     /// Retire the old slot before HEAD so that a later probe cannot reuse its observation.
-    fn recheck_size(&self, tag: &str) -> Option<u64> {
+    fn recheck_size(&self, writes: &mut AdmissionTickets, tag: &str) -> Option<u64> {
         let PendingWrite::Admit {
             previous,
             staged,
-            stripe_idx,
             known_ticket,
             ..
         } = self.pending.as_ref()?
         else {
             return None;
         };
-        let stripe = &self.known.stripes[*stripe_idx];
-        let mut writes = stripe.writes.lock();
         let key = KnownFiles::key(self.location);
         let observation = writes.begin_recheck(key, *known_ticket)?;
         let size = staged.total_bytes();
@@ -1468,7 +1479,7 @@ impl WriteReservation<'_> {
                 .remove_if(key, |entry| Arc::ptr_eq(&entry.file, file))
                 .is_some()
             {
-                stripe.epoch.fetch_add(1, Ordering::Release);
+                self.stripe.epoch.fetch_add(1, Ordering::Release);
             }
             if observation.is_duplicate()
                 && file.strong_etag() == Some(tag)
@@ -1480,19 +1491,29 @@ impl WriteReservation<'_> {
         Some(size)
     }
 
+    fn resolve(
+        &mut self,
+        tag: Option<&str>,
+        retirement: Option<PathRetirement<'_>>,
+    ) -> Option<WriteFill> {
+        self.pending.as_ref()?;
+        self.resolve_locked(self.stripe.writes.lock(), tag, retirement)
+    }
+
     /// Close both tickets and retire the old metadata before any block I/O.
     #[expect(
         clippy::expect_used,
         clippy::unwrap_in_result,
         reason = "Only a local owner reserves a write."
     )]
-    fn resolve(
+    fn resolve_locked(
         &mut self,
+        mut writes: MutexGuard<'_, AdmissionTickets>,
         tag: Option<&str>,
         retirement: Option<PathRetirement<'_>>,
     ) -> Option<WriteFill> {
+        let key = KnownFiles::key(self.location);
         let PendingWrite::Admit {
-            stripe_idx,
             store,
             known_ticket,
             cache_ticket,
@@ -1500,12 +1521,10 @@ impl WriteReservation<'_> {
             ..
         } = self.pending.take()?
         else {
-            self.known.forget_write(self.location, retirement);
+            self.known
+                .apply_path_invalidation(&mut writes, key, MetasMutation::Remove, retirement);
             return None;
         };
-        let key = KnownFiles::key(self.location);
-        let stripe = &self.known.stripes[stripe_idx];
-        let mut writes = stripe.writes.lock();
         self.known.metas.remove(key);
         // The owner keeps the cache for its lifetime once it reserves a ticket.
         let cache = store
@@ -1529,8 +1548,8 @@ impl WriteReservation<'_> {
         {
             store.forget_path(key, scope);
         }
-        stripe.epoch.fetch_add(1, Ordering::Release);
-        stripe.writes.finished(&writes);
+        self.stripe.epoch.fetch_add(1, Ordering::Release);
+        self.stripe.writes.finished(&writes);
         drop(writes);
         Some(WriteFill {
             store,
