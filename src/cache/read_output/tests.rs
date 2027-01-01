@@ -222,6 +222,29 @@ fn into_bytes_preserves_page_offset_alignment_without_padding_zeroing() {
 }
 
 #[test]
+fn copy_slice_preserves_offsets_on_the_last_page() {
+    TestSchedule::once(|| {
+        let empty = ReadOutput::copy_slice(u64::MAX..u64::MAX, &[]).unwrap();
+        assert!(empty.is_empty());
+        for len in [7, PAGE - 1] {
+            let start = u64::MAX - len;
+            let data: Vec<_> = (0..len).map(|i| i as u8).collect();
+            let bytes = ReadOutput::copy_slice(start..u64::MAX, &data).unwrap();
+            assert_eq!(bytes, data);
+            assert_eq!(bytes.as_ptr().addr() % PAGE_SIZE, (start % PAGE) as usize);
+        }
+        let reversed = Range {
+            start: u64::MAX,
+            end: 0,
+        };
+        assert!(matches!(
+            ReadOutput::copy_slice(reversed, &[]),
+            Err(Error::InvalidArgument("read range start exceeds end"))
+        ));
+    });
+}
+
+#[test]
 fn zeroed_padding_output_zeroes_tail_and_returns_full_padded_pages() {
     TestSchedule::once(|| {
         let mut output = ReadOutput::new_zeroed_padding(0..100).unwrap();
@@ -390,6 +413,15 @@ pub(super) fn check_padded_len_and_pages_over(
         assert!(len >= PAGE);
         assert!(len.is_multiple_of(PAGE));
         assert!(aligned_start.checked_add(len).is_some_and(|e| e >= end));
+    }
+
+    // A local copy needs only the page offset, even when the file ends on its last page.
+    let copy_end = start.saturating_add(PAGE);
+    let data = &[42; PAGE_SIZE][..(copy_end - start) as usize];
+    let copy = ReadOutput::copy_slice(start..copy_end, data).unwrap();
+    assert_eq!(copy, data);
+    if !copy.is_empty() {
+        assert_eq!(copy.as_ptr().addr() % PAGE_SIZE, (start % PAGE) as usize);
     }
 
     // Exercise `pages_over` on valid small ranges, including near `u64::MAX`.

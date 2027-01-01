@@ -260,6 +260,50 @@ fn coalesced_ranges_apply_the_minimum_to_each_clamped_length() {
     });
 }
 
+#[test]
+fn coalesced_ranges_copy_short_slices_on_the_last_page() {
+    TestSchedule::once(|| {
+        const BASE: u64 = u64::MAX - MIB;
+        let path = Path::from("tail");
+        let data = file_bytes(MIB, 3);
+        for tagged in [true, false] {
+            let inner = Arc::new(CountingStore::default());
+            put(inner.as_ref(), &path, &data);
+            // The in-memory object stores only the last MiB.
+            inner.on_get(move |mem, path, mut opts| {
+                Box::pin(async move {
+                    if let Some(GetRange::Bounded(range)) = &mut opts.range {
+                        *range = range.start - BASE..range.end - BASE;
+                    }
+                    let mut answer = mem.get_opts(path, opts).await?;
+                    answer.meta.size = u64::MAX;
+                    answer.range = BASE + answer.range.start..BASE + answer.range.end;
+                    if !tagged {
+                        answer.meta.e_tag = None;
+                    }
+                    Ok(answer)
+                })
+            });
+            let store = T4Caching::builder(inner)
+                .with_memory_capacity(2 * MIB)
+                .with_zero_copy_min_bytes(4096)
+                .build()
+                .unwrap();
+            let tail = u64::MAX - 7..u64::MAX;
+            let ranges = [tail.clone(), tail, BASE..BASE + 1];
+            let read = block_on(store.get_ranges(&path, &ranges)).unwrap();
+            assert_ne!(read[0].as_ptr(), read[1].as_ptr(), "tagged={tagged}");
+            for (asked, bytes) in ranges.iter().zip(read) {
+                assert_eq!(
+                    bytes,
+                    data[(asked.start - BASE) as usize..(asked.end - BASE) as usize]
+                );
+                assert!(agrees_with_its_offset(&bytes, asked.start));
+            }
+        }
+    });
+}
+
 /// Each is near a range that reads, so that the two are merged.
 #[test]
 fn an_invalid_range_among_others_fails() {

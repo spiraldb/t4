@@ -934,7 +934,13 @@ fn arbtest_fetch_runs_plans_satisfy_validated_read_plan_and_skip_bypass() {
         let file_size =
             u64::from(total_blocks - 1) * BLOCK_SIZE + u.int_in_range(1u64..=BLOCK_SIZE)?;
         let start = u.int_in_range(0u64..=file_size - 1)?;
-        let end = u.int_in_range(start + 1..=file_size)?;
+        let requested_end = match u.choose_index(4)? {
+            0 => u64::MAX,
+            1 => file_size + 1,
+            _ => u.int_in_range(start + 1..=file_size)?,
+        };
+        let end = requested_end.min(file_size);
+        let invalid_start = *u.choose(&[file_size, file_size + 1, u64::MAX])?;
         let suffix = SUFFIXES[u.choose_index(SUFFIXES.len())?];
         let intent = INTENTS[u.choose_index(INTENTS.len())?];
         let path = format!("fr-{case_id}{suffix}");
@@ -975,6 +981,16 @@ fn arbtest_fetch_runs_plans_satisfy_validated_read_plan_and_skip_bypass() {
         let file = cache.open(path.clone(), "v1", file_size);
 
         block_on(async {
+            let invalid = invalid_start..u64::MAX;
+            assert!(matches!(
+                file.read(invalid.clone(), intent)
+                    .await
+                    .unwrap_err()
+                    .downcast_ref::<t4::Error>(),
+                Some(t4::Error::RangeOutOfBounds)
+            ));
+            assert!(file.try_read_memory(invalid).is_none());
+
             reads.set_setup(NonZeroU8::MIN);
             for &block in &memory_blocks {
                 let b_start = u64::from(block) * BLOCK_SIZE;
@@ -997,7 +1013,7 @@ fn arbtest_fetch_runs_plans_satisfy_validated_read_plan_and_skip_bypass() {
             }
 
             reads.set_probe(None);
-            let mut probe = pin!(file.read(start..end, intent));
+            let mut probe = pin!(file.read(start..requested_end, intent));
             let got = if holders.is_empty() {
                 probe.await.unwrap()
             } else {

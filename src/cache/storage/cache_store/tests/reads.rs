@@ -516,30 +516,85 @@ fn warm_multi_chunk_and_mixed_tier_reads_preserve_alignment() {
     });
 }
 
+impl ObjectCache {
+    fn check_landed_slice(
+        &self,
+        file: &CacheableFile<'_>,
+        data: &[u8],
+        range: Range<u64>,
+        shares: bool,
+    ) {
+        let guard = Arc::new(());
+        let mut landed =
+            ReadOutput::new_with_guard(0..file.version().size(), Box::new(Arc::clone(&guard)))
+                .unwrap();
+        landed.copy_in(0, data);
+        let claim = self.in_flight.claim(key(file, 0), Admit::Disk).unwrap();
+        claim.landed(landed.into_bytes().unwrap());
+        let read = block_on(self.read(file, range.clone(), None, &FetchRuns::default())).unwrap();
+        let bytes = read.into_bytes().unwrap();
+        drop(claim);
+        // Only the returned bytes can still hold the landed allocation.
+        assert_eq!(Arc::strong_count(&guard) > 1, shares, "range={range:?}");
+        assert_eq!(
+            bytes,
+            data[range.start as usize..range.end.min(file.version().size()) as usize]
+        );
+        assert_eq!(
+            bytes.as_ptr() as u64 % crate::PAGE_SIZE_U64,
+            range.start % crate::PAGE_SIZE_U64
+        );
+    }
+}
+
+#[test]
+fn landed_tail_reads_apply_the_minimum_after_the_clamp() {
+    if TestSchedule::concurrent_only() {
+        return;
+    }
+    arbtest::arbtest(|u| {
+        let random_size = u.int_in_range(1..=MIB)?;
+        let size = *u.choose(&[1, 65536, 65537, MIB, random_size])?;
+        let start = u.int_in_range(0..=size - 1)?;
+        let end = if u.arbitrary()? {
+            u64::MAX
+        } else {
+            u.int_in_range(start + 1..=size)?
+        };
+        let len = (end.min(size) - start) as usize;
+        let min = *u.choose(&[0, len, len + 1, 256 * 1024, usize::MAX])?;
+        TestSchedule::once(move || {
+            let cache = ObjectCache::new(NonZeroU32::MIN, None, Arc::new(TestPolicy::new()))
+                .unwrap()
+                .with_zero_copy_min_bytes(min);
+            let file = cache.resolve(b"tail", Some("v1"), size).unwrap();
+            let shares = (size <= 65536 || len > 65536) && len >= min;
+            cache.check_landed_slice(&file, &file_bytes(size), start..end, shares);
+        });
+        Ok(())
+    });
+}
+
 #[test]
 fn small_landed_slices_release_the_block_and_warm_hits_share_the_pool() {
     TestSchedule::once(|| {
-        let (cache, _) = cache(2, 1);
+        let (mut cache, _) = cache(2, 1);
         let data = file_bytes(MIB);
         let file = cache.resolve(b"slice", Some("v1"), MIB).unwrap();
-        let claim = cache.in_flight.claim(key(&file, 0), Admit::Disk).unwrap();
-        let landed = ReadOutput::copy_slice(0..MIB, &data).unwrap();
-        claim.landed(landed.clone());
-
         let offset = 4095;
-        for len in [64, 65536, 65537] {
-            let range = offset..offset + len;
-            let read =
-                block_on(cache.read(&file, range.clone(), None, &FetchRuns::default())).unwrap();
-            let bytes = read.into_bytes().unwrap();
-            assert_eq!(bytes, data[range.start as usize..range.end as usize]);
-            assert_eq!(bytes.as_ptr() as u64 % crate::PAGE_SIZE_U64, offset);
-            assert_eq!(
-                bytes.as_ptr() == landed[offset as usize..].as_ptr(),
-                len > 65536
-            );
+        for (min, len, shares) in [
+            (256 * 1024, 65537, false),
+            (256 * 1024, 256 * 1024 - 1, false),
+            (256 * 1024, 256 * 1024, true),
+            (usize::MAX, MIB, false),
+            (0, 64, false),
+            (0, 65536, false),
+            (0, 65537, true),
+        ] {
+            cache = cache.with_zero_copy_min_bytes(min);
+            let start = if len == MIB { 0 } else { offset };
+            cache.check_landed_slice(&file, &data, start..start + len, shares);
         }
-        drop(claim);
 
         read_through(&cache, &file, &data, 0..MIB);
         let chunk = memory_chunk(&cache, &file, 0);
