@@ -47,6 +47,7 @@ use crate::cache::cache_stores::TestTransport;
 use crate::cache::policy::Admit;
 use crate::cache::policy::FixedPlacementPolicy;
 use crate::cache::t4_caching::T4Caching;
+use crate::cache::t4_caching::known_files::KnownFiles;
 use crate::cache::test_waker::HostileExecutor;
 use crate::io::file_system::FileSystem;
 use crate::io::sync::Arc;
@@ -69,6 +70,7 @@ pub(super) struct ScenarioRun<'s> {
     before_spawn: Option<Box<dyn FnOnce() + Send>>,
     held: bool,
     slices: Vec<HeldSlice>,
+    short_reads: Vec<Bytes>,
     last_kill: usize,
     counted_chunk_failures: usize,
     read_fault: Option<usize>,
@@ -85,6 +87,8 @@ pub(super) struct ScenarioRun<'s> {
     /// These totals span rebuilds because the remote counts span them too.
     other_chunks: u64,
     written_paths: [bool; Model::FILES],
+    // A path eviction can hide a warm disk version from known_size.
+    cold_write: [Option<usize>; Model::FILES],
     ticker: Ticker,
 }
 
@@ -160,8 +164,12 @@ impl Process {
         let Some(file) = self.cache.verified_file(&meta.location) else {
             return Some(false);
         };
-        if meta.e_tag.is_some() || file.strong_etag().is_some() {
+        if KnownFiles::single_etag(meta.e_tag.as_deref()).is_some() || file.strong_etag().is_some()
+        {
             return file.has_bytes_of(&meta).then_some(true);
+        }
+        if meta.e_tag.is_some() {
+            return file.matches_untagged(&meta).then_some(true);
         }
         // An untagged hint cannot distinguish an older verified entry.
         uncontested.then_some(true)
@@ -296,6 +304,7 @@ impl<'s> ScenarioRun<'s> {
             before_spawn: None,
             held: false,
             slices: Vec::new(),
+            short_reads: Vec::new(),
             last_kill: 0,
             counted_chunk_failures: 0,
             read_fault: None,
@@ -307,6 +316,7 @@ impl<'s> ScenarioRun<'s> {
             wide_gets: settings.uses_custom_reads().then(WideGets::default),
             other_chunks: 0,
             written_paths: [false; Model::FILES],
+            cold_write: [None; Model::FILES],
         };
         for slot in 0..run.slots.len() {
             run.build(slot, 0);
@@ -390,7 +400,6 @@ impl<'s> ScenarioRun<'s> {
         self.process(process).unwrap().witnessed[file]
     }
 
-    #[cfg(test)]
     #[expect(
         clippy::unwrap_in_result,
         reason = "The test requires a live process. Only the file size can be unknown."
@@ -535,7 +544,9 @@ impl<'s> ScenarioRun<'s> {
             true => {
                 builder.with_placement_policy(|sizes| FixedPlacementPolicy::new(sizes, Admit::Disk))
             }
-            false => builder,
+            false => builder
+                .with_bypass_below(settings.bypass_below)
+                .with_waiting_gets_merged(settings.merged_up_to),
         };
         let mut builder = builder.with_read_policy(ScriptedReads::new(self.wide_gets.clone()));
         if settings.is_write_through() {
@@ -556,6 +567,12 @@ impl<'s> ScenarioRun<'s> {
 
     fn process(&self, process: usize) -> Option<&Process> {
         self.slots[self.slot(process)].process.as_ref()
+    }
+
+    fn retain_short(&mut self, bytes: &Bytes) {
+        if bytes.len() < self.settings.zero_copy_min_bytes {
+            self.short_reads.push(bytes.clone());
+        }
     }
 
     fn check_held(&mut self) {
@@ -623,6 +640,9 @@ impl<'s> ScenarioRun<'s> {
         concurrent: bool,
     ) {
         let Flush { slot, built, .. } = *flush;
+        if let Answer::Bytes { bytes, .. } = answer {
+            self.retain_short(bytes);
+        }
         let observed = answer.e_tag().map(|e_tag| {
             self.remote
                 .step_of_etag(read.file(), e_tag)
@@ -660,7 +680,7 @@ impl<'s> ScenarioRun<'s> {
             proc.unsynced |= retired || read.pin().is_some();
             // A fence can leave an older verified entry available to the next open.
             let witnessed = match answer {
-                _ if !concurrent => true,
+                Answer::Bytes { .. } | Answer::StreamPrecondition { .. } if !concurrent => true,
                 Answer::NotFound => true,
                 Answer::StreamPrecondition { .. } => proc
                     .verified_step(&self.remote, file)
@@ -674,9 +694,8 @@ impl<'s> ScenarioRun<'s> {
             }
         }
         let forget = match answer {
-            Answer::NotFound
-            | Answer::Bytes { e_tag: None, .. }
-            | Answer::StreamPrecondition { .. } => true,
+            Answer::NotFound | Answer::StreamPrecondition { .. } => true,
+            Answer::Bytes { e_tag, .. } => KnownFiles::single_etag(e_tag.as_deref()).is_none(),
             Answer::InvalidRange => self.model.tagged_step_at(file, step).is_none(),
             _ => false,
         };
@@ -707,6 +726,7 @@ impl<'s> ScenarioRun<'s> {
         if let Some(unsettled) = unsettled {
             panic!("after step {step}, {after:?}, the processes never settle: {unsettled}");
         }
+        self.short_reads.clear();
         self.refresh_outboxes(step, true);
         let owner = self.local_owner();
         for (slot, entry) in self.slots.iter_mut().enumerate() {
@@ -788,21 +808,26 @@ impl<'s> ScenarioRun<'s> {
         };
         let local = live().find(|(_, process)| process.cache.cache_store().local_cache().is_some());
         let mut clients = 0;
+        #[cfg(test)]
+        let expected_capacity = self.settings.max_tracked_paths.unwrap_or_else(|| {
+            let blocks =
+                self.settings.memory_blocks + self.settings.disk_blocks * self.files.len() as u64;
+            usize::try_from(4 * blocks).unwrap().max(65_536)
+        });
         for (slot, process) in live() {
             let store = process.cache.cache_store();
             #[cfg(test)]
-            if let Some(limit) = self.settings.max_tracked_paths {
-                assert_eq!(process.cache.known_files_capacity(), limit);
-                assert!(process.cache.known_files_len() <= limit);
-                if let Some(owner) = store.local_cache() {
-                    assert_eq!(owner.tracked_paths_capacity(), limit);
-                    assert!(owner.tracked_paths_len() <= limit);
-                }
-            }
-            if let Some(cache) = store.local_cache()
-                && let Err(error) = cache.check_at_rest()
             {
-                return Some(format!("the owner, process {slot}: {error}"));
+                assert_eq!(
+                    process.cache.known_files_capacity(),
+                    expected_capacity,
+                    "process {slot}"
+                );
+                assert!(process.cache.known_files_len() <= expected_capacity);
+                if let Some(owner) = store.local_cache() {
+                    assert_eq!(owner.tracked_paths_capacity(), expected_capacity);
+                    assert!(owner.tracked_paths_len() <= expected_capacity);
+                }
             }
             let Some(owner) = store.owner_connection() else {
                 continue;
@@ -843,12 +868,22 @@ impl<'s> ScenarioRun<'s> {
             clients += 1;
         }
         let serving = local.map(|(_, process)| process.cache.cache_store().live_sessions());
-        match serving {
-            Some(serving) if serving != clients => Some(format!(
+        if let Some(serving) = serving
+            && serving != clients
+        {
+            return Some(format!(
                 "the owner serves {serving} sessions, for {clients} clients"
-            )),
-            _ => None,
+            ));
         }
+        // Scan every chunk only after the clients and sessions settle.
+        for (slot, process) in live() {
+            if let Some(cache) = process.cache.cache_store().local_cache()
+                && let Err(error) = cache.check_at_rest()
+            {
+                return Some(format!("the owner, process {slot}: {error}"));
+            }
+        }
+        None
     }
 }
 
@@ -1067,7 +1102,13 @@ impl ScenarioRun<'_> {
         };
         let path = Remote::path(file);
         let expected = block_on(self.slots[slot].store.head(&path)).unwrap();
-        let duplicate = proc.list_entry(expected.clone(), true) == Some(true);
+        // A HEAD adds attributes to a LIST snapshot. Only a strong tag preserves
+        // the old barrier across that upgrade.
+        let strong = KnownFiles::single_etag(expected.e_tag.as_deref()).is_some();
+        let duplicate = proc.cache.verified_file(&path).is_some_and(|file| {
+            file.has_bytes_of(&expected)
+                || (file.attributes().is_some() && file.matches_untagged(&expected))
+        });
         let cache = proc.cache.clone();
         let flush = self.begin_read(slot).unwrap();
         let store = &self.slots[slot].store;
@@ -1079,13 +1120,13 @@ impl ScenarioRun<'_> {
             assert_eq!(result.unwrap().meta, expected);
         }
         let observations = store.observations();
-        if !duplicate && expected.e_tag.is_some() && step.is_multiple_of(2) {
+        if !duplicate && strong && step.is_multiple_of(2) {
             // This snapshot owns the latest retirement. An unrelated warm hit
             // need not flush a different path's outstanding requests.
             let size = expected.size;
             let handle = cache.open_listed(expected.clone());
             let error = block_on(handle.read(size..size + 1, None)).unwrap_err();
-            assert_eq!(ScenarioRead::classify_error(&error), Answer::InvalidRange);
+            assert_eq!(Answer::classify_error(&error), Answer::InvalidRange);
             let proc = self.process(slot).unwrap();
             if proc.connected() {
                 assert_eq!(proc.unconfirmed(), 0);
@@ -1100,7 +1141,7 @@ impl ScenarioRun<'_> {
         self.finish_flush(&flush);
         let version = self.model.current_steps()[file];
         self.slots[slot].process.as_mut().unwrap().witnessed[file] = version;
-        self.note_client_paths(&flush, step, step, false, [file], false);
+        self.note_client_paths(&flush, step, step, false, [file], !strong);
         // A warm HEAD only waits for its own snapshot. A duplicate can skip an unrelated forget.
         if !flush.was_client || !duplicate {
             self.slots[slot].process.as_mut().unwrap().pending[file] = version;

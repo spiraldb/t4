@@ -6,7 +6,6 @@ use super::Flush;
 use super::Model;
 use super::ScenarioRead;
 use super::ScenarioRun;
-use super::ScriptedReads;
 use super::SharedOperation;
 use super::WideGets;
 
@@ -45,7 +44,7 @@ impl ScenarioRun<'_> {
     pub(in super::super) fn uncached_reads(&self, file: usize, block: u64) -> usize {
         self.read_windows(&self.reads)
             .iter()
-            .filter(|r| r.read.file == file && r.uncached.contains(&block))
+            .filter(|r| r.read.file == file && r.uncached(block))
             .count()
     }
 
@@ -165,7 +164,7 @@ impl ScenarioRun<'_> {
         self.note_fetch(
             slot,
             read.file(),
-            ReadRequest::Path(read.range().cloned()),
+            ReadRequest::Path(read.range().cloned(), read.intent),
             step,
             through,
         );
@@ -185,7 +184,7 @@ impl ScenarioRun<'_> {
             self.note_fetch(
                 slot,
                 read.file(),
-                ReadRequest::Canceled(read.range().cloned()),
+                ReadRequest::Canceled(read.range().cloned(), read.intent),
                 step,
                 usize::MAX,
             );
@@ -228,12 +227,16 @@ impl ScenarioRun<'_> {
                 read.allow_direct();
             }
         }
+        self.cold_write[file] = None;
         self.reads.push(read);
     }
 
     fn read_windows<'a>(&self, reads: &'a [PendingRead]) -> Vec<ReadWindow<'a>> {
         let mut windows = Vec::new();
         for mut window in reads.iter().filter_map(|r| r.resolve(&self.model)) {
+            if !self.settings.on_disk {
+                window.apply_bypass(self.settings.bypass_below);
+            }
             window.check_heap_output(
                 &mut windows,
                 self.settings.region_bytes().unwrap_or(1 << 30),
@@ -282,11 +285,6 @@ impl ScenarioRun<'_> {
             .as_ref()
             .map(WideGets::take)
             .unwrap_or_default();
-        let racers = if self.settings.uses_custom_reads() {
-            usize::from(ScriptedReads::MAX_RACERS)
-        } else {
-            1
-        };
         let now = self
             .settings
             .in_flight_wait_timeout()
@@ -317,17 +315,17 @@ impl ScenarioRun<'_> {
                     now,
                     max_merge_blocks,
                 );
-                racers * claims + merges
+                claims + merges
             });
             let widened = wide.get(&(file, block)).copied().unwrap_or_default();
             let new_gets = count as usize - previous.observed;
-            previous.extra += (racers * uncached + widened).min(new_gets);
-            // A possible timeout only explains GETs above the normal limit.
+            previous.extra += uncached.min(new_gets);
+            // A cold outer block consumes its initial fill, even in a wide plan.
             let fills = 1 + disruptions;
-            let excess = (count as usize).saturating_sub(racers * fills + previous.extra);
-            previous.extra += retries.min(excess);
+            let excess = (count as usize).saturating_sub(fills + previous.extra);
+            previous.extra += (widened + retries).min(excess);
             previous.observed = count as usize;
-            let extra = previous.extra + (racers - 1) * fills;
+            let extra = previous.extra;
             assert!(
                 count as usize <= 1 + disruptions + extra,
                 "after step {step}, {after:?}: block {block} of {content:?} fetched {count} \

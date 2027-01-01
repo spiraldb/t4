@@ -9,10 +9,15 @@ use crate::ObjectContent;
 use crate::ReadOutcome;
 use crate::ReadRequest;
 
-/// A superseded object version (and its optional ETag) overwritten behind the cache's back.
+fn is_weak_etag(e_tag: &str) -> bool {
+    e_tag.starts_with("W/")
+}
+
+/// A previous version or a LIST snapshot without the current tag.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StaleVersion {
     content: ObjectContent,
+    second: i64,
     e_tag: Option<String>,
     version: Option<String>,
 }
@@ -31,14 +36,15 @@ impl StaleVersion {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FileState {
     current: Option<ObjectContent>,
+    current_second: i64,
+    /// A strong tag can identify the same bytes across different LIST timestamps.
+    min_meta_second: Option<i64>,
     current_etag: Option<String>,
     current_version: Option<String>,
     /// Whether `current` may have been observed and cached by `KnownFiles` in the active cache
     /// instance. Only observed versions become `stale` when overwritten behind the cache's back.
     observed_by_cache: bool,
-    /// Versions (with their optional ETags) overwritten behind the cache's back since the cache
-    /// last forgot this path or witnessed a newer version: an un-invalidated `KnownFiles` entry
-    /// may still serve them.
+    /// Earlier versions and incomplete LIST snapshots that `KnownFiles` can still serve.
     stale: Vec<StaleVersion>,
     /// A caller hint can authorize an If-Match hit without a verified path observation.
     listed_hint: Option<(String, u64)>,
@@ -61,6 +67,10 @@ impl FileState {
         self.current_version.as_deref()
     }
 
+    pub fn allows_meta_second(&self, second: i64) -> bool {
+        self.min_meta_second.is_none_or(|min| second >= min)
+    }
+
     pub fn is_observed_by_cache(&self) -> bool {
         self.observed_by_cache
     }
@@ -76,6 +86,7 @@ impl FileState {
     }
 
     fn forget_cached(&mut self) {
+        self.min_meta_second = None;
         self.stale.clear();
         self.listed_hint = None;
         self.observed_by_cache = false;
@@ -146,7 +157,8 @@ impl FileState {
         // Untagged metadata can explain a local range error, but only tagged bytes can hit.
         self.stale.iter().filter(|v| {
             !range.crosses_eof(v.content.size())
-                && (v.e_tag.is_some() || range.resolve(v.content.size()).is_none())
+                && (v.e_tag().is_some_and(|tag| !is_weak_etag(tag))
+                    || range.resolve(v.content.size()).is_none())
         })
     }
 
@@ -174,7 +186,8 @@ impl FileState {
             self.stale
                 .iter()
                 .filter(move |v| {
-                    (v.e_tag.is_some() || spans.iter().any(Range::is_empty))
+                    (v.e_tag().is_some_and(|tag| !is_weak_etag(tag))
+                        || spans.iter().any(Range::is_empty))
                         && spans.iter().all(|span| {
                             !ByteRange::Bounded(span.clone()).crosses_eof(v.content.size())
                         })
@@ -252,6 +265,7 @@ impl ReferenceStore {
         self.invalidate(file);
         let state = &mut self.files[file.index()];
         state.current = content;
+        state.current_second = 0;
         state.current_etag = None;
         state.current_version = None;
     }
@@ -263,11 +277,13 @@ impl ReferenceStore {
         let state = &mut self.files[file.index()];
         let was_observed = std::mem::replace(&mut state.observed_by_cache, false);
         let overwritten = std::mem::replace(&mut state.current, content);
+        let second = std::mem::take(&mut state.current_second);
         let overwritten_etag = state.current_etag.take();
         let version = state.current_version.take();
         if was_observed && let Some(content) = overwritten {
             state.stale.push(StaleVersion {
                 content,
+                second,
                 e_tag: overwritten_etag,
                 version,
             });
@@ -298,6 +314,9 @@ impl ReferenceStore {
 
     /// Verified metadata pins the size. A caller hint can serve only a nonempty range within EOF.
     pub fn allows_stale_if_match(&self, file: FileName, range: &ByteRange, tag: &str) -> bool {
+        if is_weak_etag(tag) {
+            return false;
+        }
         let state = self.file(file);
         if let Some(old) = state.stale.iter().find(|old| old.e_tag() == Some(tag)) {
             return !state.is_locally_retired_on(self.active_log_slot, tag, old.content.size());
@@ -378,23 +397,65 @@ impl ReferenceStore {
     /// Current span bytes can match an unversioned snapshot with the same size and timestamp.
     /// A span past EOF forces a metadata refresh.
     pub fn observe_current_ranges(&mut self, file: FileName, spans: &[Range<u64>]) {
+        let untagged = self.file(file).current_etag.is_none();
         self.observe_current_retaining(file, true, |old| {
-            old.e_tag.is_none()
+            untagged
+                && old.e_tag.is_none()
                 && old.version.is_none()
                 && spans.iter().all(|span| span.end <= old.content.size())
         });
     }
 
-    /// A same-size LIST can omit a verified tag or version.
+    // FIFO eviction can preserve blocks, but it removes the old path metadata.
+    fn observe_list_second(&mut self, file: FileName) -> i64 {
+        let state = &mut self.files[file.index()];
+        let second = state.current_second;
+        if state.current.is_some() {
+            state.min_meta_second = state.min_meta_second.max(Some(second));
+        }
+        second
+    }
+
+    /// LIST returns the same validators as HEAD.
     pub fn observe_current_listed(&mut self, file: FileName, retires_blocks: bool) {
+        if self.file(file).current_etag().is_some() {
+            self.observe_list_second(file);
+            self.observe_current(file, retires_blocks);
+        } else {
+            self.observe_untagged_list(file, retires_blocks);
+        }
+    }
+
+    /// A same-size LIST can omit a verified tag or version.
+    pub fn observe_untagged_list(&mut self, file: FileName, retires_blocks: bool) {
+        let second = self.observe_list_second(file);
         let version = self.file(file).current_version.clone();
         self.observe_current_retaining(file, retires_blocks, |old| {
-            if old.e_tag.is_some() {
-                version.is_none() || old.version.is_none() || old.version == version
+            if let Some(tag) = old.e_tag() {
+                !is_weak_etag(tag)
+                    && old.second == second
+                    && (version.is_none() || old.version.is_none() || old.version == version)
             } else {
-                version.is_none() && old.version.is_some()
+                version.is_none() && old.version.is_some() && old.second == second
             }
         });
+        self.mark_omitted_tag(file);
+    }
+
+    /// An open can reuse LIST metadata even when a concurrent write fences other entries.
+    pub fn mark_omitted_tag(&mut self, file: FileName) {
+        let state = &mut self.files[file.index()];
+        if let (Some(content), Some(_)) = (state.current, &state.current_etag) {
+            let listed = StaleVersion {
+                content,
+                second: state.current_second,
+                e_tag: None,
+                version: state.current_version.clone(),
+            };
+            if !state.stale.contains(&listed) {
+                state.stale.push(listed);
+            }
+        }
     }
 
     pub fn observe_current(&mut self, file: FileName, retires_blocks: bool) {
@@ -410,9 +471,9 @@ impl ReferenceStore {
         self.mark_observed(file);
         let state = &mut self.files[file.index()];
         let size = state.current.map(ObjectContent::size);
-        state.stale.retain(|old| {
-            state.current_etag.is_none() && Some(old.content.size()) == size && compatible(old)
-        });
+        state
+            .stale
+            .retain(|old| Some(old.content.size()) == size && compatible(old));
         if retires_blocks {
             state.retire_other_blocks(self.active_log_slot);
         } else {
@@ -422,11 +483,19 @@ impl ReferenceStore {
 
     /// A single-path read with metadata can install the current version in `KnownFiles`.
     pub fn observe_refresh(&mut self, file: FileName, observed_etag: &str) {
-        self.observe_metadata(file, observed_etag, true);
+        if self.file(file).current_etag() == Some(observed_etag) {
+            self.observe_current(file, true);
+        } else {
+            self.retire_superseded(file, observed_etag, true);
+        }
     }
 
-    /// A 304 preserves compatible metadata but cannot install an absent entry in `KnownFiles`.
+    /// A 304 can preserve compatible metadata only for a strong tag.
     pub fn observe_not_modified(&mut self, file: FileName, observed_etag: &str) {
+        if is_weak_etag(observed_etag) {
+            self.invalidate(file);
+            return;
+        }
         self.retire_superseded(file, observed_etag, true);
     }
 
@@ -437,12 +506,8 @@ impl ReferenceStore {
         observed_etag: &str,
         retires_blocks: bool,
     ) {
-        self.observe_metadata(file, observed_etag, retires_blocks);
-    }
-
-    fn observe_metadata(&mut self, file: FileName, observed_etag: &str, retires_blocks: bool) {
         if self.file(file).current_etag() == Some(observed_etag) {
-            self.observe_current(file, retires_blocks);
+            self.observe_current_listed(file, retires_blocks);
         } else {
             self.retire_superseded(file, observed_etag, retires_blocks);
         }
@@ -474,8 +539,12 @@ impl ReferenceStore {
         }
     }
 
-    /// A failed single-tag If-Match rules out only the requested tag.
+    /// Only a strong If-Match tag limits retirement to the requested tag.
     pub fn observe_precondition(&mut self, file: FileName, tag: &str) {
+        if is_weak_etag(tag) {
+            self.invalidate(file);
+            return;
+        }
         self.files[file.index()].retire_local_on(self.active_log_slot, Some(tag));
     }
 
@@ -569,6 +638,21 @@ impl ReferenceStore {
         }
     }
 
+    /// Bind the origin metadata to the commit before the next observation.
+    pub fn bind_current_meta(
+        &mut self,
+        file: FileName,
+        second: i64,
+        tag: Option<&str>,
+        version: Option<&str>,
+    ) {
+        self.bind_current_version(file, version.map(str::to_owned));
+        self.files[file.index()].current_second = second;
+        if let Some(tag) = tag {
+            self.bind_current_etag(file, tag);
+        }
+    }
+
     /// Associates the backing store's `e_tag` with `file`'s currently committed version.
     ///
     /// If `(e_tag, size)` was previously retired by a local mutation and is now re-established in
@@ -619,6 +703,9 @@ impl ReferenceStore {
         size: u64,
         range: Range<u64>,
     ) -> Option<Vec<u8>> {
+        if is_weak_etag(e_tag) {
+            return None;
+        }
         let path = std::str::from_utf8(path).ok()?;
         if let Some(file) = FileName::from_path_str(path)
             && self
@@ -680,6 +767,9 @@ impl ReferenceStore {
         range: &ByteRange,
         outcome: &ReadOutcome<B>,
     ) -> bool {
+        if is_weak_etag(e_tag) {
+            return false;
+        }
         let Some(pinned) = self.version(&file.path_str(), e_tag) else {
             return false;
         };
@@ -691,6 +781,27 @@ impl ReferenceStore {
             return (still_current || !retired) && outcome.matches(Some(pinned), range);
         }
         outcome.allows_pinned_error(range, pinned.size(), still_current)
+    }
+
+    /// A weak or absent validator fixes only the handle's extent. The origin supplies fresh bytes.
+    pub fn allows_unpinned_read<B: AsRef<[u8]>>(
+        &self,
+        file: FileName,
+        size: u64,
+        range: Range<u64>,
+        answer: &ReadOutcome<B>,
+    ) -> bool {
+        let Some(span) = ByteRange::Bounded(range).resolve(size) else {
+            return matches!(answer, ReadOutcome::InvalidRange);
+        };
+        let current = self.file(file).current();
+        if let Some(content) = current
+            && span.start < content.size()
+            && span.end > content.size()
+        {
+            return matches!(answer, ReadOutcome::Precondition);
+        }
+        answer.matches(current, &ByteRange::Bounded(span))
     }
 
     /// Returns whether `bytes` is an allowed result of `FileHandle::try_read_memory` on a handle
@@ -709,6 +820,9 @@ impl ReferenceStore {
         let Some(actual) = bytes else {
             return true;
         };
+        if is_weak_etag(e_tag) {
+            return false;
+        }
         let Some(pinned) = self.version(&file.path_str(), e_tag) else {
             return false;
         };
@@ -728,6 +842,56 @@ impl ReferenceStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn weak_tags_identify_metadata_but_do_not_pin_bytes() {
+        let mut model = ReferenceStore::new();
+        let file = FileName::new(0);
+        let tag = r#"W/"one""#;
+        let range = ByteRange::Bounded(0..8);
+        let old = model.next_content(FileSize::new(8));
+        model.write_through(file, Some(old));
+        model.bind_current_etag(file, tag);
+        model.mark_observed(file);
+        let bytes = old.whole_bytes();
+        assert!(model.allows_opened_etag(file, tag));
+        assert!(!model.allows_stale_if_match(file, &range, tag));
+        assert!(!model.allows_pinned_memory_hit(file, tag, 0..8, Some(&bytes)));
+        assert!(
+            model
+                .expected_version_bytes(file.path_str().as_bytes(), tag, 8, 0..8)
+                .is_none()
+        );
+        let original = ReadOutcome::of(Some(old), &range);
+        assert!(!model.allows_pinned_read(file, tag, &range, &original));
+        let new = model.next_content(FileSize::new(8));
+        model.write_behind(file, Some(new));
+        assert!(!model.allows_unpinned_read(file, 8, 0..12, &original));
+        assert!(model.allows_unpinned_read(file, 8, 0..12, &ReadOutcome::of(Some(new), &range)));
+    }
+
+    #[test]
+    fn weak_conditional_errors_retire_the_entire_path() {
+        let file = FileName::new(0);
+        let weak = r#"W/"current""#;
+        let mut model = ReferenceStore::new();
+        for tag in ["old", weak] {
+            let content = model.next_content(FileSize::new(32));
+            model.write_behind(file, Some(content));
+            model.bind_current_etag(file, tag);
+            model.mark_observed(file);
+        }
+        let mut invalidated = model.clone();
+        invalidated.invalidate(file);
+        for observe in [
+            ReferenceStore::observe_precondition,
+            ReferenceStore::observe_not_modified,
+        ] {
+            let mut actual = model.clone();
+            observe(&mut actual, file, weak);
+            assert_eq!(actual.file(file), invalidated.file(file));
+        }
+    }
 
     #[test]
     fn explicit_invalidation_retires_omitted_tags_only_on_the_active_log() {
@@ -757,25 +921,67 @@ mod tests {
     }
 
     #[test]
-    fn untagged_list_retires_a_verified_tag_on_a_version_conflict() {
+    fn a_list_limits_metadata_age_even_when_the_content_tag_repeats() {
         let file = FileName::new(0);
-        for (old_version, listed_version, keep) in [
-            (Some("1"), Some("2"), false),
-            (Some("1"), Some("1"), true),
-            (Some("1"), None, true),
-            (None, Some("2"), true),
+        let content = ObjectContent::new(0, 64);
+        let tag = r#""c-same""#;
+        let mut model = ReferenceStore::new();
+        model.write_through(file, Some(content));
+        model.bind_current_meta(file, 0, Some(tag), None);
+        model.mark_observed(file);
+        for second in [0, 0, 5] {
+            model.write_behind(file, Some(content));
+            model.bind_current_meta(file, second, Some(tag), None);
+        }
+        assert!(model.file(file).allows_meta_second(0));
+        for observe in [
+            ReferenceStore::observe_untagged_list,
+            ReferenceStore::observe_current_listed,
+        ] {
+            let mut listed = model.clone();
+            observe(&mut listed, file, false);
+            assert!(listed.allows_opened_etag(file, tag));
+            assert!(!listed.file(file).allows_meta_second(0));
+            assert!(listed.file(file).allows_meta_second(5));
+            listed.write_behind(file, Some(content));
+            listed.bind_current_meta(file, 11, Some(tag), None);
+            assert!(!listed.file(file).allows_meta_second(4));
+            assert!(listed.file(file).allows_meta_second(5));
+            observe(&mut listed, file, true);
+            assert!(!listed.file(file).allows_meta_second(5));
+            assert!(listed.file(file).allows_meta_second(11));
+            listed.invalidate(file);
+            assert!(listed.file(file).allows_meta_second(0));
+        }
+    }
+
+    #[test]
+    fn untagged_list_requires_compatible_versions_and_the_same_second() {
+        let file = FileName::new(0);
+        for (old_version, listed_version, second, keep) in [
+            (Some("1"), Some("2"), 1, false),
+            (Some("1"), Some("1"), 1, true),
+            (Some("1"), None, 1, true),
+            (None, Some("2"), 1, true),
+            (None, None, 2, false),
         ] {
             let mut model = ReferenceStore::new();
             let original = model.next_content(FileSize::new(32));
             model.write_through(file, Some(original));
-            model.bind_current_version(file, old_version.map(str::to_owned));
-            model.bind_current_etag(file, "old");
+            model.bind_current_meta(file, 1, Some("old"), old_version);
             model.mark_observed(file);
             let current = model.next_content(FileSize::new(32));
             model.write_behind(file, Some(current));
-            model.bind_current_version(file, listed_version.map(str::to_owned));
+            model.bind_current_meta(file, second, None, listed_version);
             model.observe_current_listed(file, true);
             assert_eq!(model.allows_opened_etag(file, "old"), keep);
+            assert_eq!(
+                model
+                    .file(file)
+                    .readable_for(&ByteRange::Bounded(0..1))
+                    .any(|v| v == Some(original)),
+                keep
+            );
             assert_eq!(model.file(file).is_locally_retired_on(0, "old", 32), !keep);
         }
     }

@@ -149,11 +149,25 @@ impl<'a> Arbitrary<'a> for FileName {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FileSize {
     bytes: u64,
+    reuse_size: bool,
+    alternate: bool,
 }
 
 impl FileSize {
     pub fn new(bytes: u64) -> Self {
-        Self { bytes }
+        Self {
+            bytes,
+            reuse_size: false,
+            alternate: false,
+        }
+    }
+
+    /// Two payloads per length let a later commit restore an earlier content tag.
+    pub fn content(self, current: Option<ObjectContent>) -> ObjectContent {
+        let size = current
+            .filter(|_| self.reuse_size)
+            .map_or(self.bytes, ObjectContent::size);
+        ObjectContent::new(u64::from(self.alternate), size)
     }
 
     pub fn bytes(self) -> u64 {
@@ -167,7 +181,9 @@ impl FileSize {
         max_whole_blocks: u64,
     ) -> arbitrary::Result<Self> {
         let blocks: u64 = u.int_in_range(0..=max_whole_blocks)?;
-        let tail = match u.int_in_range(0..=3)? {
+        // The tail selector consumes only its low two bits. Keep the corpus layout.
+        let selector = u.arbitrary::<u8>()?;
+        let tail = match selector % 4 {
             0 => 0,
             1 => u.int_in_range(1..=2 * PAGE_SIZE)?,
             2 => u.int_in_range(BLOCK_SIZE - 2 * PAGE_SIZE..=BLOCK_SIZE - 1)?,
@@ -175,6 +191,8 @@ impl FileSize {
         };
         Ok(Self {
             bytes: blocks * BLOCK_SIZE + tail,
+            reuse_size: selector & 4 != 0,
+            alternate: selector & 8 != 0,
         })
     }
 }
@@ -275,11 +293,7 @@ impl ByteRange {
     pub fn arbitrary_within(u: &mut Unstructured<'_>, max_block: u64) -> arbitrary::Result<Self> {
         Ok(match u.int_in_range(0..=3)? {
             0 => Self::Full,
-            1 => {
-                let start = Offset::arbitrary_within(u, max_block)?.bytes();
-                let len = Offset::arbitrary_within(u, max_block)?.bytes();
-                Self::Bounded(start..start.saturating_add(len))
-            }
+            1 => Self::Bounded(Self::arbitrary_bounded_within(u, max_block)?),
             2 => Self::Offset(Offset::arbitrary_within(u, max_block)?.bytes()),
             _ => Self::Suffix(Offset::arbitrary_within(u, max_block)?.bytes()),
         })
@@ -292,7 +306,11 @@ impl ByteRange {
     ) -> arbitrary::Result<Range<u64>> {
         let start = Offset::arbitrary_within(u, max_block)?.bytes();
         let len = Offset::arbitrary_within(u, max_block)?.bytes();
-        Ok(start..start.saturating_add(len))
+        Ok(if u.ratio(1, 16)? {
+            start + 1..start
+        } else {
+            start..start.saturating_add(len)
+        })
     }
 }
 

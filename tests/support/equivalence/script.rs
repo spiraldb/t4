@@ -16,7 +16,7 @@ pub(in super::super) enum Op {
 impl Op {
     /// Derive occasional invalidations from the external write size. Both
     /// property and fuzz runs retain the original byte layout for each operation.
-    pub(super) fn expand(op: t4_models::Op) -> impl Iterator<Item = Self> {
+    pub(in super::super) fn expand(op: t4_models::Op) -> impl Iterator<Item = Self> {
         let invalidation = match op {
             t4_models::Op::PutBehind { file, size } => match size.bytes() % 8 {
                 6 => Some(Self::Invalidate { file }),

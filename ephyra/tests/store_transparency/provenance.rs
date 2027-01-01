@@ -43,6 +43,9 @@ fn metadata_provenance_distinguishes_verified_and_write_through_listed_sequences
     assert_eq!(cap1.get(ObjectName::Second), ObjectProvenance::Absent);
 
     let mut cached = CachedStore::new(CacheShape {
+        bypass_below: 0,
+        merged_up_to: 4 * BLOCK_SIZE,
+        intent: None,
         zero_copy_min_bytes: 0,
         memory_blocks: 2,
         disk_blocks: Some(2),
@@ -108,6 +111,9 @@ fn listing_replays_fifo_watermarks_at_capacity_one_followed_by_open_listed() {
         Path::from("table/part-2"),
     ];
     let shape = CacheShape {
+        bypass_below: 0,
+        merged_up_to: 4 * BLOCK_SIZE,
+        intent: None,
         zero_copy_min_bytes: 0,
         memory_blocks: 2,
         disk_write_through: false,
@@ -206,6 +212,9 @@ fn listing_replays_fifo_watermarks_at_capacity_one_followed_by_open_listed() {
 fn retired_versions_stay_retired_across_graceful_and_drop_restarts_and_cancellations() {
     for graceful_shutdown in [true, false] {
         let shape = CacheShape {
+            bypass_below: 0,
+            merged_up_to: 4 * BLOCK_SIZE,
+            intent: None,
             zero_copy_min_bytes: 0,
             memory_blocks: 2,
             disk_write_through: true,
@@ -385,6 +394,9 @@ fn timestamp_only_not_modified_requires_a_fresh_observation_after_external_overw
 #[test]
 fn conditional_errors_preserve_verified_metadata_only_for_one_strong_tag() {
     let mut cached = CachedStore::new(CacheShape {
+        bypass_below: 0,
+        merged_up_to: 4 * BLOCK_SIZE,
+        intent: None,
         zero_copy_min_bytes: 0,
         memory_blocks: 1,
         disk_blocks: None,
@@ -420,4 +432,101 @@ fn conditional_errors_preserve_verified_metadata_only_for_one_strong_tag() {
                 .await;
         }
     });
+}
+
+#[test]
+fn weak_range_reads_publish_only_accepted_metadata() {
+    let mut cached = CachedStore::new(CacheShape {
+        bypass_below: 0,
+        merged_up_to: 0,
+        intent: None,
+        zero_copy_min_bytes: 0,
+        memory_blocks: 1,
+        disk_blocks: None,
+        disk_write_through: false,
+        write_through_limit: None,
+        max_tracked_paths: None,
+    });
+    block_on(async {
+        let name = ObjectName::First;
+        let count = |extra| ByteCount { blocks: 0, extra };
+        let overwrite = |extra| Write::Put {
+            name,
+            size: count(extra),
+            mode: WriteMode::Overwrite,
+        };
+        cached.write(&overwrite(64)).await;
+        let tag = cached.stored(name).await.unwrap().e_tag.unwrap();
+        assert!(tag.starts_with("W/"));
+        let open = |hint| Read::OpenListed { name, hint };
+        cached.compare(&open(OpenListedHint::Current)).await;
+        cached.compare_listing(Listing::Recursive, false).await;
+        let span = ByteSpan {
+            start: count(0),
+            len: count(1),
+            selector: 0,
+        };
+        cached.compare_get_ranges(name, &[span], None).await;
+        assert!(!cached.provenance.entries[&name.path()].has_attributes);
+        cached
+            .compare_get(name, ReadRange::Whole, true, None, None)
+            .await;
+        assert!(cached.provenance.entries[&name.path()].has_attributes);
+
+        // Both handles name the same weak tag. Only the second owns the new LIST slot.
+        cached.write(&overwrite(8)).await;
+        cached.compare(&open(OpenListedHint::Superseded)).await;
+        cached.exercise_handle(0, 0..64).await;
+        assert!(cached.provenance.is_listed(name, &tag));
+        cached.exercise_handle(1, 0..64).await;
+        assert_eq!(cached.provenance.get(name), ObjectProvenance::Absent);
+        cached
+            .compare_get(name, ReadRange::Whole, true, None, None)
+            .await;
+    });
+    cached.assert_at_rest();
+}
+
+#[test]
+fn invalidate_all_detaches_weak_handles_from_later_listed_entries() {
+    let mut cached = CachedStore::new(CacheShape {
+        bypass_below: 0,
+        merged_up_to: 0,
+        intent: None,
+        zero_copy_min_bytes: 0,
+        memory_blocks: 1,
+        disk_blocks: None,
+        disk_write_through: false,
+        write_through_limit: None,
+        max_tracked_paths: Some(2),
+    });
+    block_on(async {
+        let name = ObjectName::First;
+        let put = |extra| Write::Put {
+            name,
+            size: ByteCount { blocks: 0, extra },
+            mode: WriteMode::Overwrite,
+        };
+        cached.write(&put(64)).await;
+        cached
+            .compare(&Read::OpenListed {
+                name,
+                hint: OpenListedHint::Current,
+            })
+            .await;
+        let old = cached.provenance.listed_generation(name).unwrap();
+        cached.write(&Write::InvalidateAll).await;
+        cached.write(&put(8)).await;
+        cached
+            .compare(&Read::OpenListed {
+                name,
+                hint: OpenListedHint::Superseded,
+            })
+            .await;
+        let new = cached.provenance.listed_generation(name).unwrap();
+        cached.exercise_handle(0, 0..64).await;
+        assert_eq!(cached.provenance.listed_generation(name), Some(new));
+        assert!(new > old);
+    });
+    cached.assert_at_rest();
 }

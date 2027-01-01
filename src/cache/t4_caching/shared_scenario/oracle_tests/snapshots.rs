@@ -135,3 +135,125 @@ fn tagged_match_cannot_explain_another_files_refetch() {
         run.apply(5, &read);
     });
 }
+
+#[test]
+fn range_precondition_requires_two_versions_in_the_observation_window() {
+    let mut model = Model::default();
+    model.write(0, 1, Some(64));
+    model.write(0, 3, Some(64));
+    let check = |since| {
+        let bounds = ReadBounds {
+            started: 4,
+            completed: 5,
+            since,
+            retired: 0,
+        };
+        let result = Err(object_store::Error::Precondition {
+            path: "file-0".into(),
+            source: "version changed".into(),
+        });
+        model.check_ranges(0, bounds, 8, &result, false);
+    };
+    assert!(std::panic::catch_unwind(|| check(3)).is_err());
+    check(1);
+}
+
+#[test]
+fn range_error_can_use_an_earlier_head_only_during_a_race() {
+    let mut model = Model::default();
+    model.write(0, 1, Some(64));
+    model.write(0, 3, Some(128));
+    let check = |concurrent, since, retired, gap| {
+        let bounds = ReadBounds {
+            started: 4,
+            completed: 5,
+            since,
+            retired,
+        };
+        let result = Err(object_store::Error::Generic {
+            store: "t4",
+            source: Box::new(GetRange::Bounded(64..65).as_range(64).unwrap_err()),
+        });
+        model.check_ranges(0, bounds, gap, &result, concurrent);
+    };
+    check(false, 1, 0, 128);
+    assert!(std::panic::catch_unwind(|| check(false, 1, 0, 64)).is_err());
+    check(true, 1, 0, 64);
+    assert!(std::panic::catch_unwind(|| check(true, 1, 0, 63)).is_err());
+    assert!(std::panic::catch_unwind(|| check(true, 3, 0, 64)).is_err());
+    check(true, 1, 3, 64);
+    assert!(std::panic::catch_unwind(|| check(false, 1, 3, 64)).is_err());
+}
+
+#[test]
+fn invalid_ranges_do_not_advance_the_cached_version() {
+    use SharedOperation::*;
+    TestSchedule::check(|| {
+        let settings = SharedSettings::new(2);
+        let mut run = ScenarioRun::start(&settings);
+        for (file, write) in [
+            WriteBehindWeak { file: 0, size: 64 },
+            WriteBehindUntagged { file: 1, size: 64 },
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let step = 1 + file * 6;
+            run.apply(step, &write);
+            run.apply(
+                step + 1,
+                &Read {
+                    process: 1,
+                    read: ScenarioRead::new(file, None),
+                },
+            );
+            run.apply(
+                step + 2,
+                &WriteBehind {
+                    file,
+                    size: Some(128),
+                },
+            );
+            for (index, range) in [0..0, Range { start: 5, end: 4 }].into_iter().enumerate() {
+                let read = ScenarioRead::new(file, Some(GetRange::Bounded(range)));
+                run.apply(step + 3 + index, &Read { process: 1, read });
+                assert_eq!(run.witnessed(1, file), step);
+            }
+            run.apply(
+                step + 5,
+                &Retain {
+                    process: 1,
+                    file,
+                    listed: false,
+                },
+            );
+        }
+        run.finish(13);
+    });
+}
+
+#[test]
+fn canceled_weak_head_waits_only_for_its_own_retirement() {
+    use SharedOperation::*;
+    SharedScenario::new(
+        SharedSettings::new(2),
+        vec![
+            WriteBehindWeak { file: 0, size: 64 },
+            CancelMetadata {
+                process: 1,
+                file: 0,
+            },
+            ForgetUnsynced {
+                process: 1,
+                file: 1,
+                all: false,
+            },
+            CancelMetadata {
+                process: 1,
+                file: 0,
+            },
+            InvalidateAll { process: 1 },
+        ],
+    )
+    .check();
+}

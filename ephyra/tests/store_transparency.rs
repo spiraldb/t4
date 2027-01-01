@@ -62,6 +62,7 @@ use t4::FileHandle;
 use t4::T4Caching;
 use t4::policy::Admit;
 use t4::policy::FixedPlacementPolicy;
+use t4::policy::ReadIntent;
 use t4_models::BLOCK_SIZE;
 use t4_models::ByteRange;
 use t4_models::ObjectContent;
@@ -134,11 +135,18 @@ impl ByteCount {
 struct ByteSpan {
     start: ByteCount,
     len: ByteCount,
+    #[ephyra(gen = gens::int(0u8..=15))]
+    selector: u8,
 }
 
 impl From<ByteSpan> for Range<u64> {
     fn from(span: ByteSpan) -> Self {
-        span.start.get()..span.start.get() + span.len.get()
+        let start = span.start.get();
+        if span.selector == 15 {
+            start + 1..start
+        } else {
+            start..start + span.len.get()
+        }
     }
 }
 
@@ -356,6 +364,12 @@ impl Step {
 
 #[derive(Arbitrary, Clone, Debug)]
 struct CacheShape {
+    #[ephyra(gen = gens::pick_from(vec![0, 8192, 65536]))]
+    bypass_below: u64,
+    #[ephyra(gen = gens::pick_from(vec![0, BLOCK_SIZE, 4 * BLOCK_SIZE]))]
+    merged_up_to: u64,
+    #[ephyra(gen = gens::pick_from(vec![None, Some(ReadIntent::Warm), Some(ReadIntent::Latency), Some(ReadIntent::Throughput)]))]
+    intent: Option<ReadIntent>,
     #[ephyra(gen = gens::pick_from(TierConfig::ZERO_COPY_THRESHOLDS.to_vec()))]
     zero_copy_min_bytes: usize,
     #[ephyra(gen = gens::pick_from(vec![1u64, 2, 15, 16, 17]))]
@@ -379,6 +393,7 @@ impl CacheShape {
         let mut builder = T4Caching::builder(Arc::clone(store) as Arc<dyn ObjectStore>)
             .with_memory_capacity(self.memory_blocks * BLOCK_SIZE)
             .with_zero_copy_min_bytes(self.zero_copy_min_bytes)
+            .with_waiting_gets_merged(self.merged_up_to)
             .with_direct_io(false);
         if let Some(blocks) = self.disk_blocks {
             builder = builder
@@ -389,6 +404,9 @@ impl CacheShape {
                     .with_queue_depth(1)
                     .with_placement_policy(|sizes| FixedPlacementPolicy::new(sizes, Admit::Disk));
             }
+        }
+        if self.disk_blocks.is_none() || !self.disk_write_through {
+            builder = builder.with_bypass_below(self.bypass_below);
         }
         if let Some(limit) = self.staging_limit() {
             builder = builder.with_write_through_limit(limit);
@@ -414,128 +432,9 @@ struct CancelWriteProgress {
     committed: bool,
 }
 
-/// InMemory allocates a fresh numeric ETag for each commit, including copies and renames.
-/// Only GET and HEAD expose that sequence as a version. All LIST variants omit it.
-#[derive(Debug, Default)]
-struct VersionedMemory(InMemory);
-
-impl VersionedMemory {
-    fn version(tag: Option<&str>) -> String {
-        let seq = tag.expect("InMemory ETag").trim_matches('"');
-        format!("v{seq}")
-    }
-
-    // InMemory splits conditions on every comma. Translate our generated tags
-    // at its boundary so that the reference uses its native numeric conditions.
-    fn expose(tag: &mut Option<String>) {
-        if let Some(raw) = tag {
-            let seq = raw.trim_matches('"').parse::<usize>().unwrap();
-            if seq.is_multiple_of(2) {
-                *raw = format!("\"v1,{seq}\"");
-            }
-        }
-    }
-
-    fn native(tag: &mut Option<String>) {
-        if let Some(raw) = tag {
-            *raw = raw.replace("\"v1,", "\"");
-        }
-    }
-
-    fn committed(mut result: PutResult) -> PutResult {
-        result.version = Some(Self::version(result.e_tag.as_deref()));
-        Self::expose(&mut result.e_tag);
-        result
-    }
-}
-
-impl fmt::Display for VersionedMemory {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.fmt(f)
-    }
-}
-
-#[async_trait]
-impl ObjectStore for VersionedMemory {
-    async fn put_opts(
-        &self,
-        path: &Path,
-        data: PutPayload,
-        mut options: PutOptions,
-    ) -> object_store::Result<PutResult> {
-        if let PutMode::Update(update) = &mut options.mode {
-            Self::native(&mut update.e_tag);
-        }
-        self.0
-            .put_opts(path, data, options)
-            .await
-            .map(Self::committed)
-    }
-
-    async fn put_multipart_opts(
-        &self,
-        path: &Path,
-        options: PutMultipartOptions,
-    ) -> object_store::Result<Box<dyn MultipartUpload>> {
-        Ok(Box::new(VersionedUpload {
-            inner: self.0.put_multipart_opts(path, options).await?,
-            cancel_write: None,
-        }))
-    }
-
-    async fn get_opts(&self, path: &Path, options: GetOptions) -> object_store::Result<GetResult> {
-        let mut options = options;
-        Self::native(&mut options.if_match);
-        Self::native(&mut options.if_none_match);
-        let mut result = self.0.get_opts(path, options).await?;
-        result.meta.version = Some(Self::version(result.meta.e_tag.as_deref()));
-        Self::expose(&mut result.meta.e_tag);
-        Ok(result)
-    }
-
-    async fn get_ranges(
-        &self,
-        path: &Path,
-        ranges: &[Range<u64>],
-    ) -> object_store::Result<Vec<Bytes>> {
-        self.0.get_ranges(path, ranges).await
-    }
-
-    fn delete_stream(
-        &self,
-        paths: BoxStream<'static, object_store::Result<Path>>,
-    ) -> BoxStream<'static, object_store::Result<Path>> {
-        self.0.delete_stream(paths)
-    }
-
-    // InMemory never sets version. The default list_with_offset filters this stream.
-    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
-        self.0
-            .list(prefix)
-            .map_ok(|mut meta| {
-                Self::expose(&mut meta.e_tag);
-                meta
-            })
-            .boxed()
-    }
-
-    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<ListResult> {
-        let mut result = self.0.list_with_delimiter(prefix).await?;
-        for meta in &mut result.objects {
-            Self::expose(&mut meta.e_tag);
-        }
-        Ok(result)
-    }
-
-    async fn copy_opts(
-        &self,
-        from: &Path,
-        to: &Path,
-        options: CopyOptions,
-    ) -> object_store::Result<()> {
-        self.0.copy_opts(from, to, options).await
-    }
-}
+#[path = "store_transparency/versioned_memory.rs"]
+mod versioned_memory;
+use versioned_memory::VersionedMemory;
 
 /// Records each object that a get or a HEAD asks for, along with its observed ETag or
 /// invalidating error kind so the oracle mirrors `KnownFiles` provenance transitions exactly.
@@ -641,13 +540,11 @@ impl ObjectStore for RecordedStore {
         path: &Path,
         options: PutMultipartOptions,
     ) -> object_store::Result<Box<dyn MultipartUpload>> {
-        Ok(Box::new(VersionedUpload {
-            inner: self.memory.0.put_multipart_opts(path, options).await?,
-            cancel_write: self
-                .cancel_mode
-                .load(Ordering::Acquire)
-                .then(|| Arc::clone(&self.cancel_write)),
-        }))
+        let progress = self
+            .cancel_mode
+            .load(Ordering::Acquire)
+            .then(|| Arc::clone(&self.cancel_write));
+        self.memory.start_upload(path, options, progress).await
     }
 
     async fn get_opts(&self, path: &Path, options: GetOptions) -> object_store::Result<GetResult> {
@@ -775,7 +672,9 @@ impl MetadataProvenance {
     }
 
     fn clear(&mut self) {
-        *self = Self::new(self.max_tracked_paths);
+        // Retained handles still refer to generations from before InvalidateAll.
+        self.entries.clear();
+        self.max_evicted_generation = 0;
     }
 
     fn get_path(&self, path: &Path) -> ObjectProvenance {
@@ -801,6 +700,11 @@ impl MetadataProvenance {
             self.entries.get(path).map(|entry| &entry.provenance),
             Some(ObjectProvenance::Listed(Some(tag))) if tag == e_tag
         )
+    }
+
+    fn listed_generation(&self, name: ObjectName) -> Option<u64> {
+        let entry = self.entries.get(&name.path())?;
+        matches!(entry.provenance, ObjectProvenance::Listed(_)).then_some(entry.observed_gen)
     }
 
     fn is_listed(&self, name: ObjectName, e_tag: &str) -> bool {
@@ -898,6 +802,7 @@ struct RetainedHandle {
     name: ObjectName,
     e_tag: String,
     handle: FileHandle,
+    listed_generation: Option<u64>,
 }
 
 /// A cache over a store that nothing else writes.
@@ -1028,7 +933,9 @@ impl CachedStore {
                 };
                 // Every fixture tag has one pair of quotes, even if it contains a comma.
                 let compatible = condition.is_some_and(|value| {
-                    value.matches('"').count() == 2
+                    !value.starts_with("W/")
+                        && !tag.is_some_and(|tag| tag.starts_with("W/"))
+                        && value.matches('"').count() == 2
                         && current
                             .iter()
                             .chain(self.superseded.get(&name))
@@ -1086,10 +993,15 @@ impl CachedStore {
                         meta.size += 1;
                         let handle = self.cache().open_listed(meta.clone());
                         assert!(handle.try_read_memory(0..1).is_none());
-                        assert!(matches!(
-                            handle.read(0..1, None).await,
-                            Err(Error::Precondition { .. })
-                        ));
+                        let result = handle.read(0..1, self.shape.intent).await;
+                        if meta.e_tag.as_deref().unwrap().starts_with("W/") {
+                            assert_eq!(
+                                result.unwrap(),
+                                self.reference.get_range(&name.path(), 0..1).await.unwrap()
+                            );
+                        } else {
+                            assert!(matches!(result, Err(Error::Precondition { .. })));
+                        }
                         self.apply_recorded_gets().await;
                         assert_eq!(
                             self.provenance.get(name),
@@ -1136,6 +1048,7 @@ impl CachedStore {
                 self.retained_handles.push(RetainedHandle {
                     name,
                     e_tag: handle_etag,
+                    listed_generation: self.provenance.listed_generation(name),
                     handle,
                 });
             }
@@ -1467,6 +1380,7 @@ impl CachedStore {
         range: Range<u64>,
     ) {
         if let Some(bytes) = handle.try_read_memory(range.clone()) {
+            assert!(!e_tag.starts_with("W/"));
             self.check_slice(name, e_tag, range, bytes);
         }
     }
@@ -1487,9 +1401,39 @@ impl CachedStore {
         let (name, tag) = (pinned.name, pinned.e_tag.clone());
         self.check_handle_memory_probe(&pinned.handle, name, &tag, range.clone());
         self.store.gets.lock().unwrap().clear();
-        let result = pinned.handle.read(range.clone(), None).await;
-        self.apply_recorded_gets().await;
+        let result = pinned.handle.read(range.clone(), self.shape.intent).await;
+        if tag.starts_with("W/") && matches!(result, Err(Error::Precondition { .. })) {
+            // ObjectRead rejects a clamped extent before it can publish the GET.
+            // A detached hint or an older slot cannot evict the current entry.
+            self.store.gets.lock().unwrap().clear();
+            if pinned.listed_generation.is_some()
+                && pinned.listed_generation == self.provenance.listed_generation(name)
+            {
+                self.provenance.invalidate(name);
+            }
+        } else {
+            self.apply_recorded_gets().await;
+        }
         let size = self.versions[&(name, tag.clone())].len() as u64;
+        if tag.starts_with("W/") {
+            let Some(span) = ByteRange::Bounded(range).resolve(size) else {
+                assert_eq!(
+                    store_error_kind!(&result.unwrap_err()),
+                    StoreErrorKind::InvalidRange
+                );
+                return;
+            };
+            let expected = self.reference.get_range(&name.path(), span.clone()).await;
+            if expected
+                .as_ref()
+                .is_ok_and(|bytes| bytes.len() as u64 != span.end - span.start)
+            {
+                assert!(matches!(result, Err(Error::Precondition { .. })));
+            } else if let Some((expected, got)) = Self::both_succeed(expected, result) {
+                assert_same_bytes(&got, &expected);
+            }
+            return;
+        }
         match result {
             Ok(bytes) => self.check_slice(name, &tag, range, bytes),
             Err(error) => {
@@ -1582,6 +1526,9 @@ impl CachedStore {
             head,
             ..self.conditional(name, condition).await
         };
+        if let Some(intent) = self.shape.intent {
+            options.extensions.insert(intent);
+        }
         let marker = RequestMarker::attach(name, &mut options);
         // Only a zero-request hit from Listed(current_etag) can lack attributes (decision 11).
         let current = self.stored(name).await;
@@ -1681,7 +1628,11 @@ impl CachedStore {
     ) {
         let path = name.path();
         let ranges: Vec<Range<u64>> = spans.iter().map(|&span| span.into()).collect();
-        let expected = self.store.memory.get_ranges(&path, &ranges).await;
+        let expected = if ranges.is_empty() {
+            Ok(Vec::new())
+        } else {
+            self.store.memory.get_ranges(&path, &ranges).await
+        };
         self.poll_read(polls, async {
             let answered = self.cache().get_ranges(&path, &ranges).await;
             let Some((expected, answered)) = Self::both_succeed(expected, answered) else {
@@ -1693,6 +1644,10 @@ impl CachedStore {
             }
         })
         .await;
+        // Only HEAD and pinned GETs publish metadata. An unpinned span checks bytes only.
+        self.store.gets.lock().unwrap().retain(|event| {
+            event.options.head || event.options.if_match.is_some() || event.error_kind.is_some()
+        });
         self.apply_recorded_gets().await;
     }
 
@@ -1755,6 +1710,9 @@ impl CachedStore {
 #[test]
 fn oversized_suffix_after_a_wrong_size_hint_preserves_verified_metadata() {
     let mut cached = CachedStore::new(CacheShape {
+        bypass_below: 0,
+        merged_up_to: 4 * BLOCK_SIZE,
+        intent: None,
         zero_copy_min_bytes: 0,
         memory_blocks: 1,
         disk_blocks: None,

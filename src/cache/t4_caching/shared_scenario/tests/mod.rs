@@ -280,6 +280,33 @@ fn arbtest_pinned_shared_scenarios() {
 }
 
 #[test]
+fn sparse_tiers_stay_within_the_shuttle_step_limit() {
+    // Scenario 125 used an explicit scheduler seed. Scenario 1294 used the decoded seed.
+    for (seed, schedule_override) in [
+        (0x6421_d62f_0000_0080, Some(0x10)),
+        (0xedd9_28da_0000_0080, None),
+    ] {
+        arbtest::arbtest(|u| {
+            let schedule = u.arbitrary()?;
+            let scenario: SharedScenario = u.arbitrary()?;
+            assert_eq!(scenario.settings.disk_blocks, 16_388);
+            assert!(scenario.settings.max_tracked_paths.is_none());
+            for operation in scenario.operations() {
+                if let MoveFiles { files } = operation {
+                    assert_eq!(files.len(), 1);
+                }
+            }
+            TestSchedule::fuzzed(schedule_override.unwrap_or(schedule), move || {
+                scenario.play()
+            });
+            Ok(())
+        })
+        .seed(seed)
+        .run();
+    }
+}
+
+#[test]
 fn arbtest_general_shared_scenarios() {
     let run_seed = |seed: u64, pct: bool| {
         arbtest::arbtest(|u| {
@@ -295,6 +322,8 @@ fn arbtest_general_shared_scenarios() {
         .seed(seed)
         .run();
     };
+    // A cold 76-byte read must leave the path table empty.
+    run_seed(0x86ca_2f96_0000_0080, false);
     // Mix `T4_SHUTTLE_SEED` into the high 32 bits only: `arbtest` reads the low 32 bits as the
     // entropy buffer size.
     let env_mix = std::env::var("T4_SHUTTLE_SEED").ok().map_or(0_u32, |raw| {

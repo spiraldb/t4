@@ -60,14 +60,13 @@ impl T4CachingRunner {
         let mut writes = Vec::new();
         for op in scenario.operations() {
             if matches!(op, Op::Put { .. } | Op::PutBehind { .. }) {
-                writes.push(*u.choose(&[
-                    WriteIdentity::ETag,
-                    WriteIdentity::Version,
-                    WriteIdentity::Untagged,
-                ])?);
+                writes.push(*u.choose(&WriteIdentity::ALL)?);
             }
         }
         let mut harness = EquivalenceHarness::<ActiveInspector>::with_writes(scenario, writes);
+        if u.arbitrary()? {
+            harness.omit_list_tag();
+        }
         block_on(harness.run(scenario.operations()));
         Ok(())
     }
@@ -176,13 +175,13 @@ fn mixed_writes_retire_the_missing_pin_before_the_next_head() {
         Op::PutBehind { file, size },
         Op::GetRanges {
             file,
-            spans: [0..8, 8..16],
+            spans: vec![0..8, 8..16],
         },
         Op::Head { file },
         Op::PutBehind { file, size },
         Op::GetRanges {
             file,
-            spans: [0..8, 64..65],
+            spans: vec![0..8, 64..65],
         },
         Op::Head { file },
     ];
@@ -208,12 +207,17 @@ fn t4_caching_deterministic_seeds() {
     let seeds = (0u64..12)
         .map(|idx| ((0xCAFE_BAB1u64 + idx) << 32) | 0x0000_0400)
         // Seed verified to trigger online log compaction, bounded-path eviction, and disk kill.
-        .chain(std::iter::once(0xCAFE_BB0F_0000_0400));
+        .chain(std::iter::once(0xCAFE_BB0F_0000_0400))
+        .map(|seed| (seed, 24))
+        // Preserve the operation count so the write identities use the same input bytes.
+        .chain([
+            (0xe5b9_3fbf_0000_0400, 16), // Untagged LIST during a rewrite of A.
+            (0x6846_723a_0000_009c, 16), // Bytes-only read after LIST in a later second.
+        ]);
 
-    for seed in seeds {
-        // Low 32 bits of an arbtest seed encode the entropy buffer length (1024 bytes).
+    for (seed, max_operations) in seeds {
         arbtest(|u| {
-            let scenario = Scenario::arbitrary_bounded(u, 2, 24, true)?;
+            let scenario = Scenario::arbitrary_bounded(u, 2, max_operations, true)?;
             let config = scenario.config();
             saw_memory_only |= config.is_memory_only();
             saw_disk_requested |= !config.is_memory_only();
@@ -232,7 +236,7 @@ fn t4_caching_deterministic_seeds() {
         .seed(seed)
         .run();
     }
-    assert_eq!(completed, 13);
+    assert_eq!(completed, 15);
     assert!(
         saw_memory_only && saw_disk_requested,
         "deterministic T4Caching seeds must include both memory-only and disk-backed scenarios"
@@ -369,9 +373,21 @@ fn shared_owner_and_client_match_the_reference_model() {
             put(),
             script::Op::InvalidateAll,
         ];
-        ops.extend(scenario.operations().iter().cloned().map(script::Op::Store));
+        ops.extend(
+            scenario
+                .operations()
+                .iter()
+                .cloned()
+                .flat_map(script::Op::expand),
+        );
+        let mut writes = Vec::new();
+        for op in &ops {
+            if matches!(op, script::Op::Store(Op::Put { .. })) {
+                writes.push(*u.choose(&[WriteIdentity::ETag, WriteIdentity::Content])?);
+            }
+        }
         block_on(EquivalenceHarness::<ActiveInspector>::run_shared(
-            &scenario, &ops,
+            &scenario, &ops, writes,
         ));
         completed += 1;
         Ok(())
@@ -542,4 +558,282 @@ fn invalidation_after_external_writes_matches_the_reference_model() {
     .size_max(512)
     .run();
     assert!(completed > 0);
+}
+
+#[test]
+fn untagged_list_fences_equal_size_writes_and_forwards_extensions() {
+    for multipart in [false, true] {
+        arbtest(|u| {
+            let size = u.int_in_range(1..=8192)?;
+            block_on(EquivalenceHarness::<ActiveInspector>::check_revert(
+                size, multipart,
+            ));
+            Ok(())
+        })
+        .budget_ms(PropertyBudget::ms(100))
+        .run();
+    }
+}
+
+#[test]
+fn short_coalesced_results_release_the_memory_chunk_at_rest() {
+    use t4_models::FileName;
+    use t4_models::FileSize;
+    let seed = [3, 0, 0, 0, 1, 40, 1, 1, 0, 0];
+    let scenario =
+        Scenario::arbitrary_bounded(&mut arbitrary::Unstructured::new(&seed), 1, 0, true).unwrap();
+    assert!(scenario.config().is_memory_only());
+    assert_eq!(scenario.config().zero_copy_min_bytes(), 16 << 10);
+    let file = FileName::new(0);
+    let ops = [
+        Op::Put {
+            file,
+            size: FileSize::new(128 << 10),
+        },
+        Op::GetRanges {
+            file,
+            spans: vec![65536..65537, 0..1, 0..1],
+        },
+    ];
+    block_on(EquivalenceHarness::<ActiveInspector>::new(&scenario).run(&ops));
+}
+
+#[test]
+fn t4_caching_stale_weak_hint_observes_the_unconditional_get() {
+    use object_store::path::Path;
+    use t4_models::FileName;
+    use t4_models::FileSize;
+    use t4_models::PAGE_SIZE;
+
+    let scenario =
+        Scenario::arbitrary_bounded(&mut arbitrary::Unstructured::new(&[255; 64]), 1, 0, true)
+            .unwrap();
+    let mut harness = EquivalenceHarness::<ActiveInspector>::with_writes(
+        &scenario,
+        vec![
+            WriteIdentity::WeakETag,
+            WriteIdentity::ETag,
+            WriteIdentity::ETag,
+        ],
+    );
+    let file = FileName::new(0);
+    let size = FileSize::new(PAGE_SIZE);
+    let hint = Op::arbitrary_within(&mut arbitrary::Unstructured::new(&[20, 0, 1]), 1).unwrap();
+    assert!(matches!(hint, Op::OpenListedHint { kind, .. } if kind.stale()));
+    block_on(async {
+        // Avoid the periodic LIST and handle probes between these seven steps.
+        for (step, op) in [
+            Op::Put { file, size },
+            Op::Delete { file },
+            Op::Head { file },
+            Op::PutBehind { file, size },
+            hint,
+            Op::PutBehind { file, size },
+        ]
+        .iter()
+        .enumerate()
+        {
+            harness.apply(step, op).await;
+        }
+        let handle = harness
+            .cache()
+            .open(&Path::from(file.path_str()))
+            .await
+            .unwrap();
+        assert_eq!(handle.meta().e_tag.as_deref(), Some(r#""1""#));
+        harness.observe_open(file, handle.meta());
+    });
+}
+
+#[test]
+fn untagged_lists_preserve_content_identity_across_a_revert() {
+    use object_store::ObjectStoreExt;
+    use object_store::path::Path;
+    use t4_models::FileName;
+    use t4_models::FileSize;
+
+    let scenario =
+        Scenario::arbitrary_bounded(&mut arbitrary::Unstructured::new(&[255; 64]), 1, 0, true)
+            .unwrap();
+    let mut harness = EquivalenceHarness::<ActiveInspector>::with_writes(
+        &scenario,
+        vec![WriteIdentity::Content; 3],
+    );
+    harness.omit_list_tag();
+    let file = FileName::new(0);
+    let path = Path::from(file.path_str());
+    block_on(async {
+        let mut tags = Vec::new();
+        for (step, bytes) in [64, 128, 64].into_iter().enumerate() {
+            let size = FileSize::new(bytes);
+            harness.apply(step, &Op::PutBehind { file, size }).await;
+            harness
+                .apply(
+                    step,
+                    &Op::List {
+                        delimited: step == 1,
+                        prefix: false,
+                    },
+                )
+                .await;
+            let listed = harness.cache().open(&path).await.unwrap();
+            assert!(listed.meta().e_tag.is_none());
+            harness.observe_open(file, listed.meta());
+            let head = harness.cache().head(&path).await.unwrap();
+            harness.observe_open(file, &head);
+            tags.push(head.e_tag.unwrap());
+        }
+        assert_ne!(tags[0], tags[1]);
+        assert_eq!(tags[0], tags[2]);
+    });
+}
+
+impl T4CachingRunner {
+    fn if_match_current(file: t4_models::FileName) -> Op {
+        use arbtest::arbitrary::Unstructured;
+        use t4_models::ByteRange;
+
+        let get = Op::arbitrary_within(&mut Unstructured::new(&[22, 0, 0, 0, 0]), 1).unwrap();
+        assert!(
+            matches!(get, Op::ConditionalGet { file: f, range: ByteRange::Full, head: false, cond } if f == file && cond.if_match() && !cond.stale())
+        );
+        get
+    }
+
+    async fn list_identical_rewrites() -> (
+        EquivalenceHarness<ActiveInspector>,
+        object_store::ObjectMeta,
+    ) {
+        use object_store::ObjectStoreExt;
+        use object_store::path::Path;
+        use t4_models::FileName;
+        use t4_models::FileSize;
+
+        let scenario =
+            Scenario::arbitrary_bounded(&mut arbitrary::Unstructured::new(&[255; 64]), 1, 0, true)
+                .unwrap();
+        let mut harness = EquivalenceHarness::<ActiveInspector>::with_writes(
+            &scenario,
+            vec![WriteIdentity::Content; 4],
+        );
+        harness.omit_list_tag();
+        let file = FileName::new(0);
+        let size = FileSize::new(64);
+        harness.apply(0, &Op::Put { file, size }).await;
+        let old = harness
+            .cache()
+            .head(&Path::from(file.path_str()))
+            .await
+            .unwrap();
+        assert_eq!(old.last_modified.timestamp_millis(), 0);
+        harness.observe_open(file, &old);
+        for step in 1..=3 {
+            harness.apply(step, &Op::PutBehind { file, size }).await;
+        }
+        harness
+            .apply(
+                4,
+                &Op::List {
+                    delimited: false,
+                    prefix: false,
+                },
+            )
+            .await;
+        (harness, old)
+    }
+}
+
+#[test]
+#[should_panic(expected = "metadata predates LIST")]
+fn untagged_list_rejects_old_metadata_with_the_current_content_tag() {
+    let (mut harness, old) = block_on(T4CachingRunner::list_identical_rewrites());
+    harness.observe_open(t4_models::FileName::new(0), &old);
+}
+
+#[test]
+fn untagged_list_refreshes_metadata_after_identical_rewrites() {
+    use t4_models::ByteRange;
+    use t4_models::FileName;
+    use t4_models::ReadRequest;
+
+    block_on(async {
+        let (mut harness, old) = T4CachingRunner::list_identical_rewrites().await;
+        let file = FileName::new(0);
+        harness.apply(5, &Op::Head { file }).await;
+        let get = Op::Get(ReadRequest::new(file, ByteRange::Full));
+        harness.apply(6, &get).await;
+        harness
+            .apply(7, &T4CachingRunner::if_match_current(file))
+            .await;
+        let handle = harness.cache().open(&old.location).await.unwrap();
+        assert_eq!(handle.meta().e_tag, old.e_tag);
+        assert_eq!(handle.meta().last_modified.timestamp_millis(), 5500);
+        harness.observe_open(file, handle.meta());
+    });
+}
+
+#[test]
+fn if_match_accepts_cached_time_after_an_identical_overwrite() {
+    use arbtest::arbitrary::Unstructured;
+    use t4_models::FileName;
+    use t4_models::FileSize;
+    use t4_models::PAGE_SIZE;
+
+    let scenario =
+        Scenario::arbitrary_bounded(&mut Unstructured::new(&[255; 64]), 1, 0, true).unwrap();
+    let mut harness = EquivalenceHarness::<ActiveInspector>::with_writes(
+        &scenario,
+        vec![WriteIdentity::Content; 2],
+    );
+    let file = FileName::new(0);
+    let size = FileSize::new(PAGE_SIZE);
+    let get = T4CachingRunner::if_match_current(file);
+    // The pinned probe observes the same tag after PutBehind. The cache can keep the first time.
+    block_on(harness.run(&[Op::Put { file, size }, Op::PutBehind { file, size }, get]));
+}
+
+#[test]
+fn open_listed_race_accepts_cached_time_after_an_identical_overwrite() {
+    use arbtest::arbitrary::Unstructured;
+    use t4_models::FileName;
+    use t4_models::FileSize;
+    use t4_models::PAGE_SIZE;
+
+    let scenario =
+        Scenario::arbitrary_bounded(&mut Unstructured::new(&[255; 64]), 1, 0, true).unwrap();
+    let mut harness = EquivalenceHarness::<ActiveInspector>::with_writes(
+        &scenario,
+        vec![WriteIdentity::Content; 2],
+    );
+    let file = FileName::new(0);
+    let size = FileSize::new(PAGE_SIZE);
+    let race = Op::arbitrary_within(&mut Unstructured::new(&[23, 0, 4, 0, 0, 0, 0]), 1).unwrap();
+    assert!(
+        matches!(race, Op::RaceWriteAndObserve { file: f, observe, after_commit: false, .. }
+        if f == file && matches!(observe.operation(file), Op::OpenListedHint { .. }))
+    );
+    block_on(harness.run(&[Op::Put { file, size }, Op::PutBehind { file, size }, race]));
+}
+
+#[cfg(unix)]
+#[test]
+fn shared_open_accepts_cached_time_after_an_identical_overwrite() {
+    use arbtest::arbitrary::Unstructured;
+    use t4_models::FileName;
+    use t4_models::FileSize;
+    use t4_models::PAGE_SIZE;
+
+    let scenario =
+        Scenario::arbitrary_bounded(&mut Unstructured::new(&[0; 64]), 1, 0, false).unwrap();
+    let put = || {
+        script::Op::Store(Op::Put {
+            file: FileName::new(0),
+            size: FileSize::new(PAGE_SIZE),
+        })
+    };
+    block_on(EquivalenceHarness::<ActiveInspector>::run_shared(
+        &scenario,
+        &[put(), put()],
+        vec![WriteIdentity::Content; 2],
+    ));
 }

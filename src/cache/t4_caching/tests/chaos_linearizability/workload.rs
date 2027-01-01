@@ -511,11 +511,13 @@ enum ChaosOp {
     PutMultipart,
     DeleteStream,
     RaceCallerHints,
+    Invalidate,
+    InvalidateAll,
     ResumeRetained,
 }
 
 impl ChaosOp {
-    const RANDOM: [Self; 22] = [
+    const RANDOM: [Self; 24] = [
         Self::Get,
         Self::ConditionalRead,
         Self::FaultyRead,
@@ -538,6 +540,8 @@ impl ChaosOp {
         Self::ReadListedUntagged,
         Self::PutMultipart,
         Self::DeleteStream,
+        Self::Invalidate,
+        Self::InvalidateAll,
     ];
 
     fn from_random_index(index: usize) -> Self {
@@ -548,6 +552,7 @@ impl ChaosOp {
         matches!(
             self,
             Self::List
+                | Self::InvalidateAll
                 | Self::CancelMidPoll
                 | Self::Copy
                 | Self::DeleteStream
@@ -640,7 +645,7 @@ impl ChaosWorker {
         let (bytes_floor, meta_floor) = self.oracle.floors(actor, idx);
         let tag = candidate.e_tag.unwrap();
         let if_match = condition == Condition::Match;
-        let opts = GetOptions {
+        let mut opts = GetOptions {
             head,
             if_match: if_match.then(|| tag.clone()),
             if_none_match: (condition == Condition::NoneMatch).then(|| tag.clone()),
@@ -649,6 +654,7 @@ impl ChaosWorker {
             range: (!head).then_some(GetRange::Bounded(0..1024)),
             ..Default::default()
         };
+        opts.extensions.insert(OriginConditionRejected::default());
         match self.exec.drive(store.get_opts(path, opts.clone())) {
             Ok(answer) => {
                 opts.check_preconditions(&answer.meta).unwrap();
@@ -674,7 +680,7 @@ impl ChaosWorker {
                 return true;
             }
             Err(object_store::Error::Precondition { .. }) if if_match => {
-                self.oracle.note_condition(actor, idx, &opts);
+                self.oracle.note_precondition(actor, idx, &opts);
             }
             Err(err) => Self::assert_allowed_transient_error(err),
         }
@@ -912,6 +918,15 @@ impl ChaosWorker {
         assert!(self.exec.drive(results.next()).is_none());
     }
 
+    fn invalidate_all(&self, store: &T4Caching, actor: usize) {
+        let before: [u64; VersionCatalog::WORKLOAD_PATHS] =
+            std::array::from_fn(|idx| self.oracle.highest_seq(idx));
+        self.exec.drive(store.invalidate_all());
+        for (idx, seq) in before.into_iter().enumerate() {
+            self.oracle.note_invalidation(actor, idx, seq);
+        }
+    }
+
     fn execute_step(&mut self, store: &T4Caching, actor_id: usize, step: usize) {
         // Start on one path so even short schedules race a cold HEAD and LIST
         // against caller hints and conditional responses. Other workers then mix in writes.
@@ -945,6 +960,12 @@ impl ChaosWorker {
             self.oracle.enter_step(idx);
         }
         match op {
+            ChaosOp::Invalidate => {
+                let before = self.oracle.highest_seq(path_idx);
+                self.exec.drive(store.invalidate(&path));
+                self.oracle.note_invalidation(actor_id, path_idx, before);
+            }
+            ChaosOp::InvalidateAll => self.invalidate_all(store, actor_id),
             // Full `get`
             ChaosOp::Get => {
                 let (floor_bytes, floor_meta) = self.oracle.floors(actor_id, path_idx);

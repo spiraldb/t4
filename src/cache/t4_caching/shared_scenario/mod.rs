@@ -39,6 +39,7 @@ use object_store::GetOptions;
 use object_store::GetRange;
 use object_store::ObjectMeta;
 use object_store::ObjectStore;
+use object_store::ObjectStoreExt;
 use remote::Remote;
 use run::ScenarioRun;
 
@@ -49,6 +50,7 @@ use crate::cache::policy::FetchRuns;
 use crate::cache::policy::IoEvent;
 use crate::cache::policy::LocatedRead;
 use crate::cache::policy::PlannedGet;
+use crate::cache::policy::ReadIntent;
 use crate::cache::policy::ReadPlan;
 use crate::cache::policy::ReadPolicy;
 use crate::io::sync::thread;
@@ -79,6 +81,8 @@ pub struct SharedSettings {
     write_through: bool,
     poll_lock_executor: bool,
     custom_reads: bool,
+    bypass_below: u64,
+    merged_up_to: u64,
     in_flight_wait_timeout: Option<Duration>,
 }
 
@@ -165,6 +169,8 @@ pub enum SharedOperation {
     WriteBehind { file: usize, size: Option<u64> },
     /// Straight to the store without an ETag, behind every cache's back.
     WriteBehindUntagged { file: usize, size: u64 },
+    /// Writes directly to the store with a weak ETag.
+    WriteBehindWeak { file: usize, size: u64 },
     /// A put or delete through the process also retires its cached metadata.
     Write {
         process: usize,
@@ -234,6 +240,13 @@ pub enum SharedDiskFault {
 #[derive(Clone, Debug)]
 pub enum SpawnAction {
     Read(ScenarioRead),
+    Head {
+        file: usize,
+    },
+    GetRanges {
+        file: usize,
+        gap: u64,
+    },
     ReadRetained {
         file: usize,
         range: Range<u64>,
@@ -277,6 +290,7 @@ pub struct ScenarioRead {
     file: usize,
     range: Option<GetRange>,
     pin: Option<usize>,
+    intent: Option<ReadIntent>,
 }
 
 impl SharedScenario {
@@ -336,6 +350,8 @@ impl SharedSettings {
             write_through: false,
             poll_lock_executor: false,
             custom_reads: false,
+            bypass_below: 0,
+            merged_up_to: crate::cache::T4CachingBuilder::DEFAULT_MERGED_UP_TO,
             in_flight_wait_timeout: None,
         }
     }
@@ -439,7 +455,7 @@ impl SharedSettings {
     }
 
     fn max_merge_blocks(&self) -> u64 {
-        let limit = crate::cache::T4CachingBuilder::DEFAULT_MERGED_UP_TO;
+        let limit = self.merged_up_to;
         self.network_blocks
             .min(limit / crate::cache::BLOCK_SIZE_U64)
     }
@@ -461,6 +477,7 @@ impl ScenarioRead {
             file,
             range,
             pin: None,
+            intent: None,
         }
     }
 
@@ -469,6 +486,7 @@ impl ScenarioRead {
             file,
             range: Some(GetRange::Bounded(range)),
             pin: Some(step),
+            intent: None,
         }
     }
 
@@ -484,46 +502,17 @@ impl ScenarioRead {
         self.range.as_ref()
     }
 
-    fn is_invalid_get_range(error: &(dyn std::error::Error + 'static)) -> bool {
-        fn has_cause<T: std::error::Error + 'static>(
-            _: &T,
-            mut current: Option<&(dyn std::error::Error + 'static)>,
-        ) -> bool {
-            while let Some(source) = current {
-                if source.is::<T>() {
-                    return true;
-                }
-                current = source.source();
-            }
-            false
-        }
-        let invalid = Range { start: 1, end: 0 };
-        has_cause(
-            &GetRange::Bounded(invalid).is_valid().unwrap_err(),
-            Some(error),
-        )
-    }
-
-    fn classify_error(error: &object_store::Error) -> Answer {
-        match error {
-            object_store::Error::NotFound { .. } => Answer::NotFound,
-            object_store::Error::Generic { source, .. }
-                if Self::is_invalid_get_range(&**source) =>
-            {
-                Answer::InvalidRange
-            }
-            _ => Answer::Other,
-        }
-    }
-
     async fn answer(&self, store: &dyn ObjectStore) -> Answer {
-        let options = GetOptions {
+        let mut options = GetOptions {
             range: self.range.clone(),
             ..GetOptions::default()
         };
+        if let Some(intent) = self.intent {
+            remote::RequestMarker::attach(&mut options, self.file(), intent);
+        }
         let got = match store.get_opts(&Remote::path(self.file()), options).await {
             Ok(got) => got,
-            Err(error) => return Self::classify_error(&error),
+            Err(error) => return Answer::classify_error(&error),
         };
         let size = got.meta.size;
         let e_tag = got.meta.e_tag.clone();
@@ -556,7 +545,7 @@ impl ScenarioRead {
                         prefix: bytes,
                     };
                 }
-                Err(error) => return Self::classify_error(&error),
+                Err(error) => return Answer::classify_error(&error),
             }
         }
     }
@@ -569,6 +558,9 @@ enum PinnedFile {
 
 enum Outcome {
     Read(ScenarioRead, Answer),
+    Head(usize, object_store::Result<ObjectMeta>),
+    Ranges(usize, u64, object_store::Result<Vec<bytes::Bytes>>),
+    Unpinned(usize, Range<u64>, object_store::Result<bytes::Bytes>),
     InvalidPinnedRange,
     Rejected {
         file: usize,
@@ -603,6 +595,89 @@ fn connected(store: &CacheStore) -> bool {
     store.local_cache().is_some() || store.owner_connection().is_some_and(|o| !o.owner_gone())
 }
 
+impl PinnedFile {
+    fn intent(start: u64) -> Option<ReadIntent> {
+        [
+            None,
+            Some(ReadIntent::Warm),
+            Some(ReadIntent::Throughput),
+            Some(ReadIntent::Latency),
+        ][start as usize % 4]
+    }
+
+    async fn read(
+        self,
+        cache: &T4Caching,
+        store: &remote::ProcessStore,
+        file: usize,
+        version: model::Version,
+        range: Range<u64>,
+    ) -> Outcome {
+        let handle = match self {
+            PinnedFile::Listed(meta) => cache.open_listed(meta),
+            PinnedFile::Retained(handle) => handle,
+        };
+        let strong = handle
+            .meta()
+            .e_tag
+            .as_deref()
+            .is_some_and(|tag| !tag.starts_with("W/"));
+        let extent = GetRange::Bounded(range.clone()).as_range(version.content().size());
+        if let Some(hit) = handle.try_read_memory(range.clone()) {
+            assert!(strong, "a weak or absent ETag cannot pin blocks");
+            let span = extent.as_ref().unwrap();
+            assert_eq!(
+                hit,
+                &version.bytes()[span.start as usize..span.end as usize]
+            );
+        }
+        let result = handle.read(range.clone(), Self::intent(range.start)).await;
+        if let Ok(bytes) = &result
+            && !bytes.is_empty()
+        {
+            assert_eq!(
+                bytes.as_ptr() as u64 % crate::PAGE_SIZE_U64,
+                range.start % crate::PAGE_SIZE_U64,
+                "pinned read of {version:?} at {range:?}"
+            );
+        }
+        let Ok(range) = extent else {
+            assert_eq!(
+                Answer::classify_error(&result.unwrap_err()),
+                Answer::InvalidRange,
+                "invalid range for {version:?}"
+            );
+            return Outcome::InvalidPinnedRange;
+        };
+        if !strong {
+            return Outcome::Unpinned(file, range, result);
+        }
+        match result {
+            Ok(bytes) => Outcome::Read(
+                ScenarioRead::pinned(file, range.clone(), version.step()),
+                Answer::Bytes {
+                    size: handle.meta().size,
+                    range,
+                    bytes,
+                    e_tag: handle.meta().e_tag.clone(),
+                },
+            ),
+            Err(
+                object_store::Error::Precondition { .. } | object_store::Error::NotFound { .. },
+            ) => {
+                store
+                    .check_rejection(file, handle.meta().e_tag.as_deref())
+                    .await;
+                Outcome::Rejected {
+                    file,
+                    version: version.step(),
+                }
+            }
+            Err(error) => panic!("pinned read of {version:?}: {error}"),
+        }
+    }
+}
+
 impl SpawnAction {
     async fn execute(
         self,
@@ -612,6 +687,19 @@ impl SpawnAction {
         version: Option<model::Version>,
     ) -> Outcome {
         match self {
+            Self::Head { file } => {
+                let file = file % Model::FILES;
+                Outcome::Head(file, cache.head(&Remote::path(file)).await)
+            }
+            Self::GetRanges { file, gap } => {
+                let file = file % Model::FILES;
+                let spans = [gap..gap + 1, 0..1, 0..1];
+                Outcome::Ranges(
+                    file,
+                    gap,
+                    cache.get_ranges(&Remote::path(file), &spans).await,
+                )
+            }
             Self::Read(read) => {
                 let answer = read.answer(cache).await;
                 if matches!(answer, Answer::StreamPrecondition { .. }) {
@@ -626,52 +714,7 @@ impl SpawnAction {
             Self::ReadListed { file, range, .. } | Self::ReadRetained { file, range } => {
                 let (version, pin) = pin.unwrap();
                 let file = file % Model::FILES;
-                let handle = match pin {
-                    PinnedFile::Listed(meta) => cache.open_listed(meta),
-                    PinnedFile::Retained(handle) => handle,
-                };
-                let result = handle.read(range.clone(), None).await;
-                if let Ok(bytes) = &result
-                    && !bytes.is_empty()
-                {
-                    assert_eq!(
-                        bytes.as_ptr() as u64 % crate::PAGE_SIZE_U64,
-                        range.start % crate::PAGE_SIZE_U64,
-                        "pinned read of {version:?} at {range:?}"
-                    );
-                }
-                let Ok(range) = GetRange::Bounded(range).as_range(version.content().size()) else {
-                    assert_eq!(
-                        ScenarioRead::classify_error(&result.unwrap_err()),
-                        Answer::InvalidRange,
-                        "invalid range for {version:?}"
-                    );
-                    return Outcome::InvalidPinnedRange;
-                };
-                match result {
-                    Ok(bytes) => Outcome::Read(
-                        ScenarioRead::pinned(file, range.clone(), version.step()),
-                        Answer::Bytes {
-                            size: handle.meta().size,
-                            range,
-                            bytes,
-                            e_tag: handle.meta().e_tag.clone(),
-                        },
-                    ),
-                    Err(
-                        object_store::Error::Precondition { .. }
-                        | object_store::Error::NotFound { .. },
-                    ) => {
-                        store
-                            .check_rejection(file, handle.meta().e_tag.as_deref())
-                            .await;
-                        Outcome::Rejected {
-                            file,
-                            version: version.step(),
-                        }
-                    }
-                    Err(error) => panic!("pinned read of {version:?}: {error}"),
-                }
+                pin.read(cache, store, file, version, range).await
             }
             Self::List { delimiter } => {
                 let objects = if delimiter {
@@ -729,19 +772,23 @@ impl SpawnAction {
 }
 
 // A whole-file GET can cross a cached block or reach past the requested range.
-// Count only those extra blocks, once per accepted wide plan.
+// Count each extra block and each extra racer once per accepted plan.
 #[derive(Clone, Default)]
 struct WideGets(Arc<Mutex<BTreeMap<(usize, u64), usize>>>);
 
 impl WideGets {
-    fn record(&self, read: &LocatedRead<'_>) {
+    fn record(&self, read: &LocatedRead<'_>, plan: &ReadPlan) {
         let file = (0..Model::FILES)
             .find(|&file| Remote::path(file).as_ref().as_bytes() == read.path())
             .unwrap();
         let mut counts = self.0.lock().unwrap();
-        for block in 0..read.file_blocks() {
-            if read.source(block) != Some(BlockSource::Remote) {
-                *counts.entry((file, u64::from(block))).or_default() += 1;
+        for get in plan.gets() {
+            for block in get.blocks() {
+                let initial = usize::from(read.source(block) == Some(BlockSource::Remote));
+                let extra = usize::from(get.race().get()) - initial;
+                if extra > 0 {
+                    *counts.entry((file, u64::from(block))).or_default() += extra;
+                }
             }
         }
     }
@@ -757,8 +804,6 @@ struct ScriptedReads {
 }
 
 impl ScriptedReads {
-    const MAX_RACERS: u8 = 2;
-
     fn new(wide: Option<WideGets>) -> Self {
         Self {
             wide,
@@ -773,23 +818,20 @@ impl ReadPolicy for ScriptedReads {
         let Some(counts) = &self.wide else {
             return FetchRuns::default().plan(read);
         };
-        match self.next.fetch_add(1, Ordering::Relaxed) % 3 {
-            0 => {
-                let wide = ReadPlan::new(vec![PlannedGet::once(0..read.file_blocks())]);
-                if read.accepts(&wide) {
-                    counts.record(read);
-                    wide
-                } else {
-                    FetchRuns::default().plan(read)
-                }
-            }
+        let plan = match self.next.fetch_add(1, Ordering::Relaxed) % 3 {
+            0 => ReadPlan::new(vec![PlannedGet::once(0..read.file_blocks())]),
             1 => ReadPlan::new(
                 read.remote_runs()
-                    .map(|run| PlannedGet::new(run, Self::MAX_RACERS.try_into().unwrap()))
+                    .map(|run| PlannedGet::new(run, 2u8.try_into().unwrap()))
                     .collect(),
             ),
-            _ => ReadPlan::new(vec![PlannedGet::once(0..0)]),
+            _ => return ReadPlan::new(vec![PlannedGet::once(0..0)]),
+        };
+        if !read.accepts(&plan) {
+            return FetchRuns::default().plan(read);
         }
+        counts.record(read, &plan);
+        plan
     }
 
     fn on_io(&self, _: &IoEvent<'_>) {

@@ -1,5 +1,7 @@
 use std::collections::BTreeMap;
 use std::sync::Mutex;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 use std::task::Poll;
 
 use bytes::Bytes;
@@ -36,15 +38,38 @@ use t4_models::store_error_kind;
 pub(crate) enum WriteIdentity {
     #[default]
     ETag,
+    WeakETag,
+    Content,
     Version,
     Untagged,
 }
 
 impl WriteIdentity {
-    fn apply(self, tag: &mut Option<String>, version: &mut Option<String>) {
+    pub(super) const CONTENT_TAG_PREFIX: &str = r#""c-"#;
+
+    pub(crate) const ALL: [Self; 5] = [
+        Self::ETag,
+        Self::Version,
+        Self::Untagged,
+        Self::WeakETag,
+        Self::Content,
+    ];
+
+    fn apply(self, result: &mut PutResult, payload: &PutPayload) {
+        let tag = &mut result.e_tag;
         match self {
             Self::ETag => {}
-            Self::Version => *version = tag.take(),
+            Self::WeakETag => *tag = Some(format!("W/{}", tag.as_ref().unwrap())),
+            Self::Content => {
+                use std::hash::Hasher;
+                let mut digest = std::hash::DefaultHasher::new();
+                for chunk in payload.iter() {
+                    digest.write(chunk);
+                }
+                let prefix = Self::CONTENT_TAG_PREFIX;
+                *tag = Some(format!(r#"{prefix}{:016x}""#, digest.finish()));
+            }
+            Self::Version => result.version = tag.take(),
             Self::Untagged => *tag = None,
         }
     }
@@ -56,12 +81,25 @@ impl WriteIdentity {
 pub(super) struct RaceStore {
     inner: InMemory,
     // InMemory assigns a fresh ETag to every commit, including copies.
-    identities: Mutex<BTreeMap<String, WriteIdentity>>,
+    identities: Mutex<BTreeMap<String, PutResult>>,
+    pause_reads: AtomicBool,
+    omit_list_tag: AtomicBool,
+    #[cfg(test)]
+    recheck: Mutex<Option<bool>>,
     missing_version: Mutex<Option<String>>,
 }
 
 #[derive(Clone)]
 struct YieldAfterCommit(bool);
+
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct RequestMarker(Path);
+
+impl RequestMarker {
+    pub(super) fn new(path: &Path) -> Self {
+        Self(path.clone())
+    }
+}
 
 impl std::fmt::Display for RaceStore {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -76,13 +114,66 @@ impl RaceStore {
         opts
     }
 
+    pub(super) async fn with_paused_reads<F: Future>(&self, race: F) -> F::Output {
+        self.pause_reads.store(true, Ordering::Relaxed);
+        let result = race.await;
+        self.pause_reads.store(false, Ordering::Relaxed);
+        result
+    }
+
+    pub(super) fn omit_list_tag(&self) {
+        self.omit_list_tag.store(true, Ordering::Relaxed);
+    }
+
+    pub(super) fn lists_without_tags(&self) -> bool {
+        self.omit_list_tag.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(super) fn expect_recheck(&self) {
+        *self.recheck.lock().unwrap() = Some(false);
+    }
+
+    #[cfg(test)]
+    pub(super) fn assert_rechecked(&self) {
+        assert_eq!(
+            self.recheck.lock().unwrap().take(),
+            Some(true),
+            "untagged LIST requires a confirmatory HEAD"
+        );
+    }
+
+    pub(super) async fn put_content(&self, path: &Path, content: ObjectContent) -> ObjectMeta {
+        let mut opts = PutOptions::default();
+        opts.extensions.insert(WriteIdentity::Content);
+        let result = self
+            .put_opts(path, StoreAdapter::payload(content), opts)
+            .await
+            .unwrap();
+        let meta = self.snapshot(path).await.unwrap();
+        assert_eq!(result.e_tag, meta.e_tag);
+        meta
+    }
+
+    pub(super) async fn snapshot(&self, path: &Path) -> object_store::Result<ObjectMeta> {
+        let mut meta = self.inner.head(path).await?;
+        Self::expose(&self.identities.lock().unwrap(), &mut meta);
+        Ok(meta)
+    }
+
     pub(super) fn fork(&self) -> InMemory {
         self.inner.fork()
     }
 
-    fn expose(identities: &BTreeMap<String, WriteIdentity>, meta: &mut ObjectMeta) {
-        if let Some(identity) = identities.get(meta.e_tag.as_ref().unwrap()) {
-            identity.apply(&mut meta.e_tag, &mut meta.version);
+    fn expose(identities: &BTreeMap<String, PutResult>, meta: &mut ObjectMeta) {
+        let raw = meta.e_tag.as_ref().unwrap();
+        let seq = raw.trim_matches('"').parse::<u64>().unwrap();
+        meta.last_modified = (std::time::UNIX_EPOCH
+            + std::time::Duration::from_millis((seq / 3) * 5500 + (seq % 3) * 250))
+        .into();
+        if let Some(identity) = identities.get(raw) {
+            meta.e_tag.clone_from(&identity.e_tag);
+            meta.version.clone_from(&identity.version);
         }
     }
 
@@ -134,7 +225,15 @@ impl ObjectStore for RaceStore {
         Box::pin(async move {
             let after = opts.extensions.get::<YieldAfterCommit>().map(|flag| flag.0);
             let identity = opts.extensions.get::<WriteIdentity>().copied();
-            let put = self.inner.put_opts(path, payload, opts);
+            let put = async {
+                let mut result = self.inner.put_opts(path, payload.clone(), opts).await?;
+                if let Some(identity) = identity {
+                    let tag = result.e_tag.clone().unwrap();
+                    identity.apply(&mut result, &payload);
+                    self.identities.lock().unwrap().insert(tag, result.clone());
+                }
+                Ok(result)
+            };
             match after {
                 Some(false) => {
                     Self::pause().await;
@@ -145,15 +244,7 @@ impl ObjectStore for RaceStore {
                     Self::pause().await;
                     result
                 }
-                None => {
-                    let mut result = put.await?;
-                    if let Some(identity) = identity {
-                        let tag = result.e_tag.clone().unwrap();
-                        self.identities.lock().unwrap().insert(tag, identity);
-                        identity.apply(&mut result.e_tag, &mut result.version);
-                    }
-                    Ok(result)
-                }
+                None => put.await,
             }
         })
     }
@@ -175,6 +266,17 @@ impl ObjectStore for RaceStore {
         opts: GetOptions,
     ) -> BoxFuture<'f, object_store::Result<GetResult>> {
         Box::pin(async move {
+            #[cfg(test)]
+            if opts.head
+                && let Some(seen) = self.recheck.lock().unwrap().as_mut()
+            {
+                assert_eq!(
+                    opts.extensions.get::<RequestMarker>(),
+                    Some(&RequestMarker(path.clone())),
+                    "write confirmation lost caller extensions"
+                );
+                *seen = true;
+            }
             if opts.head
                 && let Some(version) = self.missing_version.lock().unwrap().take()
             {
@@ -195,13 +297,27 @@ impl ObjectStore for RaceStore {
                     });
                 }
             }
+            let mut opts = opts;
             if opts.if_match.is_some() || opts.if_none_match.is_some() {
                 let mut meta = self.inner.head(path).await?;
                 Self::expose(&self.identities.lock().unwrap(), &mut meta);
+                if opts.if_match.is_some()
+                    && meta
+                        .e_tag
+                        .as_deref()
+                        .is_some_and(|tag| tag.starts_with("W/"))
+                {
+                    meta.e_tag = None;
+                }
                 opts.check_preconditions(&meta)?;
+                opts.if_match = None;
+                opts.if_none_match = None;
             }
             let mut answer = self.inner.get_opts(path, opts).await?;
             Self::expose(&self.identities.lock().unwrap(), &mut answer.meta);
+            if self.pause_reads.load(Ordering::Relaxed) {
+                Self::pause().await;
+            }
             Ok(answer)
         })
     }
@@ -216,9 +332,19 @@ impl ObjectStore for RaceStore {
     fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
         let objects = self.inner.list(prefix);
         let identities = self.identities.lock().unwrap().clone();
-        Box::pin(objects.map_ok(move |mut meta| {
+        let omit = self.lists_without_tags();
+        let pause = self.pause_reads.load(Ordering::Relaxed);
+        Box::pin(objects.and_then(move |mut meta| {
             Self::expose(&identities, &mut meta);
-            meta
+            if omit {
+                meta.e_tag = None;
+            }
+            async move {
+                if pause {
+                    Self::pause().await;
+                }
+                Ok(meta)
+            }
         }))
     }
 
@@ -229,8 +355,12 @@ impl ObjectStore for RaceStore {
         Box::pin(async move {
             let mut list = self.inner.list_with_delimiter(prefix).await?;
             let identities = self.identities.lock().unwrap();
+            let omit = self.lists_without_tags();
             for meta in &mut list.objects {
                 Self::expose(&identities, meta);
+                if omit {
+                    meta.e_tag = None;
+                }
             }
             Ok(list)
         })
@@ -249,6 +379,23 @@ impl ObjectStore for RaceStore {
 pub(super) struct StoreAdapter;
 
 impl StoreAdapter {
+    pub(super) fn assert_meta_second(model: &ReferenceStore, file: FileName, meta: &ObjectMeta) {
+        let state = model.file(file);
+        assert!(
+            state.allows_meta_second(meta.last_modified.timestamp()),
+            "metadata predates LIST for {file:?}: {meta:?}, model: {state:?}"
+        );
+    }
+
+    pub(super) fn bind_commit(model: &mut ReferenceStore, file: FileName, meta: &ObjectMeta) {
+        model.bind_current_meta(
+            file,
+            meta.last_modified.timestamp(),
+            meta.e_tag.as_deref(),
+            meta.version.as_deref(),
+        );
+    }
+
     pub(super) fn path(file: FileName) -> Path {
         Path::from(file.path_str())
     }
@@ -283,6 +430,13 @@ impl PathReadResult {
         }
     }
 
+    pub(super) fn bytes(&self) -> Option<&Bytes> {
+        match &self.outcome {
+            ReadOutcome::Bytes { bytes, .. } => Some(bytes),
+            _ => None,
+        }
+    }
+
     pub(super) fn observed_etag(&self) -> Option<&str> {
         self.observed_meta
             .as_ref()
@@ -297,6 +451,7 @@ impl PathReadResult {
             model.file(read.file())
         );
         if let Some(meta) = &self.observed_meta {
+            StoreAdapter::assert_meta_second(model, read.file(), meta);
             assert_eq!(
                 meta.location,
                 StoreAdapter::path(read.file()),
@@ -351,7 +506,10 @@ impl PathReadResult {
             }
         }
         // Untagged reads and stale misses can forward the store buffer without a cache copy.
-        if model.file(read.file()).current_etag().is_some()
+        if model
+            .file(read.file())
+            .current_etag()
+            .is_some_and(|tag| !tag.starts_with("W/"))
             && model.file(read.file()).stale().is_empty()
             && let ReadOutcome::Bytes { range, bytes } = &self.outcome
         {
@@ -410,31 +568,50 @@ impl PathReadResult {
         result
     }
 
+    pub(super) fn intent(selector: usize) -> Option<t4::policy::ReadIntent> {
+        use t4::policy::ReadIntent;
+        [
+            None,
+            Some(ReadIntent::Warm),
+            Some(ReadIntent::Latency),
+            Some(ReadIntent::Throughput),
+        ][selector % 4]
+    }
+
     /// Executes `request` through `get`, `get_range`, or `get_opts`, retaining zero-copy
     /// `Bytes` directly inside [`ReadOutcome`] so caller pins stay live across verification.
-    pub(super) async fn read(request: &ReadRequest, store: &T4Caching) -> PathReadResult {
+    pub(super) async fn read(
+        request: &ReadRequest,
+        store: &T4Caching,
+        selector: usize,
+    ) -> PathReadResult {
         let path = StoreAdapter::path(request.file());
         match request.range() {
             ByteRange::Full => Self::collect_get_result(store.get(&path).await).await,
-            ByteRange::Bounded(bounds) => match store.get_range(&path, bounds.clone()).await {
-                Ok(bytes) => {
-                    let resolved = bounds.start..bounds.start + bytes.len() as u64;
-                    PathReadResult {
-                        outcome: ReadOutcome::Bytes {
-                            range: resolved,
-                            bytes,
-                        },
-                        observed_meta: None,
-                        stream_aligned: None,
+            ByteRange::Bounded(bounds) if selector.is_multiple_of(2) => {
+                match store.get_range(&path, bounds.clone()).await {
+                    Ok(bytes) => {
+                        let resolved = bounds.start..bounds.start + bytes.len() as u64;
+                        PathReadResult {
+                            outcome: ReadOutcome::Bytes {
+                                range: resolved,
+                                bytes,
+                            },
+                            observed_meta: None,
+                            stream_aligned: None,
+                        }
                     }
+                    Err(error) => Self::failed_read(&error),
                 }
-                Err(error) => Self::failed_read(&error),
-            },
+            }
             other => {
-                let options = GetOptions {
+                let mut options = GetOptions {
                     range: StoreAdapter::get_range(other),
                     ..GetOptions::default()
                 };
+                if let Some(intent) = Self::intent(selector / 2) {
+                    options.extensions.insert(intent);
+                }
                 Self::collect_get_result(store.get_opts(&path, options).await).await
             }
         }
