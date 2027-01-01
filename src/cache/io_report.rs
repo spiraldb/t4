@@ -19,16 +19,16 @@ pub(super) struct IoReport<'r> {
 
 impl<'r> IoReport<'r> {
     pub(super) fn start(policy: &'r dyn ReadPolicy, io: Io<'r>, clock: &Clock) -> Self {
-        let started = clock.now();
-        policy.on_io(&IoEvent::new(io.clone(), IoPhase::Started));
-        Self {
+        let report = Self {
             policy,
             io,
-            started,
+            started: clock.now(),
             clock: clock.clone(),
             ended: false,
             answered: Duration::ZERO,
-        }
+        };
+        report.report(IoPhase::Started);
+        report
     }
 
     pub(super) fn answered(&mut self) {
@@ -38,9 +38,8 @@ impl<'r> IoReport<'r> {
         });
     }
 
-    fn finished_at(&mut self, at: Duration) -> Duration {
+    fn finished_at(&self, at: Duration) -> Duration {
         let bytes = self.io.bytes();
-        self.ended = true;
         let after = at.saturating_sub(self.started);
         self.report(IoPhase::Finished { bytes, after });
         after
@@ -49,6 +48,7 @@ impl<'r> IoReport<'r> {
     /// Only a successful commit completes a GET. Its transfer time excludes the commit.
     pub(super) fn landed(mut self, received_at: Duration, landing: Duration, waited: Duration) {
         let received = self.finished_at(received_at);
+        self.ended = true;
         self.report(IoPhase::Landed {
             answered: self.answered,
             received,
@@ -72,6 +72,8 @@ impl<'r> IoReport<'r> {
         let done = io.await;
         match &done {
             Ok(_) => {
+                // Finished ends a disk read. A GET ends at Landed.
+                self.ended = true;
                 self.finished_at(self.clock.now());
             }
             Err(_) => self.failed(),
