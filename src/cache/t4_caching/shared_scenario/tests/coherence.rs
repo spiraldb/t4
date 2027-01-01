@@ -684,3 +684,133 @@ fn a_peer_can_seal_the_log_between_the_outbox_snapshot_and_delivery() {
         run.finish(8);
     });
 }
+
+#[test]
+fn client_ranges_can_join_a_head_from_before_an_owner_write() {
+    let scenario = SharedScenario::new(
+        SharedSettings::new(2),
+        vec![
+            WriteBehind {
+                file: 0,
+                size: Some(64),
+            },
+            Spawn {
+                process: 1,
+                action: SpawnAction::Head { file: 0 },
+            },
+            Write {
+                process: 0,
+                file: 0,
+                size: Some(128),
+            },
+            Spawn {
+                process: 1,
+                action: SpawnAction::GetRanges { file: 0, gap: 64 },
+            },
+            Join,
+        ],
+    );
+    // The write retires the old blocks while the client's HEAD still reports 64 bytes.
+    TestSchedule::fuzzed(247, move || scenario.play());
+}
+
+#[test]
+fn short_coalesced_results_release_chunks_and_client_spans() {
+    for process in 0..2 {
+        let mut settings = roomy(2, 2);
+        settings.zero_copy_min_bytes = 16 << 10;
+        SharedScenario::new(
+            settings,
+            vec![
+                WriteBehind {
+                    file: 0,
+                    size: Some(MIB),
+                },
+                Read {
+                    process,
+                    read: bounded(0, 0..1),
+                },
+                Spawn {
+                    process,
+                    action: SpawnAction::GetRanges {
+                        file: 0,
+                        gap: 64 << 10,
+                    },
+                },
+                Join,
+            ],
+        )
+        .check();
+    }
+}
+
+#[test]
+fn unvalidated_handles_use_the_current_bytes_with_the_original_extent() {
+    for first in [
+        WriteBehindWeak { file: 0, size: 64 },
+        WriteBehindUntagged { file: 0, size: 64 },
+    ] {
+        let mut read = bounded(0, 5..32);
+        read.intent = Some(ReadIntent::Latency);
+        let mut settings = roomy(2, 2);
+        settings.bypass_below = 8192;
+        settings.merged_up_to = 0;
+        settings.zero_copy_min_bytes = 16384;
+        SharedScenario::new(
+            settings,
+            vec![
+                first,
+                Read { process: 1, read },
+                ConditionalRead {
+                    process: 1,
+                    file: 0,
+                    kind: Condition::Match,
+                    head: false,
+                },
+                Retain {
+                    process: 1,
+                    file: 0,
+                    listed: true,
+                },
+                WriteBehind {
+                    file: 0,
+                    size: Some(128),
+                },
+                ReadRetained {
+                    process: 1,
+                    file: 0,
+                    range: 1..128,
+                },
+                ReadRetained {
+                    process: 1,
+                    file: 0,
+                    range: 100..128,
+                },
+                ReadRetained {
+                    process: 1,
+                    file: 0,
+                    range: Range { start: 4, end: 3 },
+                },
+                WriteBehind {
+                    file: 0,
+                    size: Some(32),
+                },
+                ReadRetained {
+                    process: 1,
+                    file: 0,
+                    range: 1..64,
+                },
+                Spawn {
+                    process: 1,
+                    action: SpawnAction::Head { file: 0 },
+                },
+                Spawn {
+                    process: 1,
+                    action: SpawnAction::InvalidateAll,
+                },
+                Join,
+            ],
+        )
+        .check();
+    }
+}

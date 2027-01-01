@@ -26,6 +26,7 @@ use super::ClientRead;
 use super::ClientRetirements;
 use super::OwnerConnection;
 use super::OwnerListener;
+use super::ReadFallback;
 use super::protocol;
 use super::protocol::ClientFrame;
 use super::protocol::ClientRegion;
@@ -138,6 +139,7 @@ impl RawClient {
         self.send(&ClientFrame::KnownSize {
             call: u64::MAX,
             path: Bytes::new(),
+            e_tag: None,
         });
         matches!(self.answer(), OwnerFrame::KnownSize { call: u64::MAX, .. })
     }

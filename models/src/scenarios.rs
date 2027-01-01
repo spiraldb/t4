@@ -71,6 +71,11 @@ pub struct TierConfig {
     memory_only: bool,
     with_log: bool,
     queue_depth: u32,
+    zero_copy_min_bytes: usize,
+    /// `None` keeps the builder's default of 4 MiB.
+    merged_up_to: Option<u64>,
+    /// Nonzero only with `PolicyChoice::Clock`: the builder refuses it beside a custom policy.
+    bypass_below: u64,
     policy: PolicyChoice,
     reads: ReadsChoice,
     /// Optional small log byte cap triggering online log compaction during short scenarios.
@@ -87,6 +92,9 @@ pub struct TierConfig {
 impl TierConfig {
     /// Default write-through staging budget matching `T4CachingBuilder::DEFAULT_WRITE_THROUGH_LIMIT`.
     pub const DEFAULT_WRITE_THROUGH_LIMIT: u64 = 64 << 20;
+
+    /// Zero, the builder's default, comes most often, so that most reads stay eligible for a pin.
+    pub const ZERO_COPY_THRESHOLDS: [usize; 8] = [0, 0, 0, 0, 0, 16 << 10, 64 << 10, usize::MAX];
 
     /// Small log caps that trigger online compaction within short generated scenarios.
     const SMALL_LOG_CAPS: [u64; 5] = [128, 256, 512, 1024, 2048];
@@ -117,6 +125,18 @@ impl TierConfig {
 
     pub fn queue_depth(&self) -> u32 {
         self.queue_depth
+    }
+
+    pub fn zero_copy_min_bytes(&self) -> usize {
+        self.zero_copy_min_bytes
+    }
+
+    pub fn merged_up_to(&self) -> Option<u64> {
+        self.merged_up_to
+    }
+
+    pub fn bypass_below(&self) -> u64 {
+        self.bypass_below
     }
 
     pub fn policy(&self) -> &PolicyChoice {
@@ -153,7 +173,11 @@ impl TierConfig {
         let disk_blocks = u.int_in_range(1..=6)?;
         let disk_files = u.arbitrary()?;
         let memory_only = allow_memory_only && u.arbitrary()?;
-        let queue_depth = u.int_in_range(1..=8)?;
+        // Use spare bits in the queue and write selectors to preserve each corpus script.
+        let queue = u.arbitrary::<u8>()?;
+        let queue_depth = 1 + u32::from(queue % 8);
+        let zero_copy_min_bytes = Self::ZERO_COPY_THRESHOLDS[usize::from((queue >> 3) % 8)];
+        let merged_up_to = [None, Some(0), Some(128 << 10), Some(1 << 20)][usize::from(queue >> 6)];
         let policy = if u.arbitrary()? {
             PolicyChoice::Clock
         } else {
@@ -176,7 +200,12 @@ impl TierConfig {
         } else {
             (None, FileName::DEFAULT_ACTIVE_COUNT)
         };
-        let write_through_limit = match u.int_in_range(0u8..=3)? {
+        let write = u.arbitrary::<u8>()?;
+        let bypass_below = match policy {
+            PolicyChoice::Clock => [0, 0, 8 << 10, 64 << 10][usize::from((write >> 2) % 4)],
+            PolicyChoice::Scripted(_) => 0,
+        };
+        let write_through_limit = match write % 4 {
             0 => None,
             1 => Some(PAGE_SIZE),
             2 => Some(BLOCK_SIZE),
@@ -189,6 +218,9 @@ impl TierConfig {
             memory_only,
             with_log,
             queue_depth,
+            zero_copy_min_bytes,
+            merged_up_to,
+            bypass_below,
             policy,
             reads,
             max_log_bytes,
@@ -248,6 +280,7 @@ impl CondKind {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RaceObservation {
+    GetRanges,
     List,
     Head,
     Get,
@@ -262,6 +295,10 @@ impl RaceObservation {
                 prefix: false,
             },
             Self::Head => Op::Head { file },
+            Self::GetRanges => Op::GetRanges {
+                file,
+                spans: vec![0..1, 0..1],
+            },
             Self::Get => Op::Get(ReadRequest::new(file, ByteRange::Full)),
             Self::OpenListed => Op::OpenListedHint {
                 file,
@@ -313,7 +350,7 @@ pub enum Op {
     },
     GetRanges {
         file: FileName,
-        spans: [std::ops::Range<u64>; 2],
+        spans: Vec<std::ops::Range<u64>>,
     },
     ConditionalGet {
         file: FileName,
@@ -420,10 +457,18 @@ impl Op {
             },
             21 => Self::GetRanges {
                 file: file(u)?,
-                spans: if u.arbitrary()? {
-                    [BLOCK_SIZE..BLOCK_SIZE + 31, 0..17]
-                } else {
-                    [0..1, ByteRange::arbitrary_bounded_within(u, offset_max)?]
+                spans: {
+                    let mut spans: Vec<std::ops::Range<u64>> = Vec::new();
+                    let gap = *u.choose(&[16 << 10, 64 << 10, BLOCK_SIZE])?;
+                    for index in 0..u.int_in_range(0..=4)? {
+                        spans.push(match u.int_in_range(0..=4)? {
+                            0 if index > 0 => spans[0].clone(),
+                            1 => gap..gap + 31,
+                            2 => 0..17,
+                            _ => ByteRange::arbitrary_bounded_within(u, offset_max)?,
+                        });
+                    }
+                    spans
                 },
             },
             22 => Self::ConditionalGet {
@@ -443,6 +488,7 @@ impl Op {
                     RaceObservation::List,
                     RaceObservation::Head,
                     RaceObservation::Get,
+                    RaceObservation::GetRanges,
                     RaceObservation::OpenListed,
                 ])?;
                 Self::RaceWriteAndObserve {

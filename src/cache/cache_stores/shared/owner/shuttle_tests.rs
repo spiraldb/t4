@@ -195,6 +195,7 @@ fn closing_client_trailing_forget_after_pending_reply_always_retires_path() {
                     &ClientFrame::KnownSize {
                         call: 1,
                         path: b"p1".as_slice().into(),
+                        e_tag: None,
                     }
                     .encode(),
                 )
@@ -213,7 +214,7 @@ fn closing_client_trailing_forget_after_pending_reply_always_retires_path() {
 
         client.join().unwrap();
         serving.join().unwrap();
-        assert_eq!(cache.known_size(b"p1"), None);
-        assert_eq!(cache.known_size(b"p2"), Some(8192));
+        assert_eq!(cache.known_size(b"p1", None), None);
+        assert_eq!(cache.known_size(b"p2", None), Some(8192));
     });
 }

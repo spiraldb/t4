@@ -5,6 +5,7 @@ use super::super::fetches::ReadRequest;
 use super::super::model;
 use super::ActionStart;
 use super::Flush;
+use super::KnownFiles;
 use super::Model;
 use super::Outcome;
 use super::PinnedFile;
@@ -68,7 +69,23 @@ impl ScenarioRun<'_> {
         let connected = proc_snapshot.connected();
         let closed_client = proc_snapshot.is_closed_client();
         let through = if spawn { usize::MAX } else { step };
-        if let SpawnAction::Read(read) = &action {
+        if let SpawnAction::GetRanges { file, gap } = &action {
+            let mut span = |range| {
+                self.note_fetch(
+                    slot,
+                    file % Model::FILES,
+                    ReadRequest::Ranges(GetRange::Bounded(range)),
+                    step,
+                    through,
+                );
+            };
+            if gap.saturating_sub(1) > object_store::OBJECT_STORE_COALESCE_DEFAULT {
+                span(0..1);
+                span(*gap..gap + 1);
+            } else {
+                span(0..gap + 1);
+            }
+        } else if let SpawnAction::Read(read) = &action {
             self.note_read(slot, read, step, through);
         } else if let (
             SpawnAction::ReadListed { file, range, .. } | SpawnAction::ReadRetained { file, range },
@@ -88,6 +105,8 @@ impl ScenarioRun<'_> {
         let barrier = matches!(action, SpawnAction::Shutdown).then(|| self.barrier(slot));
         let flush = match action {
             SpawnAction::Read(_)
+            | SpawnAction::Head { .. }
+            | SpawnAction::GetRanges { .. }
             | SpawnAction::ReadListed { .. }
             | SpawnAction::ReadRetained { .. } => self.begin_read(slot),
             SpawnAction::ForgetUnsynced { .. } => self.begin_flush_with(slot, connected),
@@ -128,6 +147,9 @@ impl ScenarioRun<'_> {
                 version = self
                     .model
                     .write(file, step, size.map(|n| n.min(Self::MOST_FILE_BYTES)));
+                self.cold_write[file] =
+                    (!spawn && self.spawned.is_empty() && !self.settings.is_write_through())
+                        .then_some(step);
                 if spawn {
                     applied = Some((file, held.store.next_mutation()));
                 }
@@ -135,6 +157,10 @@ impl ScenarioRun<'_> {
             SpawnAction::Read(read) => {
                 witnessed = proc.witnessed[read.file()];
                 floor = self.model.floor(read.file());
+            }
+            SpawnAction::Head { file } | SpawnAction::GetRanges { file, .. } => {
+                witnessed = proc.witnessed[file % Model::FILES];
+                floor = self.model.floor(file % Model::FILES);
             }
             SpawnAction::KnownSize { file } => {
                 floor = self.model.floor(file % Model::FILES);
@@ -247,6 +273,67 @@ impl ScenarioRun<'_> {
             self.check_and_record_answer(&start.flush, &read, bounds, &answer, concurrent);
             return;
         }
+        let probe = match &outcome {
+            Outcome::Head(file, result) => {
+                match result {
+                    Ok(meta) => {
+                        let (index, step) = self.remote.metadata_step(meta, &[0; Model::FILES]);
+                        assert_eq!(index, *file);
+                        assert!(
+                            (self.model.steps_at(built.max(witnessed))[*file]..=completed)
+                                .contains(&step)
+                        );
+                    }
+                    Err(object_store::Error::NotFound { .. }) => {
+                        self.model.check_absence(*file, started, completed)
+                    }
+                    Err(error) => panic!("HEAD failed: {error}"),
+                }
+                let forget = result
+                    .as_ref()
+                    .ok()
+                    .is_none_or(|meta| KnownFiles::single_etag(meta.e_tag.as_deref()).is_none());
+                Some((*file, forget))
+            }
+            Outcome::Ranges(file, gap, result) => {
+                self.model.check_ranges(
+                    *file,
+                    model::ReadBounds {
+                        started,
+                        completed,
+                        since: built.max(witnessed),
+                        retired: floor,
+                    },
+                    *gap,
+                    result,
+                    concurrent,
+                );
+                if let Ok(parts) = result {
+                    for bytes in parts {
+                        self.retain_short(bytes);
+                    }
+                }
+                Some((*file, self.model.can_forget_path(*file, started, completed)))
+            }
+            Outcome::Unpinned(file, span, result) => {
+                self.model
+                    .check_unpinned(*file, started, completed, span, result);
+                if let Ok(bytes) = result {
+                    self.retain_short(bytes);
+                }
+                Some((*file, self.model.can_forget_path(*file, started, completed)))
+            }
+            _ => None,
+        };
+        if let Some((file, forget)) = probe {
+            self.note_client_paths(&start.flush, started, completed, concurrent, [file], forget);
+            if let Some(proc) = &mut self.slots[slot].process
+                && proc.built == built
+            {
+                proc.unsynced = true;
+            }
+            return;
+        }
         if let Outcome::Size(file, Some(size)) = outcome {
             // The owner processes earlier forgets before the size request. A later
             // mutation can precede Join but cannot constrain this answer.
@@ -330,7 +417,11 @@ impl ScenarioRun<'_> {
         let proc = self.slots[slot].process.as_mut().unwrap();
         let mut retired = [0; Model::FILES];
         match outcome {
-            Outcome::Read(..) | Outcome::Invalidate { .. } => unreachable!(),
+            Outcome::Head(..)
+            | Outcome::Ranges(..)
+            | Outcome::Unpinned(..)
+            | Outcome::Read(..)
+            | Outcome::Invalidate { .. } => unreachable!(),
             Outcome::InvalidPinnedRange => return,
             Outcome::Rejected { .. } => {
                 proc.unsynced = true;

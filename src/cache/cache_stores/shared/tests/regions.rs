@@ -472,10 +472,16 @@ fn zero_copy_minimum_follows_the_client_from_shared_spans_to_local_hits() {
         #[cfg(feature = "shuttle")]
         assert!(!region.holds(&small));
         // The reply to this call follows Ended on the same connection.
-        assert_eq!(block_on(connection.known_size(b"warm")).unwrap(), Some(MIB));
+        assert_eq!(
+            block_on(connection.known_size(b"warm", None)).unwrap(),
+            Some(MIB)
+        );
         assert_eq!(region.free_pages(), total);
         let large = read_listed(&client, &meta, 0..16384).unwrap();
-        assert_eq!(block_on(connection.known_size(b"warm")).unwrap(), Some(MIB));
+        assert_eq!(
+            block_on(connection.known_size(b"warm", None)).unwrap(),
+            Some(MIB)
+        );
         assert_eq!(region.free_pages(), total - 4);
         #[cfg(feature = "shuttle")]
         assert!(region.holds(&large));
@@ -555,7 +561,10 @@ fn retained_warm_hits_reuse_the_transport_reserve_after_ended() {
             held.push((bytes, expected));
 
             // The reply follows Ended on the same connection.
-            assert_eq!(block_on(connection.known_size(b"warm")).unwrap(), Some(MIB));
+            assert_eq!(
+                block_on(connection.known_size(b"warm", None)).unwrap(),
+                Some(MIB)
+            );
             assert_eq!(region.free_pages(), (free_before - 1).max(2));
         }
         assert!(

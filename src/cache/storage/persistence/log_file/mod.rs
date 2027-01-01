@@ -36,6 +36,8 @@ pub(in crate::cache::storage) struct PersistenceLog {
     max_log_bytes: NonZeroU64,
     append: Mutex<Option<LogAppend>>,
     throttled: AtomicBool,
+    failed: AtomicBool,
+    retry_pending: AtomicBool,
 }
 
 impl PersistenceLog {
@@ -129,6 +131,8 @@ impl PersistenceLog {
                 .expect("default max log bytes is non-zero"),
             append: Mutex::new(None),
             throttled: AtomicBool::new(true),
+            failed: AtomicBool::new(false),
+            retry_pending: AtomicBool::new(false),
         }))
     }
 
@@ -209,6 +213,14 @@ impl PersistenceLog {
 
     pub(in crate::cache::storage) fn is_throttled(&self) -> bool {
         self.throttled.load(Ordering::Acquire)
+    }
+
+    pub(in crate::cache::storage) fn failed(&self) -> bool {
+        self.failed.load(Ordering::Relaxed)
+    }
+
+    pub(in crate::cache::storage) fn retry_pending(&self) -> bool {
+        self.retry_pending.load(Ordering::Relaxed)
     }
 
     fn publish_throttle(&self, throttled: bool) {
@@ -493,6 +505,7 @@ impl PersistenceLog {
             && !matches!(append.state, AppendState::Sealed | AppendState::Failed)
         {
             append.seal();
+            self.failed.store(true, Ordering::Relaxed);
         }
     }
 
@@ -530,6 +543,16 @@ impl Drop for LogChanges<'_> {
     fn drop(&mut self) {
         // Publish every state transition before the mutex unlocks, even on error.
         self.log.publish_throttle(self.is_throttled());
+        if let Some(append) = self.append.as_ref() {
+            if !matches!(append.state, AppendState::Active | AppendState::Sealed) {
+                self.log.failed.store(true, Ordering::Relaxed);
+            }
+            // The admission gate also closes on seal or failure. Only a retry is a throttle.
+            let retry = append.state == AppendState::Active && append.retry.is_some();
+            if retry != self.log.retry_pending() {
+                self.log.retry_pending.store(retry, Ordering::Relaxed);
+            }
+        }
     }
 }
 

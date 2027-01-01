@@ -312,6 +312,18 @@ mod tests {
     }
 
     #[test]
+    fn a_fence_overrides_an_earlier_duplicate() {
+        let mut tickets = AdmissionTickets::default();
+        let ticket = tickets.begin(b"a");
+        tickets.note_duplicate_observation(b"a");
+        tickets.note_fenced_observation(b"a");
+        assert_eq!(
+            tickets.begin_recheck(b"a", ticket),
+            Some(ConcurrentObservation::Fenced)
+        );
+    }
+
+    #[test]
     fn admission_tickets_fence_overlapping_writes_mutations_and_clear_all() {
         TestSchedule::once(|| {
             let mut tickets = AdmissionTickets::default();

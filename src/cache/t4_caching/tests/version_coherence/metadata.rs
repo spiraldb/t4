@@ -170,7 +170,7 @@ fn fifo_generation_guard_blocks_cold_head_aba_and_allows_full_list() {
         captured_rx.recv().unwrap();
 
         put(inner.as_ref(), &path_a, &file_bytes(200, 5));
-        let meta_a2 = head(&store, &path_a);
+        let meta_a2 = block_on(independent_head(&store, &path_a));
         for i in 0..4usize {
             let p = Path::from(format!("evict-{i}"));
             put(inner.as_ref(), &p, &file_bytes(64, 10 + i as u8));

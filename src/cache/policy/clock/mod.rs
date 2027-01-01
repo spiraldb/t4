@@ -1,4 +1,5 @@
 use std::num::NonZeroU32;
+use std::ops::Range;
 
 use super::Admit;
 use super::BlockRead;
@@ -69,11 +70,14 @@ impl PlacementPolicy for ClockPolicy {
         }
     }
 
+    fn bypasses_cold_read(&self, read: Range<u64>, intent: Option<ReadIntent>) -> bool {
+        read.start < read.end
+            && intent != Some(ReadIntent::Warm)
+            && read.end - read.start < self.bypass_below
+    }
+
     fn on_remote_read(&self, read: &BlockRead<'_>) -> Admit {
-        if read.asked()
-            && read.intent() != Some(ReadIntent::Warm)
-            && read.read().end - read.read().start < self.bypass_below
-        {
+        if read.asked() && self.bypasses_cold_read(read.read(), read.intent()) {
             Admit::Bypass
         } else {
             Admit::Memory
@@ -595,6 +599,9 @@ mod tests {
             let threshold = 64 * 1024;
             let tuned = policy(4).with_bypass_below(threshold);
             assert_eq!(tuned.on_remote_read(&small), Admit::Bypass);
+            for end in [100, 99] {
+                assert!(!tuned.bypasses_cold_read(100..end, None));
+            }
 
             let latency = BlockRead::new(
                 block(),

@@ -22,7 +22,7 @@ use crate::io::error::Result;
 
 /// `Hello` and `Welcome` stay the same in every version, so that peers of different versions
 /// learn each other's; a version that needs more handshake adds frames after the welcome.
-pub(in crate::cache::cache_stores::shared) const PROTOCOL_VERSION: u32 = 9;
+pub(in crate::cache::cache_stores::shared) const PROTOCOL_VERSION: u32 = 11;
 
 /// A read's bytes come back in one frame, which holds 2 GiB, or in a span of a 1 GiB region: a
 /// client asks for no more, and its owner serves no more.
@@ -92,6 +92,7 @@ pub(in crate::cache::cache_stores::shared) enum ClientFrame {
     KnownSize {
         call: u64,
         path: Bytes,
+        e_tag: Option<Box<str>>,
     },
     ForgetPath {
         path: Box<[u8]>,
@@ -116,6 +117,10 @@ pub(in crate::cache::cache_stores::shared) enum OwnerFrame {
         next: NextStep,
     },
     Uncacheable {
+        call: u64,
+    },
+    /// The client must fetch this exact range with the requested version.
+    Bypass {
         call: u64,
     },
     Next {
@@ -233,14 +238,11 @@ impl ClientFrame {
     }
 
     /// A FIFO round trip independent of any read or fetch.
-    #[cfg(any(
-        feature = "object-store",
-        not(all(feature = "shuttle", any(test, t4_simulated)))
-    ))]
     pub(in crate::cache::cache_stores::shared) fn sync_barrier(call: u64) -> Self {
         Self::KnownSize {
             call,
             path: Bytes::new(),
+            e_tag: None,
         }
     }
 
@@ -361,10 +363,14 @@ impl ClientFrame {
                 frame.finish()
             }
             Self::EndRead { read } => FrameWriter::numbered(Self::END_READ, *read),
-            Self::KnownSize { call, path } => {
+            Self::KnownSize { call, path, e_tag } => {
                 let mut frame = FrameWriter::new(Self::KNOWN_SIZE);
                 frame.u64(*call);
                 frame.bytes(path);
+                frame.flag(e_tag.is_some());
+                if let Some(tag) = e_tag {
+                    frame.bytes(tag.as_bytes());
+                }
                 frame.finish()
             }
             Self::ForgetPath { path, scope } => {
@@ -437,6 +443,11 @@ impl ClientFrame {
             Self::KNOWN_SIZE => Self::KnownSize {
                 call: frame.u64()?,
                 path: body.slice_ref(frame.field()?),
+                e_tag: match frame.u8()? {
+                    0 => None,
+                    1 => Some(frame.e_tag()?),
+                    _ => return Err(FrameReader::malformed("an optional e_tag")),
+                },
             },
             Self::FORGET_PATH => Self::ForgetPath {
                 path: frame.field()?.into(),
@@ -455,6 +466,7 @@ impl OwnerFrame {
         match *self {
             Self::Started { call, .. }
             | Self::Uncacheable { call }
+            | Self::Bypass { call }
             | Self::Next { call, .. }
             | Self::Committed { call }
             | Self::Retry { call, .. }
@@ -478,6 +490,7 @@ impl OwnerFrame {
     const SERVED_IN_SPAN: u8 = 10;
     const ENDED: u8 = 11;
     const KNOWN_SIZE: u8 = 12;
+    const BYPASS: u8 = 13;
 
     pub(in crate::cache::cache_stores::shared) fn into_parts(self) -> Outbound {
         let header = self.header();
@@ -522,6 +535,7 @@ impl OwnerFrame {
                 frame.finish()
             }
             Self::Uncacheable { call } => FrameWriter::numbered(Self::UNCACHEABLE, *call),
+            Self::Bypass { call } => FrameWriter::numbered(Self::BYPASS, *call),
             Self::Next { call, next } => {
                 let mut frame = FrameWriter::new(Self::NEXT);
                 frame.u64(*call);
@@ -592,6 +606,7 @@ impl OwnerFrame {
                 next: frame.next_step()?,
             },
             Self::UNCACHEABLE => Self::Uncacheable { call: frame.u64()? },
+            Self::BYPASS => Self::Bypass { call: frame.u64()? },
             Self::NEXT => Self::Next {
                 call: frame.u64()?,
                 next: frame.next_step()?,

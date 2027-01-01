@@ -121,6 +121,7 @@ impl<'f, F: CacheStoreFetch> BodyLanding<'f, F> {
             Either::Right((late, _)) => return Ok(Either::Right(late)),
         };
         let mut bounds = BodyBounds::new(bytes);
+        let mut received = self.place.received_bytes();
         let failure = loop {
             let piece = match select(pieces.try_next(), late.as_mut()).await {
                 Either::Left((Ok(Some(piece)), _)) => piece,
@@ -133,6 +134,7 @@ impl<'f, F: CacheStoreFetch> BodyLanding<'f, F> {
                 Either::Left((Err(error), _)) => break PrimaryFailure::Recoverable(error),
                 Either::Right((late, _)) => return Ok(Either::Right(late)),
             };
+            received.record(&piece);
             if let Err(error) = bounds.step(piece.len()) {
                 if matches!(error, BodyError::Oversized { .. }) {
                     self.blocks
@@ -323,6 +325,7 @@ impl Network {
             racer,
         };
         let mut report = IoReport::start(&*self.reads, get, &self.clock);
+        self.gets.start_get();
         let get = reader.get(bytes.clone());
         async move {
             match get.await {

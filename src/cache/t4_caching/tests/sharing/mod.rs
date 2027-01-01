@@ -55,6 +55,19 @@ fn a_clients_cold_read_is_cached_for_its_owner() {
         let read = read_listed(&client, &clients_meta, 10..2 * MIB);
         assert_eq!(read, data.slice(10..));
         assert_eq!(clients.take_asked(), [bounded(0..2 * MIB)]);
+        let stats = client.stats();
+        assert_eq!(stats.mode(), CacheMode::SharedClient);
+        assert_eq!(stats.memory_capacity_bytes(), 0);
+        assert_eq!(stats.disk_capacity_bytes(), 0);
+        assert_eq!(
+            stats.metadata_capacity(),
+            T4CachingBuilder::DEFAULT_MIN_TRACKED_PATHS
+        );
+        assert_eq!(stats.metadata_entries(), 1);
+        assert_eq!(stats.tracked_paths_capacity(), 0);
+        assert_eq!(stats.remote_gets(), 1);
+        assert_eq!(stats.remote_bytes_read(), 2 * MIB);
+        assert_eq!(owner.stats().remote_gets(), 0);
         assert_eq!(read_listed(&owner, &owners_meta, 0..2 * MIB), data);
         assert_eq!(
             owners.take_asked(),
@@ -988,7 +1001,7 @@ fn late_client_provisional_commit_does_not_regress_newer_published_version() {
         owned.wait_for_disk_writes();
 
         assert_eq!(
-            block_on(owner_store.known_size(path.as_ref().as_bytes())),
+            block_on(owner_store.known_size(path.as_ref().as_bytes(), None)),
             Some(8192)
         );
         inner.take_asked();
@@ -1354,14 +1367,24 @@ fn first_size_probe_after_takeover_waits_for_local_retirement() {
         put(inner.as_ref(), &path, &bytes);
         assert_eq!(get_range(&owner, &path, 0..64), bytes);
         assert_eq!(block_on(client.known_size(&path)), Some(64));
+        assert_eq!(owner.stats().mode(), CacheMode::SharedOwner);
+        assert_eq!(client.stats().mode(), CacheMode::SharedClient);
         drop(owner);
         wait_until(|| connection.owner_gone(), "the owner disconnects");
+        let disconnected = client.stats();
+        assert_eq!(disconnected.mode(), CacheMode::SharedDisconnected);
+        assert_eq!(
+            disconnected.metadata_capacity(),
+            T4CachingBuilder::DEFAULT_MIN_TRACKED_PATHS
+        );
         // After takeover, `own()` must apply the retirement before `known_size` reads the log.
         put(inner.as_ref(), &path, &file_bytes(128, 2));
         interrupt_head(&client, &inner, &path);
         assert!(!owns(&client));
         assert_eq!(block_on(client.known_size(&path)), None);
         assert!(owns(&client));
+        assert_eq!(client.stats().mode(), CacheMode::SharedOwner);
+        assert_eq!(client.stats().disk_capacity_bytes(), 8 * MIB);
     });
 }
 

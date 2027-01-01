@@ -193,8 +193,10 @@ impl KnownFile {
     /// Only LIST omits attributes. An absent version in that response adds no evidence.
     fn covers(&self, meta: &ObjectMeta, attributes: Option<&Attributes>) -> bool {
         if attributes.is_none() && meta.e_tag.is_none() && self.has_strong_etag {
-            // A LIST can omit the tag but still identify a different version.
-            return self.meta.size == meta.size && self.compatible_version(meta);
+            // LIST can include fractions of a second that HTTP Last-Modified omits.
+            return self.meta.size == meta.size
+                && self.meta.last_modified.timestamp() == meta.last_modified.timestamp()
+                && self.compatible_version(meta);
         }
         self.meta.last_modified == meta.last_modified
             && self.meta.size == meta.size
@@ -318,6 +320,20 @@ pub(super) struct KnownBeforeSnapshot {
     slot: BeforeSlot,
     epoch: u64,
     observation: u64,
+}
+
+#[derive(Eq, PartialEq)]
+pub(super) struct HeadGeneration {
+    stripe: usize,
+    epoch: u64,
+    slot: Option<u64>,
+    evicted: u64,
+}
+
+impl HeadGeneration {
+    pub(super) fn stripe(&self) -> usize {
+        self.stripe
+    }
 }
 
 #[cfg_attr(verus_only, verus_verify)]
@@ -671,11 +687,42 @@ impl KnownFiles {
     /// Capture the stripe epoch and observation before the path lookup.
     /// An early counter read can only reject more responses.
     pub(super) fn before(&self, location: &Path) -> KnownBeforeSnapshot {
-        self.before_path(location, || self.metas.observation_of(Self::key(location)))
+        self.before_path(Self::stripe_of(location), || {
+            self.metas.observation_of(Self::key(location))
+        })
+    }
+
+    // A compatible conditional error advances the slot observation without a new stripe epoch.
+    // If eviction removes that slot, the eviction watermark separates the two cold probes.
+    pub(super) fn before_head(&self, location: &Path) -> (KnownBeforeSnapshot, HeadGeneration) {
+        let stripe = Self::stripe_of(location);
+        loop {
+            let before =
+                self.before_path(stripe, || self.metas.observation_of(Self::key(location)));
+            let BeforeSlot::Probed(slot) = before.slot else {
+                unreachable!("HEAD requires a path snapshot")
+            };
+            // The leaf latch publishes the eviction before a lookup can see an absent slot.
+            let evicted = if slot.is_none() {
+                self.metas.max_evicted_observation()
+            } else {
+                0
+            };
+            if evicted > before.observation {
+                continue;
+            }
+            let generation = HeadGeneration {
+                stripe,
+                epoch: before.epoch,
+                slot,
+                evicted,
+            };
+            return (before, generation);
+        }
     }
 
     pub(super) fn before_for_file(&self, file: &KnownFile) -> KnownBeforeSnapshot {
-        self.before_path(&file.meta.location, || {
+        self.before_path(Self::stripe_of(&file.meta.location), || {
             let live_obs = file.live_observation();
             if live_obs != 0 {
                 Some(live_obs)
@@ -695,8 +742,7 @@ impl KnownFiles {
         hash.finish() as usize % EPOCH_STRIPES
     }
 
-    #[cfg(all(unix, test))]
-    pub(in crate::cache::t4_caching) fn stripe_of(location: &Path) -> usize {
+    pub(super) fn stripe_of(location: &Path) -> usize {
         Self::stripe(Self::key(location))
     }
 
@@ -719,13 +765,11 @@ impl KnownFiles {
 
     fn before_path(
         &self,
-        location: &Path,
+        stripe: usize,
         probe: impl FnOnce() -> Option<u64>,
     ) -> KnownBeforeSnapshot {
         KnownBeforeSnapshot::capture(
-            self.stripe_for(Self::key(location))
-                .epoch
-                .load(Ordering::Acquire),
+            self.stripes[stripe].epoch.load(Ordering::Acquire),
             self.current_observation(),
             || BeforeSlot::Probed(probe()),
         )
@@ -787,7 +831,12 @@ impl KnownFiles {
         if let Some((_, entry)) = &current
             && let Some(file) = entry.duplicate(meta, attributes)
         {
-            writes.note_duplicate_observation(key);
+            if meta.e_tag.is_some() {
+                writes.note_duplicate_observation(key);
+            } else {
+                // LIST can preserve the read snapshot without proof of the write's tag.
+                writes.note_fenced_observation(key);
+            }
             return file;
         }
         if !keep {
@@ -1162,7 +1211,6 @@ impl KnownFiles {
         }
     }
 
-    #[cfg(all(unix, test))]
     pub(super) fn len(&self) -> usize {
         self.metas.len()
     }
@@ -1172,7 +1220,6 @@ impl KnownFiles {
         self.metas.queue_len()
     }
 
-    #[cfg(all(unix, test))]
     pub(super) fn capacity(&self) -> NonZeroUsize {
         self.metas.capacity()
     }

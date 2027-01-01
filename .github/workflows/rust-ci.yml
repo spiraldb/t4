@@ -45,6 +45,17 @@ jobs:
         # Keep result-* links out of the package check.
         run: nix build --max-jobs auto --keep-going -L .#fmt .#lint .#clippy .#tests .#loom .#proofs .#deslop --no-link
 
+      - name: Install the minimum supported Rust version
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31  # master
+        with:
+          toolchain: "1.95.0"
+
+      - name: Check the library on the minimum supported Rust version
+        run: |
+          cargo check --locked -p t4 --lib --no-default-features
+          cargo check --locked -p t4 --lib
+          cargo check --locked -p t4 --lib --no-default-features --features simulation
+
       - name: Install pinned stable Rust toolchain
         uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31  # master
         with:
@@ -103,8 +114,15 @@ jobs:
         run: cargo clippy --locked -p t4 --no-default-features --tests -- -D warnings
       - name: Run Clippy (shuttle)
         if: matrix.suite == 'tests'
+        run: cargo clippy --locked -p t4 --no-default-features --features shuttle --lib -- -D warnings
+      # Shuttle persistence tests call forget_path and forget_all_paths, which require object-store on Windows.
+      - name: Run Clippy (shuttle with default features)
+        if: matrix.suite == 'tests'
         run: cargo clippy --locked -p t4 --features shuttle --tests -- -D warnings
       - name: Run Clippy (simulation)
+        if: matrix.suite == 'tests'
+        run: cargo clippy --locked -p t4 --no-default-features --features simulation --tests -- -D warnings
+      - name: Run Clippy (simulation with default features)
         if: matrix.suite == 'tests'
         run: cargo clippy --locked -p t4 --features simulation --tests -- -D warnings
       - name: Run Clippy (simulation + __fuzz)
@@ -154,7 +172,7 @@ jobs:
       - name: Install Nix
         uses: ./.github/actions/nix
       - name: Run every shuttle test
-        timeout-minutes: 15
+        timeout-minutes: 25
         run: nix build -L .#shuttle
 
   miri:

@@ -281,7 +281,7 @@ fn shared_client_not_modified_and_late_not_found_block_stale_owner_blocks() {
         let job = thread::spawn(move || block_on(caller.head(&target)));
         erx.recv().unwrap();
         put(inner.as_ref(), &p2, &v2);
-        let meta2_v2 = head(&client, &p2);
+        let meta2_v2 = block_on(independent_head(&client, &p2));
         assert_ne!(meta2_v1.e_tag, meta2_v2.e_tag);
         drop(rtx);
         assert_not_found(job.join().unwrap());

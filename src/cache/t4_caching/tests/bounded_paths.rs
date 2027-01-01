@@ -179,7 +179,7 @@ fn bounded_builder_rejects_zero_max_tracked_paths_and_checks_defaults_and_debug(
             .build()
             .unwrap();
         assert_eq!(
-            default_store.known_files_capacity(),
+            default_store.stats().metadata_capacity(),
             T4CachingBuilder::DEFAULT_MIN_TRACKED_PATHS
         );
         assert_eq!(
@@ -1633,4 +1633,78 @@ fn second_chance_keeps_a_hot_path_and_reclaims_unlogged_blocks() {
             );
         }
     });
+}
+
+#[test]
+fn known_files_scale_with_tier_chunks_unless_the_builder_sets_a_limit() {
+    TestSchedule::once(|| {
+        let dir = CacheDirectory::new();
+        let inner = Arc::new(CountingStore::default());
+        let builder = || {
+            dir.holding(T4Caching::builder(Arc::<CountingStore>::clone(&inner)))
+                .with_memory_capacity(2 * MIB)
+                .with_disk_file(dir.path().join("large"), 16_384 * MIB)
+                .with_direct_io(false)
+        };
+        let store = builder().build().unwrap();
+        assert_eq!(store.stats().metadata_capacity(), 4 * (16_384 + 2));
+        drop(store);
+        let limited = builder().with_max_tracked_paths(3).build().unwrap();
+        assert_eq!(limited.stats().metadata_capacity(), 3);
+    });
+}
+
+#[cfg(not(feature = "shuttle"))]
+#[test]
+fn shared_client_keeps_the_same_path_limit_across_takeover() {
+    for limit in [None, Some(128)] {
+        let dir = CacheDirectory::new();
+        let inner = Arc::new(CountingStore::default());
+        let build = || {
+            let builder = T4Caching::builder(Arc::<CountingStore>::clone(&inner))
+                .with_memory_capacity(2 * MIB)
+                .with_disk_file(dir.path().join("first"), 8_192 * MIB + MIB / 2)
+                .with_disk_file(dir.path().join("second"), 8_192 * MIB + MIB / 2)
+                .with_direct_io(false)
+                .with_multiprocess_sharing();
+            match limit {
+                Some(paths) => builder.with_max_tracked_paths(paths),
+                None => builder,
+            }
+            .build()
+            .unwrap()
+        };
+        let owner = build();
+        let client = build();
+        let store = client.cache_store();
+        let expected = limit.unwrap_or(4 * (2 * 8_192 + 2));
+        assert_eq!(owner.stats().metadata_capacity(), expected);
+        assert!(store.local_cache().is_none());
+        assert_eq!(client.stats().metadata_capacity(), expected);
+
+        drop(owner);
+        let probe = Path::from("probe");
+        wait_until(
+            || {
+                let _ = block_on(client.known_size(&probe));
+                store.local_cache().is_some()
+            },
+            "client takes over ownership",
+        );
+        assert_eq!(client.stats().metadata_capacity(), expected);
+        assert_eq!(
+            store.local_cache().unwrap().tracked_paths_capacity(),
+            expected
+        );
+
+        put(inner.as_ref(), &probe, &Bytes::from_static(b"x"));
+        let meta = block_on(inner.head(&probe)).unwrap();
+        for index in 0..=expected {
+            client.open_listed(ObjectMeta {
+                location: Path::from(index.to_string()),
+                ..meta.clone()
+            });
+        }
+        assert_eq!(client.known_files_len(), expected);
+    }
 }

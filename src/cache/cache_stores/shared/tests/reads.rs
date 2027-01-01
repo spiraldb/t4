@@ -8,41 +8,37 @@ use crate::io::sync::Mutex;
 use crate::io::sync::thread;
 use crate::io::test_schedule::TestSchedule;
 
-/// A client may name a version of any size: planned, a read of all of it would take the owner's
-/// memory, for bytes that come back in no frame.
+/// The owner limits the requested range independently of the object size.
 #[cfg(feature = "shuttle")]
 #[test]
 fn a_read_longer_than_a_client_asks_fails_at_once() {
     TestSchedule::check(|| {
         let dir = TestDirectory::new();
         let inner = Arc::new(InMemory::new());
-        let (_data, meta) = put_file(&inner, &Path::from("a"), MIB);
-        let _owner = shared(&inner, &dir).build().unwrap();
-        let mut client = RawClient::admitted(&dir);
+        let (_data, mut meta) = put_file(&inner, &Path::from("a"), MIB);
+        let _owner = shared(&inner, &dir)
+            .with_bypass_below(u64::MAX)
+            .build()
+            .unwrap();
+        let (mut client, region) = RawClient::admitted_with_region(&dir);
+        meta.size = MOST_READ_BYTES + 1;
 
-        let size = MOST_READ_BYTES + 1;
-        let ClientFrame::StartRead {
-            call,
-            read,
-            path,
-            e_tag,
-            ..
-        } = start_read(1, &meta, 0..size)
-        else {
-            unreachable!("a start");
-        };
-        client.send(&ClientFrame::StartRead {
-            call,
-            read,
-            path,
-            e_tag,
-            size,
-            range: 0..size,
-            intent: None,
-            output: None,
-        });
-        assert_eq!(client.answer(), OwnerFrame::Failed { call });
+        client.send(&start_read(1, &meta, 0..meta.size));
+        assert_eq!(client.answer(), OwnerFrame::Failed { call: 100 });
         assert!(client.quiet(), "the client is still served");
+
+        let span = region.span(crate::PAGE_SIZE_U64).unwrap();
+        client.send(&start_read_into(2, &meta, 0..16, span.name()));
+        assert_eq!(client.answer(), OwnerFrame::Bypass { call: 200 });
+        client.send(&ClientFrame::EndRead { read: 2 });
+        assert_eq!(client.answer(), OwnerFrame::Ended { read: 2 });
+
+        // A span skips the heap limit. The owner must reject this range before bypass resolution.
+        client.send(&start_read_into(3, &meta, 0..meta.size, span.name()));
+        assert_eq!(
+            client.frames.receive(FrameSocket::MOST_BYTES).unwrap(),
+            None
+        );
     });
 }
 
@@ -57,11 +53,11 @@ fn an_oversized_e_tag_bypasses_client_ipc_and_is_refused_by_owner() {
         let store = client.cache_store();
         let before = socket_bytes(&client);
         let long_e_tag = "e".repeat(PathTable::MAX_ETAG_LEN + 1);
-        assert!(
+        assert!(matches!(
             block_on(store.start_read(b"a", &long_e_tag, MIB, 0..64, None, &FetchRuns::default()))
-                .unwrap()
-                .is_none()
-        );
+                .unwrap(),
+            Err(ReadFallback::Uncacheable)
+        ));
         assert_eq!(socket_bytes(&client), before);
         #[cfg(feature = "shuttle")]
         assert!(store.owner_connection().unwrap().region_all_free());
@@ -372,7 +368,195 @@ fn a_failed_or_abandoned_fetch_fails_the_read() {
     });
 }
 
-/// A cache not built for sharing holds the files, so a stand-in owner answers by hand.
+/// The test controls each reply while the peer holds the cache file lock.
+struct ReadPeer {
+    _lock: OpenFile,
+    region: bool,
+    socket: FrameSocket,
+    frames: FrameReceiver,
+}
+
+impl ReadPeer {
+    fn connect<T>(dir: &TestDirectory, builder: CacheBuilder<T>, region: bool) -> (Self, T) {
+        let file = dir
+            .file_system
+            .open_cache_file(&dir.path().join("cache"), false)
+            .unwrap();
+        file.try_lock().unwrap();
+        let identity = file.identity().unwrap();
+        let address = OwnerAddress::of(
+            identity,
+            #[cfg(feature = "shuttle")]
+            &dir.transport,
+        )
+        .unwrap();
+        let listener = address.listen().unwrap();
+        let handshake = thread::spawn(move || {
+            let socket = FrameSocket::new(listener.accept().unwrap().0).unwrap();
+            let hello = Hello::receive(&socket).unwrap();
+            hello.admit(identity).unwrap();
+            assert!(!region || hello.into_region().is_some());
+            let welcome = OwnerFrame::Welcome {
+                version: PROTOCOL_VERSION,
+                region,
+            };
+            socket.send(&welcome.encode()).unwrap();
+            socket
+        });
+        let client = dir.configure(builder).build().unwrap();
+        let socket = handshake.join().unwrap();
+        address.remove();
+        socket.set_read_timeout(Some(Hello::WAIT)).unwrap();
+        let frames = FrameReceiver::new(socket.try_clone().unwrap());
+        (
+            Self {
+                _lock: file,
+                region,
+                socket,
+                frames,
+            },
+            client,
+        )
+    }
+
+    fn receive(&mut self) -> ClientFrame {
+        ClientFrame::decode(
+            self.frames
+                .receive(FrameSocket::MOST_BYTES)
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap()
+    }
+
+    fn send(&self, reply: OwnerFrame) {
+        self.socket.send(&reply.encode()).unwrap();
+    }
+
+    fn start(&mut self, size: u64, fetches: Vec<FetchSpec>) -> u64 {
+        let ClientFrame::StartRead {
+            call, read, output, ..
+        } = self.receive()
+        else {
+            panic!("expected StartRead");
+        };
+        assert_eq!(output.is_some(), self.region);
+        // The finish must follow the start before the first reply.
+        let ClientFrame::Finish {
+            call: finish,
+            read: id,
+        } = self.receive()
+        else {
+            panic!("expected Finish");
+        };
+        assert_eq!(id, read);
+        self.send(OwnerFrame::Started {
+            call,
+            version: FileVersion::named(FileVersionId::new(0), size).unwrap(),
+            next: NextStep::Fetch(fetches),
+        });
+        finish
+    }
+}
+
+#[test]
+fn short_replies_and_wrong_version_sizes_fetch_the_full_range_directly() {
+    struct Source;
+
+    #[async_trait::async_trait]
+    impl crate::RemoteStorage for Source {
+        async fn get(
+            &self,
+            _: &str,
+            _: Option<&str>,
+            range: Range<u64>,
+        ) -> crate::RemoteResult<crate::RemoteByteStream> {
+            assert_eq!(range, 2..6);
+            Ok(Box::pin(futures_util::stream::iter([Ok(
+                Bytes::from_static(b"full"),
+            )])))
+        }
+    }
+
+    TestSchedule::check(|| {
+        let dir = TestDirectory::new();
+        let (mut peer, client) =
+            ReadPeer::connect(&dir, crate::RemoteCache::builder(Arc::new(Source)), true);
+        let file = client.open("file", "v1", 8);
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        for (size, span) in [(8, false), (8, true), (9, false)] {
+            let mut read = std::pin::pin!(file.read(2..6, None));
+            assert!(read.as_mut().poll(&mut cx).is_pending());
+            let call = peer.start(size, vec![]);
+            peer.send(if span {
+                OwnerFrame::ServedInSpan { call, asked: 2..5 }
+            } else {
+                let len = if size == 8 { 3 } else { 4 };
+                OwnerFrame::Served {
+                    call,
+                    bytes: Some(Bytes::from(vec![99; len])),
+                }
+            });
+            assert_eq!(block_on(read).unwrap(), "full");
+            let ClientFrame::EndRead { read } = peer.receive() else {
+                panic!("expected EndRead");
+            };
+            peer.send(OwnerFrame::Ended { read });
+        }
+    });
+}
+
+#[test]
+fn only_an_acknowledged_oversized_abort_skips_retirement_replay() {
+    TestSchedule::check(|| {
+        for acknowledge in [true, false] {
+            let dir = TestDirectory::new();
+            let (mut peer, client) =
+                ReadPeer::connect(&dir, T4Caching::builder(Arc::new(InMemory::new())), false);
+            let store = client.cache_store();
+            let role = store.shared_role().unwrap();
+            let policy = FetchRuns::default();
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            let mut start = std::pin::pin!(store.start_read(b"file", "v1", 4, 0..4, None, &policy));
+            assert!(start.as_mut().poll(&mut cx).is_pending());
+            peer.start(4, vec![FetchSpec::new(0..4, NonZeroU8::MIN, None)]);
+            let round = block_on(start).unwrap().unwrap();
+            let mut work = block_on(round.plan_gets()).unwrap();
+            {
+                let mut abort = std::pin::pin!(work.fetches[0].abort_oversized(true));
+                assert!(abort.as_mut().poll(&mut cx).is_pending());
+                let ClientFrame::Oversized { call, .. } = peer.receive() else {
+                    panic!("expected Oversized");
+                };
+                assert!(role.unconfirmed_generation().is_none());
+                if acknowledge {
+                    peer.send(OwnerFrame::Failed { call });
+                    block_on(abort);
+                    assert!(role.unconfirmed_generation().is_none());
+                    continue;
+                }
+                // Cancellation drops the future before the owner replies.
+            }
+            assert!(role.unconfirmed_generation().is_some());
+            let mut sync = std::pin::pin!(store.sync_forgets());
+            assert!(sync.as_mut().poll(&mut cx).is_pending());
+            assert_eq!(
+                peer.receive(),
+                ClientFrame::ForgetPath {
+                    path: b"file".as_slice().into(),
+                    scope: protocol::OwnedPathRetirement::All,
+                }
+            );
+            let ClientFrame::KnownSize { call, .. } = peer.receive() else {
+                panic!("expected the retirement barrier");
+            };
+            peer.send(OwnerFrame::KnownSize { call, size: None });
+            block_on(sync);
+            assert!(role.unconfirmed_generation().is_none());
+        }
+    });
+}
+
 #[cfg(feature = "shuttle")]
 #[test]
 fn a_clients_read_sends_its_finish_with_its_start() {
@@ -380,78 +564,17 @@ fn a_clients_read_sends_its_finish_with_its_start() {
         let dir = TestDirectory::new();
         let inner = Arc::new(InMemory::new());
         let (data, meta) = put_file(&inner, &Path::from("a"), MIB);
-        let _holder = T4Caching::builder(Arc::clone(&inner) as Arc<dyn ObjectStore>)
-            .with_memory_capacity(4 * MIB)
-            .with_disk_file(dir.path().join("cache"), 8 * MIB)
-            .with_test_file_system(dir.file_system.clone())
-            .build()
-            .unwrap();
-        let first_file = (dir.file_system)
-            .open_existing(&dir.path().join("cache"), false)
-            .and_then(|file| file.identity())
-            .unwrap();
-        let address = OwnerAddress::of(
-            first_file,
-            #[cfg(feature = "shuttle")]
-            &dir.transport,
-        )
-        .unwrap();
-        let listener = address.listen().unwrap();
-        let served = data.clone();
-        let stand_in = thread::spawn(move || {
-            let socket = FrameSocket::new(listener.accept().unwrap().0).unwrap();
-            Hello::receive(&socket).unwrap().admit(first_file).unwrap();
-            let welcome = OwnerFrame::Welcome {
-                version: PROTOCOL_VERSION,
-                region: false,
-            };
-            socket.send(&welcome.encode()).unwrap();
-            let mut frames = FrameReceiver::new(socket.try_clone().unwrap());
-            let mut frame = || {
-                let body = frames.receive(FrameSocket::MOST_BYTES).ok().flatten()?;
-                Some(ClientFrame::decode(body).unwrap())
-            };
-            let Some(ClientFrame::StartRead {
-                call, read, size, ..
-            }) = frame()
-            else {
-                panic!("a read's start");
-            };
-            // The finish must follow the start before any answer. Shuttle
-            // reports a deadlock if the client waits for an answer first.
-            let before_any_answer = frame();
-            let version = FileVersion::named(FileVersionId::new(0), size).unwrap();
-            let next = NextStep::Fetch(Vec::new());
-            socket
-                .send(
-                    &OwnerFrame::Started {
-                        call,
-                        version,
-                        next,
-                    }
-                    .encode(),
-                )
-                .unwrap();
-            let Some(ClientFrame::Finish { call, .. }) =
-                before_any_answer.clone().or_else(&mut frame)
-            else {
-                panic!("the read's finish");
-            };
-            let bytes = Some(served);
-            socket
-                .send(&OwnerFrame::Served { call, bytes }.encode())
-                .unwrap();
-            (read, before_any_answer)
+        let (mut peer, client) = ReadPeer::connect(&dir, T4Caching::builder(inner), false);
+        let file = client.open_listed(meta);
+        let mut read = std::pin::pin!(file.read(0..MIB, None));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(read.as_mut().poll(&mut cx).is_pending());
+        let call = peer.start(MIB, vec![]);
+        peer.send(OwnerFrame::Served {
+            call,
+            bytes: Some(data.clone()),
         });
-        let client = shared(&inner, &dir).build().unwrap();
-        let bytes = read_listed(&client, &meta, 0..MIB).unwrap();
-        assert_eq!(bytes, data, "served by the stand-in");
-        let (read, before_any_answer) = stand_in.join().unwrap();
-        address.remove();
-        assert!(
-            matches!(before_any_answer, Some(ClientFrame::Finish { read: of, .. }) if of == read),
-            "the finish went before any answer: {before_any_answer:?}"
-        );
+        assert_eq!(block_on(read).unwrap(), data);
     });
 }
 
@@ -1304,8 +1427,8 @@ fn a_lost_oversized_abort_retires_the_disk_prefix_on_handoff() {
             assert_eq!(fetch.range(), 0..size);
             block_on(fetch.land(Bytes::from(vec![1; MIB as usize]))).unwrap();
             // The second probe follows the poll that processes the first block.
-            block_on(store.known_size(b"file"));
-            assert_eq!(block_on(store.known_size(b"file")), Some(size));
+            block_on(store.known_size(b"file", None));
+            assert_eq!(block_on(store.known_size(b"file", None)), Some(size));
             owner
                 .cache_store()
                 .local_cache()
@@ -1318,7 +1441,7 @@ fn a_lost_oversized_abort_retires_the_disk_prefix_on_handoff() {
             if successor != Successor::ClientAfterAbort {
                 // The successor adopts the settled block with the file's name.
                 let adopted = peer.as_ref().unwrap_or(&client).cache_store();
-                assert_eq!(block_on(adopted.known_size(b"file")), Some(size));
+                assert_eq!(block_on(adopted.known_size(b"file", None)), Some(size));
             }
             assert!(block_on(fetch.land(Bytes::from_static(b"xx"))).is_err());
             let role = store.shared_role().unwrap();

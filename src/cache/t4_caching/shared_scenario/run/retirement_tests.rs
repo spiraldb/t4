@@ -685,7 +685,7 @@ fn invalid_listed_read_confirms_canceled_open_before_owner_kill() {
         assert_eq!(client.verified_file(&path).unwrap().meta(), &new);
         assert_eq!(client.unconfirmed_client_retirements(), 1);
         let error = block_on(client.open_listed(new).read(128..129, None)).unwrap_err();
-        assert_eq!(ScenarioRead::classify_error(&error), Answer::InvalidRange);
+        assert_eq!(Answer::classify_error(&error), Answer::InvalidRange);
         assert_eq!(client.unconfirmed_client_retirements(), 0);
 
         run.apply(4, &Kill { process: 0 });

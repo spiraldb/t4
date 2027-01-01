@@ -3,6 +3,7 @@ use std::num::NonZeroUsize;
 use std::sync::PoisonError;
 #[cfg(any(test, feature = "object-store"))]
 use std::sync::atomic::AtomicU64 as StdAtomicU64;
+use std::sync::atomic::AtomicUsize as StdAtomicUsize;
 
 use bbtree::BBTreeMap;
 
@@ -11,7 +12,6 @@ use crate::io::sync::Mutex;
 use crate::io::sync::MutexGuard;
 #[cfg(any(test, feature = "object-store"))]
 use crate::io::sync::atomic::AtomicU64;
-#[cfg(any(test, feature = "object-store"))]
 use crate::io::sync::atomic::Ordering;
 use crate::io::sync::cooperative_yield;
 
@@ -220,6 +220,7 @@ pub(in crate::cache) struct BoundedPathMap<V, I: SlotIndex<V>> {
     index: I,
     entries: BBTreeMap<Box<[u8]>, Slot<V, I>>,
     capacity: NonZeroUsize,
+    live: StdAtomicUsize,
     eviction: Mutex<EvictionState>,
 }
 
@@ -323,6 +324,7 @@ impl<V, I: SlotIndex<V>> BoundedPathMap<V, I> {
             index,
             entries: BBTreeMap::new(),
             capacity,
+            live: Default::default(),
             eviction: Mutex::new(EvictionState {
                 queue: EvictionQueue::new(),
                 live: 0,
@@ -405,6 +407,7 @@ impl<V, I: SlotIndex<V>> BoundedPathMap<V, I> {
             state.live += 1;
             state.queue.push_back(fifo_gen, key);
         }
+        self.live.store(state.live, Ordering::Relaxed);
     }
 
     /// Inspect the old slot under its shared latch. Construct the new value
@@ -454,6 +457,7 @@ impl<V, I: SlotIndex<V>> BoundedPathMap<V, I> {
             let previous = self.entries.insert(Box::from(key), slot).or_abort();
             debug_assert!(previous.is_none());
             state.live += 1;
+            self.live.store(state.live, Ordering::Relaxed);
             state.queue.push_back(observed_gen, key);
             self.compact_queue_if_needed(&mut state);
             victim.map_or(Mutation::Inserted, Mutation::Evicted)
@@ -489,6 +493,7 @@ impl<V, I: SlotIndex<V>> BoundedPathMap<V, I> {
             })
             .map(|(_, slot)| {
                 state.live -= 1;
+                self.live.store(state.live, Ordering::Relaxed);
                 slot.value
             });
         drop(state);
@@ -527,6 +532,7 @@ impl<V, I: SlotIndex<V>> BoundedPathMap<V, I> {
                 removed.push(slot.value);
             }
         }
+        self.live.store(state.live, Ordering::Relaxed);
         if state.live == 0 {
             state.queue.clear();
         } else {
@@ -536,9 +542,8 @@ impl<V, I: SlotIndex<V>> BoundedPathMap<V, I> {
         drop(removed);
     }
 
-    #[cfg(test)]
     pub(in crate::cache) fn len(&self) -> usize {
-        self.lock_state().live
+        self.live.load(Ordering::Relaxed)
     }
 
     #[cfg(test)]

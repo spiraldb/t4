@@ -5,12 +5,12 @@ use std::io;
 use std::path::Path;
 use std::pin::Pin;
 use std::sync::PoisonError;
+use std::sync::atomic::AtomicBool as StdAtomicBool;
 use std::task::Context;
 use std::task::Poll;
 use std::task::Waker;
 use std::time::Duration;
 
-#[cfg(feature = "object-store")]
 use bytes::Bytes;
 
 use super::super::ClientRetirements;
@@ -32,7 +32,6 @@ use crate::cache::cache_stores::shared::spin_wait::SpinWait;
 use crate::cache::policy::Io;
 use crate::cache::policy::IoEvent;
 use crate::cache::policy::ReadPolicy;
-#[cfg(feature = "object-store")]
 use crate::cache::storage::PathTable;
 use crate::io::error::Error;
 use crate::io::error::Result;
@@ -216,6 +215,7 @@ impl OwnerConnection {
             #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
             outgoing: Arc::downgrade(&outgoing),
             owner_gone: AtomicBool::new(false),
+            connected: Default::default(),
             calls: Mutex::default(),
         });
         let lent = Arc::new(LentSpans::default());
@@ -310,7 +310,6 @@ impl OwnerConnection {
         }
     }
 
-    #[cfg(feature = "object-store")]
     pub(in crate::cache::cache_stores::shared) fn try_flush_retirement(
         &self,
         pending: &mut ClientRetirements,
@@ -319,7 +318,6 @@ impl OwnerConnection {
         pending.try_flush_eager(self.number, || self.try_tell_uncongested(frame));
     }
 
-    #[cfg(feature = "object-store")]
     fn try_tell_uncongested(&self, frame: &ClientFrame) -> bool {
         let encoded = frame.encode();
         #[cfg(test)]
@@ -364,29 +362,30 @@ impl OwnerConnection {
         }
     }
 
-    #[cfg(feature = "object-store")]
     pub(in crate::cache::cache_stores::shared) async fn known_size(
         &self,
         path: &[u8],
+        e_tag: Option<&str>,
     ) -> Result<Option<u64>> {
-        if path.len() > PathTable::MAX_PATH_LEN {
+        if path.len() > PathTable::MAX_PATH_LEN
+            || e_tag.is_some_and(|tag| tag.len() > PathTable::MAX_ETAG_LEN)
+        {
             return Ok(None);
         }
         self.size_request(|call| ClientFrame::KnownSize {
             call,
             path: Bytes::copy_from_slice(path),
+            e_tag: e_tag.map(Into::into),
         })
         .await
     }
 
-    #[cfg(feature = "object-store")]
     pub(in crate::cache::cache_stores::shared) async fn sync_barrier(&self) -> Result<()> {
         self.size_request(ClientFrame::sync_barrier)
             .await
             .map(|_| ())
     }
 
-    #[cfg(feature = "object-store")]
     async fn size_request(&self, frame: impl FnOnce(u64) -> ClientFrame) -> Result<Option<u64>> {
         let waiting = self.calls.wait()?;
         let request = frame(waiting.number);
@@ -416,6 +415,18 @@ impl OwnerConnection {
 
     pub(super) fn keep_until_ended(&self, read: u64, spans: Vec<Arc<RegionSpan>>) {
         self.lent.keep_until_ended(read, spans);
+    }
+
+    // The reader can fail before the role publishes this connection. In that case
+    // fail_all installs None first. Private retirement sessions never publish a flag.
+    pub(in crate::cache::cache_stores::shared) fn track_connection(
+        &self,
+        connected: &Arc<StdAtomicBool>,
+    ) {
+        self.calls.connected.get_or_init(|| {
+            connected.store(true, Ordering::Relaxed);
+            Some(Arc::clone(connected))
+        });
     }
 
     pub(in crate::cache) fn owner_gone(&self) -> bool {
@@ -506,12 +517,12 @@ struct CallTable {
     #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
     outgoing: std::sync::Weak<FrameSender>,
     owner_gone: AtomicBool,
+    connected: std::sync::OnceLock<Option<Arc<StdAtomicBool>>>,
     calls: Mutex<CallState>,
 }
 
 enum PendingRetirement {
     StartRead(RetirementReceipt),
-    #[cfg(feature = "object-store")]
     KnownSize(RetirementReceipt),
 }
 
@@ -521,10 +532,10 @@ impl PendingRetirement {
             (
                 Self::StartRead(receipt),
                 OwnerFrame::Started { .. }
+                | OwnerFrame::Bypass { .. }
                 | OwnerFrame::Uncacheable { .. }
                 | OwnerFrame::Failed { .. },
             ) => Some(receipt),
-            #[cfg(feature = "object-store")]
             (Self::KnownSize(receipt), OwnerFrame::KnownSize { .. }) => Some(receipt),
             _ => None,
         }
@@ -786,6 +797,12 @@ impl CallTable {
     fn fail_all(&self) {
         let waiting = {
             let mut calls = self.calls();
+            // Clear once, before a successor can replace this connection.
+            if !calls.owner_gone
+                && let Some(connected) = self.connected.get_or_init(|| None)
+            {
+                connected.store(false, Ordering::Relaxed);
+            }
             calls.owner_gone = true;
             self.owner_gone.store(true, Ordering::Release);
             let waiting = &mut calls.waiting;

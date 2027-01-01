@@ -16,6 +16,8 @@ use futures_util::future::join;
 use futures_util::future::join_all;
 
 use super::BLOCK_SIZE_U64;
+use super::CacheMode;
+use super::CacheStats;
 #[cfg(any(
     all(test, feature = "shuttle"),
     feature = "__fuzz",
@@ -45,6 +47,7 @@ use super::policy::ReadPolicy;
 ))]
 use super::policy::Tier;
 use super::policy::TierSizes;
+use super::storage::CacheFiles;
 use super::storage::DiskFile;
 use super::storage::ObjectCache;
 use super::storage::PathTable;
@@ -68,6 +71,8 @@ struct CacheResources {
     cache: Cache,
     #[cfg(feature = "object-store")]
     known_files_capacity: NonZeroUsize,
+    #[cfg(feature = "object-store")]
+    zero_copy_min_bytes: usize,
     #[cfg(feature = "object-store")]
     write_through_limit: u64,
 }
@@ -97,6 +102,7 @@ pub struct CacheBuilder<T> {
     queue_depth: u32,
     direct_io: bool,
     placement: Option<PlacementMaker>,
+    bypass_below: u64,
     reads: Option<Arc<dyn ReadPolicy>>,
     sleep: Option<Sleep>,
     in_flight_wait_timeout: Option<Duration>,
@@ -130,6 +136,7 @@ impl<T> CacheBuilder<T> {
             queue_depth: 64,
             direct_io: true,
             placement: None,
+            bypass_below: 0,
             reads: None,
             sleep: None,
             in_flight_wait_timeout: None,
@@ -180,7 +187,7 @@ impl<T> CacheBuilder<T> {
     /// The default read policy's normal GET, so that merging never undoes its split.
     pub const DEFAULT_MERGED_UP_TO: u64 = FetchRuns::NORMAL_GET_MOST;
     /// Default appended log record bytes before online compaction runs: 64 MiB.
-    pub const DEFAULT_MAX_LOG_BYTES: u64 = super::storage::CacheFiles::DEFAULT_MAX_LOG_BYTES;
+    pub const DEFAULT_MAX_LOG_BYTES: u64 = CacheFiles::DEFAULT_MAX_LOG_BYTES;
     /// Minimum default tracked path capacity (`65_536`).
     pub const DEFAULT_MIN_TRACKED_PATHS: usize = PathTable::DEFAULT_MIN_CAPACITY;
     /// How long a cache built for sharing tries to reach its owner before `Error::Busy`: an
@@ -200,6 +207,11 @@ impl<T> CacheBuilder<T> {
     /// - `FileHandle::read`
     /// - `RemoteFile::read`
     /// - `T4Caching::get_range`
+    /// - `ObjectStore::get_opts`
+    /// - `ObjectStore::get_ranges` on `T4Caching`
+    ///
+    /// For coalesced ranges, `T4Caching::get_ranges` applies the threshold to each result after it splits merged reads.
+    /// If a copy fails, the result retains the original buffer.
     ///
     /// The copy uses only the 4 KiB pages that cover the result. Even a short result
     /// can cross a page boundary. The address satisfies
@@ -269,16 +281,17 @@ impl<T> CacheBuilder<T> {
         self
     }
 
-    /// Bounds the live path-to-version entries held in the cache's path index and (with
-    /// `object-store`) the cached `ObjectMeta` and `Attributes` entries in `T4Caching`.
+    /// This limit bounds the number of live entries in the path index.
+    /// With `object-store`, it also bounds the number of `ObjectMeta` and `Attributes` entries in `T4Caching`.
     ///
     /// The path index gives recently read paths a second chance at eviction.
     /// Eviction frees blocks unless the persistence log records their version.
     /// A later lookup can recover a logged ID and reuse its resident blocks.
     /// The metadata cache uses strict FIFO order.
     ///
-    /// The limit must exceed zero. The path index defaults to `max(65_536, 4 * total_chunks)`.
-    /// The metadata cache in `T4Caching` defaults to [`Self::DEFAULT_MIN_TRACKED_PATHS`] (`65_536`).
+    /// The limit must exceed zero. The path index and the `T4Caching` metadata cache
+    /// both default to `max(65_536, 4 * total_chunks)` in local and shared caches.
+    /// Each process counts the memory and disk chunks in its configuration.
     pub fn with_max_tracked_paths(mut self, max_paths: usize) -> Self {
         self.max_tracked_paths = Some(max_paths);
         self
@@ -296,6 +309,18 @@ impl<T> CacheBuilder<T> {
         self
     }
 
+    /// Sets the threshold in bytes for the default [`ClockPolicy`](crate::policy::ClockPolicy).
+    /// For cold reads smaller than `bytes`, the cache sends an exact-range GET and skips
+    /// block admission. The threshold does not apply to [`ReadIntent::Warm`] reads.
+    /// The default threshold of zero disables bypass.
+    ///
+    /// With a nonzero threshold and [`Self::with_placement_policy`], [`Self::build`]
+    /// returns [`crate::Error::InvalidArgument`].
+    pub fn with_bypass_below(mut self, bytes: u64) -> Self {
+        self.bypass_below = bytes;
+        self
+    }
+
     /// A CLOCK per tier unless set. A cache built for sharing may build it later, on another
     /// thread, when it takes over from an owner that went.
     pub fn with_placement_policy<P: PlacementPolicy + 'static>(
@@ -306,15 +331,17 @@ impl<T> CacheBuilder<T> {
         self
     }
 
-    /// The default is [`FetchRuns`] without a timer and [`RaceStragglers`] at p90 with a timer.
+    /// Overrides the default read policy. The default is [`FetchRuns`] unless the caller
+    /// sets [`Self::with_sleep`], which selects [`RaceStragglers`] at p90.
+    /// The automatic simulation timer does not change the default.
     pub fn with_read_policy(mut self, policy: impl ReadPolicy + 'static) -> Self {
         self.reads = Some(Arc::new(policy));
         self
     }
 
-    /// The timer a GET's late racer and [`Self::with_in_flight_wait_timeout`] wait on,
-    /// `tokio::time::sleep` boxed, say: t4 has no runtime of its own. Without it no GET is raced
-    /// late and [`Self::with_in_flight_wait_timeout`] cannot be enabled.
+    /// Sets the timer for late GET races and [`Self::with_in_flight_wait_timeout`].
+    /// For example, a Tokio caller can supply a boxed `tokio::time::sleep` future.
+    /// This timer overrides the simulation timer and selects [`RaceStragglers`] as the default policy.
     pub fn with_sleep(
         mut self,
         sleep: impl Fn(Duration) -> BoxFuture<'static, ()> + Send + Sync + 'static,
@@ -340,7 +367,7 @@ impl<T> CacheBuilder<T> {
     /// exceed a normal queue wait, plus the remote's TTFB, plus a 1 MiB transfer. For tail
     /// latency under a second, use [`RaceStragglers`].
     ///
-    /// Requires [`Self::with_sleep`] and a non-zero `timeout`.
+    /// Requires a nonzero `timeout` and a timer from [`Self::with_sleep`] or simulation.
     /// A stalled reader that later resumes or drops finishes cleanly without corrupting cached blocks.
     ///
     /// In multiprocess sharing, the active owner's timeout governs shared in-flight block waits.
@@ -377,9 +404,13 @@ impl<T> CacheBuilder<T> {
         self
     }
 
-    /// Runs this cache on a deterministic [`crate::sim::Simulation`]: zero background OS threads,
-    /// virtual clock and default sleep timer, deterministic file identities and boot IDs, and
-    /// fault-injectable in-memory disk I/O.
+    /// Runs this cache on a deterministic [`crate::sim::Simulation`] without background OS threads.
+    /// The simulation supplies a virtual clock and in-memory disk I/O with fault injection.
+    /// File identities and boot IDs are deterministic.
+    ///
+    /// The virtual timer supports timeouts and explicit read policies. The default policy stays
+    /// [`FetchRuns`] unless the caller sets [`Self::with_sleep`], which overrides the timer
+    /// and selects [`RaceStragglers`] by default.
     #[cfg(feature = "simulation")]
     pub fn with_simulation(mut self, sim: &crate::sim::Simulation) -> Self {
         self.clock = Some(sim.clock());
@@ -388,12 +419,17 @@ impl<T> CacheBuilder<T> {
         self
     }
 
-    #[cfg_attr(
-        feature = "object-store",
-        expect(clippy::expect_used, reason = "The default path limit is positive.")
-    )]
     pub fn build(mut self) -> crate::Result<T> {
         let memory_chunks = Self::chunks(self.memory_capacity)?;
+        if self.bypass_below > 0 && self.placement.is_some() {
+            return Err(crate::Error::InvalidArgument(
+                "with_bypass_below cannot be combined with a custom placement policy",
+            ));
+        }
+        let reads = self.reads.take().unwrap_or_else(|| match self.sleep {
+            Some(_) => Arc::new(RaceStragglers::default()),
+            None => Arc::new(FetchRuns::default()),
+        });
         #[cfg(feature = "simulation")]
         if let Some(sim) = &self.simulation {
             if self.sharing {
@@ -434,11 +470,6 @@ impl<T> CacheBuilder<T> {
             )?),
             None => None,
         };
-        #[cfg(feature = "object-store")]
-        let known_files_capacity = max_tracked_paths.unwrap_or_else(|| {
-            NonZeroUsize::new(Self::DEFAULT_MIN_TRACKED_PATHS)
-                .expect("default tracked paths is non-zero")
-        });
         let queue_depth = NonZeroU32::new(self.queue_depth)
             .ok_or(crate::Error::InvalidArgument("queue depth must be > 0"))?;
         if let Some(timeout) = self.in_flight_wait_timeout {
@@ -459,11 +490,13 @@ impl<T> CacheBuilder<T> {
         let bytes_in_flight = NonZeroU64::new(u64::try_from(bytes).unwrap_or(u64::MAX)).ok_or(
             crate::Error::InvalidArgument("the network's bytes in flight must be > 0"),
         )?;
+        #[cfg(feature = "object-store")]
+        let known_files_capacity = {
+            let disk_chunks = CacheFiles::disk_chunks(&self.disk_files)?;
+            max_tracked_paths
+                .unwrap_or_else(|| ObjectCache::default_tracked_paths(memory_chunks, disk_chunks))
+        };
         let clock = self.clock.unwrap_or_default();
-        let reads = self.reads.take().unwrap_or_else(|| match self.sleep {
-            Some(_) => Arc::new(RaceStragglers::default()),
-            None => Arc::new(FetchRuns::default()),
-        });
         let mut tiers = TierSettings::new(
             self.file_system,
             memory_chunks,
@@ -475,6 +508,7 @@ impl<T> CacheBuilder<T> {
             queue_depth,
             self.direct_io,
             self.placement,
+            self.bypass_below,
             clock.clone(),
             self.in_flight_wait_timeout,
             self.sleep.clone(),
@@ -514,6 +548,8 @@ impl<T> CacheBuilder<T> {
             #[cfg(feature = "object-store")]
             known_files_capacity,
             #[cfg(feature = "object-store")]
+            zero_copy_min_bytes: self.zero_copy_min_bytes,
+            #[cfg(feature = "object-store")]
             write_through_limit: self.write_through_limit.unwrap_or(0),
         }))
     }
@@ -544,6 +580,7 @@ impl<T> fmt::Debug for CacheBuilder<T> {
             .field("max_tracked_paths", &self.max_tracked_paths)
             .field("queue_depth", &self.queue_depth)
             .field("direct_io", &self.direct_io)
+            .field("bypass_below", &self.bypass_below)
             .field("in_flight_wait_timeout", &self.in_flight_wait_timeout)
             .field("network_rate", &self.network_rate)
             .field("merged_up_to", &self.merged_up_to)
@@ -557,17 +594,30 @@ impl<T> fmt::Debug for CacheBuilder<T> {
 }
 
 impl Cache {
-    #[cfg(feature = "object-store")]
-    fn known_files(&self, capacity: NonZeroUsize) -> known_files::KnownFiles {
-        known_files::KnownFiles::new(capacity, Arc::downgrade(&self.cache_store))
+    fn stats(&self) -> CacheStats {
+        let store = self.cache_store.as_ref();
+        let local = store.local_cache();
+        let mode = match store {
+            CacheStore::InProcess(_) => CacheMode::InProcess,
+            #[cfg(unix)]
+            CacheStore::Shared(_) if local.is_some() => CacheMode::SharedOwner,
+            #[cfg(unix)]
+            CacheStore::Shared(shared) if shared.connected() => CacheMode::SharedClient,
+            #[cfg(unix)]
+            CacheStore::Shared(_) => CacheMode::SharedDisconnected,
+        };
+        CacheStats::new(
+            mode,
+            local.map(|cache| cache.stats()).unwrap_or_default(),
+            self.network.stats(),
+        )
     }
 
-    #[cfg(feature = "object-store")]
-    async fn known_size(&self, path: &[u8]) -> Option<u64> {
+    pub(super) async fn known_size(&self, path: &[u8], e_tag: Option<&str>) -> Option<u64> {
         if let Some(cache) = &self.direct_local_cache {
-            return cache.known_size(path);
+            return cache.known_size(path, e_tag);
         }
-        self.cache_store.known_size(path).await
+        self.cache_store.known_size(path, e_tag).await
     }
 
     async fn shutdown(&self) -> crate::Result<()> {
@@ -618,12 +668,18 @@ impl Cache {
         intent: Option<ReadIntent>,
     ) -> impl Future<Output = Result<Option<Bytes>, R::Error>> + Send + 'a {
         async move {
+            use super::cache_stores::ReadFallback;
+
             let started = self
                 .cache_store
                 .start_read(path, e_tag, size, range, intent, &*self.reads)
                 .await;
-            let Ok(Some(mut round)) = started else {
-                return Ok(None);
+            let mut round = match started {
+                Ok(Err(ReadFallback::Bypass(range))) => {
+                    return self.fetch_direct(reader, range).await.map(Some);
+                }
+                Ok(Ok(round)) => round,
+                Ok(Err(ReadFallback::Uncacheable)) | Err(_) => return Ok(None),
             };
             loop {
                 let Ok(RoundFetches { fetches, ended }) = round.plan_gets().await else {

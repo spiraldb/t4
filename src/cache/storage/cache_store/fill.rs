@@ -253,19 +253,24 @@ impl FetchedBlocks<'_> {
 
     /// Caches a block whose bytes are all in, so that it may go to disk while the fetch goes on.
     async fn settle(&mut self, index: usize) {
-        // Commit any provisional PathTable entry right before publishing the first settled block
-        // (after piece-length validation and full block receipt).
-        if let Some(provisional) = self.provisional.take() {
-            provisional.commit();
-        }
         let key = self.key(index);
         let block = &mut self.blocks[index];
+        let landing = std::mem::replace(&mut block.landing, Landing::Nowhere);
+        // A widened GET can start with a dropped block. Keep the lease for the first
+        // block that goes to a tier or passes to waiters.
+        if matches!(
+            landing,
+            Landing::Memory(_) | Landing::Disk(_) | Landing::Passing(_)
+        ) && let Some(provisional) = self.provisional.take()
+        {
+            provisional.commit();
+        }
         // Released before caching: the read may take its bytes already.
         if let Some(output) = block.output.take() {
             output.finish();
         }
         let claim = block.claim.take();
-        match std::mem::replace(&mut block.landing, Landing::Nowhere) {
+        match landing {
             Landing::Passing(passing) => {
                 if let Some(mut claim) = claim
                     && !claim.finish_if_unshared()

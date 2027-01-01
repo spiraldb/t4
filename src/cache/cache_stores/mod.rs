@@ -11,7 +11,7 @@ use super::policy::ReadPolicy;
 use super::storage::FetchedBlocks;
 use super::storage::ObjectCache;
 use super::storage::PartialRead;
-#[cfg(feature = "object-store")]
+#[cfg(any(unix, feature = "object-store"))]
 use crate::cache::storage::PathRetirement;
 use crate::io::error::Result;
 use crate::io::sync::Arc;
@@ -46,6 +46,16 @@ pub(super) use shared::SharedCacheStore;
     any(test, all(feature = "__fuzz", t4_simulated))
 ))]
 pub(super) use shared::fuzzing;
+
+/// An unavailable cache leaves the fallback to the adapter. A policy bypass
+/// requires a direct GET with the same version pin and page offset.
+#[derive(Debug)]
+pub(super) enum ReadFallback {
+    Uncacheable,
+    Bypass(Range<u64>),
+}
+
+pub(super) type ReadStart<R> = std::result::Result<R, ReadFallback>;
 
 pub(super) enum CacheStore {
     InProcess(InProcessCacheStore),
@@ -84,7 +94,7 @@ impl CacheStore {
         range: Range<u64>,
         intent: Option<ReadIntent>,
         reads: &'s dyn ReadPolicy,
-    ) -> Result<Option<StoreRound<'s>>> {
+    ) -> Result<ReadStart<StoreRound<'s>>> {
         match self {
             Self::InProcess(store) => store.start_read(path, e_tag, size, range, intent, reads),
             #[cfg(unix)]
@@ -96,19 +106,18 @@ impl CacheStore {
         }
     }
 
-    #[cfg(feature = "object-store")]
-    pub(super) async fn known_size(&self, path: &[u8]) -> Option<u64> {
+    pub(super) async fn known_size(&self, path: &[u8], e_tag: Option<&str>) -> Option<u64> {
         if let Some(cache) = self.local_cache() {
-            return cache.known_size(path);
+            return cache.known_size(path, e_tag);
         }
         #[cfg(unix)]
         if let Self::Shared(store) = self {
-            return store.known_size(path).await;
+            return store.known_size(path, e_tag).await;
         }
         None
     }
 
-    #[cfg(feature = "object-store")]
+    #[cfg(any(unix, feature = "object-store"))]
     pub(super) fn forget_path(&self, path: &[u8], scope: PathRetirement<'_>) -> u64 {
         match self {
             Self::InProcess(store) => {
@@ -133,7 +142,7 @@ impl CacheStore {
     }
 
     /// Waits for the shared owner to apply queued client retirements.
-    #[cfg(feature = "object-store")]
+    #[cfg(any(unix, feature = "object-store"))]
     pub(super) async fn sync_forgets(&self) {
         match self {
             Self::InProcess(_) => (),

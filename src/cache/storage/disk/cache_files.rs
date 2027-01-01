@@ -10,6 +10,8 @@ use std::path::Component;
 use std::path::Path;
 use std::path::PathBuf;
 use std::ptr::NonNull;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 
 #[cfg(all(
     feature = "object-store",
@@ -110,6 +112,7 @@ impl<'a> DiskBatchHeadroom<'a> {
 
 pub(in crate::cache) struct CacheFiles {
     chunks: Arc<DiskChunks>,
+    failed: AtomicBool,
     /// Names its owner's address (`doc/11-shared-mode.md`, decision 6).
     #[cfg(unix)]
     first_file: Option<FileIdentity>,
@@ -138,20 +141,16 @@ impl CacheFiles {
         CacheFileOwner::PAGE + chunks_per_file as u64 * BLOCK_SIZE_U64
     }
 
-    /// No `O_DSYNC`: a kill loses no write already done, and a log of another boot is never
-    /// taken back (`doc/13-persistence.md`). Each build claims the files after replay.
-    /// Only the new base can name their chunks after reuse.
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "Each restored length fits one chunk."
-    )]
-    pub(in crate::cache) fn open(
-        file_system: &FileSystem,
-        files: &[DiskFile],
-        log_file: Option<&Path>,
-        queue_depth: NonZeroU32,
-        direct_io: bool,
-    ) -> Result<Self> {
+    #[cfg(feature = "object-store")]
+    pub(in crate::cache) fn disk_chunks(files: &[DiskFile]) -> Result<usize> {
+        if files.is_empty() {
+            return Ok(0);
+        }
+        let (_, _, striping) = Self::striping(files)?;
+        Ok(striping.chunk_count() as usize)
+    }
+
+    fn striping(files: &[DiskFile]) -> Result<(NonZeroU32, u32, DiskStriping)> {
         let count = u32::try_from(files.len())
             .ok()
             .and_then(NonZeroU32::new)
@@ -176,6 +175,24 @@ impl CacheFiles {
             || Error::InvalidArgument("a disk tier holds at most 2^32 - 1 chunks");
         let chunks_per_file = u32::try_from(blocks).map_err(|_| too_many_chunks())?;
         let striping = DiskStriping::new(count, chunks_per_file).ok_or_else(too_many_chunks)?;
+        Ok((count, chunks_per_file, striping))
+    }
+
+    /// No `O_DSYNC`: a kill loses no write already done, and a log of another boot is never
+    /// taken back (`doc/13-persistence.md`). Each build claims the files after replay.
+    /// Only the new base can name their chunks after reuse.
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "Each restored length fits one chunk."
+    )]
+    pub(in crate::cache) fn open(
+        file_system: &FileSystem,
+        files: &[DiskFile],
+        log_file: Option<&Path>,
+        queue_depth: NonZeroU32,
+        direct_io: bool,
+    ) -> Result<Self> {
+        let (count, chunks_per_file, striping) = Self::striping(files)?;
         if let Some(log_path) = log_file {
             Self::verify_no_log_path_collision(file_system, files, log_path)?;
         }
@@ -295,6 +312,7 @@ impl CacheFiles {
     ) -> Result<Self> {
         Ok(Self {
             chunks: Arc::new(DiskChunks::new(files, chunks_per_file)?),
+            failed: AtomicBool::new(false),
             #[cfg(unix)]
             first_file: None,
             log: None,
@@ -360,16 +378,34 @@ impl CacheFiles {
         self.chunks.is_closed()
     }
 
+    pub(in crate::cache::storage) fn failed(&self) -> bool {
+        self.failed.load(Ordering::Relaxed)
+    }
+
+    pub(in crate::cache::storage) fn persistence_failed(&self) -> bool {
+        self.log.as_ref().is_some_and(PersistenceLog::failed)
+    }
+
+    pub(in crate::cache::storage) fn persistence_throttled(&self) -> bool {
+        self.log.as_ref().is_some_and(PersistenceLog::retry_pending)
+    }
+
+    fn fail_closed(&self) {
+        self.failed.store(true, Ordering::Relaxed);
+        self.chunks.close();
+    }
+
     pub(in crate::cache::storage) fn seal(&self) -> Result<()> {
         self.chunks.close();
         if let Some(log) = &self.log {
-            log.finish_and_seal()?;
+            log.finish_and_seal()
+                .inspect_err(|_| self.failed.store(true, Ordering::Relaxed))?;
         }
         Ok(())
     }
 
     pub(in crate::cache::storage) fn fail(&self) {
-        self.chunks.close();
+        self.fail_closed();
         if let Some(log) = &self.log {
             log.mark_failed();
         }
@@ -377,7 +413,7 @@ impl CacheFiles {
 
     #[cfg(feature = "simulation")]
     pub(in crate::cache::storage) fn abandon_unflushed(&self) {
-        self.chunks.close();
+        self.fail_closed();
         if let Some(log) = &self.log {
             log.abandon_unflushed();
         }
@@ -387,7 +423,7 @@ impl CacheFiles {
     pub(in crate::cache::storage) fn compact_log_if_needed(&self, paths: &PathTable) -> bool {
         let Some(log) = &self.log else { return false };
         log.compact_if_needed(paths).unwrap_or_else(|_| {
-            self.chunks.close();
+            self.fail_closed();
             true
         })
     }
@@ -402,7 +438,7 @@ impl CacheFiles {
             return Ok(usize::MAX);
         };
         retain(&mut |version| changes.ensure_path(paths, version));
-        changes.flush().inspect_err(|_| self.chunks.close())?;
+        changes.flush().inspect_err(|_| self.fail_closed())?;
         Ok(changes.block_write_capacity())
     }
 
@@ -418,7 +454,7 @@ impl CacheFiles {
             return Ok(false);
         }
         log.retire_versions(paths, retired)
-            .inspect_err(|_| self.chunks.close())
+            .inspect_err(|_| self.fail_closed())
             .map_err(Into::into)
     }
 
@@ -442,7 +478,6 @@ impl CacheFiles {
         self.log.as_ref().map(PersistenceLog::changes)
     }
 
-    #[cfg(all(test, feature = "shuttle"))]
     pub(in crate::cache::storage) fn free_chunk_count(&self) -> u32 {
         self.chunks.free_count()
     }

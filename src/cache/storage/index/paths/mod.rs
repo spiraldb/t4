@@ -1,5 +1,7 @@
 use std::collections::HashMap;
 use std::num::NonZeroUsize;
+use std::ops::Deref;
+use std::ops::DerefMut;
 use std::sync::Arc;
 use std::sync::PoisonError;
 use std::sync::atomic::AtomicBool;
@@ -20,6 +22,7 @@ use crate::cache::storage::write_admission::AdmissionTickets;
 use crate::io::sync::Mutex;
 use crate::io::sync::MutexGuard;
 use crate::io::sync::atomic::AtomicU64;
+use crate::io::sync::atomic::AtomicUsize;
 use crate::io::sync::atomic::Ordering;
 use crate::io::sync::cooperative_yield;
 
@@ -79,7 +82,7 @@ impl PathRetirement<'_> {
     }
 }
 
-#[cfg(all(unix, feature = "object-store"))]
+#[cfg(unix)]
 impl PathRetirementScope<Box<str>> {
     pub(in crate::cache) fn from_retirement(scope: PathRetirement<'_>) -> Option<Self> {
         if !scope.within_bounds() {
@@ -248,6 +251,8 @@ impl VersionHint {
 struct LiveVersionIds {
     entries: BBTreeMap<u64, Arc<FileEntry>>,
     eviction_pass: StdAtomicU64,
+    // The eviction callback runs under a tree latch. Shuttle must not yield here.
+    has_evicted: AtomicBool,
 }
 
 #[cfg(target_pointer_width = "64")]
@@ -285,6 +290,7 @@ impl SlotIndex<Arc<FileEntry>> for LiveVersionIds {
     }
 
     fn record_evicted(&self, _: &u64, _: &Arc<FileEntry>, cleared_references: bool) {
+        self.has_evicted.store(true, Ordering::Release);
         if cleared_references {
             self.eviction_pass.fetch_add(1, Ordering::Relaxed);
         }
@@ -433,6 +439,19 @@ impl ProvisionalVersions {
         }
     }
 
+    fn path_count(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[cfg(any(
+        all(test, feature = "shuttle"),
+        feature = "__fuzz",
+        feature = "simulation"
+    ))]
+    fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
     #[cfg(all(test, feature = "object-store"))]
     fn write_admission_tracks(&self) -> usize {
         self.admissions.track_count()
@@ -481,6 +500,17 @@ impl ProvisionalVersions {
         Some(out)
     }
 
+    fn join(&mut self, path: &[u8], e_tag: &str, size: u64) -> Option<FileVersion> {
+        let staged = self
+            .entries
+            .get_mut(path)?
+            .iter_mut()
+            .find(|e| e.entry.is_version(e_tag, size))?;
+        let version = FileVersion::named(staged.entry.id, size)?;
+        staged.refs += 1;
+        Some(version)
+    }
+
     fn stage(
         &mut self,
         path: &[u8],
@@ -503,7 +533,7 @@ impl ProvisionalVersions {
             });
             return Ok(id);
         }
-        if self.entries.len() >= self.max_paths {
+        if self.path_count() >= self.max_paths {
             return Err(UncacheableObject::ProvisionalTableFull);
         }
         let id = mint_id().ok_or(UncacheableObject::VersionIdsExhausted)?;
@@ -587,12 +617,44 @@ impl ProvisionalVersions {
     }
 }
 
+/// A commit takes the entry before it publishes the path. Keep the count
+/// nonzero until the path is visible so a bypass cannot miss both tables.
+struct ProvisionalGuard<'a> {
+    guard: MutexGuard<'a, ProvisionalVersions>,
+    provisional_paths: &'a AtomicUsize,
+    initial_len: usize,
+}
+
+impl Deref for ProvisionalGuard<'_> {
+    type Target = ProvisionalVersions;
+
+    fn deref(&self) -> &Self::Target {
+        &self.guard
+    }
+}
+
+impl DerefMut for ProvisionalGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.guard
+    }
+}
+
+impl Drop for ProvisionalGuard<'_> {
+    fn drop(&mut self) {
+        let len = self.guard.path_count();
+        if len != self.initial_len {
+            self.provisional_paths.store(len, Ordering::Release);
+        }
+    }
+}
+
 /// Boxed keys: bbtree keeps their bytes out of its nodes, so long paths change no node size.
 ///
 /// Lock order: `PersistenceLog::changes` -> `provisional` -> `BoundedPathMap::eviction`.
 pub(in crate::cache) struct PathTable {
     paths: BoundedPathMap<Arc<FileEntry>, LiveVersionIds>,
     provisional: Mutex<ProvisionalVersions>,
+    provisional_paths: AtomicUsize,
     next_id: AtomicU64,
 }
 
@@ -617,9 +679,11 @@ impl PathTable {
                 LiveVersionIds {
                     entries: BBTreeMap::new(),
                     eviction_pass: Default::default(),
+                    has_evicted: AtomicBool::new(false),
                 },
             ),
             provisional: Mutex::new(ProvisionalVersions::with_capacity(max_paths.get())),
+            provisional_paths: AtomicUsize::new(0),
             next_id: AtomicU64::new(0),
         }
     }
@@ -628,7 +692,6 @@ impl PathTable {
         self.paths.capacity()
     }
 
-    #[cfg(test)]
     pub(in crate::cache) fn len(&self) -> usize {
         self.paths.len()
     }
@@ -734,8 +797,21 @@ impl PathTable {
         found
     }
 
+    /// A read that its caller dropped can still hold its staged version in a fetch or a session.
+    #[cfg(any(
+        all(test, feature = "shuttle"),
+        feature = "__fuzz",
+        feature = "simulation"
+    ))]
+    pub(in crate::cache::storage) fn has_provisional_reads(&self) -> bool {
+        !self.lock_provisional().is_empty()
+    }
+
     #[cfg(any(test, feature = "__fuzz", feature = "simulation"))]
     pub(in crate::cache::storage) fn check_at_rest(&self) -> Result<(), String> {
+        if self.lock_provisional().path_count() != self.provisional_paths.load(Ordering::Acquire) {
+            return Err("provisional path count differs from the staged paths".into());
+        }
         let mut expected = Vec::new();
         self.paths.for_each_slot(|size, entry| {
             expected.push((entry.id.get(), *size, Arc::clone(entry)));
@@ -757,6 +833,36 @@ impl PathTable {
             ));
         }
         Ok(())
+    }
+
+    /// Only capacity eviction or replay overflow can leave a live path solely in the log.
+    pub(in crate::cache::storage) fn has_evicted(&self) -> bool {
+        self.paths.index().has_evicted.load(Ordering::Acquire)
+    }
+
+    pub(in crate::cache::storage) fn has_provisional(&self) -> bool {
+        self.provisional_paths.load(Ordering::Acquire) != 0
+    }
+
+    /// A bypass can lease an existing fill but cannot stage a new version.
+    pub(in crate::cache::storage) fn join_provisional(
+        &self,
+        path: &[u8],
+        e_tag: &str,
+        size: u64,
+        had_provisional: bool,
+    ) -> Option<(FileVersion, bool)> {
+        if !had_provisional && !self.has_provisional() {
+            return None;
+        }
+        let mut provisional = self.lock_provisional();
+        // The fill can commit before this read acquires the lock.
+        if let Some(version) = self.find(path, e_tag, size) {
+            return Some((version, false));
+        }
+        provisional
+            .join(path, e_tag, size)
+            .map(|version| (version, true))
     }
 
     /// The version `path` holds at `e_tag` and `size`, if the cache knows it.
@@ -920,7 +1026,7 @@ impl PathTable {
         Ok((version, true))
     }
 
-    /// The first successful fetch publishes its version and retires older competitors.
+    /// The first admitted block that settles publishes its version and retires older competitors.
     pub(in crate::cache::storage) fn commit_provisional(
         &self,
         path: &[u8],
@@ -1020,10 +1126,16 @@ impl PathTable {
         retired
     }
 
-    fn lock_provisional(&self) -> MutexGuard<'_, ProvisionalVersions> {
-        self.provisional
+    fn lock_provisional(&self) -> ProvisionalGuard<'_> {
+        let guard = self
+            .provisional
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+            .unwrap_or_else(PoisonError::into_inner);
+        ProvisionalGuard {
+            initial_len: guard.path_count(),
+            guard,
+            provisional_paths: &self.provisional_paths,
+        }
     }
 
     /// Resolves a test path without a persistence log.
@@ -1053,9 +1165,18 @@ impl PathTable {
         (version.unwrap(), retired)
     }
 
-    #[cfg(any(unix, feature = "object-store"))]
-    pub(in crate::cache::storage) fn known_size(&self, path: &[u8]) -> Option<u64> {
-        self.paths.peek(path, |size, _| *size)
+    pub(in crate::cache::storage) fn known_size(
+        &self,
+        path: &[u8],
+        e_tag: Option<&str>,
+    ) -> Option<u64> {
+        self.paths
+            .peek(path, |size, entry| {
+                e_tag
+                    .is_none_or(|tag| entry.matches_tag(tag))
+                    .then_some(*size)
+            })
+            .flatten()
     }
 
     pub(in crate::cache::storage) fn next_id(&self) -> u64 {
@@ -1069,6 +1190,12 @@ impl PathTable {
         versions: impl ExactSizeIterator<Item = (&'a [u8], &'a str, FileVersion)>,
     ) {
         self.resume_ids_at(next_id);
+        if versions.len() > self.capacity().get() {
+            self.paths
+                .index()
+                .has_evicted
+                .store(true, Ordering::Release);
+        }
         self.paths
             .restore_unique(versions.map(|(path, e_tag, version)| {
                 (

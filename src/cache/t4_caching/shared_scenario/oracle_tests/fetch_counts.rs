@@ -750,41 +750,45 @@ fn connected_cache_rejects_unexplained_gets() {
     let timed = settings
         .clone()
         .with_in_flight_wait_timeout(Duration::from_secs(2));
-    for (settings, allowed) in [
-        (settings.clone(), 1),
-        (timed.clone(), 1),
-        (settings.with_custom_reads(), 2),
-        (timed.with_custom_reads(), 2),
+    for settings in [
+        settings.clone(),
+        timed.clone(),
+        settings.with_custom_reads(),
+        timed.with_custom_reads(),
     ] {
-        let expected = format!(
-            "fetched {} times, {} extra GETs and 0 disruptions",
-            allowed + 1,
-            allowed - 1
-        );
-        TestSchedule::once_panics(&expected, move || {
-            let mut run = ScenarioRun::start(&settings);
-            run.apply(
-                1,
-                &WriteBehind {
+        TestSchedule::once_panics(
+            "fetched 2 times, 0 extra GETs and 0 disruptions",
+            move || {
+                let mut run = ScenarioRun::start(&settings);
+                run.apply(
+                    1,
+                    &WriteBehind {
+                        file: 0,
+                        size: Some(64),
+                    },
+                );
+                let read = ReadListed {
+                    process: 1,
                     file: 0,
-                    size: Some(64),
-                },
-            );
-            let read = ReadListed {
-                process: 1,
-                file: 0,
-                stale: false,
-                range: 0..64,
-            };
-            run.apply(2, &read);
-            run.apply(3, &read);
-            assert_eq!(run.fetch_counts(), [1]);
-            for step in 4..4 + allowed {
-                // Force a miss outside the script. Only a custom plan can race this GET.
+                    stale: false,
+                    range: 0..64,
+                };
+                run.apply(2, &read);
+                run.apply(3, &read);
+                assert_eq!(run.fetch_counts(), [1]);
+                // The owner's first plan never races, even with a custom policy.
                 run.process_cache(0).cache_store().forget_all_paths();
-                run.apply(step, &read);
-            }
-        });
+                run.apply(
+                    4,
+                    &ReadListed {
+                        process: 0,
+                        file: 0,
+                        stale: false,
+                        range: 0..64,
+                    },
+                );
+            },
+        );
     }
 }
 
@@ -870,6 +874,34 @@ fn a_timeout_cannot_explain_a_duplicate_outside_a_merge() {
             run.apply(7, &Join);
         });
     }
+}
+
+#[test]
+fn a_wide_plan_cannot_bank_a_cold_outer_block() {
+    use SharedOperation::*;
+    TestSchedule::check(|| {
+        let settings = SharedSettings::new(2).with_tiers(4, 4).with_custom_reads();
+        let mut run = ScenarioRun::start(&settings);
+        run.apply(
+            1,
+            &WriteBehind {
+                file: 0,
+                size: Some(BLOCK_SIZE_U64 + 64),
+            },
+        );
+        run.apply(
+            2,
+            &ReadListed {
+                process: 0,
+                file: 0,
+                stale: false,
+                range: 0..64,
+            },
+        );
+        assert_eq!(run.fetch_counts(), [1, 1]);
+        assert_eq!(run.extra_gets(), 0);
+        run.finish(3);
+    });
 }
 
 #[test]
@@ -1335,4 +1367,35 @@ fn a_canceled_client_read_counts_until_quiet() {
             run.finish(15);
         });
     }
+}
+
+#[test]
+fn warm_reads_below_the_bypass_threshold_still_fill_the_cache() {
+    use SharedOperation::*;
+    TestSchedule::check(|| {
+        let mut settings = SharedSettings::new(2);
+        settings.bypass_below = 8192;
+        let mut run = ScenarioRun::start(&settings);
+        run.apply(
+            1,
+            &WriteBehind {
+                file: 0,
+                size: Some(64),
+            },
+        );
+        let mut read = ScenarioRead::new(0, None);
+        read.intent = Some(ReadIntent::Warm);
+        run.apply(
+            2,
+            &Spawn {
+                process: 1,
+                action: SpawnAction::Read(read.clone()),
+            },
+        );
+        assert_eq!(run.uncached_reads(0, 0), 0);
+        run.apply(3, &Join);
+        run.apply(4, &Read { process: 1, read });
+        assert_eq!(run.fetch_counts(), vec![1]);
+        run.finish(5);
+    });
 }

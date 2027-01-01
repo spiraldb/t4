@@ -20,13 +20,12 @@ fn only_a_wire_reply_confirms_retirements_even_if_the_owner_refuses_the_read() {
         store.forget_path(b"old", crate::cache::storage::PathRetirement::All);
         let before = socket_bytes(&client).0;
         let long = vec![0; PathTable::MAX_PATH_LEN + 1];
-        assert_eq!(block_on(store.known_size(&long)), None);
+        assert_eq!(block_on(store.known_size(&long, None)), None);
         for (path, size) in [(&long[..], 1), (&b"x"[..], MOST_READ_BYTES + 1)] {
-            assert!(
-                block_on(store.start_read(path, "v", size, 0..size, None, &policy))
-                    .unwrap()
-                    .is_none()
-            );
+            assert!(matches!(
+                block_on(store.start_read(path, "v", size, 0..size, None, &policy)).unwrap(),
+                Err(ReadFallback::Uncacheable)
+            ));
         }
         assert_eq!(socket_bytes(&client).0, before);
         assert_eq!(store.unconfirmed_retirements(), 1);
@@ -43,11 +42,10 @@ fn only_a_wire_reply_confirms_retirements_even_if_the_owner_refuses_the_read() {
                     .unwrap()
             })
             .collect();
-        assert!(
-            block_on(store.start_read(b"x", "overflow", 1, 0..1, None, &policy))
-                .unwrap()
-                .is_none()
-        );
+        assert!(matches!(
+            block_on(store.start_read(b"x", "overflow", 1, 0..1, None, &policy)).unwrap(),
+            Err(ReadFallback::Uncacheable)
+        ));
         assert!(socket_bytes(&client).0 > before);
         assert_eq!(store.unconfirmed_retirements(), 0);
         drop(versions);
@@ -86,6 +84,7 @@ fn forget_path_and_forget_all_paths_retire_owner_paths_in_wire_order_and_validat
             client.send(&ClientFrame::KnownSize {
                 call: 1,
                 path: Bytes::from_static(b"a"),
+                e_tag: None,
             });
             assert_eq!(
                 client.answer(),
@@ -104,6 +103,7 @@ fn forget_path_and_forget_all_paths_retire_owner_paths_in_wire_order_and_validat
         client.send(&ClientFrame::KnownSize {
             call: 2,
             path: Bytes::from_static(b"a"),
+            e_tag: None,
         });
         assert_eq!(
             client.answer(),
@@ -126,6 +126,7 @@ fn forget_path_and_forget_all_paths_retire_owner_paths_in_wire_order_and_validat
             ClientFrame::KnownSize {
                 call: 3,
                 path: Bytes::from_static(b"c"),
+                e_tag: None,
             }
             .encode(),
         ]
@@ -143,6 +144,7 @@ fn forget_path_and_forget_all_paths_retire_owner_paths_in_wire_order_and_validat
         client.send(&ClientFrame::KnownSize {
             call: 4,
             path: Bytes::from_static(b"c"),
+            e_tag: None,
         });
         assert_eq!(
             client.answer(),
@@ -158,6 +160,7 @@ fn forget_path_and_forget_all_paths_retire_owner_paths_in_wire_order_and_validat
         client.send(&ClientFrame::KnownSize {
             call: 5,
             path: Bytes::from_static(b"b"),
+            e_tag: None,
         });
         assert_eq!(
             client.answer(),
@@ -213,12 +216,18 @@ fn sync_forgets_probes_a_live_successor_during_read_backoff() {
             .unwrap()
             .resolve(b"old", Some("v1"), 42)
             .unwrap();
-        assert_eq!(block_on(sibling.cache_store().known_size(b"old")), Some(42));
-        assert_eq!(block_on(store.known_size(b"old")), None);
+        assert_eq!(
+            block_on(sibling.cache_store().known_size(b"old", None)),
+            Some(42)
+        );
+        assert_eq!(block_on(store.known_size(b"old", None)), None);
         assert!(store.owner_connection().is_none());
         block_on(store.sync_forgets());
         assert_eq!(store.unconfirmed_retirements(), 0);
-        assert_eq!(block_on(sibling.cache_store().known_size(b"old")), None);
+        assert_eq!(
+            block_on(sibling.cache_store().known_size(b"old", None)),
+            None
+        );
     });
 }
 
@@ -240,9 +249,9 @@ fn client_shutdown_replays_retirements_and_disconnects_from_the_successor() {
         cache.resolve(b"keep", Some("v2"), 84).unwrap();
         block_on(client.shutdown()).unwrap();
         assert!(store.owner_connection().is_none());
-        assert_eq!(cache.known_size(b"old"), None);
-        assert_eq!(cache.known_size(b"keep"), Some(84));
-        assert_eq!(block_on(store.known_size(b"keep")), None);
+        assert_eq!(cache.known_size(b"old", None), None);
+        assert_eq!(cache.known_size(b"keep", None), Some(84));
+        assert_eq!(block_on(store.known_size(b"keep", None)), None);
         assert!(store.owner_connection().is_none());
         #[cfg(feature = "shuttle")]
         {
@@ -346,7 +355,7 @@ fn a_superseded_barrier_reply_requires_confirmation_on_the_new_connection() {
             .unwrap();
         block_on(barrier);
         assert_eq!(store.confirmed_generation(), target);
-        assert_eq!(cache.known_size(b"old"), None);
+        assert_eq!(cache.known_size(b"old", None), None);
     });
 }
 
@@ -433,7 +442,7 @@ fn closed_client_retries_after_welcome_without_a_region_or_a_clock_tick() {
         cache.resolve(b"old", Some("v1"), 42).unwrap();
         block_on(store.sync_forgets());
         assert_eq!(store.confirmed_generation(), target);
-        assert_eq!(cache.known_size(b"old"), None);
+        assert_eq!(cache.known_size(b"old", None), None);
         assert!(store.owner_connection().is_none());
     });
 }
@@ -450,14 +459,14 @@ fn a_session_without_a_region_accepts_retirements_and_refuses_reads() {
         let mut client = RawClient::admitted_with(&dir, None);
         client.send(&ClientFrame::ForgetAllPaths);
         assert!(client.quiet());
-        assert_eq!(cache.known_size(b"old"), None);
+        assert_eq!(cache.known_size(b"old", None), None);
 
         let (_, meta) = put_file(&inner, &Path::from("new"), 42);
         client.send(&start_read(1, &meta, 0..42));
         assert_eq!(client.answer(), OwnerFrame::Uncacheable { call: 100 });
         client.send(&ClientFrame::EndRead { read: 1 });
         assert_eq!(client.answer(), OwnerFrame::Ended { read: 1 });
-        assert_eq!(cache.known_size(b"new"), None);
+        assert_eq!(cache.known_size(b"new", None), None);
         client.send(&start_read_into(
             2,
             &meta,

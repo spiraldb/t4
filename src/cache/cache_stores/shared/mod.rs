@@ -2,14 +2,16 @@ use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::OnceLock;
 use std::sync::PoisonError;
+use std::sync::atomic::AtomicBool as StdAtomicBool;
 use std::task::Poll;
 use std::task::Waker;
 use std::time::Duration;
 
-#[cfg(feature = "object-store")]
 use futures_util::future::BoxFuture;
 
 use super::InProcessCacheStore;
+use super::ReadFallback;
+use super::ReadStart;
 use super::StoreRound;
 use super::TierSettings;
 use crate::cache::policy::ReadIntent;
@@ -59,16 +61,13 @@ pub(in crate::cache) struct SharedCacheStore {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Probe {
     Read,
-    #[cfg(feature = "object-store")]
     Size,
-    #[cfg(feature = "object-store")]
     Barrier(u64),
 }
 
 impl Probe {
     fn barrier_generation(self) -> Option<u64> {
         match self {
-            #[cfg(feature = "object-store")]
             Self::Barrier(generation) => Some(generation),
             _ => None,
         }
@@ -187,6 +186,7 @@ pub(in crate::cache) struct CacheRole {
     clock: Clock,
     owned: OnceLock<OwnedCache>,
     client: RwLock<Option<Arc<OwnerConnection>>>,
+    connected: Arc<StdAtomicBool>,
     hand_off: Mutex<HandOff>,
     state: Mutex<HandoffState>,
     #[cfg(test)]
@@ -197,7 +197,6 @@ pub(in crate::cache) struct CacheRole {
     /// of `local_store()` under `retirements` never misses a concurrent takeover.
     retirements: Arc<Mutex<ClientRetirements>>,
     /// Read the outbox watermark without its mutex on cache hits.
-    #[cfg(feature = "object-store")]
     confirmed_generation: Arc<AtomicU64>,
 }
 
@@ -220,13 +219,10 @@ enum Server<'s> {
 
 impl SharedCacheStore {
     /// A new owner can refuse connections until its listener starts.
-    #[cfg_attr(
-        feature = "object-store",
-        expect(
-            clippy::unwrap_in_result,
-            clippy::unwrap_used,
-            reason = "A poisoned lock invalidates the protected state."
-        )
+    #[expect(
+        clippy::unwrap_in_result,
+        clippy::unwrap_used,
+        reason = "A poisoned lock invalidates the protected state."
     )]
     pub(in crate::cache) fn open(
         tiers: TierSettings,
@@ -234,13 +230,7 @@ impl SharedCacheStore {
         clock: Clock,
         #[cfg(all(feature = "shuttle", any(test, t4_simulated)))] transport: protocol::Transport,
     ) -> Result<Self> {
-        #[cfg(feature = "object-store")]
-        let capacity = tiers.client_retirement_capacity();
-        // Without an object store, only a lost oversized abort retires a path.
-        #[cfg(not(feature = "object-store"))]
-        let capacity = PathTable::DEFAULT_MIN_CAPACITY;
-        let retirements = ClientRetirements::new(capacity);
-        #[cfg(feature = "object-store")]
+        let retirements = ClientRetirements::new(tiers.client_retirement_capacity());
         let confirmed_generation = retirements.lock().unwrap().confirmed_generation();
         let store = CacheRole {
             #[cfg(all(feature = "shuttle", any(test, t4_simulated)))]
@@ -248,8 +238,8 @@ impl SharedCacheStore {
             clock,
             owned: OnceLock::new(),
             client: RwLock::new(None),
+            connected: Arc::default(),
             retirements,
-            #[cfg(feature = "object-store")]
             confirmed_generation,
             state: Mutex::default(),
             #[cfg(test)]
@@ -317,7 +307,6 @@ impl CacheRole {
                     if joined_at.is_some() && !self.is_closed() {
                         break;
                     }
-                    #[cfg(feature = "object-store")]
                     if let Probe::Barrier(target) = probe
                         && self.confirmed_generation.load(Ordering::Acquire) >= target
                     {
@@ -404,7 +393,6 @@ impl CacheRole {
         if (state.closed && generation.is_none()) || !matches!(self.live(), Server::NoOwner) {
             return None;
         }
-        #[cfg(feature = "object-store")]
         if let Some(target) = generation
             && self.confirmed_generation.load(Ordering::Acquire) >= target
         {
@@ -459,7 +447,6 @@ impl CacheRole {
             finish.outcome = catch_foreign_unwind(|| {
                 let mut hand_off = role.hand_off();
                 if role.is_closed() {
-                    #[cfg(feature = "object-store")]
                     if let Some(target) = generation
                         && role.confirmed_generation.load(Ordering::Acquire) < target
                     {
@@ -581,7 +568,6 @@ impl CacheRole {
 
     // The handoff worker owns the socket through its reply and disconnect. It never
     // publishes a session or tries to acquire the file lock for a closed client.
-    #[cfg(feature = "object-store")]
     fn deliver_once(&self, hand_off: &mut HandOff) -> Result<bool> {
         struct WakeWorker(thread::Thread);
 
@@ -648,6 +634,7 @@ impl CacheRole {
             .unwrap_or_else(PoisonError::into_inner);
         owner.flush_retirements(&mut ret);
         let mut client = self.client.write().unwrap_or_else(PoisonError::into_inner);
+        owner.track_connection(&self.connected);
         *client = Some(owner);
         Ok(true)
     }
@@ -656,7 +643,6 @@ impl CacheRole {
         self.hand_off.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    #[cfg(feature = "object-store")]
     fn record_retirement(
         &self,
         local_op: impl FnOnce(&InProcessCacheStore),
@@ -721,12 +707,10 @@ impl ClientRetirements {
         self.paths.len() + usize::from(self.overflowed_at_gen.is_some())
     }
 
-    #[cfg(feature = "object-store")]
     fn confirmed_generation(&self) -> Arc<AtomicU64> {
         Arc::clone(&self.confirmed_generation)
     }
 
-    #[cfg(feature = "object-store")]
     fn unconfirmed_generation(&self) -> Option<u64> {
         (!self.is_empty()).then_some(self.generation)
     }
@@ -764,7 +748,6 @@ impl ClientRetirements {
         Some(protocol::ClientFrame::ForgetAllPaths)
     }
 
-    #[cfg(feature = "object-store")]
     fn record_path(
         &mut self,
         path: &[u8],
@@ -810,7 +793,6 @@ impl ClientRetirements {
         }
     }
 
-    #[cfg(feature = "object-store")]
     fn try_flush_eager(&mut self, connection: u64, send: impl FnOnce() -> bool) {
         let expected = RetirementReceipt {
             connection,
@@ -872,7 +854,6 @@ impl ClientRetirements {
         wire
     }
 
-    #[cfg(feature = "object-store")]
     fn confirmed_on(&self, connection: u64) -> bool {
         self.flushed.is_some_and(|receipt| {
             receipt.connection == connection
@@ -922,6 +903,10 @@ impl ClientRetirements {
 }
 
 impl SharedCacheStore {
+    pub(in crate::cache) fn connected(&self) -> bool {
+        self.role.connected.load(Ordering::Relaxed)
+    }
+
     pub(super) fn local_cache(&self) -> Option<&ObjectCache> {
         self.role
             .local_store()
@@ -936,7 +921,7 @@ impl SharedCacheStore {
         range: Range<u64>,
         intent: Option<ReadIntent>,
         reads: &'s dyn ReadPolicy,
-    ) -> Result<Option<StoreRound<'s>>> {
+    ) -> Result<ReadStart<StoreRound<'s>>> {
         match self.role.server(Probe::Read).await {
             Server::Owned(store) => store.start_read(path, e_tag, size, range, intent, reads),
             Server::Owner(owner) => {
@@ -944,20 +929,18 @@ impl SharedCacheStore {
                     ClientRead::start(owner, path, e_tag, size, range, intent, reads).await?;
                 Ok(round.map(StoreRound::Client))
             }
-            Server::NoOwner => Ok(None),
+            Server::NoOwner => Ok(Err(ReadFallback::Uncacheable)),
         }
     }
 
-    #[cfg(feature = "object-store")]
-    pub(super) async fn known_size(&self, path: &[u8]) -> Option<u64> {
+    pub(super) async fn known_size(&self, path: &[u8], e_tag: Option<&str>) -> Option<u64> {
         match self.role.server(Probe::Size).await {
-            Server::Owned(store) => store.local_cache().known_size(path),
-            Server::Owner(owner) => owner.known_size(path).await.ok().flatten(),
+            Server::Owned(store) => store.local_cache().known_size(path, e_tag),
+            Server::Owner(owner) => owner.known_size(path, e_tag).await.ok().flatten(),
             Server::NoOwner => None,
         }
     }
 
-    #[cfg(feature = "object-store")]
     pub(super) fn forget_path(&self, path: &[u8], scope: PathRetirement<'_>) -> u64 {
         self.role.record_retirement(
             |store| store.local_cache().forget_path(path, scope),
@@ -973,20 +956,17 @@ impl SharedCacheStore {
         )
     }
 
-    #[cfg(feature = "object-store")]
     #[inline]
     pub(super) fn confirmed_generation(&self) -> u64 {
         self.role.confirmed_generation.load(Ordering::Acquire)
     }
 
-    #[cfg(feature = "object-store")]
     pub(super) async fn sync_forgets(&self) {
         if self.role.local_store().is_none() {
             self.sync_pending_forgets().await;
         }
     }
 
-    #[cfg(feature = "object-store")]
     async fn sync_pending_forgets(&self) {
         let Some(target) = self.role.unconfirmed_generation() else {
             return;
@@ -1014,7 +994,6 @@ impl SharedCacheStore {
     }
 
     pub(super) async fn shutdown(&self) -> Result<()> {
-        #[cfg(feature = "object-store")]
         self.sync_forgets().await;
         self.role.shutdown().await
     }
@@ -1043,7 +1022,6 @@ impl CacheRole {
         self.is_closed() && self.local_store().is_none()
     }
 
-    #[cfg(feature = "object-store")]
     pub(in crate::cache) fn unconfirmed_generation(&self) -> Option<u64> {
         let ret = self
             .retirements
@@ -1080,7 +1058,6 @@ pub(in crate::cache) use protocol::Transport as TestTransport;
 mod tests;
 
 #[cfg(test)]
-#[cfg(feature = "object-store")]
 mod retirement_unit_tests {
     use super::*;
     use crate::cache::storage::PathRetirement;

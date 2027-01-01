@@ -178,8 +178,8 @@ impl<'c> ClientReads<'c> {
                 self.reads.insert(read, inbox);
                 Ok(())
             }
-            ClientFrame::KnownSize { call, path } => {
-                let size = self.cache.known_size(&path);
+            ClientFrame::KnownSize { call, path, e_tag } => {
+                let size = self.cache.known_size(&path, e_tag.as_deref());
                 self.outbox.send(OwnerFrame::KnownSize { call, size });
                 Ok(())
             }
@@ -659,16 +659,10 @@ impl<'c> ServedRead<'c> {
             self.outbox.send(OwnerFrame::Uncacheable { call });
             return;
         }
-        let Ok((file, provisional)) = self.cache.resolve_provisional(&path, Some(&e_tag), size)
-        else {
-            self.outbox.send(OwnerFrame::Uncacheable { call });
-            return;
-        };
-        self.frames.borrow_mut().version = Some((file.version().id(), path.clone()));
         // Of a version of any size the client names: planned, its blocks alone would take the
         // owner's memory, then its output more.
         let in_span = output.is_some();
-        let end = range.end.min(file.version().size());
+        let end = range.end.min(size);
         if end - range.start.min(end) > MOST_READ_BYTES {
             match in_span {
                 true => self
@@ -678,6 +672,22 @@ impl<'c> ServedRead<'c> {
             }
             return;
         }
+        let (file, provisional) =
+            match self
+                .cache
+                .resolve_for_read(&path, Some(&e_tag), size, &range, intent)
+            {
+                Ok(Some(resolved)) => resolved,
+                Ok(None) => {
+                    self.outbox.send(OwnerFrame::Bypass { call });
+                    return;
+                }
+                Err(_) => {
+                    self.outbox.send(OwnerFrame::Uncacheable { call });
+                    return;
+                }
+            };
+        self.frames.borrow_mut().version = Some((file.version().id(), path.clone()));
         let reads = ForwardedDiskReads {
             read: self.end.read,
             outbox: self.outbox.clone(),

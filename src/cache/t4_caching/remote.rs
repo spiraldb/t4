@@ -22,6 +22,8 @@ use crate::cache::policy::ReadIntent;
 use crate::cache::policy::Tier;
 use crate::cache::storage::FileVersion;
 use crate::cache::storage::ObjectCache;
+#[cfg(unix)]
+use crate::cache::storage::PathRetirement;
 use crate::cache::storage::PathTable;
 use crate::cache::storage::VersionHint;
 use crate::io::error as io_error;
@@ -83,6 +85,12 @@ impl RemoteCache {
         })
     }
 
+    /// This method returns a lock-free snapshot of this cache and its clones without I/O or IPC.
+    /// [`CacheStats`](crate::CacheStats) describes the scope and cost of the snapshot.
+    pub fn stats(&self) -> crate::CacheStats {
+        self.inner.stats()
+    }
+
     /// Open a file with caller-supplied metadata. This call sends no HEAD request.
     /// [`ObjectVersion`] defines the tag and path limits and the contract for untagged files.
     pub fn open(
@@ -104,6 +112,25 @@ impl RemoteCache {
             immutable_key,
             version_hint: VersionHint::new(),
         }
+    }
+
+    /// This method returns the cached size without a request to [`RemoteStorage`].
+    /// A shared client queries the owner. A missing entry or an unavailable owner yields `None`.
+    ///
+    /// - [`ObjectVersion::Tag`] returns a size only if the cached tagged entry for `path` has the same tag.
+    /// - [`ObjectVersion::Immutable`] checks the separate immutable entry for `path`.
+    /// - [`ObjectVersion::Uncached`] always returns `None`.
+    pub async fn known_size(&self, path: &str, version: &ObjectVersion) -> Option<u64> {
+        let immutable;
+        let (key, e_tag) = match version {
+            ObjectVersion::Tag(tag) => (path.as_bytes(), Some(tag.as_str())),
+            ObjectVersion::Immutable => {
+                immutable = CachePath::encode_immutable(path);
+                (immutable.as_ref(), Some(""))
+            }
+            ObjectVersion::Uncached => return None,
+        };
+        self.inner.known_size(key, e_tag).await
     }
 
     /// Drains pending disk writes, closes disk allocation, and flushes the persistence log.
@@ -141,7 +168,7 @@ impl RemoteCache {
     /// It sends no request to [`RemoteStorage`]. The contract for [`ObjectVersion`] also
     /// applies to this file.
     ///
-    /// A shared client only calculates the file size. The owner applies the version policy.
+    /// A shared client admits no blocks and retires superseded keys on the owner.
     ///
     /// - [`ObjectVersion::Tag`] retires the immutable entry and any entry with a different tag or size.
     ///   If the path, tag, and size match, the cache keeps resident blocks and fills gaps.
@@ -166,6 +193,23 @@ impl RemoteCache {
         let mut file = self.open(path, version, 0);
         let Some(cache) = self.inner.local_cache() else {
             file.size = AdmittedPieces::sum_remaining(0, pieces.into_iter());
+            #[cfg(unix)]
+            {
+                let store = &self.inner.cache_store;
+                let path = file.path.as_bytes();
+                if path.len() <= PathTable::MAX_PATH_LEN {
+                    if let Some(immutable) = CachePath::opposite_key(path) {
+                        store.forget_path(&immutable, PathRetirement::All);
+                    }
+                    let size = file.size;
+                    let scope = PathTable::cacheable(path, file.version.as_tag(), size).map_or(
+                        PathRetirement::All,
+                        |e_tag| PathRetirement::ExceptVersion { e_tag, size },
+                    );
+                    store.forget_path(path, scope);
+                }
+                store.sync_forgets().await;
+            }
             return file;
         };
         let (total_bytes, admitted) = if file.version.is_cached() {

@@ -354,8 +354,9 @@
                     deslop-please --allow .deslop-please.allow --target aarch64-apple-darwin
                     deslop-please --allow .deslop-please.allow --target x86_64-pc-windows-msvc
                     deslop-please --allow .deslop-please.allow --no-default-features
+                    deslop-please --allow .deslop-please.allow --no-default-features --features simulation
                     deslop-please --allow .deslop-please.allow --features simulation
-                    deslop-please --allow .deslop-please.allow --features shuttle
+                    deslop-please --allow .deslop-please.allow --no-default-features --features shuttle
                     deslop-please --allow .deslop-please.allow --all-features
                     deslop-please --allow .deslop-please.allow --target x86_64-pc-windows-msvc --all-features
                     RUSTFLAGS="--cfg loom" deslop-please --allow .deslop-please.allow --no-default-features
@@ -372,6 +373,7 @@
                     cargoWithProfile clippy ${commonArgs.cargoExtraArgs} --all-targets -- -D warnings
                     cargoWithProfile clippy ${commonArgs.cargoExtraArgs} --no-default-features --all-targets -- -D warnings
                     cargoWithProfile clippy ${commonArgs.cargoExtraArgs} --no-default-features --features simulation --all-targets -- -D warnings
+                    cargoWithProfile clippy ${commonArgs.cargoExtraArgs} --features simulation --all-targets -- -D warnings
                     cargoWithProfile clippy ${commonArgs.cargoExtraArgs} --no-default-features --features shuttle --all-targets -- -D warnings
                   '' + pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
                     cargoWithProfile clippy ${commonArgs.cargoExtraArgs} --no-default-features --features io-uring --all-targets -- -D warnings
@@ -386,8 +388,8 @@
                   postBuild = ''
                     cargoWithProfile test ${commonArgs.cargoExtraArgs} --no-default-features
                     cargoWithProfile test ${commonArgs.cargoExtraArgs} --test properties
-                    cargoWithProfile test ${commonArgs.cargoExtraArgs} --features simulation --lib
-                    cargoWithProfile test ${commonArgs.cargoExtraArgs} --features simulation --test simulation_dst
+                    cargoWithProfile test ${commonArgs.cargoExtraArgs} --no-default-features --features simulation --lib
+                    cargoWithProfile test ${commonArgs.cargoExtraArgs} --no-default-features --features simulation --test simulation_dst
                     cargoWithProfile test --locked --offline --package t4-models
                   '';
                 }
@@ -479,6 +481,9 @@
                   pname = "t4-shuttle";
                   cargoArtifacts = shuttleArtifacts;
                   cargoExtraArgs = "${commonArgs.cargoExtraArgs} --features shuttle";
+                  postBuild = ''
+                    cargoWithProfile test ${commonArgs.cargoExtraArgs} --no-default-features --features shuttle --lib
+                  '';
                 }
               );
               workspace = craneLib.mkCargoDerivation (

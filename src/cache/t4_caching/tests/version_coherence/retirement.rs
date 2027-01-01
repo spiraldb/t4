@@ -393,7 +393,7 @@ fn not_found_retires_pre_request_version_across_unrelated_write_and_keeps_newer_
         let job = thread::spawn(move || block_on(caller.head(&target)));
         erx.recv().unwrap();
         put(inner.as_ref(), &pa, &file_bytes(4096, 0x55));
-        let meta_a3 = head(&store, &pa);
+        let meta_a3 = block_on(independent_head(&store, &pa));
         assert_ne!(meta_a2.e_tag, meta_a3.e_tag);
         drop(rtx);
         assert_not_found(job.join().unwrap());

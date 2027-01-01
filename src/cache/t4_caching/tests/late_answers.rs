@@ -442,8 +442,9 @@ fn a_late_head_is_not_kept_once_a_newer_answer_was_forgotten() {
         let (meanwhile, behind, changed) = (cache.clone(), Arc::clone(&store), new.clone());
         store.once_answered(move || {
             behind.hold(Some(&changed));
-            let head = meanwhile.head(&OneFileStore::path()).now_or_never();
-            assert_eq!(head.expect("answered at once").unwrap(), changed.meta);
+            let head = version_coherence::independent_head(&meanwhile, &OneFileStore::path())
+                .now_or_never();
+            assert_eq!(head.expect("answered at once"), changed.meta);
             forget(&meanwhile);
         });
         assert_eq!(read(&cache, true), answer_of(&old, true), "its own answer");

@@ -35,6 +35,15 @@ impl<'a> Arbitrary<'a> for FuzzedSession {
 }
 
 impl FuzzedSession {
+    /// Steps mostly name one of these few reads, so that they meet on one.
+    const WORKING_READS: u16 = 8;
+    /// The least read number a byte can't hold.
+    const PAST_A_BYTE: u16 = 1 << 8;
+    /// Past every read `read` often names.
+    const BATCH_READS_FROM: u16 = Self::PAST_A_BYTE + Self::WORKING_READS;
+    /// Not one of `call`'s, so that those still say whose read an answer is.
+    const BATCH_CALL: u8 = u8::MAX;
+
     pub(super) fn arbitrary_bounded(
         u: &mut Unstructured<'_>,
         most_reads: i32,
@@ -86,16 +95,7 @@ impl FuzzedSession {
             17 | 18 => {
                 let read = Self::read(u)?;
                 let mut batch = vec![
-                    FuzzedStep::StartRead {
-                        call: Self::call(u)?,
-                        read,
-                        path: FuzzedPath::Picked(0),
-                        e_tag: None,
-                        size: None,
-                        range: 0..1,
-                        intent: None,
-                        output: None,
-                    },
+                    FuzzedStep::start_read(Self::call(u)?, read),
                     if u.arbitrary()? {
                         FuzzedStep::ForgetAllPaths
                     } else {
@@ -179,6 +179,11 @@ impl FuzzedSession {
             9 => FuzzedStep::KnownSize {
                 call: Self::call(u)?,
                 path: Self::path(u)?,
+                e_tag: if u.arbitrary()? {
+                    Some(Self::e_tag(u)?)
+                } else {
+                    None
+                },
             },
             10 => match u.int_in_range(0..=3)? {
                 0 => FuzzedStep::Hello {
@@ -205,6 +210,26 @@ impl FuzzedSession {
             19 | 20 => FuzzedStep::Oversized {
                 call: Self::call(u)?,
                 read: Self::read(u)?,
+            },
+            // A session may have 256 reads open, whatever their numbers. Other steps rarely
+            // start one of these, so the owner takes each up to its limit.
+            21 if u.ratio(1, 8)? => {
+                let count = u.int_in_range(255..=257)?;
+                FuzzedStep::Batch(
+                    (Self::BATCH_READS_FROM..Self::BATCH_READS_FROM + count)
+                        .map(|read| FuzzedStep::start_read(Self::BATCH_CALL, read))
+                        .collect(),
+                )
+            }
+            // A few pipelined frames, or about the 2,048 an inbox holds.
+            21 => FuzzedStep::Burst {
+                read: Self::read(u)?,
+                fetch: Self::fetch(u)?,
+                count: if u.ratio(1, 4)? {
+                    u.int_in_range(2047..=2052)?
+                } else {
+                    u.int_in_range(2..=16)?
+                },
             },
             _ => FuzzedStep::Proceed {
                 read: Self::read(u)?,
@@ -235,8 +260,13 @@ impl FuzzedSession {
         })
     }
 
-    fn read(u: &mut Unstructured<'_>) -> arbitrary::Result<u8> {
-        u.int_in_range(0..=3)
+    /// Mostly a working read; often one a byte can't tell from those; sometimes any.
+    fn read(u: &mut Unstructured<'_>) -> arbitrary::Result<u16> {
+        Ok(match u.int_in_range(0..=7)? {
+            0 => u.arbitrary()?,
+            1 | 2 => Self::PAST_A_BYTE + u.int_in_range(0..=Self::WORKING_READS - 1)?,
+            _ => u.int_in_range(0..=Self::WORKING_READS - 1)?,
+        })
     }
 
     fn call(u: &mut Unstructured<'_>) -> arbitrary::Result<u8> {
@@ -252,6 +282,15 @@ impl FuzzedSession {
             true => None,
             false => Some(u.int_in_range(0..=2 * MIB as u32 + 4096)?),
         })
+    }
+
+    fn e_tag(u: &mut Unstructured<'_>) -> arbitrary::Result<String> {
+        match u.int_in_range(0..=3)? {
+            0 => Ok(String::new()),
+            1 => Ok("e".repeat(1024)),
+            2 => Ok("e".repeat(1025)),
+            _ => u.arbitrary(),
+        }
     }
 
     fn path(u: &mut Unstructured<'_>) -> arbitrary::Result<FuzzedPath> {
@@ -317,5 +356,44 @@ impl FuzzedSession {
     fn bytes(u: &mut Unstructured<'_>, most: usize) -> arbitrary::Result<Vec<u8>> {
         let len = u.int_in_range(0..=most)?;
         Ok(u.bytes(len)?.to_vec())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Step 21 opens reads one time in eight and bursts otherwise, one time in four past the
+    /// 2,048 frames an inbox holds.
+    #[test]
+    fn a_generated_step_opens_more_reads_than_a_session_may_or_bursts() {
+        use FuzzedStep::*;
+
+        let step = |bytes: &[u8]| {
+            FuzzedSession::step(&mut Unstructured::new(bytes), 21).expect("enough bytes")
+        };
+        let [at_limit, past_limit] = [step(&[0, 1]), step(&[0, 2])];
+        let [short_burst, long_burst] = [step(&[1, 3, 0, 0, 1, 0]), step(&[1, 1, 0, 0, 0, 5])];
+        assert!(matches!(&at_limit, Batch(reads) if reads.len() == 256));
+        assert!(matches!(&past_limit, Batch(reads) if reads.len() == 257));
+        assert!(matches!(short_burst, Burst { count: 2, .. }));
+        assert!(matches!(long_burst, Burst { count: 2052, .. }));
+
+        let one_more = FuzzedStep::start_read(0, 0);
+        let sessions = [
+            vec![
+                at_limit,
+                ExpectConnected(true),
+                one_more,
+                ExpectConnected(false),
+            ],
+            vec![past_limit, ExpectConnected(false)],
+            vec![short_burst],
+            vec![long_burst],
+        ];
+        for (seed, steps) in (0..).zip(sessions) {
+            let hello = FuzzedHello::Admitted { region: true };
+            FuzzedSession::new(seed, hello, steps, vec![]).check();
+        }
     }
 }

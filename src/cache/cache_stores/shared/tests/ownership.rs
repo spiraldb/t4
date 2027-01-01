@@ -135,7 +135,7 @@ fn stalled_silent_owner_times_out_waiting_call_and_marks_owner_gone() {
     )
     .unwrap();
 
-    let result = block_on(connection.known_size(b"stalled-key"));
+    let result = block_on(connection.known_size(b"stalled-key", None));
     assert!(
         result.is_err(),
         "stalled owner must fail known_size after call_timeout"
@@ -175,7 +175,7 @@ fn failed_listener_releases_the_file_lock() {
         cache.resolve(b"old", Some("v1"), 42).unwrap();
         block_on(store.sync_forgets());
         assert_eq!(store.unconfirmed_retirements(), 0);
-        assert_eq!(cache.known_size(b"old"), None);
+        assert_eq!(cache.known_size(b"old", None), None);
     });
 }
 
@@ -251,11 +251,10 @@ fn cancelled_shutdown_during_active_handoff_keeps_the_client_open() {
         let listener = address.listen().unwrap();
         let store = client.cache_store();
         let policy = FetchRuns::default();
-        assert!(
-            block_on(store.start_read(b"x", "v", 1, 0..1, None, &policy))
-                .unwrap()
-                .is_none()
-        );
+        assert!(matches!(
+            block_on(store.start_read(b"x", "v", 1, 0..1, None, &policy)).unwrap(),
+            Err(ReadFallback::Uncacheable)
+        ));
         let (socket, _) = listener.accept().unwrap();
         let _hello = Hello::receive(&socket).unwrap();
         let mut shutdown = Box::pin(client.shutdown());
@@ -278,7 +277,7 @@ fn cancelled_shutdown_during_active_handoff_keeps_the_client_open() {
         block_on(store.sync_forgets());
         assert_eq!(store.unconfirmed_retirements(), 0, "client stayed open");
         assert!(store.owner_connection().is_some());
-        assert_eq!(cache.known_size(b"old"), None);
+        assert_eq!(cache.known_size(b"old", None), None);
         block_on(client.shutdown()).unwrap();
         assert!(store.owner_connection().is_none());
         wait_until(|| owned.live_sessions() == 0);
@@ -311,11 +310,10 @@ fn shutdown_waits_for_active_handoff_then_closes() {
         let listener = address.listen().unwrap();
         let store = client.cache_store();
         let policy = FetchRuns::default();
-        assert!(
-            block_on(store.start_read(b"x", "v", 1, 0..1, None, &policy))
-                .unwrap()
-                .is_none()
-        );
+        assert!(matches!(
+            block_on(store.start_read(b"x", "v", 1, 0..1, None, &policy)).unwrap(),
+            Err(ReadFallback::Uncacheable)
+        ));
         let (socket, _) = listener.accept().unwrap();
         let _hello = Hello::receive(&socket).unwrap();
         let mut shutdown = Box::pin(client.shutdown());
@@ -371,11 +369,10 @@ fn a_stalled_handshake_does_not_block_a_read_or_a_barrier_poll() {
         let listener = address.listen().unwrap();
         let store = client.cache_store();
         let policy = FetchRuns::default();
-        assert!(
-            block_on(store.start_read(b"x", "v", 1, 0..1, None, &policy))
-                .unwrap()
-                .is_none()
-        );
+        assert!(matches!(
+            block_on(store.start_read(b"x", "v", 1, 0..1, None, &policy)).unwrap(),
+            Err(ReadFallback::Uncacheable)
+        ));
         let (socket, _) = listener.accept().unwrap();
         let _hello = Hello::receive(&socket).unwrap();
         store.forget_all_paths();

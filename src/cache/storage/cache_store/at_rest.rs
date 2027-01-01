@@ -22,6 +22,7 @@ use crate::io::sync::thread;
 #[derive(Debug, PartialEq, Eq)]
 pub(in crate::cache) enum AtRestError {
     BlockInFlight,
+    ProvisionalRead,
     ChunkHeld { tier: Tier, chunk: ChunkId },
     ChunkReleasing { tier: Tier, chunk: ChunkId },
     Invariant(String),
@@ -44,7 +45,10 @@ impl AtRestError {
     pub(super) fn is_transient(&self) -> bool {
         matches!(
             self,
-            Self::BlockInFlight | Self::ChunkHeld { .. } | Self::ChunkReleasing { .. }
+            Self::BlockInFlight
+                | Self::ProvisionalRead
+                | Self::ChunkHeld { .. }
+                | Self::ChunkReleasing { .. }
         )
     }
 }
@@ -59,6 +63,7 @@ impl std::fmt::Display for AtRestError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::BlockInFlight => f.write_str("a block is still in flight"),
+            Self::ProvisionalRead => f.write_str("a read still holds a provisional version"),
             Self::ChunkHeld { tier, chunk } => {
                 write!(f, "{} {chunk:?} is held", tier.name())
             }
@@ -163,13 +168,17 @@ impl ObjectCache {
 
     pub(in crate::cache) fn check_at_rest(&self) -> Result<Vec<(Tier, ChunkId)>, AtRestError> {
         self.wait_for_disk_writes();
+        // A fetch or a provisional read can still commit a path, so the path check comes after.
+        if !self.in_flight.is_empty() {
+            return Err(AtRestError::BlockInFlight);
+        }
+        if self.tiers.paths.has_provisional_reads() {
+            return Err(AtRestError::ProvisionalRead);
+        }
         self.tiers
             .paths
             .check_at_rest()
             .map_err(AtRestError::Invariant)?;
-        if !self.in_flight.is_empty() {
-            return Err(AtRestError::BlockInFlight);
-        }
         let mut memory = self
             .tiers
             .memory
@@ -323,6 +332,34 @@ mod tests {
     use crate::io::sync::Arc;
     use crate::io::test_schedule::TestSchedule;
     use crate::io::time::Clock;
+
+    #[test]
+    fn wait_until_at_rest_allows_a_provisional_read_to_end() {
+        TestSchedule::check(|| {
+            let mem = NonZeroU32::MIN;
+            let cache = ObjectCache::open(
+                mem,
+                None,
+                Arc::new(ClockPolicy::new(mem, None)),
+                None,
+                Clock::default(),
+                #[cfg(feature = "simulation")]
+                None,
+            )
+            .unwrap();
+            let (_, lease) = cache
+                .resolve_provisional(b"cold", Some("v1"), 4096)
+                .unwrap();
+            let lease = lease.unwrap();
+            let error = cache.check_at_rest().unwrap_err();
+            assert_eq!(error, AtRestError::ProvisionalRead);
+            assert!(error.is_transient());
+
+            let worker = thread::spawn(move || drop(lease));
+            assert_eq!(cache.wait_until_at_rest(Duration::from_secs(5)), Ok(vec![]));
+            worker.join().unwrap();
+        });
+    }
 
     #[test]
     fn check_at_rest_rejects_blocks_past_eof_and_under_initialized_memory_chunks() {

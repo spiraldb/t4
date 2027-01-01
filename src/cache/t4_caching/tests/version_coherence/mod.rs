@@ -26,6 +26,13 @@ fn head(store: &dyn ObjectStore, path: &Path) -> ObjectMeta {
     block_on(store.head(path)).unwrap()
 }
 
+// These races need a second store answer before the test releases the first HEAD.
+pub(super) async fn independent_head(store: &T4Caching, path: &Path) -> ObjectMeta {
+    let mut options = GetOptions::new().with_head(true);
+    options.extensions.insert(());
+    store.get_opts(path, options).await.unwrap().meta
+}
+
 impl CountingStore {
     /// Pauses the next `get_opts` call that returns `NotFound` until the returned sender is sent
     /// to or dropped, signaling the receiver once the `NotFound` response is intercepted.

@@ -189,7 +189,7 @@ fn duplicate_verified_answer_and_admission_close_agree_on_the_live_version() {
                     || store
                         .local_cache()
                         .unwrap()
-                        .known_size(path.as_ref().as_bytes())
+                        .known_size(path.as_ref().as_bytes(), None)
                         != Some(128),
                 "Verified(v1) in KnownFiles must never coexist with unretired v2 in PathTable"
             );

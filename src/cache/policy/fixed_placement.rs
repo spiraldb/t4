@@ -1,3 +1,5 @@
+use std::ops::Range;
+
 use super::Admit;
 use super::BlockKey;
 use super::BlockRead;
@@ -7,6 +9,7 @@ use super::ClockPolicy;
 use super::DiskHit;
 use super::MemoryVictim;
 use super::PlacementPolicy;
+use super::ReadIntent;
 use super::Tier;
 use super::TierSizes;
 
@@ -35,6 +38,10 @@ impl PlacementPolicy for FixedPlacementPolicy {
         // The CLOCK marks the chunk referenced; its answer is ignored.
         self.clock.on_disk_hit(chunk, read);
         DiskHit::Stay
+    }
+
+    fn bypasses_cold_read(&self, _read: Range<u64>, _intent: Option<ReadIntent>) -> bool {
+        self.admit == Admit::Bypass
     }
 
     fn on_remote_read(&self, _read: &BlockRead<'_>) -> Admit {

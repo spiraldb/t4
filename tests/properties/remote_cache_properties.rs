@@ -3,6 +3,7 @@
     reason = "The test fixtures use bounded ranges and low bytes for data patterns."
 )]
 use std::collections::BTreeMap;
+use std::collections::HashSet;
 use std::ops::Range;
 use std::pin::pin;
 use std::sync::Arc;
@@ -50,6 +51,7 @@ use t4_models::ByteScript;
 use t4_models::FileSize;
 use t4_models::ObjectContent;
 use t4_models::PageAlignment;
+use t4_models::TierConfig;
 
 use super::PropertyBudget;
 
@@ -64,14 +66,23 @@ struct ScriptedPlacement {
     sizes: TierSizes,
     script: ByteScript,
     spill: SpillMode,
+    /// Counts each answer to a remote read other than `Admit::Bypass`. Only such a block can
+    /// commit a path. Every policy of one run shares the count.
+    kept_reads: Arc<AtomicUsize>,
 }
 
 impl ScriptedPlacement {
-    fn new(sizes: TierSizes, script: Vec<u8>, spill: SpillMode) -> Self {
+    fn new(
+        sizes: TierSizes,
+        script: Vec<u8>,
+        spill: SpillMode,
+        kept_reads: Arc<AtomicUsize>,
+    ) -> Self {
         Self {
             sizes,
             script: ByteScript::new(script),
             spill,
+            kept_reads,
         }
     }
 
@@ -98,12 +109,16 @@ impl PlacementPolicy for ScriptedPlacement {
     }
 
     fn on_remote_read(&self, _read: &BlockRead<'_>) -> Admit {
-        match self.script.next_byte() % 4 {
+        let admit = match self.script.next_byte() % 4 {
             0 => Admit::Memory,
             1 => Admit::Disk,
             2 => Admit::Discard,
             _ => Admit::Bypass,
+        };
+        if admit != Admit::Bypass {
+            self.kept_reads.fetch_add(1, Ordering::Relaxed);
         }
+        admit
     }
 
     fn on_write(&self, _write: &BlockWrite<'_>) -> Admit {
@@ -194,6 +209,48 @@ struct RemoteHandleSpec {
     content: RemoteContent,
 }
 
+impl RemoteHandleSpec {
+    /// The path and tag limits of [`ObjectVersion`].
+    fn is_cacheable(&self) -> bool {
+        match &self.version {
+            ObjectVersion::Tag(tag) => self.path.len() <= 1024 && tag.len() <= 1024,
+            ObjectVersion::Immutable => self.path.len() < 1024,
+            ObjectVersion::Uncached => false,
+        }
+    }
+}
+
+/// The cacheable versions that the log can name. A read that can cache a block adds its
+/// version, and so does a commit that leaves its version known. A commit removes every other
+/// version of its path. No operation of the harness clears the log.
+#[derive(Default)]
+struct LoggedVersions {
+    versions: HashSet<(String, ObjectVersion, u64)>,
+}
+
+impl LoggedVersions {
+    fn identity(spec: &RemoteHandleSpec) -> (String, ObjectVersion, u64) {
+        (spec.path.clone(), spec.version.clone(), spec.content.size())
+    }
+
+    fn add(&mut self, spec: &RemoteHandleSpec) {
+        if spec.is_cacheable() {
+            self.versions.insert(Self::identity(spec));
+        }
+    }
+
+    /// A commit of `spec` retires every other version of its path.
+    fn retire_others(&mut self, spec: &RemoteHandleSpec) {
+        let committed = Self::identity(spec);
+        self.versions
+            .retain(|version| version.0 != committed.0 || *version == committed);
+    }
+
+    fn names(&self, spec: &RemoteHandleSpec) -> bool {
+        self.versions.contains(&Self::identity(spec))
+    }
+}
+
 #[derive(Clone, Debug)]
 enum RemotePolicyMode {
     Clock,
@@ -202,46 +259,72 @@ enum RemotePolicyMode {
 
 #[derive(Clone, Copy, Debug)]
 enum AdmitTarget {
-    SameSize { slot: usize },
-    ReadmitTag { slot: usize },
-    VersionV3Alpha { slot: usize },
+    SameSize {
+        slot: usize,
+    },
+    ReadmitTag {
+        slot: usize,
+    },
+    VersionV3Alpha {
+        slot: usize,
+    },
     VersionV3Beta,
+    /// Writes new bytes of a new size to any handle. A tagged handle gets a new tag.
+    Resized {
+        slot: usize,
+        size: u64,
+    },
+}
+
+#[derive(Clone, Debug)]
+struct RemoteRequest {
+    actor: usize,
+    handle: usize,
+    range: Range<u64>,
 }
 
 #[derive(Clone, Debug)]
 enum RemoteOp {
     Read {
-        handle: usize,
-        range: Range<u64>,
+        request: RemoteRequest,
         intent: Option<ReadIntent>,
         retain_pin: bool,
     },
     TryReadMemory {
-        handle: usize,
-        range: Range<u64>,
+        request: RemoteRequest,
         retain_pin: bool,
     },
     ConcurrentReads {
-        reads: [(usize, Range<u64>); 3],
+        reads: [RemoteRequest; 3],
+    },
+    KnownSize {
+        actor: usize,
+        handle: usize,
     },
     AdmitCommitted {
+        actor: usize,
         target: AdmitTarget,
         shape: PieceShape,
         pieces: u8,
         split_seed: u8,
     },
     CancelRead {
-        handle: usize,
-        range: Range<u64>,
+        request: RemoteRequest,
         polls: u8,
     },
     #[cfg(unix)]
     ShutdownAndReopen,
+    #[cfg(unix)]
+    ShutdownOwnerAndTakeover,
     ReleasePins,
 }
 
 #[derive(Clone, Debug)]
 struct RemoteScenario {
+    zero_copy_min_bytes: usize,
+    bypass_below: u64,
+    merged_up_to: Option<u64>,
+    shared: bool,
     memory_blocks: u64,
     #[cfg(unix)]
     disk_blocks: Option<u64>,
@@ -257,6 +340,19 @@ struct RemoteScenario {
 }
 
 impl RemoteScenario {
+    fn arbitrary_range(u: &mut Unstructured<'_>) -> arbitrary::Result<Range<u64>> {
+        if u.choose_index(16)? == 0 {
+            let start = if u.arbitrary()? {
+                u64::MAX - u.int_in_range(0..=4096)?
+            } else {
+                u.int_in_range(1..=3 * BLOCK_SIZE)?
+            };
+            let delta = u.int_in_range(1..=start)?;
+            return Ok(start..start - delta);
+        }
+        ByteRange::arbitrary_bounded_within(u, 3)
+    }
+
     fn arbitrary_intent(u: &mut Unstructured<'_>) -> arbitrary::Result<Option<ReadIntent>> {
         Ok(match u.int_in_range(0u8..=3)? {
             0 => None,
@@ -270,19 +366,46 @@ impl RemoteScenario {
     fn requests_disk(&self) -> bool {
         self.disk_blocks.is_some()
     }
+
+    /// A bounded path table can evict a path that the log still names. A read of that version
+    /// adopts the path again and can evict another path.
+    fn log_can_readopt(&self) -> bool {
+        #[cfg(unix)]
+        let logged = self.requests_disk() && self.with_log;
+        #[cfg(not(unix))]
+        let logged = false;
+        logged && self.max_paths.is_some()
+    }
+
+    /// Reports whether `actor` commits a new size to a handle that `wanted` accepts.
+    #[cfg(unix)]
+    fn resizes(&self, actor: usize, wanted: impl Fn(&RemoteHandleSpec) -> bool) -> bool {
+        self.ops.iter().any(|op| {
+            matches!(
+                op,
+                RemoteOp::AdmitCommitted {
+                    actor: by,
+                    target: AdmitTarget::Resized { slot, .. },
+                    ..
+                } if *by == actor && wanted(&self.handles[*slot])
+            )
+        })
+    }
 }
 
 impl<'a> Arbitrary<'a> for RemoteScenario {
     fn arbitrary(u: &mut Unstructured<'a>) -> arbitrary::Result<Self> {
         // Small memory pools (1 or 2 blocks) force CallerPins copy fallback and disk spillover.
-        let memory_blocks = u.int_in_range(1u64..=2)?;
+        // The high bits select the shared mode and the CLOCK bypass threshold. A shared owner
+        // runs either policy.
+        let memory = u.arbitrary::<u8>()?;
+        let memory_blocks = 1 + u64::from(memory % 2);
+        let zero_copy_min_bytes = TierConfig::ZERO_COPY_THRESHOLDS[usize::from((memory >> 1) % 8)];
         let disk_blocks = if u.arbitrary()? {
             Some(u.int_in_range(2u64..=4)?)
         } else {
             None
         };
-        #[cfg(not(unix))]
-        let _ = disk_blocks;
         let policy = if u.arbitrary()? {
             RemotePolicyMode::Clock
         } else {
@@ -295,6 +418,14 @@ impl<'a> Arbitrary<'a> for RemoteScenario {
                 script: u.arbitrary()?,
                 spill,
             }
+        };
+
+        let clock = matches!(policy, RemotePolicyMode::Clock);
+        let shared = cfg!(unix) && disk_blocks.is_some() && memory & 16 != 0;
+        let bypass_below = match memory >> 5 {
+            5 | 6 if clock => 8 << 10,
+            7 if clock => 64 << 10,
+            _ => 0,
         };
 
         // Slot 5 can receive a new tag or repeat its current tag and bytes.
@@ -341,41 +472,75 @@ impl<'a> Arbitrary<'a> for RemoteScenario {
 
         let op_count = u.int_in_range(6usize..=18)?;
         let mut ops = Vec::with_capacity(op_count);
+        let actor = |u: &mut Unstructured<'_>| -> arbitrary::Result<_> {
+            Ok(usize::from(shared && u.arbitrary()?))
+        };
+        let request = |u: &mut Unstructured<'_>| -> arbitrary::Result<_> {
+            Ok(RemoteRequest {
+                actor: actor(u)?,
+                handle: u.choose_index(handles.len())?,
+                range: Self::arbitrary_range(u)?,
+            })
+        };
+        // Pair a warm tag with a cold sibling before unrelated commits can evict either.
+        if shared || bypass_below > 0 {
+            let slot = u.int_in_range(1..=2)?;
+            let len = u.int_in_range(1..=bypass_below.max(4096) - 1)?;
+            ops.push(RemoteOp::Read {
+                request: RemoteRequest {
+                    actor: actor(u)?,
+                    handle: slot,
+                    range: 0..len,
+                },
+                intent: Some(ReadIntent::Warm),
+                retain_pin: false,
+            });
+            if bypass_below > 0 {
+                ops.push(RemoteOp::Read {
+                    request: RemoteRequest {
+                        actor: actor(u)?,
+                        handle: 3 - slot,
+                        range: 0..len,
+                    },
+                    intent: *u.choose(&[
+                        None,
+                        Some(ReadIntent::Latency),
+                        Some(ReadIntent::Throughput),
+                    ])?,
+                    retain_pin: false,
+                });
+            }
+            if shared {
+                ops.push(RemoteOp::AdmitCommitted {
+                    actor: 1,
+                    target: AdmitTarget::VersionV3Alpha { slot },
+                    shape: *u.choose(&[
+                        PieceShape::Empty,
+                        PieceShape::Normal,
+                        PieceShape::MetadataOnlyOverflow,
+                    ])?,
+                    pieces: u.int_in_range(1..=5)?,
+                    split_seed: u.arbitrary()?,
+                });
+            }
+        }
         for _ in 0..op_count {
-            #[cfg(unix)]
-            let choice_count = 12usize;
-            #[cfg(not(unix))]
-            let choice_count = 11usize;
+            let choice_count = 12 + usize::from(cfg!(unix)) + usize::from(shared);
             let op = match u.choose_index(choice_count)? {
                 0..=3 => RemoteOp::Read {
-                    handle: u.choose_index(handles.len())?,
-                    range: ByteRange::arbitrary_bounded_within(u, 3)?,
+                    request: request(u)?,
                     intent: Self::arbitrary_intent(u)?,
                     retain_pin: u.arbitrary()?,
                 },
                 4 | 5 => RemoteOp::TryReadMemory {
-                    handle: u.choose_index(handles.len())?,
-                    range: ByteRange::arbitrary_bounded_within(u, 3)?,
+                    request: request(u)?,
                     retain_pin: u.arbitrary()?,
                 },
                 6 => RemoteOp::ConcurrentReads {
-                    reads: [
-                        (
-                            u.choose_index(handles.len())?,
-                            ByteRange::arbitrary_bounded_within(u, 3)?,
-                        ),
-                        (
-                            u.choose_index(handles.len())?,
-                            ByteRange::arbitrary_bounded_within(u, 3)?,
-                        ),
-                        (
-                            u.choose_index(handles.len())?,
-                            ByteRange::arbitrary_bounded_within(u, 3)?,
-                        ),
-                    ],
+                    reads: [request(u)?, request(u)?, request(u)?],
                 },
                 7 | 8 => {
-                    let target = match u.choose_index(6)? {
+                    let target = match u.choose_index(8)? {
                         index @ 0..=2 => AdmitTarget::SameSize {
                             slot: [0, 3, 5][index],
                         },
@@ -383,14 +548,19 @@ impl<'a> Arbitrary<'a> for RemoteScenario {
                             slot: u.int_in_range(1usize..=2)?,
                         },
                         4 => AdmitTarget::VersionV3Beta,
-                        _ => AdmitTarget::ReadmitTag { slot: 5 },
+                        5 => AdmitTarget::ReadmitTag { slot: 5 },
+                        _ => AdmitTarget::Resized {
+                            slot: u.choose_index(handles.len())?,
+                            size: FileSize::arbitrary_within(u, 3)?.bytes(),
+                        },
                     };
                     RemoteOp::AdmitCommitted {
+                        actor: actor(u)?,
                         target,
                         shape: match target {
-                            AdmitTarget::SameSize { .. } | AdmitTarget::ReadmitTag { .. } => {
-                                PieceShape::Normal
-                            }
+                            AdmitTarget::SameSize { .. }
+                            | AdmitTarget::ReadmitTag { .. }
+                            | AdmitTarget::Resized { .. } => PieceShape::Normal,
                             _ => *u.choose(&[
                                 PieceShape::Normal,
                                 PieceShape::Empty,
@@ -402,18 +572,27 @@ impl<'a> Arbitrary<'a> for RemoteScenario {
                     }
                 }
                 9 => RemoteOp::CancelRead {
-                    handle: u.choose_index(handles.len())?,
-                    range: ByteRange::arbitrary_bounded_within(u, 3)?,
+                    request: request(u)?,
                     polls: u.int_in_range(1u8..=3)?,
                 },
+                11 => RemoteOp::KnownSize {
+                    actor: actor(u)?,
+                    handle: u.choose_index(handles.len())?,
+                },
                 #[cfg(unix)]
-                11 => RemoteOp::ShutdownAndReopen,
+                12 => RemoteOp::ShutdownAndReopen,
+                #[cfg(unix)]
+                13 => RemoteOp::ShutdownOwnerAndTakeover,
                 _ => RemoteOp::ReleasePins,
             };
             ops.push(op);
         }
 
         Ok(Self {
+            zero_copy_min_bytes,
+            shared,
+            bypass_below,
+            merged_up_to: *u.choose(&[None, Some(0), Some(128 << 10), Some(1 << 20)])?,
             memory_blocks,
             #[cfg(unix)]
             disk_blocks,
@@ -434,6 +613,7 @@ struct RemoteVersion {
     content: RemoteContent,
     can_refill: bool,
     retired: bool,
+    superseded: bool,
 }
 
 pub(super) struct VersionedRemoteSource {
@@ -453,6 +633,7 @@ impl VersionedRemoteSource {
                         content: spec.content,
                         can_refill: spec.version.is_cached(),
                         retired: false,
+                        superseded: false,
                     },
                 )
             })
@@ -469,6 +650,7 @@ impl VersionedRemoteSource {
         for ((key, _), entry) in entries.iter_mut() {
             if *key == path {
                 entry.retired = true;
+                entry.superseded = true;
             }
         }
         entries.insert(
@@ -478,6 +660,7 @@ impl VersionedRemoteSource {
                 can_refill: version.is_cached(),
                 // An uncached write also retires the immutable key for this path.
                 retired: !version.is_cached(),
+                superseded: !version.is_cached(),
             },
         );
     }
@@ -514,6 +697,12 @@ impl VersionedRemoteSource {
 
     fn get_count(&self) -> usize {
         self.get_count.load(Ordering::Relaxed)
+    }
+
+    /// Reports whether a later commit to the path of `file` replaced its key.
+    fn is_superseded(&self, file: &RemoteFile) -> bool {
+        let key = (file.path().to_owned(), file.version().map(str::to_owned));
+        self.entries.lock().unwrap()[&key].superseded
     }
 
     #[cfg(unix)]
@@ -566,6 +755,9 @@ impl RemoteStorage for VersionedRemoteSource {
             .map(|entry| {
                 // Only a fetch of this key's first block can repopulate the replay probe.
                 // This also covers concurrent reads and reads canceled after the GET.
+                if entry.can_refill {
+                    entry.superseded = false;
+                }
                 if entry.can_refill && range.start == 0 {
                     entry.retired = false;
                 }
@@ -623,16 +815,104 @@ impl HeldSlice {
     }
 }
 
+struct RemoteActor {
+    cache: RemoteCache,
+    files: Vec<(RemoteFile, RemoteContent)>,
+    superseded: Vec<(RemoteFile, RemoteContent)>,
+}
+
+impl RemoteActor {
+    fn new(cache: RemoteCache, specs: &[RemoteHandleSpec]) -> Self {
+        let files = specs
+            .iter()
+            .map(|spec| {
+                (
+                    cache.open(&spec.path, spec.version.clone(), spec.content.size()),
+                    spec.content,
+                )
+            })
+            .collect();
+        Self {
+            cache,
+            files,
+            superseded: Vec::new(),
+        }
+    }
+
+    async fn known(&self, file: &RemoteFile) -> Option<u64> {
+        self.cache
+            .known_size(file.path(), file.object_version())
+            .await
+    }
+
+    /// The answer for every open handle, in a fixed order.
+    async fn known_sizes(&self) -> Vec<Option<u64>> {
+        let mut sizes = Vec::new();
+        for (file, _) in self.files.iter().chain(&self.superseded) {
+            sizes.push(self.known(file).await);
+        }
+        sizes
+    }
+}
+
+#[derive(Default)]
+struct HeldSlices {
+    retained: Vec<HeldSlice>,
+    copied_below_threshold: Vec<HeldSlice>,
+}
+
+impl HeldSlices {
+    fn keep(&mut self, slice: HeldSlice, threshold: usize, retain_pin: bool) {
+        if !slice.bytes.is_empty() && slice.bytes.len() < threshold {
+            if self.copied_below_threshold.len() < 16 {
+                self.copied_below_threshold.push(slice);
+            }
+        } else if retain_pin && self.retained.len() < 4 {
+            self.retained.push(slice);
+        }
+    }
+
+    fn release_pins(&mut self) {
+        for held in self.retained.drain(..) {
+            held.verify_intact();
+        }
+    }
+
+    /// The owner comes to rest only after its worker threads wind down and each retained
+    /// slice is released: a slice can pin a chunk.
+    #[cfg(feature = "__fuzz")]
+    fn check_actors(&self, actors: &[RemoteActor]) {
+        if let Some(client) = actors.get(1) {
+            assert_eq!(
+                client.cache.check_at_rest().unwrap_err(),
+                "a client holds no cache: its owner does"
+            );
+        }
+        if self.retained.is_empty() {
+            RemoteHarness::assert_at_rest(&actors[0].cache);
+        }
+    }
+}
+
 pub(super) struct RemoteHarness;
 
 impl RemoteHarness {
     fn make_base_builder(
         scenario: &RemoteScenario,
         source: Arc<dyn RemoteStorage>,
+        kept_reads: &Arc<AtomicUsize>,
     ) -> t4::RemoteCacheBuilder {
         let mut builder = RemoteCache::builder(source)
             .with_memory_capacity(scenario.memory_blocks * BLOCK_SIZE)
+            .with_zero_copy_min_bytes(scenario.zero_copy_min_bytes)
+            .with_bypass_below(scenario.bypass_below)
             .with_direct_io(false);
+        if let Some(limit) = scenario.merged_up_to {
+            builder = builder.with_waiting_gets_merged(limit);
+        }
+        if scenario.shared {
+            builder = builder.with_multiprocess_sharing();
+        }
         if let Some(limit) = scenario.max_paths {
             builder = builder.with_max_tracked_paths(limit);
         }
@@ -642,8 +922,10 @@ impl RemoteHarness {
         if let RemotePolicyMode::SpilloverScripted { script, spill } = &scenario.policy {
             let script = script.clone();
             let spill = *spill;
-            builder = builder
-                .with_placement_policy(move |sizes| ScriptedPlacement::new(sizes, script, spill));
+            let kept_reads = Arc::clone(kept_reads);
+            builder = builder.with_placement_policy(move |sizes| {
+                ScriptedPlacement::new(sizes, script, spill, kept_reads)
+            });
         }
         builder
     }
@@ -652,32 +934,16 @@ impl RemoteHarness {
     fn open_disk_cache(
         scenario: &RemoteScenario,
         source: Arc<dyn RemoteStorage>,
+        kept_reads: &Arc<AtomicUsize>,
         dir: &std::path::Path,
         disk_blocks: u64,
     ) -> t4::Result<RemoteCache> {
-        let mut builder = Self::make_base_builder(scenario, source)
+        let mut builder = Self::make_base_builder(scenario, source, kept_reads)
             .with_disk_file(dir.join("remote.cache"), disk_blocks * BLOCK_SIZE);
         if scenario.with_log {
             builder = builder.with_log_file(dir.join("remote.log"));
         }
         builder.build()
-    }
-
-    fn build_cache(
-        scenario: &RemoteScenario,
-        source: Arc<dyn RemoteStorage>,
-    ) -> (Option<tempfile::TempDir>, RemoteCache) {
-        #[cfg(unix)]
-        if let Some(disk_blocks) = scenario.disk_blocks {
-            let dir = tempfile::tempdir().expect("tempdir");
-            let cache = Self::open_disk_cache(scenario, source, dir.path(), disk_blocks).unwrap();
-            return (Some(dir), cache);
-        }
-
-        let cache = Self::make_base_builder(scenario, source)
-            .build()
-            .expect("memory-only RemoteCache builds");
-        (None, cache)
     }
 
     fn split_into_pieces(mut bytes: Bytes, pieces: u8, split_seed: u8) -> Vec<Bytes> {
@@ -714,7 +980,7 @@ impl RemoteHarness {
         content: &RemoteContent,
         range: &Range<u64>,
         context: &str,
-    ) -> Option<(Bytes, Range<u64>)> {
+    ) -> Option<HeldSlice> {
         match (actual, expected) {
             (Ok(bytes), Some(resolved)) => {
                 assert_eq!(
@@ -723,9 +989,22 @@ impl RemoteHarness {
                     "{context} mismatch on {range:?}"
                 );
                 PageAlignment::assert_offset(&bytes, resolved.start, context);
-                Some((bytes, resolved))
+                Some(HeldSlice {
+                    bytes,
+                    content: *content,
+                    range: resolved,
+                })
             }
-            (Err(_), None) => None,
+            (Err(error), None) => {
+                assert!(
+                    matches!(
+                        error.downcast_ref::<t4::Error>(),
+                        Some(t4::Error::RangeOutOfBounds)
+                    ),
+                    "{context} on {range:?}: {error}"
+                );
+                None
+            }
             (actual, expected) => panic!(
                 "{context} outcome mismatch on {range:?} (size={}): actual={actual:?}, expected={expected:?}",
                 content.size()
@@ -733,126 +1012,234 @@ impl RemoteHarness {
         }
     }
 
-    fn run(scenario: &RemoteScenario) {
-        let chunk_script = match &scenario.policy {
-            RemotePolicyMode::Clock => vec![1, 2, 3],
-            RemotePolicyMode::SpilloverScripted { script, .. } => script.clone(),
+    async fn verify_known_sizes(actors: &[RemoteActor], source: &VersionedRemoteSource) {
+        let before = source.get_count();
+        // A canceled client read ends on the socket behind the blocks that it staged. The first
+        // answer to the client follows that end, so the client goes first. The owner's table
+        // then holds still while this check reads it in process.
+        for (idx, actor) in actors.iter().enumerate().rev() {
+            let mut visible_tags = BTreeMap::new();
+            for (file, content) in actor.files.iter().chain(&actor.superseded) {
+                let path = file.path();
+                let version = file.object_version();
+                let size = actor.known(file).await;
+                assert_eq!(
+                    actor.cache.known_size(path, &ObjectVersion::Uncached).await,
+                    None
+                );
+                if source.is_superseded(file) {
+                    assert_eq!(size, None, "superseded size for {path:?} {version:?}");
+                    assert!(
+                        file.try_read_memory(0..1).is_none(),
+                        "superseded hit for {path:?} {version:?}"
+                    );
+                }
+                if let Some(size) = size {
+                    assert_eq!(size, content.size(), "{path:?} {version:?}");
+                    if let Some(tag) = version.as_tag() {
+                        assert_eq!(*visible_tags.entry(path).or_insert(tag), tag, "{path:?}");
+                    }
+                }
+                if idx != 0 {
+                    assert_eq!(
+                        size,
+                        actors[0].known(file).await,
+                        "actors disagree on {path:?} {version:?}"
+                    );
+                }
+            }
+        }
+        assert_eq!(source.get_count(), before);
+    }
+
+    async fn shutdown(actors: &[RemoteActor]) {
+        for actor in actors.iter().rev() {
+            actor.cache.shutdown().await.unwrap();
+        }
+    }
+
+    /// Returns the number of cold reads that the scripted policy bypassed in full.
+    fn run(scenario: &RemoteScenario) -> usize {
+        let (scripted, chunk_script) = match &scenario.policy {
+            RemotePolicyMode::Clock => (false, vec![1, 2, 3]),
+            RemotePolicyMode::SpilloverScripted { script, .. } => (true, script.clone()),
         };
+        let kept_reads = Arc::new(AtomicUsize::new(0));
+        let mut scripted_bypasses = 0;
         let source = VersionedRemoteSource::new(&scenario.handles, chunk_script);
         let source_dyn: Arc<dyn RemoteStorage> = Arc::<VersionedRemoteSource>::clone(&source);
         #[cfg(unix)]
-        let (dir, mut cache) = Self::build_cache(scenario, Arc::clone(&source_dyn));
-        #[cfg(not(unix))]
-        let (dir, cache) = Self::build_cache(scenario, Arc::clone(&source_dyn));
-
-        let mut active_specs = scenario.handles.clone();
-        let mut files: Vec<(RemoteFile, RemoteContent)> = active_specs
-            .iter()
-            .map(|spec| {
-                (
-                    cache.open(spec.path.clone(), spec.version.clone(), spec.content.size()),
-                    spec.content,
+        let dir = scenario.disk_blocks.map(|_| tempfile::tempdir().unwrap());
+        let build = || {
+            #[cfg(unix)]
+            if let (Some(dir), Some(blocks)) = (&dir, scenario.disk_blocks) {
+                return Self::open_disk_cache(
+                    scenario,
+                    Arc::clone(&source_dyn),
+                    &kept_reads,
+                    dir.path(),
+                    blocks,
                 )
-            })
-            .collect();
-
-        let mut superseded = Vec::new();
-        let mut retained: Vec<HeldSlice> = Vec::new();
+                .unwrap();
+            }
+            Self::make_base_builder(scenario, Arc::clone(&source_dyn), &kept_reads)
+                .build()
+                .unwrap()
+        };
+        let mut active_specs = scenario.handles.clone();
+        let mut actors = vec![RemoteActor::new(build(), &active_specs)];
+        if scenario.shared {
+            actors.push(RemoteActor::new(build(), &active_specs));
+        }
+        let mut held = HeldSlices::default();
+        let mut logged = LoggedVersions::default();
+        let threshold = scenario.zero_copy_min_bytes;
         block_on(async {
             for (step, op) in scenario.ops.iter().enumerate() {
                 match op {
                     RemoteOp::Read {
-                        handle,
-                        range,
+                        request,
                         intent,
                         retain_pin,
                     } => {
-                        let (file, content) = &files[*handle];
+                        let actor = &actors[request.actor];
+                        let (file, content) = &actor.files[request.handle];
+                        let spec = &active_specs[request.handle];
+                        let range = &request.range;
                         let expected = ByteRange::Bounded(range.clone()).resolve(content.size());
+                        let small = expected
+                            .as_ref()
+                            .is_some_and(|r| r.end - r.start < scenario.bypass_below);
+                        // An invalid range fails first. A small cold read bypasses every block
+                        // under CLOCK. The scripted policy can bypass every block of any cold read.
+                        let invalid = expected.is_none();
+                        let fetches = expected.as_ref().is_some_and(|r| !r.is_empty());
+                        let can_bypass = scripted || (small && *intent != Some(ReadIntent::Warm));
+                        let can_cache_nothing =
+                            invalid || (can_bypass && actor.known(file).await.is_none());
+                        let previous = if can_cache_nothing {
+                            Some((
+                                actor.known_sizes().await,
+                                kept_reads.load(Ordering::Relaxed),
+                            ))
+                        } else {
+                            None
+                        };
                         let before = source.get_count();
                         let actual = file.read(range.clone(), *intent).await;
-                        if !file.object_version().is_cached() && expected.is_some() {
+                        if !file.object_version().is_cached() && !invalid {
                             assert!(source.get_count() > before);
                         }
-                        if let Some((bytes, resolved)) = Self::verify_read_outcome(
+                        if let Some(slice) = Self::verify_read_outcome(
                             actual,
                             expected,
                             content,
                             range,
                             "RemoteFile::read",
-                        ) && *retain_pin
-                            && retained.len() < 4
-                        {
-                            retained.push(HeldSlice {
-                                bytes,
-                                content: *content,
-                                range: resolved,
-                            });
+                        ) {
+                            held.keep(slice, threshold, *retain_pin);
                         }
-                    }
-                    RemoteOp::TryReadMemory {
-                        handle,
-                        range,
-                        retain_pin,
-                    } => {
-                        let (file, content) = &files[*handle];
-                        let expected = ByteRange::Bounded(range.clone()).resolve(content.size());
-                        if let Some(bytes) = file.try_read_memory(range.clone()) {
-                            assert!(file.object_version().is_cached());
-                            let resolved = expected.expect(
-                                "try_read_memory returned Some for an invalid or empty range",
-                            );
-                            assert_eq!(
-                                bytes.as_ref(),
-                                &content.bytes(resolved.clone())[..],
-                                "RemoteFile::try_read_memory mismatch on {range:?}"
-                            );
-                            PageAlignment::assert_offset(
-                                &bytes,
-                                resolved.start,
-                                "RemoteFile::try_read_memory",
-                            );
-                            if *retain_pin && retained.len() < 4 {
-                                retained.push(HeldSlice {
-                                    bytes,
-                                    content: *content,
-                                    range: resolved,
-                                });
+                        // Only the scripted policy counts. Under CLOCK the count stays at zero.
+                        if let Some((previous, kept_before)) = previous
+                            && kept_reads.load(Ordering::Relaxed) == kept_before
+                        {
+                            // The read must not commit its own path or evict another path.
+                            // Only a valid read of a version that the log adopts again can do both.
+                            let readopted = !invalid
+                                && scenario.log_can_readopt()
+                                && logged.names(spec)
+                                && actor.known(file).await.is_some();
+                            if !readopted {
+                                assert_eq!(
+                                    actor.known_sizes().await,
+                                    previous,
+                                    "a read that caches no block changed the known sizes: {file:?} {range:?}"
+                                );
+                                scripted_bypasses += usize::from(scripted && fetches);
+                            }
+                        } else {
+                            logged.add(spec);
+                            if small && *intent == Some(ReadIntent::Warm) && spec.is_cacheable() {
+                                assert_eq!(
+                                    actor.known(file).await,
+                                    Some(file.size()),
+                                    "warm read bypassed {file:?}"
+                                );
                             }
                         }
                     }
-                    RemoteOp::ConcurrentReads { reads } => {
-                        let results = join_all(reads.iter().map(|(handle, range)| {
-                            let (file, _) = &files[*handle];
-                            file.read(range.clone(), None)
-                        }))
-                        .await;
-                        for ((handle, range), actual) in reads.iter().zip(results) {
-                            let (_, content) = &files[*handle];
+                    RemoteOp::TryReadMemory {
+                        request,
+                        retain_pin,
+                    } => {
+                        let (file, content) = &actors[request.actor].files[request.handle];
+                        let range = &request.range;
+                        if let Some(bytes) = file.try_read_memory(range.clone()) {
+                            assert!(file.object_version().is_cached());
                             let expected =
                                 ByteRange::Bounded(range.clone()).resolve(content.size());
-                            drop(Self::verify_read_outcome(
+                            let slice = Self::verify_read_outcome(
+                                Ok(bytes),
+                                expected,
+                                content,
+                                range,
+                                "RemoteFile::try_read_memory",
+                            )
+                            .unwrap();
+                            held.keep(slice, threshold, *retain_pin);
+                        }
+                    }
+                    RemoteOp::KnownSize { actor, handle } => {
+                        let actor = &actors[*actor];
+                        let (file, content) = &actor.files[*handle];
+                        if let Some(size) = actor.known(file).await {
+                            assert_eq!(size, content.size());
+                        }
+                    }
+                    RemoteOp::ConcurrentReads { reads } => {
+                        for request in reads {
+                            logged.add(&active_specs[request.handle]);
+                        }
+                        let results = join_all(reads.iter().map(|request| {
+                            let (file, _) = &actors[request.actor].files[request.handle];
+                            file.read(request.range.clone(), None)
+                        }))
+                        .await;
+                        for (request, actual) in reads.iter().zip(results) {
+                            let (_, content) = &actors[request.actor].files[request.handle];
+                            let range = &request.range;
+                            let expected =
+                                ByteRange::Bounded(range.clone()).resolve(content.size());
+                            if let Some(slice) = Self::verify_read_outcome(
                                 actual,
                                 expected,
                                 content,
                                 range,
                                 "RemoteFile concurrent read",
-                            ));
+                            ) {
+                                held.keep(slice, threshold, false);
+                            }
                         }
                     }
                     RemoteOp::AdmitCommitted {
+                        actor,
                         target,
                         shape,
                         pieces,
                         split_seed,
                     } => {
+                        let RemoteActor { cache, files, .. } = &actors[*actor];
                         let (slot, path, version, content) = match *target {
-                            AdmitTarget::SameSize { slot } | AdmitTarget::ReadmitTag { slot } => {
+                            AdmitTarget::SameSize { slot }
+                            | AdmitTarget::ReadmitTag { slot }
+                            | AdmitTarget::Resized { slot, .. } => {
                                 let previous = &active_specs[slot];
                                 // Give the old payload a chance to reach RAM or disk before replacement.
+                                // A warm read caches its block below the bypass threshold too.
                                 if previous.content.size() > 0 {
+                                    let warm = Some(ReadIntent::Warm);
                                     let old = if previous.version.is_cached() {
-                                        files[slot].0.read(0..1, None).await.unwrap()
+                                        files[slot].0.read(0..1, warm).await.unwrap()
                                     } else {
                                         // An uncached write must displace an old immutable block.
                                         let immutable = cache.open(
@@ -860,16 +1247,24 @@ impl RemoteHarness {
                                             ObjectVersion::Immutable,
                                             previous.content.size(),
                                         );
-                                        immutable.read(0..1, None).await.unwrap()
+                                        immutable.read(0..1, warm).await.unwrap()
                                     };
                                     assert_eq!(old.as_ref(), previous.content.bytes(0..1));
                                 }
                                 let mut version = previous.version.clone();
                                 let mut content = previous.content;
-                                if matches!(target, AdmitTarget::SameSize { .. }) {
-                                    content = RemoteContent::new(200 + step as u64, content.size());
-                                    if version.as_tag().is_some() {
-                                        version = format!("revision-{step}").into();
+                                let new_size = match *target {
+                                    AdmitTarget::Resized { size, .. } => Some(size),
+                                    AdmitTarget::SameSize { .. } => Some(content.size()),
+                                    _ => None,
+                                };
+                                if let Some(size) = new_size {
+                                    content = RemoteContent::new(200 + step as u64, size);
+                                    if let Some(tag) = version.as_tag() {
+                                        // A tag at the length limit keeps its length.
+                                        let (revision, len) =
+                                            (format!("revision-{step}-"), tag.len());
+                                        version = format!("{revision:v<len$}").into();
                                     }
                                 }
                                 (slot, previous.path.clone(), version, content)
@@ -909,19 +1304,55 @@ impl RemoteHarness {
                         let keep_hit = matches!(target, AdmitTarget::ReadmitTag { .. })
                             && content.size() <= BLOCK_SIZE
                             && files[slot].0.try_read_memory(0..1).is_some();
-                        source.register(path.clone(), &version, content);
-                        superseded.push(files[slot].clone());
+                        let spec = RemoteHandleSpec {
+                            path,
+                            version,
+                            content,
+                        };
+                        let RemoteHandleSpec { path, version, .. } = &spec;
+                        let known_before = cache.known_size(path, version).await;
+                        source.register(path.clone(), version, content);
                         let admitted = cache
                             .admit_committed(path.clone(), version.clone(), chunk_pieces)
                             .await;
                         assert_eq!(admitted.path(), path);
-                        assert_eq!(admitted.object_version(), &version);
+                        assert_eq!(admitted.object_version(), version);
                         assert_eq!(admitted.version(), version.as_tag());
                         assert_eq!(admitted.size(), content.size());
-                        for (old, _) in files.iter().chain(&superseded) {
-                            if old.path() == path && old.object_version() != &version {
-                                assert!(old.try_read_memory(0..1).is_none());
-                            }
+                        let known = if *actor == 0 {
+                            spec.is_cacheable().then_some(content.size())
+                        } else {
+                            // A client admits no blocks. The owner keeps only this tag and size.
+                            known_before.filter(|&size| {
+                                version.as_tag().is_some() && size == content.size()
+                            })
+                        };
+                        assert_eq!(
+                            cache.known_size(path, version).await,
+                            known,
+                            "actor {actor} committed {path:?} {version:?}"
+                        );
+                        logged.retire_others(&spec);
+                        if known.is_some() {
+                            logged.add(&spec);
+                        }
+                        for (idx, peer) in actors.iter_mut().enumerate() {
+                            peer.superseded.push(peer.files[slot].clone());
+                            // A handle with this key reads the new bytes. A handle with a stale
+                            // size names no object, so it leaves the model.
+                            peer.superseded.retain_mut(|(old, expected)| {
+                                if old.path() != path || old.object_version() != version {
+                                    return true;
+                                }
+                                *expected = content;
+                                old.size() == content.size()
+                            });
+                            let file = if idx == *actor {
+                                admitted.clone()
+                            } else {
+                                peer.cache.open(path, version.clone(), content.size())
+                            };
+                            peer.files[slot] = (file, content);
                         }
                         if keep_hit {
                             assert_eq!(
@@ -931,36 +1362,27 @@ impl RemoteHarness {
                         }
                         if matches!(
                             target,
-                            AdmitTarget::SameSize { .. } | AdmitTarget::ReadmitTag { .. }
+                            AdmitTarget::SameSize { .. }
+                                | AdmitTarget::ReadmitTag { .. }
+                                | AdmitTarget::Resized { .. }
                         ) {
-                            // Handles with the same key see the latest bytes. Held slices stay intact.
-                            for (old, expected) in &mut superseded {
-                                if old.path() == path && old.object_version() == &version {
-                                    *expected = content;
-                                }
-                            }
                             let probe = 0..content.size().min(4097);
                             if !version.is_cached() {
                                 assert!(admitted.try_read_memory(probe.clone()).is_none());
                             }
                             if !probe.is_empty() {
+                                logged.add(&spec);
                                 let bytes = admitted.read(probe.clone(), None).await.unwrap();
                                 assert_eq!(bytes.as_ref(), content.bytes(probe));
                             }
                         }
-                        active_specs[slot] = RemoteHandleSpec {
-                            path,
-                            version,
-                            content,
-                        };
-                        files[slot] = (admitted, content);
+                        active_specs[slot] = spec;
                     }
-                    RemoteOp::CancelRead {
-                        handle,
-                        range,
-                        polls,
-                    } => {
-                        let (file, content) = &files[*handle];
+                    RemoteOp::CancelRead { request, polls } => {
+                        // The fetch of a canceled read can still cache its block.
+                        logged.add(&active_specs[request.handle]);
+                        let (file, content) = &actors[request.actor].files[request.handle];
+                        let range = &request.range;
                         let expected = ByteRange::Bounded(range.clone()).resolve(content.size());
                         let completed = {
                             let mut fut = pin!(file.read(range.clone(), None));
@@ -974,75 +1396,80 @@ impl RemoteHarness {
                             }
                             ready
                         };
-                        if let Some(actual) = completed {
-                            drop(Self::verify_read_outcome(
+                        if let Some(actual) = completed
+                            && let Some(slice) = Self::verify_read_outcome(
                                 actual,
                                 expected,
                                 content,
                                 range,
                                 "RemoteFile::read (completed before cancel)",
-                            ));
+                            )
+                        {
+                            held.keep(slice, threshold, false);
                         }
                     }
                     #[cfg(unix)]
-                    RemoteOp::ShutdownAndReopen => {
-                        for held in &retained {
-                            held.verify_intact();
+                    RemoteOp::ShutdownAndReopen | RemoteOp::ShutdownOwnerAndTakeover => {
+                        held.release_pins();
+                        #[cfg(feature = "__fuzz")]
+                        held.check_actors(&actors);
+                        if matches!(op, RemoteOp::ShutdownOwnerAndTakeover) {
+                            actors[0].cache.shutdown().await.unwrap();
+                            actors.remove(0);
+                            // A first probe can still see the closed socket. The next elects the survivor.
+                            for _ in 0..2 {
+                                actors[0]
+                                    .cache
+                                    .known_size("alpha", &ObjectVersion::Immutable)
+                                    .await;
+                            }
+                        } else {
+                            Self::shutdown(&actors).await;
+                            actors.clear();
+                            actors.push(RemoteActor::new(build(), &active_specs));
                         }
-                        cache.shutdown().await.unwrap();
-                        if let (Some(dir), Some(disk_blocks)) = (dir.as_ref(), scenario.disk_blocks)
-                        {
-                            // Release all clones of `RemoteCache` held by `RemoteFile`s so
-                            // `flock` on `remote.cache` releases synchronously before reopen.
-                            files.clear();
-                            superseded.clear();
-                            drop(cache);
-                            cache = Self::open_disk_cache(
-                                scenario,
-                                Arc::clone(&source_dyn),
-                                dir.path(),
-                                disk_blocks,
-                            )
-                            .expect("reopening RemoteCache on disk + log files succeeds");
-                            source.check_retired(&cache).await;
-                            files = active_specs
-                                .iter()
-                                .map(|spec| {
-                                    (
-                                        cache.open(
-                                            spec.path.clone(),
-                                            spec.version.clone(),
-                                            spec.content.size(),
-                                        ),
-                                        spec.content,
-                                    )
-                                })
-                                .collect();
+                        for spec in source.retired() {
+                            logged.add(&spec);
+                        }
+                        source.check_retired(&actors[0].cache).await;
+                        if scenario.shared {
+                            actors.push(RemoteActor::new(build(), &active_specs));
                         }
                     }
-                    RemoteOp::ReleasePins => {
-                        for held in &retained {
-                            held.verify_intact();
-                        }
-                        retained.clear();
+                    RemoteOp::ReleasePins => held.release_pins(),
+                }
+                Self::verify_known_sizes(&actors, &source).await;
+                #[cfg(feature = "__fuzz")]
+                held.check_actors(&actors);
+            }
+            for actor in &actors {
+                for (old, content) in &actor.superseded {
+                    if old.size() > 0 {
+                        let bytes = old.read(0..1, None).await.unwrap();
+                        assert_eq!(bytes.as_ref(), content.bytes(0..1));
+                        PageAlignment::assert_offset(&bytes, 0, "superseded handle");
                     }
                 }
             }
-            for (old, content) in superseded {
-                if old.size() > 0 {
-                    let bytes = old.read(0..1, None).await.unwrap();
-                    assert_eq!(bytes.as_ref(), content.bytes(0..1));
-                    PageAlignment::assert_offset(&bytes, 0, "superseded handle");
-                }
-            }
-            for held in &retained {
-                held.verify_intact();
-            }
-            retained.clear();
+            held.release_pins();
             #[cfg(feature = "__fuzz")]
-            Self::assert_at_rest(&cache);
+            {
+                held.check_actors(&actors);
+                // The result lists resident chunks. A caller pin instead causes an error.
+                let owner = &actors[0].cache;
+                for spec in &active_specs {
+                    owner
+                        .admit_committed(&spec.path, ObjectVersion::Uncached, [])
+                        .await;
+                }
+                assert_eq!(owner.wait_until_at_rest(Duration::from_secs(5)), Ok(vec![]));
+            }
+            for slice in &held.copied_below_threshold {
+                slice.verify_intact();
+            }
+            Self::shutdown(&actors).await;
         });
-        drop(dir);
+        scripted_bypasses
     }
 }
 
@@ -1225,6 +1652,13 @@ fn remote_cache_deterministic_seeds() {
     let mut saw_admit_committed = false;
     let mut saw_cancel_read = false;
     #[cfg(unix)]
+    let mut saw_takeover = false;
+    let mut shared_scripted_bypasses = 0usize;
+    #[cfg(unix)]
+    let mut saw_client_resize = false;
+    #[cfg(unix)]
+    let mut saw_boundary_resize = false;
+    #[cfg(unix)]
     let mut saw_shutdown_reopen = false;
     #[cfg(unix)]
     let mut saw_memory_only = false;
@@ -1232,6 +1666,16 @@ fn remote_cache_deterministic_seeds() {
     let mut saw_disk_backed = false;
     for seed in [
         // Low 32 bits of an arbtest seed encode the entropy buffer length (512 bytes).
+        // Shared client writes precede takeover, with and without a bypass threshold.
+        0x0000_0078_0000_0200u64,
+        0x0000_0059_0000_0200u64,
+        // A shared owner runs the scripted policy, with a takeover and with a bounded, logged
+        // path table. Each run bypasses several cold reads in full.
+        0x0000_0105_0000_0200u64,
+        0x0000_0189_0000_0200u64,
+        // A client and an owner resize immutable handles and paths at the length limits.
+        0x0000_00d4_0000_0200u64,
+        0x0000_009b_0000_0200u64,
         0x1111_2222_0000_0200u64,
         0x5555_6666_0000_0200u64,
         0x9999_AAAA_0000_0200u64,
@@ -1251,6 +1695,19 @@ fn remote_cache_deterministic_seeds() {
                 .any(|op| matches!(op, RemoteOp::CancelRead { .. }));
             #[cfg(unix)]
             {
+                saw_takeover |= scenario.shared
+                    && scenario.bypass_below > 0
+                    && scenario.zero_copy_min_bytes > 0
+                    && scenario
+                        .ops
+                        .iter()
+                        .any(|op| matches!(op, RemoteOp::ShutdownOwnerAndTakeover));
+                saw_client_resize |=
+                    scenario.resizes(1, |spec| matches!(spec.version, ObjectVersion::Immutable));
+                saw_boundary_resize |= scenario.resizes(0, |spec| {
+                    let tag = spec.version.as_tag().map_or(0, str::len);
+                    spec.path.len().max(tag) >= 1023
+                });
                 saw_shutdown_reopen |= scenario
                     .ops
                     .iter()
@@ -1261,21 +1718,34 @@ fn remote_cache_deterministic_seeds() {
                     saw_memory_only = true;
                 }
             }
-            RemoteHarness::run(&scenario);
+            let scripted_bypasses = RemoteHarness::run(&scenario);
+            if scenario.shared {
+                shared_scripted_bypasses += scripted_bypasses;
+            }
             completed += 1;
             Ok(())
         })
         .seed(seed)
         .run();
     }
-    assert_eq!(completed, 6);
+    assert_eq!(completed, 12);
     assert!(
         saw_admit_committed && saw_cancel_read,
         "deterministic RemoteCache seeds must exercise AdmitCommitted and CancelRead"
     );
     #[cfg(unix)]
     assert!(
-        saw_memory_only && saw_disk_backed && saw_shutdown_reopen,
-        "deterministic RemoteCache seeds must exercise memory-only, disk-backed, and ShutdownAndReopen"
+        saw_memory_only && saw_disk_backed && saw_shutdown_reopen && saw_takeover,
+        "deterministic seeds must cover memory, disk, reopen, and shared takeover with both thresholds"
+    );
+    // Only Unix shares a cache.
+    assert!(
+        cfg!(not(unix)) || shared_scripted_bypasses > 0,
+        "deterministic seeds must bypass cold reads in full under a shared scripted policy"
+    );
+    #[cfg(unix)]
+    assert!(
+        saw_client_resize && saw_boundary_resize,
+        "deterministic seeds must resize an immutable handle on a client and a key at the length limit"
     );
 }

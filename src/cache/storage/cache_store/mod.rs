@@ -3,6 +3,7 @@
 use std::num::NonZeroU32;
 use std::num::NonZeroUsize;
 use std::ops::Range;
+use std::sync::atomic::AtomicU64 as StdAtomicU64;
 use std::time::Duration;
 
 use disk_writer::DiskTier;
@@ -37,6 +38,7 @@ use crate::cache::policy::ReadPolicy;
 use crate::cache::policy::Tier;
 #[cfg(unix)]
 use crate::cache::read_output::ReadOutput;
+use crate::cache::stats::LocalStats;
 #[cfg(all(unix, test, feature = "object-store"))]
 use crate::io::backend_loop::ReadPause;
 use crate::io::error::Result;
@@ -85,6 +87,8 @@ pub(in crate::cache) use partial_read::PartialRead;
 pub(in crate::cache) use tier_work::HeldRun;
 pub(in crate::cache) use tier_work::TierWork;
 
+type ResolvedRead<'p> = (CacheableFile<'p>, Option<Arc<ProvisionalRead>>);
+
 pub(in crate::cache) struct ObjectCache {
     clock: Clock,
     in_flight_wait_timeout: Option<Duration>,
@@ -96,6 +100,7 @@ pub(in crate::cache) struct ObjectCache {
 /// The index and the two tiers it names: what reads and the disk writer share.
 struct Tiers {
     paths: PathTable,
+    evicted_blocks: StdAtomicU64,
     blocks: BlockTable,
     memory: Arc<MemoryPool>,
     disk: Option<DiskTier>,
@@ -171,6 +176,11 @@ impl ObjectCache {
         self.in_flight.waiting_reads()
     }
 
+    #[cfg(all(unix, test, not(feature = "shuttle")))]
+    pub(in crate::cache) fn next_version_id(&self) -> u64 {
+        self.tiers.paths.next_id()
+    }
+
     #[cfg(all(
         test,
         any(not(feature = "shuttle"), all(unix, feature = "object-store"))
@@ -242,6 +252,7 @@ impl ObjectCache {
         let tiers = Arc::new(Tiers {
             paths,
             blocks: BlockTable::new(),
+            evicted_blocks: Default::default(),
             memory: Arc::new(MemoryPool::new(memory_chunks)?),
             disk: disk.map(|files| {
                 DiskTier::new(
@@ -311,9 +322,27 @@ impl ObjectCache {
         }
     }
 
-    #[cfg(any(unix, feature = "object-store"))]
-    pub(in crate::cache) fn known_size(&self, path: &[u8]) -> Option<u64> {
-        self.tiers.paths.known_size(path)
+    pub(in crate::cache) fn stats(&self) -> LocalStats {
+        let memory = &self.tiers.memory;
+        let disk = self.tiers.disk.as_ref().map(|tier| &tier.files);
+        LocalStats {
+            memory_chunks: memory.chunk_count(),
+            memory_free: memory.free_count(),
+            pinned_chunks: memory.caller_pinned_chunks(),
+            disk_chunks: disk.map_or(0, CacheFiles::chunk_count),
+            disk_free: disk.map_or(0, CacheFiles::free_chunk_count),
+            disk_failed: disk.is_some_and(CacheFiles::failed),
+            persistence_failed: disk.is_some_and(CacheFiles::persistence_failed),
+            persistence_throttled: disk.is_some_and(CacheFiles::persistence_throttled),
+            tracked_paths: self.tiers.paths.len(),
+            tracked_paths_capacity: self.tiers.paths.capacity().get(),
+            in_flight_blocks: self.in_flight.count(),
+            evicted_blocks: self.tiers.evicted_blocks.load(Ordering::Relaxed),
+        }
+    }
+
+    pub(in crate::cache) fn known_size(&self, path: &[u8], e_tag: Option<&str>) -> Option<u64> {
+        self.tiers.paths.known_size(path, e_tag)
     }
 
     /// Cleanly drains pending disk writes, closes the disk tier for new writes, and flushes
@@ -357,41 +386,78 @@ impl ObjectCache {
         Ok(file)
     }
 
-    /// Resolves `path` for a read without overwriting an existing committed version in `PathTable`
-    /// until remote bytes actually settle. Returns `(file, Some(lease))` when a provisional entry
-    /// was staged; `lease` commits on the first settled block and releases automatically on drop.
-    ///
-    /// Cost model: warm `PathTable` hits and log-less misses return without touching `PersistenceLog`;
-    /// only `PathTable` misses on log-backed caches acquire `log.changes()` to atomically re-adopt
-    /// any evicted persisted version before staging, with online compaction offloaded to the
-    /// background `DiskWriter`.
+    /// An empty range requests a version for the test without a placement decision.
+    #[cfg(all(
+        test,
+        any(unix, feature = "shuttle", feature = "simulation", feature = "__fuzz")
+    ))]
+    #[expect(
+        clippy::expect_used,
+        reason = "An empty range cannot bypass resolution."
+    )]
     pub(in crate::cache) fn resolve_provisional<'p>(
         &self,
         path: &'p [u8],
         e_tag: Option<&str>,
         size: u64,
-    ) -> std::result::Result<(CacheableFile<'p>, Option<Arc<ProvisionalRead>>), UncacheableObject>
-    {
+    ) -> std::result::Result<ResolvedRead<'p>, UncacheableObject> {
+        Ok(self
+            .resolve_for_read(path, e_tag, size, &(0..0), None)?
+            .expect("empty ranges never bypass resolution"))
+    }
+
+    /// A cold bypass joins a matching fill or returns `None` for a direct fetch.
+    /// Other cold misses can stage a new version.
+    /// Each reader of a staged version holds a lease. Only an admitted block can commit it.
+    pub(in crate::cache) fn resolve_for_read<'p>(
+        &self,
+        path: &'p [u8],
+        e_tag: Option<&str>,
+        size: u64,
+        range: &Range<u64>,
+        intent: Option<ReadIntent>,
+    ) -> std::result::Result<Option<ResolvedRead<'p>>, UncacheableObject> {
         let e_tag = PathTable::cacheable(path, e_tag, size)?;
-        if let Some(version) = self.tiers.paths.find(path, e_tag, size) {
-            return Ok((CacheableFile { path, version }, None));
+        let paths = &self.tiers.paths;
+        // A zero from the last commit makes its path visible to find.
+        // Otherwise a bypass must recheck even if that fill commits after the miss.
+        let had_provisional = paths.has_provisional();
+        if let Some(version) = paths.find(path, e_tag, size) {
+            return Ok(Some((CacheableFile { path, version }, None)));
         }
-        let mut changes = self.tiers.changes_guard();
-        if let Some(version) = self.tiers.adopt_matching(&mut changes, path, e_tag, size) {
-            return Ok((CacheableFile { path, version }, None));
+        let start = range.start.min(size);
+        let end = range.end.min(size).max(start);
+        let bypass = start < end && self.tiers.placement.bypasses_cold_read(start..end, intent);
+
+        // A first eviction can race a miss. Keep the log lock through stage_read
+        // whenever this read can create a new identity.
+        let mut changes = (!bypass || paths.has_evicted()).then(|| self.tiers.changes_guard());
+        if let Some(guard) = &mut changes
+            && let Some(version) = self.tiers.adopt_matching(guard, path, e_tag, size)
+        {
+            return Ok(Some((CacheableFile { path, version }, None)));
         }
-        let (version, staged) = self.tiers.paths.stage_read(path, e_tag, size)?;
+        let resolved = |(version, staged): (FileVersion, bool)| {
+            let provisional = staged.then(|| {
+                Arc::new(ProvisionalRead {
+                    tiers: Arc::clone(&self.tiers),
+                    path: Box::from(path),
+                    e_tag: Box::from(e_tag),
+                    version,
+                    committed: AtomicBool::new(false),
+                })
+            });
+            (CacheableFile { path, version }, provisional)
+        };
+        if bypass {
+            drop(changes);
+            return Ok(paths
+                .join_provisional(path, e_tag, size, had_provisional)
+                .map(resolved));
+        }
+        let staged_read = paths.stage_read(path, e_tag, size)?;
         drop(changes);
-        let provisional = staged.then(|| {
-            Arc::new(ProvisionalRead {
-                tiers: Arc::clone(&self.tiers),
-                path: Box::from(path),
-                e_tag: Box::from(e_tag),
-                version,
-                committed: AtomicBool::new(false),
-            })
-        });
-        Ok((CacheableFile { path, version }, provisional))
+        Ok(Some(resolved(staged_read)))
     }
 
     #[cfg(all(test, feature = "object-store"))]
@@ -839,7 +905,7 @@ impl Tiers {
             match location {
                 Location::Memory(chunk) => {
                     if let Some(held) = self.memory.read_from_table(chunk, block) {
-                        self.evict_memory_reader(held);
+                        publication::PinnedBlock::Memory(&held).evict(&self.blocks);
                     }
                 }
                 Location::Disk(chunk) => {
@@ -866,8 +932,8 @@ impl Tiers {
     }
 }
 
-/// RAII lease for a staged cold-miss version in `PathTable`. Commits on the first settled remote
-/// block and releases its provisional slot on drop if the read ends without landing valid bytes.
+/// The lease commits when the first admitted block settles in a tier or passes to waiters.
+/// Bypassed blocks retain the lease for oversized responses. Drop releases an uncommitted lease.
 pub(in crate::cache) struct ProvisionalRead {
     tiers: Arc<Tiers>,
     path: Box<[u8]>,

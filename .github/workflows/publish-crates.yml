@@ -161,6 +161,17 @@ jobs:
       - name: Verify proofs
         run: nix build --no-link -L .#proofs
 
+      - name: Install the minimum supported Rust version
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31  # master
+        with:
+          toolchain: "1.95.0"
+
+      - name: Check the library on the minimum supported Rust version
+        run: |
+          cargo check --locked -p t4 --lib --no-default-features
+          cargo check --locked -p t4 --lib
+          cargo check --locked -p t4 --lib --no-default-features --features simulation
+
       - name: Install pinned stable Rust toolchain
         uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31  # master
         with:

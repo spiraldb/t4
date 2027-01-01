@@ -32,6 +32,7 @@ impl Default for CallTable {
             #[cfg(not(feature = "shuttle"))]
             outgoing: Default::default(),
             owner_gone: AtomicBool::new(false),
+            connected: Default::default(),
             calls: Mutex::default(),
         }
     }
@@ -60,12 +61,17 @@ fn the_reader_confirms_only_the_generation_before_the_answered_call() {
         record(b"first");
         let long = vec![0; PathTable::MAX_PATH_LEN + 1];
         assert_eq!(
-            shuttle::future::block_on(connection.known_size(&long)).unwrap(),
+            shuttle::future::block_on(connection.known_size(&long, None)).unwrap(),
+            None
+        );
+        let long_tag = "v".repeat(PathTable::MAX_ETAG_LEN + 1);
+        assert_eq!(
+            shuttle::future::block_on(connection.known_size(b"probe", Some(&long_tag))).unwrap(),
             None
         );
         assert_eq!(connection.socket_bytes().0, 0);
 
-        let mut probe = std::pin::pin!(connection.known_size(b"probe"));
+        let mut probe = std::pin::pin!(connection.known_size(b"probe", None));
         assert!(
             probe
                 .as_mut()
@@ -1203,31 +1209,32 @@ fn receipt_binding_rejects_stale_connections_disconnects_and_confirms_every_star
             .unwrap()
             .record_path(b"disconnect-check", PathRetirement::All)
             .unwrap();
-        let mut pending_probe = Box::pin(conn2.known_size(b"probe"));
-        assert!(
-            pending_probe
-                .as_mut()
-                .poll(&mut Context::from_waker(Waker::noop()))
-                .is_pending()
-        );
-        assert!(matches!(
-            next_frame(&mut req2),
-            ClientFrame::ForgetPath { .. }
-        ));
-        assert!(matches!(
-            next_frame(&mut req2),
-            ClientFrame::KnownSize { .. }
-        ));
-        peer2.shut_down();
-        while !conn2.owner_gone() {
-            thread::yield_now();
+        {
+            let mut pending_probe = std::pin::pin!(conn2.known_size(b"probe", None));
+            assert!(
+                pending_probe
+                    .as_mut()
+                    .poll(&mut Context::from_waker(Waker::noop()))
+                    .is_pending()
+            );
+            assert!(matches!(
+                next_frame(&mut req2),
+                ClientFrame::ForgetPath { .. }
+            ));
+            assert!(matches!(
+                next_frame(&mut req2),
+                ClientFrame::KnownSize { .. }
+            ));
+            peer2.shut_down();
+            while !conn2.owner_gone() {
+                thread::yield_now();
+            }
+            assert_eq!(outbox.lock().unwrap().paths.len(), 2);
         }
-        assert_eq!(outbox.lock().unwrap().paths.len(), 2);
-        drop(pending_probe);
         drop((peer1, req1, conn1, conn2));
 
-        // 2. Wire order (`ForgetPath` before `StartRead`, M22) and `Started` / `Failed` replies (M26, M27).
-        for kind in [0u8, 1] {
+        // Each reply to StartRead acknowledges the preceding ForgetPath.
+        for kind in [0u8, 1, 2, 3] {
             let outbox = ClientRetirements::new(16);
             let (peer, mut requests, conn) = make_conn(Arc::clone(&outbox), 1);
             outbox
@@ -1270,8 +1277,12 @@ fn receipt_binding_rejects_stale_connections_disconnects_and_confirms_every_star
                     version: FileVersion::named(FileVersionId::new(1), 64).unwrap(),
                     next: NextStep::Fetch(Vec::new()),
                 }
-            } else {
+            } else if kind == 1 {
                 OwnerFrame::Failed { call }
+            } else if kind == 2 {
+                OwnerFrame::Bypass { call }
+            } else {
+                OwnerFrame::Uncacheable { call }
             };
             peer.send(&reply.encode()).unwrap();
             drop(shuttle::future::block_on(started).unwrap());
