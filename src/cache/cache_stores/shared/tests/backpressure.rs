@@ -274,7 +274,7 @@ fn a_shared_claim_outlives_the_waiting_clients_call_timeout() {
     let mut first = block_on(round.plan_gets()).unwrap();
     let mut fetch = first.fetches.pop().unwrap();
 
-    let client = RawClient::admitted(&dir);
+    let (client, region) = RawClient::admitted_with_region(&dir);
     client
         .socket
         .set_read_timeout(Some(Duration::from_millis(15)))
@@ -284,7 +284,7 @@ fn a_shared_claim_outlives_the_waiting_clients_call_timeout() {
         OwnerConnection::start_with_call_timeout(
             client.socket,
             client.frames,
-            None,
+            Some(region),
             ClientRetirements::new(16),
             2,
             timeout,
