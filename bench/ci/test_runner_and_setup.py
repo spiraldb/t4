@@ -234,29 +234,35 @@ print("╰─ lookup  100 ns │ 100 ns │ 100 ns │ 100 ns │ 2 │ 4")
             self.assertEqual([r["id"] for r in result["results"]], ["micro/cache_paths/lookup"])
             self.assertIs(result["system"]["taskset_applied"], False)
 
-    def test_paired_retention_includes_preconditioning_on_each_filesystem(self) -> None:
-        for runs, minimum in ((2, 614), (3, 829)):
-            reserve = minimum - nvme.PRECONDITION_TEMP_GIB - nvme.EXTRA_RUN_KEEP_TEMP_GIB * runs
-            self.assertGreaterEqual(reserve, nvme.MIN_KEEP_TEMP_FREE_GIB)
-            args = run_suite.build_parser().parse_args(
-                [
-                    "check-paired-retention",
-                    "--runs",
-                    str(runs),
-                    "--nvme-dirs",
-                    "/a:/b",
-                    "--include-preconditioning",
-                ]
+    def test_paired_retention_on_each_filesystem(self) -> None:
+        parser = run_suite.build_parser()
+
+        def check(command: list[str], minimum: int, difference: int) -> str:
+            args = parser.parse_args(command)
+            usage = [mock.Mock(free=minimum), mock.Mock(free=minimum + difference)]
+            with (
+                mock.patch.object(shutil, "disk_usage", side_effect=usage),
+                contextlib.redirect_stdout(io.StringIO()) as out,
+            ):
+                self.assertEqual(args.func(args), 0)
+            return out.getvalue().strip()
+
+        for runs, competitors, floor in ((2, False, 550), (3, False, 765), (2, True, 630), (3, True, 885)):
+            reserve = (
+                floor - (nvme.EXTRA_RUN_KEEP_TEMP_GIB + (nvme.COMPETITORS_PER_RUN_GIB if competitors else 0)) * runs
             )
-            for difference, expected in ((-1, "false"), (0, "true")):
-                with self.subTest(runs=runs, difference=difference):
-                    usage = [mock.Mock(free=minimum << 30), mock.Mock(free=(minimum << 30) + difference)]
-                    with (
-                        mock.patch.object(shutil, "disk_usage", side_effect=usage),
-                        contextlib.redirect_stdout(io.StringIO()) as out,
-                    ):
-                        self.assertEqual(args.func(args), 0)
-                    self.assertEqual(out.getvalue().strip(), expected)
+            self.assertGreaterEqual(reserve, nvme.MIN_KEEP_TEMP_FREE_GIB)
+            command = ["check-paired-retention", "--runs", str(runs), "--nvme-dirs", "/a:/b"]
+            if competitors:
+                command.append("--include-competitors")
+            for flags, extra_gib in (([], 0), (["--include-preconditioning"], 64)):
+                minimum = (floor + extra_gib) << 30
+                for difference, expected, after in ((-1, "false", 100), (0, "true", floor)):
+                    with self.subTest(command=command, flags=flags, difference=difference):
+                        self.assertEqual(
+                            check(command + flags, minimum, difference),
+                            f"T4_BENCH_KEEP_TEMP_DIRS={expected}\nT4_BENCH_MIN_FREE_AFTER_GIB={after}",
+                        )
 
     @mock.patch.object(shutil, "which", new=lambda name: "/bin/taskset" if name == "taskset" else None)
     def test_nvme_suite_runs_single_striped_qd1_and_legacy_v0_3_2_compat(self) -> None:

@@ -242,7 +242,17 @@ jobs:
     needs: [plan]
     if: needs.plan.outputs.should_run == 'true'
     runs-on: >-
-      runs-on=${{ github.run_id }}-${{ github.run_attempt }}-t4-bench/family=${{ inputs.machine_family || 'c8gd.metal-24xl' }}/image=${{ (startsWith(inputs.machine_family || 'c8gd.metal-24xl', 'c8g') || startsWith(inputs.machine_family || 'c8gd.metal-24xl', 'm8g') || startsWith(inputs.machine_family || 'c8gd.metal-24xl', 'r8g') || startsWith(inputs.machine_family || 'c8gd.metal-24xl', 'i8g') || startsWith(inputs.machine_family || 'c8gd.metal-24xl', 'c7g') || startsWith(inputs.machine_family || 'c8gd.metal-24xl', 'm7g')) && 'ubuntu24-full-arm64' || 'ubuntu24-full-x64' }}/extras=s3-cache+real-fsync/volume=120gb:gp3${{ inputs.region != '' && format('/region={0}', inputs.region) || '' }}
+      runs-on=${{ github.run_id }}-${{ github.run_attempt }}-t4-bench/family=${{ inputs.machine_family || 'c8gd.metal-24xl' }}/image=${{
+        (!inputs.machine_family ||
+         startsWith(inputs.machine_family, 'c8g') || startsWith(inputs.machine_family, 'm8g') ||
+         startsWith(inputs.machine_family, 'r8g') || startsWith(inputs.machine_family, 'i8g') ||
+         startsWith(inputs.machine_family, 'c7g') || startsWith(inputs.machine_family, 'm7g') ||
+         startsWith(inputs.machine_family, 'r7g') || startsWith(inputs.machine_family, 'c6g') ||
+         startsWith(inputs.machine_family, 'm6g') || startsWith(inputs.machine_family, 'r6g') ||
+         startsWith(inputs.machine_family, 'i4g') || startsWith(inputs.machine_family, 'im4gn') ||
+         startsWith(inputs.machine_family, 'is4gen') || startsWith(inputs.machine_family, 'x2gd') ||
+         startsWith(inputs.machine_family, 'x8g')) && 'ubuntu24-full-arm64' || 'ubuntu24-full-x64'
+      }}/extras=s3-cache+real-fsync/volume=120gb:gp3${{ inputs.region != '' && format('/region={0}', inputs.region) || '' }}
     timeout-minutes: 35
     steps:
       - name: Initialize RunsOn s3-cache and sccache
@@ -433,6 +443,7 @@ jobs:
         env:
           SUITE: ${{ inputs.suite || 'all' }}
           SEPARATE_ANCHOR: ${{ steps.resolve.outputs.run_separate_anchor }}
+          INCLUDE_COMPETITORS: ${{ inputs.include_competitors && 'true' || 'false' }}
         run: |
           set -Eeuo pipefail
           IFS=':' read -r -a raw_dirs <<< "$T4_BENCH_NVME_DIRS"
@@ -484,19 +495,21 @@ jobs:
           if [[ "$SEPARATE_ANCHOR" == "true" ]]; then
             retention_args=(--runs 3)
           fi
+          if [[ "$INCLUDE_COMPETITORS" == "true" && ( "$SUITE" == "all" || "$SUITE" == "nvme" ) ]]; then
+            retention_args+=(--include-competitors)
+          fi
           if (( ${#precondition_dirs[@]} )); then
             retention_args+=(--include-preconditioning)
           fi
-          keep_temp_dirs="$(python3 "$RUNNER_TEMP/bench-ci/run-suite.py" check-paired-retention \
+          python3 "$RUNNER_TEMP/bench-ci/run-suite.py" check-paired-retention \
             --nvme-dirs "$(IFS=':'; echo "${resolved_dirs[*]}")" \
-            "${retention_args[@]}")"
+            "${retention_args[@]}" >> "$GITHUB_ENV"
           {
             echo "T4_BENCH_BASE_DIRS=$(IFS=':'; echo "${base_dirs[*]}")"
             echo "T4_BENCH_HEAD_DIRS=$(IFS=':'; echo "${head_dirs[*]}")"
             echo "T4_BENCH_ANCHOR_DIRS=$(IFS=':'; echo "${anchor_dirs[*]+"${anchor_dirs[*]}"}")"
             echo "T4_BENCH_PRECONDITION_DIRS=$(IFS=':'; echo "${precondition_dirs[*]+"${precondition_dirs[*]}"}")"
             echo "T4_BENCH_PAIRED_CLEANUP_DIRS=$(IFS=':'; echo "${cleanup_dirs[*]}")"
-            echo "T4_BENCH_KEEP_TEMP_DIRS=$keep_temp_dirs"
           } >> "$GITHUB_ENV"
           trap - EXIT
 
@@ -504,13 +517,10 @@ jobs:
         if: needs.plan.outputs.paired == 'true' && env.T4_BENCH_NVME_BACKED == 'true' && (inputs.suite || 'all') != 'micro' && env.T4_BENCH_PRECONDITION_DIRS != ''
         run: |
           set -Eeuo pipefail
-          extra=(--require-preconditioned)
-          if [[ "${T4_BENCH_KEEP_TEMP_DIRS:-false}" != "true" ]]; then
-            extra+=(--min-free-after-gib 100)
-          fi
           sudo -E python3 "$RUNNER_TEMP/bench-ci/run-suite.py" precondition-nvme \
             --nvme-dirs "$T4_BENCH_PRECONDITION_DIRS" \
-            "${extra[@]}"
+            --require-preconditioned \
+            --min-free-after-gib "$T4_BENCH_MIN_FREE_AFTER_GIB"
 
       - name: Run anchor benchmarks (cumulative drift)
         if: steps.resolve.outputs.run_separate_anchor == 'true'
@@ -863,8 +873,10 @@ jobs:
       github.ref_name == 'main' &&
       github.event_name == 'workflow_dispatch' &&
       needs.plan.outputs.should_run == 'true' &&
+      inputs.scheduled &&
+      github.actor == 'github-actions[bot]' &&
       needs.plan.outputs.fail_on_regression == 'true' &&
-      needs.benchmark.result == 'failure'
+      (needs.benchmark.result == 'failure' || needs.benchmark.result == 'cancelled')
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:

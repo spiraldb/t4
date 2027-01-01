@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import os
 import shutil
@@ -11,6 +13,7 @@ import tempfile
 import textwrap
 import unittest
 from pathlib import Path
+from unittest import mock
 
 # Direct module selection from the repository root bypasses discovery's search path.
 if __package__:
@@ -70,21 +73,37 @@ class TestWorkflowPolicy(unittest.TestCase):
         step = WORKFLOW.read_text().split("- name: Precondition paired NVMe drives", 1)[1].split("- name:", 1)[0]
         script = textwrap.dedent(step.split("run: |", 1)[1])
         fake_sudo = 'sudo() { printf "%s\\n" "$@"; }\n'
-        for keep, minimum in (
-            ("true", nvme.MIN_PAIRED_KEEP_TEMP_FREE_GIB),
-            ("false", nvme.MIN_KEEP_TEMP_FREE_GIB),
-            (None, nvme.MIN_KEEP_TEMP_FREE_GIB),
-        ):
-            with self.subTest(keep=keep):
-                env = dict(os.environ, RUNNER_TEMP="/tmp", T4_BENCH_PRECONDITION_DIRS="/a:/b")
-                env.pop("T4_BENCH_KEEP_TEMP_DIRS", None)
-                if keep is not None:
-                    env["T4_BENCH_KEEP_TEMP_DIRS"] = keep
-                cmd = subprocess.check_output(["bash", "-c", fake_sudo + script], env=env, text=True).splitlines()
-                args = run_suite.build_parser().parse_args(cmd[cmd.index("precondition-nvme") :])
-                self.assertEqual(args.nvme_dirs, "/a:/b")
-                self.assertTrue(args.require_preconditioned)
-                self.assertEqual(args.min_free_after_gib, minimum)
+        parser = run_suite.build_parser()
+        for runs, competitors, floor in ((2, False, 550), (3, False, 765), (2, True, 630), (3, True, 885)):
+            cmd_args = [
+                "check-paired-retention",
+                "--runs",
+                str(runs),
+                "--nvme-dirs",
+                "/a:/b",
+                "--include-preconditioning",
+            ]
+            if competitors:
+                cmd_args.append("--include-competitors")
+            threshold = (floor + nvme.PRECONDITION_TEMP_GIB) << 30
+            for difference, expected_after in ((-1, nvme.MIN_KEEP_TEMP_FREE_GIB), (0, floor)):
+                with self.subTest(runs=runs, competitors=competitors, difference=difference):
+                    parsed = parser.parse_args(cmd_args)
+                    usage = [mock.Mock(free=threshold), mock.Mock(free=threshold + difference)]
+                    with (
+                        mock.patch.object(shutil, "disk_usage", side_effect=usage),
+                        contextlib.redirect_stdout(io.StringIO()) as out,
+                    ):
+                        self.assertEqual(parsed.func(parsed), 0)
+                    env = dict(os.environ, RUNNER_TEMP="/tmp", T4_BENCH_PRECONDITION_DIRS="/a:/b")
+                    for line in out.getvalue().strip().splitlines():
+                        key, value = line.split("=", 1)
+                        env[key] = value
+                    cmd = subprocess.check_output(["bash", "-c", fake_sudo + script], env=env, text=True).splitlines()
+                    args = parser.parse_args(cmd[cmd.index("precondition-nvme") :])
+                    self.assertEqual(args.nvme_dirs, "/a:/b")
+                    self.assertTrue(args.require_preconditioned)
+                    self.assertEqual(args.min_free_after_gib, expected_after)
 
     def test_workflow_checks_labels_build_order_and_comparison_suite(self) -> None:
         main = WORKFLOW.read_text()
