@@ -5,6 +5,8 @@
 use std::collections::BTreeSet;
 use std::sync::Mutex;
 
+use t4::ObjectVersion;
+
 use super::*;
 
 /// Only the last version and size for each path can survive a process crash.
@@ -66,6 +68,40 @@ impl ReplayStore {
     }
 
     async fn read(&self, handle: &t4::RemoteFile, range: Range<u64>) -> Bytes {
+        let resolved = range.start..range.end.min(handle.size());
+        let hit = handle.try_read_memory(range.clone());
+        if resolved.is_empty() {
+            assert!(hit.is_none());
+            let error = handle.read(range, None).await.unwrap_err();
+            assert!(
+                matches!(error.downcast_ref::<Error>(), Some(Error::RangeOutOfBounds)),
+                "{error}"
+            );
+            // A valid read never returns empty bytes in the transcript.
+            return Bytes::new();
+        }
+        let expected = self
+            .source
+            .expected(handle.path(), handle.version(), resolved.clone());
+        if let Some(bytes) = hit {
+            assert!(handle.object_version().is_cached());
+            if handle.version().is_some() {
+                assert!(self.fetched_range(handle, &resolved));
+            }
+            assert_eq!(bytes, expected);
+        }
+
+        // Untagged reads run alone. They must not change the evidence for tagged blocks.
+        if handle.version().is_none() {
+            let before = self.source.gets();
+            let bytes = handle.read(range, None).await.unwrap();
+            assert_eq!(bytes, expected);
+            if !handle.object_version().is_cached() {
+                assert!(self.source.gets() > before);
+            }
+            return bytes;
+        }
+
         // GET lacks the file size. Each batch reads distinct paths, so the handle
         // identifies the version for every GET until this read completes.
         let needs_get = {
@@ -76,13 +112,14 @@ impl ReplayStore {
             if !file.matches(handle) {
                 *file = FetchedVersion::new(handle);
             }
-            !file.covers(&range)
+            !file.covers(&resolved)
         };
         let before = self.source.gets();
         let bytes = handle.read(range.clone(), None).await.unwrap();
+        assert_eq!(bytes, expected);
         if needs_get {
             assert!(
-                self.source.gets() > before && self.fetched_range(handle, &range),
+                self.source.gets() > before && self.fetched_range(handle, &resolved),
                 "missing GET for {} {:?} size {} {range:?} after retirement",
                 handle.path(),
                 handle.version(),
@@ -102,12 +139,14 @@ impl RemoteStorage for ReplayStore {
         range: Range<u64>,
     ) -> RemoteResult<RemoteByteStream> {
         let body = self.source.get(path, version, range.clone()).await?;
-        self.fetched
-            .lock()
-            .unwrap()
-            .get_mut(path)
-            .unwrap()
-            .record_get(version, range);
+        if version.is_some() {
+            self.fetched
+                .lock()
+                .unwrap()
+                .get_mut(path)
+                .unwrap()
+                .record_get(version, range);
+        }
         Ok(body)
     }
 }
@@ -132,6 +171,16 @@ struct ReplayTranscript {
 
 impl ReplayTranscript {
     const OPS_PER_SEED: usize = 48;
+
+    fn read_range(offset: u64, len: u64, size: u64, choice: usize) -> Range<u64> {
+        match choice {
+            0 => size - len..size + len,
+            1 => size + offset..size + offset + len,
+            2 => offset..offset,
+            3 => offset + len..offset,
+            _ => offset..offset + len,
+        }
+    }
 
     #[expect(
         clippy::cognitive_complexity,
@@ -204,23 +253,14 @@ impl ReplayTranscript {
                            op: u8,
                            reads: &mut Vec<Bytes>,
                            wake_orders: &mut Vec<Vec<usize>>| {
-            let path = &paths[path_idx];
-            let version = VERSIONS[ver_idx];
+            let handle = &handles[path_idx][ver_idx];
             let offset = block_idx * BLOCK + u64::from(op % 37) * 64;
             let len = 512 + u64::from(op % 13) * 512;
-            let range = offset..(offset + len).min(file_len as u64);
-            let handle = &handles[path_idx][ver_idx];
-            if let Some(bytes) = handle.try_read_memory(range.clone()) {
-                assert!(replay.fetched_range(handle, &range));
-                assert_eq!(bytes, store.expected(path, Some(version), range.clone()));
-            }
-            let expected = store.expected(path, Some(version), range.clone());
             let (mut batch_reads, wakes) = exec
                 .drive_all_recording(vec![
-                    Box::pin(replay.read(handle, range)) as BoxFuture<'_, Bytes>
+                    Box::pin(replay.read(handle, offset..offset + len)) as BoxFuture<'_, Bytes>
                 ]);
             let got = batch_reads.pop().unwrap();
-            assert_eq!(got, expected);
             reads.push(got);
             wake_orders.push(wakes);
         };
@@ -385,23 +425,25 @@ impl ReplayTranscript {
                 0..=3 => {
                     let path_idx = (op as usize) % PATH_COUNT;
                     let block_idx = u64::from((op >> 2) % BLOCKS_PER_FILE as u8);
-                    verify_read(
-                        &handles,
-                        path_idx,
-                        active_version[path_idx],
-                        block_idx,
-                        op,
-                        &mut reads,
-                        &mut wake_orders,
-                    );
+                    let version = match rng.next_usize(4) {
+                        0 => ObjectVersion::Immutable,
+                        1 => ObjectVersion::Uncached,
+                        _ => VERSIONS[active_version[path_idx]].into(),
+                    };
+                    let handle = cache.open(&paths[path_idx], version, file_len as u64);
+                    let offset = block_idx * BLOCK + u64::from(op % 37) * 64;
+                    let len = 512 + u64::from(op % 13) * 512;
+                    let range = Self::read_range(offset, len, handle.size(), rng.next_usize(12));
+                    let (got, wakes) =
+                        exec.drive_all_recording(vec![Box::pin(replay.read(&handle, range))]);
+                    reads.extend(got);
+                    wake_orders.push(wakes);
                 }
                 4..=5 => {
                     // Issue 3 concurrent reads across files/blocks to exercise SeededRandom reordering.
                     let mut futs: Vec<BoxFuture<'_, Bytes>> = Vec::with_capacity(3);
-                    let mut expected_slices = Vec::with_capacity(3);
                     for k in 0..3usize {
                         let path_idx = (op as usize + k) % PATH_COUNT;
-                        let version = VERSIONS[active_version[path_idx]];
                         let block_idx =
                             (((op >> 2) as usize + k) % BLOCKS_PER_FILE as usize) as u64;
                         // The first request always straddles a block boundary.
@@ -411,15 +453,12 @@ impl ReplayTranscript {
                             block_idx * BLOCK + u64::from(op.wrapping_add(k as u8) % 37) * 64
                         };
                         let len = 512 + u64::from(op % 13) * 512;
-                        let path = &paths[path_idx];
-                        let range = offset..(offset + len).min(file_len as u64);
-                        expected_slices.push(store.expected(path, Some(version), range.clone()));
-                        let handle = handles[path_idx][active_version[path_idx]].clone();
-                        let replay = &replay;
-                        futs.push(Box::pin(async move { replay.read(&handle, range).await }));
+                        let handle = &handles[path_idx][active_version[path_idx]];
+                        let choice = if k == 0 { 4 } else { rng.next_usize(12) };
+                        let range = Self::read_range(offset, len, handle.size(), choice);
+                        futs.push(Box::pin(replay.read(handle, range)));
                     }
                     let (got_batch, wakes) = exec.drive_all_recording(futs);
-                    assert_eq!(got_batch, expected_slices);
                     reads.extend(got_batch);
                     wake_orders.push(wakes);
                 }
@@ -575,14 +614,14 @@ fn seeded_replay_is_bit_for_bit_deterministic_across_seeded_workloads() {
     let entries: Vec<(String, Option<String>, Bytes)> = (0..4usize)
         .flat_map(|i| {
             let path = format!("obj_{i}");
-            ["v1", "v2"]
+            [Some("v1"), Some("v2"), None]
                 .into_iter()
                 .enumerate()
                 .map(move |(ver_idx, ver)| {
                     let tag = (100 + ver_idx * 50 + i) as u8;
                     (
                         path.clone(),
-                        Some(ver.to_owned()),
+                        ver.map(str::to_owned),
                         PatternBuilder::bytes(tag, file_len),
                     )
                 })
@@ -1093,5 +1132,279 @@ fn seeded_replay_sustained_compaction_outage_bounds_growth_and_recovers() {
             store: Arc::clone(&store),
         }
         .run(&mut rng);
+    }
+}
+
+/// Holds one object for each path. A committed write replaces the object.
+struct RewrittenStore {
+    objects: Mutex<BTreeMap<&'static str, (ObjectVersion, Bytes)>>,
+}
+
+impl RewrittenStore {
+    fn object(&self, path: &str) -> (ObjectVersion, Bytes) {
+        self.objects.lock().unwrap()[path].clone()
+    }
+
+    /// Stores `object` at `path` and returns the object that it replaces.
+    fn replace(
+        &self,
+        path: &'static str,
+        object: (ObjectVersion, Bytes),
+    ) -> Option<(ObjectVersion, Bytes)> {
+        self.objects.lock().unwrap().insert(path, object)
+    }
+}
+
+#[async_trait]
+impl RemoteStorage for RewrittenStore {
+    async fn get(
+        &self,
+        path: &str,
+        version: Option<&str>,
+        range: Range<u64>,
+    ) -> RemoteResult<RemoteByteStream> {
+        let (current, bytes) = self.object(path);
+        if current.as_tag() != version {
+            return Err(io::Error::new(io::ErrorKind::NotFound, "replaced version").into());
+        }
+        let slice = bytes.slice(range.start as usize..range.end as usize);
+        Ok(Box::pin(stream::iter([Ok(slice)])))
+    }
+}
+
+/// Counts the cases that the seeds must reach.
+#[derive(Debug, Default)]
+struct RewriteCoverage {
+    /// Indexed by whether the old and the new version are immutable.
+    commits: [[usize; 2]; 2],
+    bypassed_cold_reads: usize,
+    invalid_reads: usize,
+    restarts: [usize; 3],
+}
+
+/// Rewrites paths under tagged and immutable versions while small cold reads bypass the cache.
+struct RewriteReplay<'a> {
+    exec: LocalExecutor,
+    rng: SimRng,
+    store: Arc<RewrittenStore>,
+    contents: &'a Bytes,
+    coverage: &'a mut RewriteCoverage,
+    memory_blocks: u64,
+    bypass_below: u64,
+}
+
+impl<'a> RewriteReplay<'a> {
+    const STEPS: usize = 48;
+    const PATHS: [&'static str; 3] = ["obj_0", "obj_1", "obj_2"];
+    const SIZES: [u64; 6] = [0, 1, BLOCK - 1, BLOCK, BLOCK + 1, 2 * BLOCK + 4097];
+    const READ_LENS: [u64; 5] = [1, 4095, 4096, 64 * 1024, BLOCK + 1];
+
+    fn versions() -> [ObjectVersion; 3] {
+        ["v1".into(), "v2".into(), ObjectVersion::Immutable]
+    }
+
+    fn build(&self) -> RemoteCache {
+        let cache = RemoteCache::builder(Arc::<RewrittenStore>::clone(&self.store))
+            .with_memory_capacity(self.memory_blocks * BLOCK)
+            .with_disk_file("rewrite.cache", 3 * BLOCK)
+            .with_log_file("rewrite.log")
+            .with_bypass_below(self.bypass_below)
+            .with_simulation(self.exec.simulation())
+            .build()
+            .unwrap();
+        cache.check_at_rest().unwrap();
+        cache
+    }
+
+    /// Returns the size that the cache knows for each version of `path`.
+    fn known_sizes(&self, cache: &RemoteCache, path: &str) -> [Option<u64>; 3] {
+        Self::versions().map(|version| self.exec.drive(cache.known_size(path, &version)))
+    }
+
+    /// Returns the known sizes after the cache has cached a block of the object at `path`.
+    fn cached_sizes(&self, path: &str) -> [Option<u64>; 3] {
+        let (current, bytes) = self.store.object(path);
+        Self::versions().map(|version| (version == current).then_some(bytes.len() as u64))
+    }
+
+    /// A tag must name the same bytes for a path and size. An immutable commit can change them.
+    fn content(&self, path: usize, version: usize, step: usize, size: u64) -> Bytes {
+        let revision = if version < 2 {
+            2 * path + version
+        } else {
+            2 * Self::PATHS.len() + step
+        };
+        self.contents
+            .slice(revision * 4099..revision * 4099 + size as usize)
+    }
+
+    fn commit(&mut self, cache: &RemoteCache, path: usize, step: usize) {
+        let version = self.rng.next_usize(3);
+        let size = Self::SIZES[self.rng.next_usize(Self::SIZES.len())];
+        let bytes = self.content(path, version, step, size);
+        let (path, version) = (Self::PATHS[path], Self::versions()[version].clone());
+        let split = self.rng.next_usize(bytes.len() + 1);
+        let pieces = [bytes.slice(..split), bytes.slice(split..)];
+        let object = (version.clone(), bytes);
+        let old = self.store.replace(path, object);
+        let immutable = [old.unwrap().0, version.clone()].map(|v| v == ObjectVersion::Immutable);
+        self.coverage.commits[usize::from(immutable[0])][usize::from(immutable[1])] += 1;
+        let file = self
+            .exec
+            .drive(cache.admit_committed(path, version.clone(), pieces));
+        assert_eq!(file.size(), size);
+        assert_eq!(
+            self.known_sizes(cache, path),
+            self.cached_sizes(path),
+            "committed {path} {version:?}"
+        );
+    }
+
+    fn read(&mut self, cache: &RemoteCache, path: &str) {
+        let (version, bytes) = self.store.object(path);
+        let size = bytes.len() as u64;
+        let handle = cache.open(path, version, size);
+        let offset = self.rng.next_u64() % size.max(1);
+        let len = Self::READ_LENS[self.rng.next_usize(Self::READ_LENS.len())].min(size);
+        let range = ReplayTranscript::read_range(offset, len, size, self.rng.next_usize(10));
+        let intent = (self.rng.next_usize(4) == 0).then_some(ReadIntent::Warm);
+        let resolved = range.start..range.end.min(size);
+
+        let before = self.known_sizes(cache, path);
+        let hit = handle.try_read_memory(range.clone());
+        let read = self.exec.drive(handle.read(range.clone(), intent));
+        let after = self.known_sizes(cache, path);
+        if resolved.is_empty() {
+            assert!(hit.is_none());
+            let error = read.unwrap_err();
+            assert!(
+                matches!(error.downcast_ref::<Error>(), Some(Error::RangeOutOfBounds)),
+                "{error}"
+            );
+            assert_eq!(after, before, "an invalid read changed the known sizes");
+            self.coverage.invalid_reads += 1;
+            return;
+        }
+        let expected = bytes.slice(resolved.start as usize..resolved.end as usize);
+        assert!(
+            read.unwrap() == expected,
+            "read wrong bytes: {path} {range:?}"
+        );
+        if let Some(hit) = hit {
+            assert!(hit == expected, "memory held wrong bytes: {path} {range:?}");
+        }
+        let bypasses = intent.is_none() && resolved.end - resolved.start < self.bypass_below;
+        if bypasses {
+            assert_eq!(after, before, "a bypassed read changed the known sizes");
+            self.coverage.bypassed_cold_reads += usize::from(before == [None; 3]);
+        } else {
+            assert_eq!(after, self.cached_sizes(path), "{path} {range:?}");
+        }
+    }
+
+    /// Returns each known size and the log. Two runs of a seed must agree.
+    fn run(
+        seed: u64,
+        contents: &'a Bytes,
+        coverage: &'a mut RewriteCoverage,
+    ) -> (Vec<[Option<u64>; 3]>, Vec<u8>) {
+        let mut rng = SimRng::new(seed);
+        let sim = Simulation::manual(seed);
+        sim.set_completion_order(DstSeedRange::order(&mut rng));
+        let memory_blocks = 1 + rng.next_usize(2) as u64;
+        let bypass_below = [4096, 64 * 1024, BLOCK][rng.next_usize(3)];
+        let mut replay = Self {
+            exec: LocalExecutor::new(sim.clone()),
+            rng,
+            store: Arc::new(RewrittenStore {
+                objects: Mutex::default(),
+            }),
+            contents,
+            coverage,
+            memory_blocks,
+            bypass_below,
+        };
+        for (index, path) in Self::PATHS.into_iter().enumerate() {
+            let object = ("v1".into(), replay.content(index, 0, 0, Self::SIZES[5]));
+            replay.store.replace(path, object);
+        }
+
+        let mut cache = replay.build();
+        let mut known_sizes = Vec::new();
+        for step in 0..Self::STEPS {
+            let path_index = replay.rng.next_usize(Self::PATHS.len());
+            let path = Self::PATHS[path_index];
+            match replay.rng.next_usize(8) {
+                0..=1 => replay.commit(&cache, path_index, step),
+                2..=6 => replay.read(&cache, path),
+                _ => {
+                    if replay.rng.next_usize(2) == 0 {
+                        sim.run_until_idle();
+                        cache.check_at_rest().unwrap();
+                    }
+                    let restart = replay.rng.next_usize(3);
+                    replay.coverage.restarts[restart] += 1;
+                    let before = Self::PATHS.map(|path| replay.known_sizes(&cache, path));
+                    match restart {
+                        0 => replay.exec.drive(cache.shutdown()).unwrap(),
+                        1 => sim.crash_process(),
+                        _ => sim.reboot_host(),
+                    }
+                    drop(cache);
+                    cache = replay.build();
+                    let after = Self::PATHS.map(|path| replay.known_sizes(&cache, path));
+                    // Only a block on disk keeps the size of its object after a restart.
+                    let kept = if restart == 2 { [[None; 3]; 3] } else { before };
+                    for (after, kept) in after.into_iter().zip(kept) {
+                        assert!(
+                            after == kept || after == [None; 3],
+                            "seed {seed} step {step}: restart {restart} left {after:?}"
+                        );
+                    }
+                }
+            }
+            for path in Self::PATHS {
+                // The cache knows only the size of the object that the store holds.
+                let known = replay.known_sizes(&cache, path);
+                let cached = replay.cached_sizes(path);
+                assert!(
+                    known == cached || known == [None; 3],
+                    "seed {seed} step {step}: {path} {known:?}"
+                );
+                known_sizes.push(known);
+            }
+        }
+        replay.exec.drive(cache.shutdown()).unwrap();
+        drop(cache);
+        sim.run_until_idle();
+        (
+            known_sizes,
+            sim.read_file("rewrite.log").unwrap_or_default(),
+        )
+    }
+}
+
+#[test]
+fn seeded_replay_rewrites_versions_with_bypass_across_restarts() {
+    const SEEDS: [u64; 10] = [1, 2, 3, 7, 11, 42, 99, 535, 2025, 0x5eed_cafe];
+
+    let contents = PatternBuilder::bytes(77, (3 * BLOCK) as usize);
+    let mut coverage = RewriteCoverage::default();
+    let seeds = DstSeedRange::resolve(&SEEDS);
+    for &seed in &seeds {
+        DstSeedRange::announce(seed);
+        let first = RewriteReplay::run(seed, &contents, &mut coverage);
+        let second = RewriteReplay::run(seed, &contents, &mut coverage);
+        assert!(first == second, "seed {seed} produced divergent replay");
+    }
+    if seeds.len() >= SEEDS.len() {
+        let commits = coverage.commits.as_flattened().iter();
+        assert!(
+            commits
+                .chain(&coverage.restarts)
+                .chain([&coverage.bypassed_cold_reads, &coverage.invalid_reads])
+                .all(|&count| count > 0),
+            "the seeds missed a case: {coverage:?}"
+        );
     }
 }

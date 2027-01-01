@@ -443,6 +443,15 @@ impl ProvisionalVersions {
         self.entries.len()
     }
 
+    #[cfg(any(
+        all(test, feature = "shuttle"),
+        feature = "__fuzz",
+        feature = "simulation"
+    ))]
+    fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
     #[cfg(all(test, feature = "object-store"))]
     fn write_admission_tracks(&self) -> usize {
         self.admissions.track_count()
@@ -787,6 +796,16 @@ impl PathTable {
         let found = self.find(path, e_tag, size);
         hint.refresh(unpacked.map(|(_, id, _)| id), found, pass_tag);
         found
+    }
+
+    /// A read that its caller dropped can still hold its staged version in a fetch or a session.
+    #[cfg(any(
+        all(test, feature = "shuttle"),
+        feature = "__fuzz",
+        feature = "simulation"
+    ))]
+    pub(in crate::cache::storage) fn has_provisional_reads(&self) -> bool {
+        !self.lock_provisional().is_empty()
     }
 
     #[cfg(any(test, feature = "__fuzz", feature = "simulation"))]

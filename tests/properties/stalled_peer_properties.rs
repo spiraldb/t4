@@ -768,3 +768,786 @@ fn shared_stalled_peer_admission_at_the_open_read_limit() {
     }
     assert_eq!(source.calls.lock().unwrap().len(), 2);
 }
+
+#[cfg(unix)]
+mod mismatched_bodies {
+    use std::pin::Pin;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::Ordering;
+
+    use futures_util::StreamExt;
+    use futures_util::future::Either;
+    use futures_util::future::select;
+    use t4::ObjectVersion;
+    use t4::policy::BlockKey;
+    use t4::policy::BlockRead;
+    use t4::policy::ChunkId;
+    use t4::policy::DiskHit;
+    use t4::policy::MemoryVictim;
+    use t4::policy::PlacementPolicy;
+    use t4::policy::ReadIntent;
+    use t4::policy::Tier;
+
+    use super::*;
+
+    const FAULTY: u8 = 0xad;
+    const CLEAN: u8 = 0x5c;
+
+    /// The first GET returns the whole first block, waits, and then returns a tail of
+    /// the wrong length. Each later GET returns clean bytes.
+    struct FaultyOnce {
+        size: u64,
+        split: usize,
+        tail_len: usize,
+        faulted: AtomicBool,
+        at_tail: Arc<TestGate>,
+        release: Arc<TestGate>,
+        tail_sent: Arc<AtomicBool>,
+    }
+
+    #[async_trait]
+    impl RemoteStorage for FaultyOnce {
+        async fn get(
+            &self,
+            path: &str,
+            version: Option<&str>,
+            range: Range<u64>,
+        ) -> RemoteResult<RemoteByteStream> {
+            if self.faulted.swap(true, Ordering::AcqRel) {
+                return CleanSource.get(path, version, range).await;
+            }
+            assert_eq!(range, 0..self.size);
+            let mut prefix = Bytes::from(vec![FAULTY; BLOCK_SIZE as usize]);
+            let first = prefix.split_to(self.split);
+            let at_tail = Arc::clone(&self.at_tail);
+            let release = Arc::clone(&self.release);
+            let tail_sent = Arc::clone(&self.tail_sent);
+            let tail = Bytes::from(vec![FAULTY; self.tail_len]);
+            Ok(Box::pin(stream::iter([Ok(first), Ok(prefix)]).chain(
+                stream::once(async move {
+                    at_tail.open();
+                    release.wait().await;
+                    tail_sent.store(true, Ordering::Release);
+                    Ok(tail)
+                }),
+            )))
+        }
+    }
+
+    impl FaultyOnce {
+        /// Polls `read` until it returns. Returns `None` if it is still pending `polls` polls
+        /// after this source sent the tail.
+        fn poll_after_tail<F: Future>(
+            &self,
+            mut read: Pin<&mut F>,
+            mut polls: u8,
+        ) -> Option<F::Output> {
+            let mut cx = Context::from_waker(Waker::noop());
+            loop {
+                if let Poll::Ready(result) = read.as_mut().poll(&mut cx) {
+                    return Some(result);
+                }
+                // The poll that takes an oversized tail also starts the abort.
+                if self.tail_sent.load(Ordering::Acquire) {
+                    if polls == 0 {
+                        return None;
+                    }
+                    polls -= 1;
+                }
+                std::thread::yield_now();
+            }
+        }
+    }
+
+    struct CleanSource;
+
+    #[async_trait]
+    impl RemoteStorage for CleanSource {
+        async fn get(
+            &self,
+            _: &str,
+            _: Option<&str>,
+            range: Range<u64>,
+        ) -> RemoteResult<RemoteByteStream> {
+            let bytes = Bytes::from(vec![CLEAN; (range.end - range.start) as usize]);
+            Ok(Box::pin(stream::iter([Ok(bytes)])))
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum OwnerExit {
+        /// A clean shutdown before the client receives the tail.
+        BeforeTail,
+        /// A drop when the read returns or is dropped. The owner can miss the abort.
+        AfterRead,
+        /// A clean shutdown after the client.
+        Last,
+    }
+
+    /// A shared client reads two blocks. The response for the second block has the wrong length.
+    #[derive(Clone, Debug)]
+    struct MismatchedBody {
+        /// The owner's answer for each block of the read.
+        admit: Admit,
+        version: ObjectVersion,
+        size: u64,
+        split: usize,
+        tail_len: usize,
+        owner_exit: OwnerExit,
+        successor_opens_first: bool,
+        /// The read gets this many polls after the tail and is then dropped. `None` awaits it.
+        cancel_after: Option<u8>,
+        client_reads_again: bool,
+    }
+
+    impl<'a> Arbitrary<'a> for MismatchedBody {
+        fn arbitrary(u: &mut Unstructured<'a>) -> arbitrary::Result<Self> {
+            let tail = u.int_in_range(1..=BLOCK_SIZE as usize)?;
+            let tail_len = if u.arbitrary()? {
+                tail + u.int_in_range(1..=PAGE_SIZE as usize)?
+            } else {
+                u.int_in_range(0..=tail - 1)?
+            };
+            Ok(Self {
+                admit: *u.choose(&[Admit::Disk, Admit::Memory, Admit::Bypass])?,
+                version: if u.arbitrary()? {
+                    ObjectVersion::Immutable
+                } else {
+                    "v1".into()
+                },
+                size: BLOCK_SIZE + tail as u64,
+                split: u.int_in_range(1..=BLOCK_SIZE as usize - 1)?,
+                tail_len,
+                owner_exit: *u.choose(&[
+                    OwnerExit::BeforeTail,
+                    OwnerExit::AfterRead,
+                    OwnerExit::Last,
+                ])?,
+                successor_opens_first: u.arbitrary()?,
+                cancel_after: if u.arbitrary()? {
+                    Some(u.int_in_range(0..=3)?)
+                } else {
+                    None
+                },
+                client_reads_again: u.arbitrary()?,
+            })
+        }
+    }
+
+    impl MismatchedBody {
+        fn tail(&self) -> u64 {
+            self.size - BLOCK_SIZE
+        }
+
+        fn is_oversized(&self) -> bool {
+            self.tail_len as u64 > self.tail()
+        }
+
+        fn open(&self, cache: &RemoteCache) -> t4::RemoteFile {
+            cache.open("shared", self.version.clone(), self.size)
+        }
+
+        /// Returns the reason that the read gives for the wrong length.
+        fn error(&self) -> String {
+            if self.is_oversized() {
+                format!("only {} left", self.tail())
+            } else {
+                format!("ended {} bytes short", self.tail() - self.tail_len as u64)
+            }
+        }
+
+        /// Each block holds the bytes of one response. The faulty tail never reaches a reader.
+        /// The first block of an oversized response is retired with it. A bypass keeps no block.
+        async fn check_whole_read(&self, cache: &RemoteCache, context: &str) {
+            let bytes = self.open(cache).read(0..self.size, None).await.unwrap();
+            let (first, tail) = bytes.split_at(BLOCK_SIZE as usize);
+            let fill = first[0];
+            assert!(
+                first.iter().all(|&byte| byte == fill) && tail.iter().all(|&byte| byte == CLEAN),
+                "{context} returned mixed blocks: {self:?}"
+            );
+            assert!(
+                fill == CLEAN
+                    || (fill == FAULTY && !self.is_oversized() && self.admit != Admit::Bypass),
+                "{context} returned the first block of an oversized or bypassed response: {self:?}"
+            );
+        }
+
+        /// The read of the faulty response fails with the wrong length. One case can succeed.
+        /// An owner that leaves before the tail can disconnect while the client waits for the
+        /// reply to its abort of an oversized body. That read leaves the abort unacknowledged
+        /// and fetches the range directly.
+        fn check_faulty_read(&self, result: RemoteResult<Bytes>) {
+            match result {
+                Ok(bytes) if self.owner_exit == OwnerExit::BeforeTail && self.is_oversized() => {
+                    assert!(
+                        bytes.len() == self.size as usize
+                            && bytes.iter().all(|&byte| byte == CLEAN),
+                        "the direct fetch returned faulty bytes: {self:?}"
+                    );
+                }
+                result => {
+                    let error = result.unwrap_err().to_string();
+                    assert!(error.contains(&self.error()), "{error}: {self:?}");
+                }
+            }
+        }
+
+        async fn check(&self) {
+            let dir = tempfile::tempdir().unwrap();
+            let admit = self.admit;
+            let build = |storage: Arc<dyn RemoteStorage>| {
+                RemoteCache::builder(storage)
+                    .with_memory_capacity(BLOCK_SIZE)
+                    .with_disk_file(dir.path().join("cache"), 3 * BLOCK_SIZE)
+                    .with_log_file(dir.path().join("log"))
+                    .with_direct_io(false)
+                    .with_multiprocess_sharing()
+                    .with_placement_policy(move |sizes| FixedPlacementPolicy::new(sizes, admit))
+                    .build()
+                    .unwrap()
+            };
+            let clean = || build(Arc::new(CleanSource));
+            let source = Arc::new(FaultyOnce {
+                size: self.size,
+                split: self.split,
+                tail_len: self.tail_len,
+                faulted: AtomicBool::new(false),
+                at_tail: Arc::default(),
+                release: Arc::default(),
+                tail_sent: Arc::default(),
+            });
+            let mut owner = Some(clean());
+            let client = build(Arc::<FaultyOnce>::clone(&source));
+            let file = self.open(&client);
+            let mut read = Box::pin(file.read(0..self.size, None));
+            assert!(matches!(
+                select(read.as_mut(), pin!(source.at_tail.wait())).await,
+                Either::Right(_)
+            ));
+
+            // The second round trip follows the owner poll that settles block zero.
+            // An admitted block commits the path. A bypassed block does not.
+            client.known_size("shared", &self.version).await;
+            assert_eq!(
+                client.known_size("shared", &self.version).await,
+                (self.admit != Admit::Bypass).then_some(self.size)
+            );
+            let mut successor = None;
+            if self.owner_exit == OwnerExit::BeforeTail {
+                let owner = owner.take().unwrap();
+                owner.shutdown().await.unwrap();
+                drop(owner);
+                successor = self.successor_opens_first.then(clean);
+            }
+
+            source.release.open();
+            let outcome = match self.cancel_after {
+                Some(polls) => source.poll_after_tail(read.as_mut(), polls),
+                None => Some(read.as_mut().await),
+            };
+            drop(read);
+            if self.owner_exit == OwnerExit::AfterRead {
+                drop(owner.take());
+            }
+            if let Some(result) = outcome {
+                self.check_faulty_read(result);
+            }
+
+            if self.owner_exit != OwnerExit::Last {
+                let peer = successor.get_or_insert_with(clean);
+                // Prove that the old log holds the first block until the client delivers its abort.
+                // Only a block on disk outlives its owner.
+                if self.owner_exit == OwnerExit::BeforeTail {
+                    let logged = if self.admit == Admit::Disk {
+                        FAULTY
+                    } else {
+                        CLEAN
+                    };
+                    assert_eq!(self.open(peer).read(0..1, None).await.unwrap()[0], logged);
+                }
+            }
+            if self.client_reads_again {
+                // The retirement goes before the next frame of the client.
+                self.check_whole_read(&client, "the client").await;
+            }
+            // Without another read, only the shutdown can deliver an unacknowledged abort.
+            client.shutdown().await.unwrap();
+            for cache in owner.into_iter().chain(successor) {
+                cache.shutdown().await.unwrap();
+            }
+
+            let fresh = clean();
+            self.check_whole_read(&fresh, "the log").await;
+            fresh.shutdown().await.unwrap();
+        }
+    }
+
+    #[test]
+    fn shared_reads_recover_from_mismatched_bodies_and_canceled_aborts() {
+        let mut completed = 0usize;
+        arbtest(|u| {
+            let scenario: MismatchedBody = u.arbitrary()?;
+            block_on(scenario.check());
+            completed += 1;
+            Ok(())
+        })
+        .budget_ms(PropertyBudget::ms(250))
+        .size_min(32)
+        .run();
+        assert!(completed > 0, "expected at least one completed scenario");
+    }
+
+    /// Covers each way to lose or deliver the abort under each admission, without a random
+    /// budget.
+    #[test]
+    fn shared_mismatched_body_matrix() {
+        for (admit, bits) in [Admit::Disk, Admit::Memory, Admit::Bypass]
+            .into_iter()
+            .flat_map(|admit| (0..48u8).map(move |bits| (admit, bits)))
+        {
+            let [oversized, successor_opens_first, cancel, client_reads_again] =
+                [0, 1, 2, 3].map(|bit| bits >> bit & 1 == 1);
+            let owner_exit = [OwnerExit::BeforeTail, OwnerExit::AfterRead, OwnerExit::Last]
+                [usize::from(bits >> 4)];
+            let tail = 2 * PAGE_SIZE as usize;
+            let scenario = MismatchedBody {
+                admit,
+                version: if bits % 3 == 0 {
+                    ObjectVersion::Immutable
+                } else {
+                    "v1".into()
+                },
+                size: BLOCK_SIZE + tail as u64,
+                split: 1 + usize::from(bits) * 4097,
+                tail_len: if oversized { tail + 1 } else { tail - 1 },
+                owner_exit,
+                successor_opens_first,
+                cancel_after: cancel.then_some(bits % 3),
+                client_reads_again,
+            };
+            block_on(scenario.check());
+        }
+    }
+
+    /// A GET opens `reached` and then waits for `release`.
+    #[derive(Default)]
+    struct StalledGet {
+        reached: TestGate,
+        release: TestGate,
+    }
+
+    impl StalledGet {
+        async fn pass(&self) {
+            self.reached.open();
+            self.release.wait().await;
+        }
+    }
+
+    /// Stalls the first GET of the fill and then answers it with clean bytes. Answers the first
+    /// GET of the bypassed range with one piece, a stall, and a piece that is too long.
+    struct OversizedBypassSource {
+        bypassed: Range<u64>,
+        first: usize,
+        excess: usize,
+        fill_stalled: AtomicBool,
+        faulted: AtomicBool,
+        fill: StalledGet,
+        oversized: Arc<StalledGet>,
+    }
+
+    #[async_trait]
+    impl RemoteStorage for OversizedBypassSource {
+        async fn get(
+            &self,
+            path: &str,
+            version: Option<&str>,
+            range: Range<u64>,
+        ) -> RemoteResult<RemoteByteStream> {
+            if version == Some(BypassedSharer::PRIOR_TAG) {
+                return CleanSource.get(path, version, range).await;
+            }
+            if range == self.bypassed && !self.faulted.swap(true, Ordering::AcqRel) {
+                let len = (range.end - range.start) as usize;
+                let first = Bytes::from(vec![FAULTY; self.first]);
+                let rest = Bytes::from(vec![FAULTY; len - self.first + self.excess]);
+                let stall = Arc::clone(&self.oversized);
+                return Ok(Box::pin(stream::iter([Ok(first)]).chain(stream::once(
+                    async move {
+                        stall.pass().await;
+                        Ok(rest)
+                    },
+                ))));
+            }
+            if range.start >= BypassedSharer::FILL_START
+                && !self.fill_stalled.swap(true, Ordering::AcqRel)
+            {
+                self.fill.pass().await;
+            }
+            CleanSource.get(path, version, range).await
+        }
+    }
+
+    /// Admits each read that starts in the block of the fill and bypasses every other read.
+    struct BypassBelowFill {
+        fixed: FixedPlacementPolicy,
+    }
+
+    impl PlacementPolicy for BypassBelowFill {
+        fn on_memory_hit(&self, chunk: ChunkId, read: &BlockRead<'_>) {
+            self.fixed.on_memory_hit(chunk, read);
+        }
+
+        fn on_disk_hit(&self, chunk: ChunkId, read: &BlockRead<'_>) -> DiskHit {
+            self.fixed.on_disk_hit(chunk, read)
+        }
+
+        fn on_remote_read(&self, read: &BlockRead<'_>) -> Admit {
+            if read.read().start < BypassedSharer::FILL_START {
+                Admit::Bypass
+            } else {
+                self.fixed.on_remote_read(read)
+            }
+        }
+
+        fn on_admit(&self, tier: Tier, chunk: ChunkId, block: BlockKey) {
+            self.fixed.on_admit(tier, chunk, block);
+        }
+
+        fn pick_memory_victims(&self, count: usize) -> Vec<MemoryVictim> {
+            self.fixed.pick_memory_victims(count)
+        }
+
+        fn pick_disk_victims(&self, count: usize) -> Vec<ChunkId> {
+            self.fixed.pick_disk_victims(count)
+        }
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum BypassBy {
+        /// CLOCK bypasses each cold read below its threshold.
+        Threshold,
+        /// A custom policy answers `Admit::Bypass` and sends the fill to this tier.
+        Policy { fill: Admit },
+    }
+
+    /// A fill stages a version and stalls in its GET. A bypassed read then leases the same
+    /// version. Its response completes one block and then brings too many bytes.
+    #[derive(Clone, Debug)]
+    struct BypassedSharer {
+        bypass_by: BypassBy,
+        version: ObjectVersion,
+        /// The path first holds a version with another tag.
+        prior: bool,
+        size: u64,
+        /// The bypassed read takes this many bytes before the end of block zero.
+        lead: u64,
+        /// The bypassed read takes this many bytes of block one.
+        trail: u64,
+        /// The length of the first piece. It reaches the end of block zero.
+        first: usize,
+        excess: usize,
+        /// The fill commits the version before the bypassed read receives the excess.
+        fill_ends_first: bool,
+        /// One cache reads in process. Otherwise a client can make either read.
+        shared: bool,
+        fill_reader: usize,
+        bypass_reader: usize,
+    }
+
+    impl<'a> Arbitrary<'a> for BypassedSharer {
+        fn arbitrary(u: &mut Unstructured<'a>) -> arbitrary::Result<Self> {
+            let lead = u.int_in_range(1..=PAGE_SIZE)?;
+            let trail = u.int_in_range(1..=PAGE_SIZE)?;
+            let tagged = u.arbitrary()?;
+            let shared = u.arbitrary()?;
+            Ok(Self {
+                bypass_by: *u.choose(&[
+                    BypassBy::Threshold,
+                    BypassBy::Policy {
+                        fill: Admit::Memory,
+                    },
+                    BypassBy::Policy { fill: Admit::Disk },
+                ])?,
+                version: if tagged {
+                    "v1".into()
+                } else {
+                    ObjectVersion::Immutable
+                },
+                prior: tagged && u.arbitrary()?,
+                size: Self::FILL_START + u.int_in_range(Self::THRESHOLD..=BLOCK_SIZE)?,
+                lead,
+                trail,
+                first: u.int_in_range(lead..=lead + trail)? as usize,
+                excess: u.int_in_range(1..=PAGE_SIZE as usize)?,
+                fill_ends_first: u.arbitrary()?,
+                shared,
+                fill_reader: usize::from(shared && u.arbitrary()?),
+                bypass_reader: usize::from(shared && u.arbitrary()?),
+            })
+        }
+    }
+
+    impl BypassedSharer {
+        const PATH: &str = "shared";
+        const PRIOR_TAG: &str = "v0";
+        /// The fill reads the third block. The bypassed read crosses the first two.
+        const FILL_START: u64 = 2 * BLOCK_SIZE;
+        /// Longer than each bypassed read and no longer than each fill.
+        const THRESHOLD: u64 = 2 * PAGE_SIZE + 1;
+
+        fn bypassed(&self) -> Range<u64> {
+            BLOCK_SIZE - self.lead..BLOCK_SIZE + self.trail
+        }
+
+        /// The owner comes first. A client follows it in a shared scenario.
+        fn build_caches(
+            &self,
+            dir: &std::path::Path,
+        ) -> (Arc<OversizedBypassSource>, Vec<RemoteCache>) {
+            let source = Arc::new(OversizedBypassSource {
+                bypassed: self.bypassed(),
+                first: self.first,
+                excess: self.excess,
+                fill_stalled: AtomicBool::new(false),
+                faulted: AtomicBool::new(false),
+                fill: StalledGet::default(),
+                oversized: Arc::default(),
+            });
+            let build = || {
+                let mut builder =
+                    RemoteCache::builder(Arc::<OversizedBypassSource>::clone(&source))
+                        .with_memory_capacity(4 * BLOCK_SIZE)
+                        .with_disk_file(dir.join("cache"), 4 * BLOCK_SIZE)
+                        .with_log_file(dir.join("log"))
+                        .with_direct_io(false);
+                if self.shared {
+                    builder = builder.with_multiprocess_sharing();
+                }
+                builder = match self.bypass_by {
+                    BypassBy::Threshold => builder.with_bypass_below(Self::THRESHOLD),
+                    BypassBy::Policy { fill } => {
+                        builder.with_placement_policy(move |sizes| BypassBelowFill {
+                            fixed: FixedPlacementPolicy::new(sizes, fill),
+                        })
+                    }
+                };
+                builder.build().unwrap()
+            };
+            let caches = (0..=usize::from(self.shared)).map(|_| build()).collect();
+            (source, caches)
+        }
+
+        /// A client answers first. Its reply follows each frame that it sent before.
+        async fn assert_known(
+            &self,
+            caches: &[RemoteCache],
+            version: &ObjectVersion,
+            expected: Option<u64>,
+            context: &str,
+        ) {
+            for cache in caches.iter().rev() {
+                assert_eq!(
+                    cache.known_size(Self::PATH, version).await,
+                    expected,
+                    "{context}: {self:?}"
+                );
+            }
+        }
+
+        fn assert_clean(&self, bytes: &Bytes, range: &Range<u64>, context: &str) {
+            assert!(
+                bytes.len() as u64 == range.end - range.start
+                    && bytes.iter().all(|&byte| byte == CLEAN),
+                "{context} returned faulty bytes: {self:?}"
+            );
+        }
+
+        fn open(&self, cache: &RemoteCache) -> t4::RemoteFile {
+            cache.open(Self::PATH, self.version.clone(), self.size)
+        }
+
+        fn fill_range(&self) -> Range<u64> {
+            Self::FILL_START..self.size
+        }
+
+        /// Commits the prior version, if the scenario has one. Returns its known size.
+        async fn commit_prior(&self, owner: &RemoteCache) -> Option<u64> {
+            if !self.prior {
+                return None;
+            }
+            let size = self.size + 1;
+            let range = Self::FILL_START..size;
+            let file = owner.open(Self::PATH, Self::PRIOR_TAG, size);
+            let bytes = file
+                .read(range.clone(), Some(ReadIntent::Warm))
+                .await
+                .unwrap();
+            self.assert_clean(&bytes, &range, "the prior version");
+            Some(size)
+        }
+
+        /// A clean read stages the version again and commits it. No read returns a faulty byte.
+        async fn check_clean_refill(&self, caches: &[RemoteCache]) {
+            let fill_range = self.fill_range();
+            let bytes = self
+                .open(&caches[self.fill_reader])
+                .read(fill_range.clone(), Some(ReadIntent::Warm))
+                .await
+                .unwrap();
+            self.assert_clean(&bytes, &fill_range, "the second fill");
+            drop(bytes);
+            self.assert_known(caches, &self.version, Some(self.size), "a clean fill")
+                .await;
+            self.assert_known(caches, &Self::PRIOR_TAG.into(), None, "after a clean fill")
+                .await;
+            for cache in caches.iter().rev() {
+                let bytes = self.open(cache).read(0..self.size, None).await.unwrap();
+                self.assert_clean(&bytes, &(0..self.size), "a whole read");
+            }
+            #[cfg(feature = "__fuzz")]
+            RemoteHarness::assert_at_rest(&caches[0]);
+        }
+
+        /// Only a prior version that stays known can keep a chunk on the owner.
+        #[cfg(feature = "__fuzz")]
+        fn assert_revoked_at_rest(&self, owner: &RemoteCache, prior_known: Option<u64>) {
+            if prior_known.is_none() {
+                let used = owner.wait_until_at_rest(Duration::from_secs(5)).unwrap();
+                assert!(used.is_empty(), "revoked chunk(s) {used:?} for {self:?}");
+            } else {
+                RemoteHarness::assert_at_rest(owner);
+            }
+        }
+
+        async fn check(&self) {
+            let dir = tempfile::tempdir().unwrap();
+            let (source, caches) = self.build_caches(dir.path());
+            let prior = ObjectVersion::from(Self::PRIOR_TAG);
+            let mut prior_known = self.commit_prior(&caches[0]).await;
+
+            let fill_range = self.fill_range();
+            let fill_file = self.open(&caches[self.fill_reader]);
+            let mut fill = Box::pin(fill_file.read(fill_range.clone(), None));
+            assert!(matches!(
+                select(fill.as_mut(), pin!(source.fill.reached.wait())).await,
+                Either::Right(_)
+            ));
+            let bypass_file = self.open(&caches[self.bypass_reader]);
+            let mut bypass = Box::pin(bypass_file.read(self.bypassed(), None));
+            assert!(matches!(
+                select(bypass.as_mut(), pin!(source.oversized.reached.wait())).await,
+                Either::Right(_)
+            ));
+            // Neither read has settled an admitted block, so the version is still uncommitted.
+            self.assert_known(&caches, &self.version, None, "a staged version")
+                .await;
+            self.assert_known(&caches, &prior, prior_known, "before the fill")
+                .await;
+
+            if self.fill_ends_first {
+                source.fill.release.open();
+                let bytes = fill.as_mut().await.unwrap();
+                self.assert_clean(&bytes, &fill_range, "the fill");
+                // The fill replaces the prior version. The excess then revokes the fill.
+                prior_known = None;
+                self.assert_known(&caches, &self.version, Some(self.size), "a settled fill")
+                    .await;
+            }
+            source.oversized.release.open();
+            let error = bypass.as_mut().await.unwrap_err().to_string();
+            let left = self.lead + self.trail - self.first as u64;
+            assert!(
+                error.contains(&format!("only {left} left")),
+                "{error}: {self:?}"
+            );
+            self.assert_known(&caches, &self.version, None, "an oversized response")
+                .await;
+            if !self.fill_ends_first {
+                // The fill shares the revoked version, so its clean block cannot commit it.
+                source.fill.release.open();
+                let bytes = fill.as_mut().await.unwrap();
+                self.assert_clean(&bytes, &fill_range, "the fill");
+            }
+            drop((fill, bypass));
+            self.assert_known(&caches, &self.version, None, "a revoked version")
+                .await;
+            self.assert_known(&caches, &prior, prior_known, "after the excess")
+                .await;
+            // A client holds no memory, so the owner answers. The prior version has another tag
+            // and size, so its blocks cannot be a hit for this handle.
+            assert!(
+                self.open(&caches[0])
+                    .try_read_memory(fill_range.clone())
+                    .is_none(),
+                "a block of the revoked version is a hit: {self:?}"
+            );
+            // The revoked version must leave no chunk or block before a clean read stages it again.
+            #[cfg(feature = "__fuzz")]
+            self.assert_revoked_at_rest(&caches[0], prior_known);
+
+            self.check_clean_refill(&caches).await;
+            for cache in caches.iter().rev() {
+                cache.shutdown().await.unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn oversized_bypasses_revoke_the_version_that_a_fill_shares() {
+        let mut completed = 0usize;
+        arbtest(|u| {
+            let scenario: BypassedSharer = u.arbitrary()?;
+            block_on(scenario.check());
+            completed += 1;
+            Ok(())
+        })
+        .budget_ms(PropertyBudget::ms(250))
+        .size_min(32)
+        .run();
+        assert!(completed > 0, "expected at least one completed scenario");
+    }
+
+    /// Covers each bypass, version, order and pair of readers without a random budget.
+    #[test]
+    fn bypassed_sharer_matrix() {
+        let bypasses = [
+            BypassBy::Threshold,
+            BypassBy::Policy {
+                fill: Admit::Memory,
+            },
+            BypassBy::Policy { fill: Admit::Disk },
+        ];
+        // Each pair is the reader of the fill and the reader of the bypassed read.
+        let readers = [None, Some((0, 0)), Some((0, 1)), Some((1, 0)), Some((1, 1))];
+        for (case, (bypass_by, readers)) in bypasses
+            .into_iter()
+            .flat_map(|bypass_by| readers.map(|readers| (bypass_by, readers)))
+            .enumerate()
+        {
+            for bits in 0..6u8 {
+                let (lead, trail) = (1 + case as u64 * 97, 1 + u64::from(bits) * 811);
+                let (fill_reader, bypass_reader) = readers.unwrap_or_default();
+                let scenario = BypassedSharer {
+                    bypass_by,
+                    version: if bits / 2 == 0 {
+                        ObjectVersion::Immutable
+                    } else {
+                        "v1".into()
+                    },
+                    prior: bits / 2 == 2,
+                    size: BypassedSharer::FILL_START + BypassedSharer::THRESHOLD + case as u64,
+                    lead,
+                    trail,
+                    first: (lead + trail * u64::from(bits % 3) / 2) as usize,
+                    excess: 1 + usize::from(bits) * 409,
+                    fill_ends_first: bits % 2 == 1,
+                    shared: readers.is_some(),
+                    fill_reader,
+                    bypass_reader,
+                };
+                block_on(scenario.check());
+            }
+        }
+    }
+}
