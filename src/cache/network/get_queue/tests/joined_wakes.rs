@@ -1,0 +1,153 @@
+use std::sync::mpsc;
+use std::thread::ThreadId;
+use std::thread::{self};
+
+use super::*;
+
+struct WakeThread(mpsc::Sender<ThreadId>);
+
+impl std::task::Wake for WakeThread {
+    fn wake(self: Arc<Self>) {
+        let _ = self.0.send(thread::current().id());
+    }
+}
+
+fn merged_pair() -> (GetPlace, JoinedParts, JoinedGet) {
+    let q = queue(2, 2);
+    let blocker = at_once(&q, file(9), 0..2);
+    let mut low = q.turn(file(1), 0..1, ONE, true, None).boxed();
+    let mut high = q.turn(file(1), 1..2, ONE, true, None).boxed();
+    assert!(polled(&mut low).is_none());
+    assert!(polled(&mut high).is_none());
+    drop(blocker);
+    let (place, parts) = sent(polled(&mut high).unwrap());
+    (place, parts, joined(polled(&mut low).unwrap()))
+}
+
+#[test]
+fn joined_wake_runs_off_the_sender_thread() {
+    for deliver in [true, false] {
+        let (_place, mut parts, get) = merged_pair();
+        let (tx, rx) = mpsc::channel();
+        let waker = Waker::from(Arc::new(WakeThread(tx)));
+        let mut wait = get.bytes().boxed();
+        assert!(
+            wait.as_mut()
+                .poll(&mut Context::from_waker(&waker))
+                .is_pending()
+        );
+        if deliver {
+            parts.take_front(&mut body(1));
+            parts.hand_all();
+        } else {
+            drop(parts);
+        }
+        assert_ne!(
+            rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            thread::current().id()
+        );
+        assert_eq!(polled(&mut wait).unwrap().is_some(), deliver);
+    }
+}
+
+#[test]
+fn cancelled_joined_wait_releases_its_waker_before_delivery() {
+    let (_place, mut parts, get) = merged_pair();
+    let (tx, rx) = mpsc::channel();
+    let waker = Waker::from(Arc::new(WakeThread(tx)));
+    let mut wait = get.wait_bytes(None).boxed();
+    assert!(
+        wait.as_mut()
+            .poll(&mut Context::from_waker(&waker))
+            .is_pending()
+    );
+    drop(wait);
+    drop(waker);
+    assert_eq!(rx.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+    parts.take_front(&mut body(1));
+    parts.hand_all();
+}
+
+#[test]
+fn waker_spawn_failure_fails_closed_without_inline_deadlock_or_starving_waiters() {
+    use std::sync::Mutex as StdMutex;
+
+    struct ReentrantLockWaker {
+        lock: Arc<StdMutex<()>>,
+        tx: mpsc::Sender<ThreadId>,
+    }
+
+    impl std::task::Wake for ReentrantLockWaker {
+        fn wake(self: Arc<Self>) {
+            let _guard = self.lock.lock().unwrap();
+            let _ = self.tx.send(thread::current().id());
+        }
+    }
+
+    // First confirm that when `t4-get-waker` fails to spawn before any waiter parks,
+    // `try_turn` fails closed with `Error::Io` rather than parking an unwakeable waiter or
+    // falling back to inline wake execution, and leaves queue accounting intact for recovery.
+    let queue = Arc::new(GetQueue::new(
+        NonZeroU64::new(2 * MIB).unwrap(),
+        0,
+        false,
+        false,
+    ));
+    let held = at_once(&queue, file(1), 0..2 * MIB);
+    queue.set_fail_waker_spawn(true);
+    let mut blocked = queue
+        .try_turn(file(2), 0..MIB, ONE, None, false, None)
+        .boxed();
+    assert!(matches!(
+        polled(&mut blocked),
+        Some(Err(crate::Error::Io(_)))
+    ));
+    drop(blocked);
+    drop(held);
+    assert_eq!(queue.in_flight(), 0);
+
+    // Once thread pressure clears, the same `GetQueue` starts `t4-get-waker` on the next
+    // parked waiter; dropping a permit while holding `task_lock` returns without deadlocking
+    // and delivers both wakers off-thread once `task_lock` releases.
+    queue.set_fail_waker_spawn(false);
+    let permit = at_once(&queue, file(1), 0..2 * MIB);
+    let task_lock = Arc::new(StdMutex::new(()));
+    let (tx1, rx1) = mpsc::channel();
+    let (tx2, rx2) = mpsc::channel();
+    let waker1 = Waker::from(Arc::new(ReentrantLockWaker {
+        lock: Arc::clone(&task_lock),
+        tx: tx1,
+    }));
+    let waker2 = Waker::from(Arc::new(WakeThread(tx2)));
+    let mut w1 = queue
+        .try_turn(file(2), 0..MIB, ONE, None, false, None)
+        .boxed();
+    let mut w2 = queue
+        .try_turn(file(3), 0..MIB, ONE, None, false, None)
+        .boxed();
+    assert!(
+        w1.as_mut()
+            .poll(&mut Context::from_waker(&waker1))
+            .is_pending()
+    );
+    assert!(
+        w2.as_mut()
+            .poll(&mut Context::from_waker(&waker2))
+            .is_pending()
+    );
+
+    {
+        let _held_task_lock = task_lock.lock().unwrap();
+        drop(permit);
+    }
+    assert_ne!(
+        rx1.recv_timeout(Duration::from_secs(2)).unwrap(),
+        thread::current().id()
+    );
+    assert_ne!(
+        rx2.recv_timeout(Duration::from_secs(2)).unwrap(),
+        thread::current().id()
+    );
+    drop((polled(&mut w1).unwrap(), polled(&mut w2).unwrap()));
+    assert_eq!(queue.in_flight(), 0);
+}
