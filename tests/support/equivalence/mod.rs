@@ -287,6 +287,12 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
         self.short_reads.clear();
     }
 
+    fn retire_picks(&self, file: FileName) {
+        if let Some(policy) = &self.pickable {
+            policy.retire(&policy.versions_at(file.path_str().as_bytes()));
+        }
+    }
+
     fn check_counters(&self) {
         self.counters
             .check(|| self.cache().stats(), self.pickable.as_deref());
@@ -479,7 +485,7 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
         };
         for &(tier, chunk) in in_use {
             assert!(
-                pickable.of(tier).contains(&chunk.index()),
+                pickable.of(tier).contains_key(&chunk.index()),
                 "after {after:?}, {chunk:?} in {tier:?} holds a block the policy can't pick"
             );
         }
@@ -905,6 +911,11 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
                 let path = StoreAdapter::path(file);
                 let content = size.content(self.model.file(file).current());
                 let behind = matches!(operation, Op::PutBehind { .. });
+                // A successful local put can admit its replacement before it returns.
+                let prior = self
+                    .pickable
+                    .as_ref()
+                    .map(|policy| policy.versions_at(path.as_ref().as_bytes()));
                 let result = if matches!(operation, Op::PutMultipart { .. }) {
                     self.multipart(&path, content).await.unwrap()
                 } else {
@@ -933,6 +944,9 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
                 if behind {
                     self.model.write_behind(file, Some(content));
                 } else {
+                    if let (Some(policy), Some(ids)) = (&self.pickable, prior) {
+                        policy.retire(&ids);
+                    }
                     self.model.write_through(file, Some(content));
                 }
                 let meta = self.store.snapshot(&path).await.unwrap();
@@ -954,6 +968,7 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
                     .delete(&StoreAdapter::path(file))
                     .await
                     .unwrap();
+                self.retire_picks(file);
                 self.model.write_through(file, None);
             }
             &Op::DeleteBehind { file } => {
@@ -997,6 +1012,12 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
                 } else {
                     self.model.apply_copy(from, to, succeeded)
                 });
+                if succeeded {
+                    self.retire_picks(to);
+                    if rename {
+                        self.retire_picks(from);
+                    }
+                }
                 if succeeded && self.model.file(to).current().is_some() {
                     let meta = self.store.snapshot(&dest).await.unwrap();
                     StoreAdapter::bind_commit(&mut self.model, to, &meta);
@@ -1414,5 +1435,42 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_distinct_live_picks_raise_the_eviction_bound() {
+        use object_store::memory::InMemory;
+        use t4_models::ByteScript;
+
+        let picks = Arc::new(PickableChunks::default());
+        let policy = Arc::clone(&picks);
+        let cache = T4Caching::builder(Arc::new(InMemory::new()))
+            .with_memory_capacity(2 * BLOCK_SIZE)
+            .with_write_through()
+            .with_placement_policy(move |sizes| {
+                ScriptedPolicy::new(sizes, vec![0], policy, SpillMode::Never)
+            })
+            .build()
+            .unwrap();
+        let path = Path::from("old");
+        pollster::block_on(cache.put(&path, Bytes::from_static(b"x").into())).unwrap();
+        assert_eq!(picks.of(Tier::Memory).len(), 1);
+        let ids = picks.versions_at(b"old");
+        assert_eq!(ids.len(), 1);
+        pollster::block_on(cache.delete(&path)).unwrap();
+        picks.retire(&ids);
+        // Name both slots twice. One held a retired block and the other was never admitted.
+        let raw = ByteScript::new(vec![254, 255]);
+        picks.pick(Tier::Memory, 4, 2, &raw);
+        assert_eq!(picks.live_picks(), 0);
+
+        pollster::block_on(cache.put(&path, Bytes::from_static(b"y").into())).unwrap();
+        picks.pick(Tier::Memory, 4, 2, &raw);
+        assert_eq!(picks.live_picks(), 1);
     }
 }

@@ -99,6 +99,8 @@ pub(crate) struct ScriptedPolicy {
 // A returned victim repeats its admission, so only distinct block indices count.
 #[derive(Default)]
 struct VersionAdmissions {
+    path: Option<Vec<u8>>,
+    retired: bool,
     memory: BTreeSet<u32>,
     disk: BTreeSet<u32>,
     left_memory: BTreeSet<u32>,
@@ -106,6 +108,22 @@ struct VersionAdmissions {
 }
 
 impl VersionAdmissions {
+    fn observe(&mut self, path: &[u8]) {
+        self.path.get_or_insert_with(|| path.to_vec());
+    }
+
+    fn live_at(&self, path: &[u8]) -> bool {
+        !self.retired && self.path.as_deref() == Some(path)
+    }
+
+    fn retire(&mut self) {
+        self.retired = true;
+    }
+
+    fn is_retired(&self) -> bool {
+        self.retired
+    }
+
     fn disk_len(&self) -> usize {
         self.disk.len()
     }
@@ -153,9 +171,9 @@ pub(crate) struct PickableChunks {
     versions: Mutex<BTreeMap<FileVersionId, VersionAdmissions>>,
     disk_admitted: std::sync::Condvar,
     kept_reads: AtomicU64,
-    picks: AtomicU64,
-    memory: Mutex<BTreeSet<u32>>,
-    disk: Mutex<BTreeSet<u32>>,
+    live_picks: AtomicU64,
+    memory: Mutex<BTreeMap<u32, FileVersionId>>,
+    disk: Mutex<BTreeMap<u32, FileVersionId>>,
 }
 
 #[allow(dead_code, reason = "Only the remote properties use these probes.")]
@@ -206,8 +224,8 @@ impl PickableChunks {
         );
         fence(Ordering::SeqCst);
         let minimum: u64 = versions.values().map(|v| v.minimum_evictions(stats)).sum();
-        // A stale selection or a returned victim costs no eviction.
-        let picks = self.picks.load(Ordering::Acquire);
+        // A live pick can still return to the policy or retire before it leaves the tier.
+        let picks = self.live_picks();
         assert!(
             (minimum..=picks).contains(&evicted),
             "expected {minimum}..={picks} evictions, got {stats:?}"
@@ -215,15 +233,84 @@ impl PickableChunks {
         stats
     }
 
-    pub(super) fn of(&self, tier: Tier) -> MutexGuard<'_, BTreeSet<u32>> {
+    pub(super) fn live_picks(&self) -> u64 {
+        self.live_picks.load(Ordering::Acquire)
+    }
+
+    pub(super) fn of(&self, tier: Tier) -> MutexGuard<'_, BTreeMap<u32, FileVersionId>> {
         match tier {
             Tier::Memory => self.memory.lock().unwrap(),
             Tier::Disk => self.disk.lock().unwrap(),
         }
     }
 
-    pub(super) fn record_picks(&self, wanted: usize) {
-        self.picks.fetch_add(wanted as u64, Ordering::Release);
+    fn observe(&self, block: BlockKey, path: &[u8]) {
+        self.versions
+            .lock()
+            .unwrap()
+            .entry(block.file_version())
+            .or_default()
+            .observe(path);
+    }
+
+    fn observe_write(&self, write: &BlockWrite<'_>) {
+        // The cache commits the version before it asks where to place its blocks.
+        let mut versions = self.versions.lock().unwrap();
+        let current = write.block().file_version();
+        for (&id, version) in versions.iter_mut() {
+            if id != current && version.live_at(write.path()) {
+                version.retire();
+            }
+        }
+        versions.entry(current).or_default().observe(write.path());
+    }
+
+    pub(super) fn versions_at(&self, path: &[u8]) -> Vec<FileVersionId> {
+        self.versions
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|(&id, version)| version.live_at(path).then_some(id))
+            .collect()
+    }
+
+    pub(super) fn retire(&self, ids: &[FileVersionId]) {
+        let mut versions = self.versions.lock().unwrap();
+        for id in ids {
+            versions.get_mut(id).unwrap().retire();
+        }
+    }
+
+    pub(super) fn pick(
+        &self,
+        tier: Tier,
+        count: usize,
+        chunks: u32,
+        script: &ByteScript,
+    ) -> Vec<ChunkId> {
+        let mut admitted = self.of(tier);
+        let versions = self.versions.lock().unwrap();
+        (0..count)
+            .map(|_| {
+                let byte = script.next_byte();
+                let index = if byte < 0xC0 && !admitted.is_empty() {
+                    *admitted
+                        .keys()
+                        .nth(usize::from(byte) % admitted.len())
+                        .unwrap()
+                } else {
+                    u32::from(byte) % chunks
+                };
+                // The script can name an empty slot or repeat a stale pick.
+                // Only a new admission can make that slot eligible again.
+                if let Some(id) = admitted.remove(&index)
+                    && !versions[&id].is_retired()
+                {
+                    self.live_picks.fetch_add(1, Ordering::Release);
+                }
+                ChunkId::new(index)
+            })
+            .collect()
     }
 
     pub(super) fn record_disk_hit(&self, block: BlockKey) {
@@ -240,7 +327,8 @@ impl PickableChunks {
     }
 
     pub(super) fn record_admit(&self, tier: Tier, chunk: ChunkId, block: BlockKey) {
-        self.of(tier).insert(chunk.index());
+        let mut admitted = self.of(tier);
+        admitted.insert(chunk.index(), block.file_version());
         let mut versions = self.versions.lock().unwrap();
         let version = versions.entry(block.file_version()).or_default();
         if version.record_admit(tier, block.index()) {
@@ -288,29 +376,13 @@ impl ScriptedPolicy {
         if tier_chunks == 0 || count == 0 {
             return Vec::new();
         }
-        let mut admitted = self.pickable.of(tier);
         let wanted = match self.next_byte() {
             0..32 => 0,
             byte => usize::from(byte)
                 .checked_rem(count)
                 .map_or(0, |extra| 1 + extra),
         };
-        self.pickable.record_picks(wanted);
-        (0..wanted)
-            .map(|_| {
-                let byte = self.next_byte();
-                if byte < 0xC0 && !admitted.is_empty() {
-                    let picked = *admitted
-                        .iter()
-                        .nth(usize::from(byte) % admitted.len())
-                        .unwrap();
-                    admitted.remove(&picked);
-                    ChunkId::new(picked)
-                } else {
-                    ChunkId::new(u32::from(byte) % tier_chunks)
-                }
-            })
-            .collect()
+        self.pickable.pick(tier, wanted, tier_chunks, &self.script)
     }
 
     fn next_admit(&self) -> Admit {
@@ -324,12 +396,14 @@ impl ScriptedPolicy {
 }
 
 impl PlacementPolicy for ScriptedPolicy {
-    fn on_memory_hit(&self, chunk: ChunkId, _read: &BlockRead<'_>) {
+    fn on_memory_hit(&self, chunk: ChunkId, read: &BlockRead<'_>) {
         self.heard(Tier::Memory, chunk);
+        self.pickable.observe(read.block(), read.path());
     }
 
     fn on_disk_hit(&self, chunk: ChunkId, read: &BlockRead<'_>) -> DiskHit {
         self.heard(Tier::Disk, chunk);
+        self.pickable.observe(read.block(), read.path());
         self.pickable.record_disk_hit(read.block());
         if self.next_byte().is_multiple_of(2) {
             DiskHit::Stay
@@ -338,7 +412,8 @@ impl PlacementPolicy for ScriptedPolicy {
         }
     }
 
-    fn on_remote_read(&self, _read: &BlockRead<'_>) -> Admit {
+    fn on_remote_read(&self, read: &BlockRead<'_>) -> Admit {
+        self.pickable.observe(read.block(), read.path());
         let admit = self.next_admit();
         if admit != Admit::Bypass {
             self.pickable.record_kept_read();
@@ -346,7 +421,8 @@ impl PlacementPolicy for ScriptedPolicy {
         admit
     }
 
-    fn on_write(&self, _write: &BlockWrite<'_>) -> Admit {
+    fn on_write(&self, write: &BlockWrite<'_>) -> Admit {
+        self.pickable.observe_write(write);
         self.next_admit()
     }
 

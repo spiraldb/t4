@@ -291,6 +291,154 @@ fn regression_caller_pins_exhaustion_and_interleaved_reads() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn a_stopped_writer_counts_only_live_queued_victims() {
+    use std::sync::Mutex;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    use t4::CacheMode;
+    use t4::ObjectVersion;
+    use t4::policy::Admit;
+    use t4::policy::BlockKey;
+    use t4::policy::BlockRead;
+    use t4::policy::ChunkId;
+    use t4::policy::ClockPolicy;
+    use t4::policy::DiskHit;
+    use t4::policy::MemoryVictim;
+    use t4::policy::PlacementPolicy;
+    use t4::policy::Tier;
+
+    #[derive(Clone, Copy)]
+    enum Mode {
+        Local,
+        Shared,
+        Takeover,
+    }
+
+    struct PausedWriter {
+        clock: ClockPolicy,
+        entered: mpsc::Sender<()>,
+        release: Mutex<mpsc::Receiver<()>>,
+    }
+
+    const TIMEOUT: Duration = Duration::from_secs(5);
+
+    impl PlacementPolicy for PausedWriter {
+        fn on_memory_hit(&self, _: ChunkId, _: &BlockRead<'_>) {}
+
+        fn on_disk_hit(&self, _: ChunkId, _: &BlockRead<'_>) -> DiskHit {
+            DiskHit::Stay
+        }
+
+        fn on_remote_read(&self, _: &BlockRead<'_>) -> Admit {
+            Admit::Disk
+        }
+
+        fn on_admit(&self, tier: Tier, chunk: ChunkId, block: BlockKey) {
+            if tier == Tier::Disk {
+                self.entered.send(()).unwrap();
+                self.release.lock().unwrap().recv_timeout(TIMEOUT).unwrap();
+                panic!("stop the writer with a queued victim");
+            }
+            self.clock.on_admit(tier, chunk, block);
+        }
+
+        fn pick_memory_victims(&self, count: usize) -> Vec<MemoryVictim> {
+            self.clock.pick_memory_victims(count)
+        }
+
+        fn pick_disk_victims(&self, _: usize) -> Vec<ChunkId> {
+            Vec::new()
+        }
+    }
+
+    let check = |mode: Mode, slots: u32, retired: u8| {
+        let dir = tempfile::tempdir().unwrap();
+        let builder = || {
+            let source = SingleObjectSource::new(ObjectContent::new(1, 17));
+            let builder = RemoteCache::builder(source)
+                .with_memory_capacity(u64::from(slots) * BLOCK_SIZE)
+                .with_disk_file(dir.path().join("cache"), 2 * BLOCK_SIZE)
+                .with_direct_io(false)
+                .with_queue_depth(slots);
+            match mode {
+                Mode::Local => builder,
+                Mode::Shared | Mode::Takeover => builder.with_multiprocess_sharing(),
+            }
+        };
+        let former = matches!(mode, Mode::Takeover).then(|| builder().build().unwrap());
+        let (entered, ready) = mpsc::channel();
+        let (release, wait) = mpsc::channel();
+        let cache = builder()
+            .with_placement_policy(move |sizes| PausedWriter {
+                clock: ClockPolicy::new(sizes.memory_chunks(), sizes.disk_chunks()),
+                entered,
+                release: Mutex::new(wait),
+            })
+            .build()
+            .unwrap();
+        if let Some(owner) = former {
+            assert_eq!(cache.stats().mode(), CacheMode::SharedClient);
+            block_on(owner.shutdown()).unwrap();
+            drop(owner);
+            for _ in 0..2 {
+                block_on(cache.known_size("disk", &ObjectVersion::Immutable));
+            }
+            assert_eq!(cache.stats().mode(), CacheMode::SharedOwner);
+        }
+        let client = matches!(mode, Mode::Shared).then(|| builder().build().unwrap());
+        block_on(cache.open("disk", "v1", 17).read(0..17, None)).unwrap();
+        ready.recv_timeout(TIMEOUT).unwrap();
+        // Fill every slot, then queue each victim behind the paused writer.
+        for index in 0..2 * slots {
+            block_on(cache.admit_committed(
+                format!("file-{index}"),
+                "v1",
+                [Bytes::from_static(b"x")],
+            ));
+        }
+        assert_eq!(
+            cache.stats().memory_used_bytes(),
+            u64::from(slots) * BLOCK_SIZE
+        );
+        assert_eq!(cache.stats().evicted_blocks(), 0);
+        let mut live = u64::from(slots);
+        for index in 0..slots {
+            if retired & (1 << index) != 0 {
+                let actor = client.as_ref().unwrap_or(&cache);
+                block_on(actor.admit_committed(
+                    format!("file-{index}"),
+                    ObjectVersion::Uncached,
+                    [],
+                ));
+                live -= 1;
+            }
+        }
+        assert_eq!(cache.stats().memory_used_bytes(), live * BLOCK_SIZE);
+        assert_eq!(cache.stats().evicted_blocks(), 0);
+        if let Some(client) = client {
+            assert_eq!(client.stats().evicted_blocks(), 0);
+            block_on(client.shutdown()).unwrap();
+        }
+        release.send(()).unwrap();
+        assert!(block_on(cache.shutdown()).is_err());
+        assert_eq!(cache.stats().memory_used_bytes(), 0);
+        assert_eq!(cache.stats().evicted_blocks(), live);
+    };
+
+    check(Mode::Local, 1, 0);
+    check(Mode::Local, 1, 1);
+    check(Mode::Shared, 3, 5);
+    check(Mode::Takeover, 2, 1);
+    arbtest::arbtest(|u| {
+        let mode = *u.choose(&[Mode::Local, Mode::Shared, Mode::Takeover])?;
+        check(mode, u.int_in_range(1..=4)?, u.arbitrary()?);
+        Ok(())
+    });
+}
+
 #[cfg(feature = "object-store")]
 #[test]
 fn regression_alternating_v1_v2_path_replacements() {

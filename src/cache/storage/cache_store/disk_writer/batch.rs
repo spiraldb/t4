@@ -247,12 +247,7 @@ impl Tiers {
                 admitted.pending.push_back(on_disk);
             }
             match moving {
-                DiskMove::Victim { victim, reader } => {
-                    if !published {
-                        self.evict_memory_reader(reader);
-                    }
-                    victim.resolved();
-                }
+                DiskMove::Victim { victim, .. } => victim.resolved(),
                 DiskMove::Landed(landed) => landed_to_finish.push(landed),
             }
         }
