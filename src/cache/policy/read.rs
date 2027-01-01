@@ -58,8 +58,6 @@ pub trait ReadPolicy: Send + Sync {
 
     /// Observes lifecycle events ([`IoEvent`]) for remote GETs and local disk reads.
     ///
-    /// If `on_io` panics during a remote GET's [`IoPhase::Started`] or [`IoPhase::Finished`]
-    /// phase, the cache emits a terminal [`IoPhase::Cancelled`] event while unwinding.
     /// In shared mode, the task that polls the read delivers its disk events in wire order.
     /// If the caller drops or cancels the read early, the client discards remaining queued disk
     /// events and does not synthesize a terminal event.

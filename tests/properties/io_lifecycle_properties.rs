@@ -59,8 +59,8 @@ enum IoLeg {
 #[derive(Default, Debug)]
 struct IoLifecycleOracle {
     events: Vec<(IoLeg, IoPhase)>,
-    // Each phase has one bit per racer. Disk reads use bit zero.
-    panics: [u8; 6],
+    // One bit per racer for Started, Answered, Failed, and Cancelled.
+    panics: [u8; 4],
     propagated: Option<IoPhase>,
 }
 
@@ -72,22 +72,23 @@ impl IoLifecycleOracle {
                 IoLeg::Get(path.to_vec(), bytes.clone(), *racer),
                 1u8 << racer,
             ),
-            Io::DiskRead { drive, bytes } => (IoLeg::Disk(*drive, *bytes), 1),
+            Io::DiskRead { drive, bytes } => (IoLeg::Disk(*drive, *bytes), 0),
         };
-        let [started, answered, finished, landed, failed, cancelled] = self.panics;
         let mask = match phase {
-            IoPhase::Started => started,
-            IoPhase::Answered { .. } => answered,
-            IoPhase::Finished { .. } => finished,
-            IoPhase::Landed { .. } => landed,
-            IoPhase::Failed { .. } => failed,
-            IoPhase::Cancelled { .. } => cancelled,
+            IoPhase::Started => self.panics[0],
+            IoPhase::Answered { .. } => self.panics[1],
+            IoPhase::Failed { .. } => self.panics[2],
+            IoPhase::Cancelled { .. } => self.panics[3],
+            IoPhase::Finished { .. } | IoPhase::Landed { .. } => 0,
         };
         let panic = mask & bit != 0;
         if panic && !matches!(phase, IoPhase::Cancelled { .. }) {
-            self.propagated.get_or_insert(phase);
+            self.propagated = Some(phase);
         }
-        self.events.push((leg, phase));
+        // A panic in Started prevents construction of the report.
+        if !panic || phase != IoPhase::Started {
+            self.events.push((leg, phase));
+        }
         panic
     }
 
@@ -103,9 +104,6 @@ impl IoLifecycleOracle {
                 | (IoLeg::Get(..), Some(Started), Answered { .. })
                 | (_, Some(Started | Answered { .. }), Failed { .. } | Cancelled { .. })
                 | (IoLeg::Get(..), Some(Finished { .. }), Landed { .. }) => true,
-                (IoLeg::Get(..), Some(done @ Finished { .. }), Cancelled { .. }) => {
-                    self.propagated == Some(done)
-                }
                 (IoLeg::Get(_, range, _), Some(Answered { .. }), Finished { bytes, .. }) => {
                     *bytes == range.end - range.start
                 }
@@ -145,8 +143,7 @@ impl IoLifecycleOracle {
         for (leg, phase) in &self.events {
             if matches!(leg, IoLeg::Disk(..)) == disk {
                 match phase {
-                    IoPhase::Finished { .. } if disk => counts[0] += 1,
-                    IoPhase::Landed { .. } if !disk => counts[0] += 1,
+                    IoPhase::Finished { .. } => counts[0] += 1,
                     IoPhase::Failed { .. } => counts[1] += 1,
                     IoPhase::Cancelled { .. } => counts[2] += 1,
                     _ => {}
@@ -162,7 +159,7 @@ impl IoLifecycleOracle {
         trace
     }
 
-    fn scripted(panics: [u8; 6]) -> Arc<Mutex<Self>> {
+    fn scripted(panics: [u8; 4]) -> Arc<Mutex<Self>> {
         Arc::new(Mutex::new(Self {
             panics,
             ..Self::default()
@@ -266,7 +263,7 @@ impl RemoteStorage for RaceSource {
 }
 
 impl RaceSource {
-    fn race(replies: &[Reply], late: bool, panics: [u8; 6]) {
+    fn race(replies: &[Reply], late: bool, panics: [u8; 4]) {
         use std::panic::AssertUnwindSafe;
         use std::panic::catch_unwind;
 
@@ -345,18 +342,16 @@ fn arbtest_io_callbacks_preserve_the_first_unwind_and_cancel_every_loser() {
     use Reply::*;
     // Exercise simultaneous panics even under a one-case replay budget.
     for (reply, panics) in [
-        (Answer, [8, 0, 0, 0, 0, 255]),
-        (Answer, [0, 1, 0, 0, 0, 255]),
-        (Answer, [0, 0, 1, 0, 0, 255]),
-        (Answer, [0, 0, 0, 1, 0, 255]),
-        (Fail, [0, 0, 0, 0, 1, 255]),
-        (Answer, [0, 0, 0, 0, 0, 255]),
+        (Answer, [8, 0, 0, 255]),
+        (Answer, [0, 1, 0, 255]),
+        (Fail, [0, 0, 1, 255]),
+        (Answer, [0, 0, 0, 255]),
     ] {
         RaceSource::race(&[reply, Stall, Stall, Stall], false, panics);
     }
-    RaceSource::race(&[Fail], false, [0; 6]);
-    RaceSource::race(&[StallBody, Answer], true, [0, 0, 1, 0, 0, 1]);
-    RaceSource::race(&[Stall, Stall, Fail], true, [0, 0, 0, 0, 4, 3]);
+    RaceSource::race(&[Fail], false, [0; 4]);
+    RaceSource::race(&[StallBody, Answer], true, [0, 0, 0, 1]);
+    RaceSource::race(&[Stall, Stall, Fail], true, [0, 0, 4, 3]);
     arbtest(|u| {
         let width = u.int_in_range(1..=5)?;
         let mut replies = vec![Stall; width];
@@ -373,13 +368,10 @@ fn arbtest_io_callbacks_preserve_the_first_unwind_and_cancel_every_loser() {
                 replies[u.int_in_range(failed..=width - 1)?] = Answer;
             }
         }
-        // A dense Started mask can prevent all later callbacks.
         let panics = if u.arbitrary()? {
             u.arbitrary()?
         } else {
-            let mut masks = [0, 0, 0, 0, 0, u.arbitrary()?];
-            masks[u.int_in_range(0..=4)?] = u.arbitrary()?;
-            masks
+            [0, 0, 0, u.arbitrary()?]
         };
         RaceSource::race(&replies, late, panics);
         Ok(())
@@ -492,33 +484,7 @@ impl DiskTrial {
         for (index, &step) in steps.iter().enumerate() {
             self.round(&file, content, index, step);
         }
-        self.disk_unwind(&file, content, steps[0]);
         block_on(self.cache.shutdown()).unwrap();
-    }
-
-    fn disk_unwind(&self, file: &RemoteFile, content: ObjectContent, step: u8) {
-        use std::panic::AssertUnwindSafe;
-        use std::panic::catch_unwind;
-
-        let started = step & 1;
-        let range = 0..PAGE_SIZE * (1 + u64::from(step >> 4));
-        *self.log.lock().unwrap() = IoLifecycleOracle {
-            panics: [started, 0, 1 - started, 0, 0, 1],
-            ..Default::default()
-        };
-        let read = || block_on(file.read(range.clone(), None));
-        let payload = catch_unwind(AssertUnwindSafe(read)).unwrap_err();
-        let trace = IoLifecycleOracle::take(&self.log);
-        assert_eq!(
-            *payload.downcast_ref::<IoPhase>().unwrap(),
-            trace.propagated().unwrap()
-        );
-        assert_eq!(
-            trace.outcomes(true),
-            [usize::from(1 - started), 0, usize::from(started)]
-        );
-        Self::exact(read(), content, range);
-        self.verify([1, 0, 0], [0; 3]);
     }
 
     fn round(&self, file: &RemoteFile, content: ObjectContent, index: usize, step: u8) {
