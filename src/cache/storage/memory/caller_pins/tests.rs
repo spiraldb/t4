@@ -76,8 +76,16 @@ fn aligned_stacks_reach_every_stripe() {
 }
 
 fn acquire_for_test(pins: &CallerPins, chunk: ChunkId, table_holds: &[AtomicU32]) -> Option<u8> {
+    acquire_on_stripe(pins, chunk, table_holds, pins.current_stripe())
+}
+
+fn acquire_on_stripe(
+    pins: &CallerPins,
+    chunk: ChunkId,
+    table_holds: &[AtomicU32],
+    stripe: usize,
+) -> Option<u8> {
     let key = block(u64::from(chunk.index()) + 1);
-    let stripe = pins.current_stripe();
     if let Some(stripe) = pins.try_acquire_striped_on(
         stripe,
         chunk,
@@ -227,6 +235,34 @@ fn reserves_at_least_one_chunk_and_counts_distinct_chunks() {
 }
 
 #[test]
+fn pinned_chunks_counts_only_live_readers_across_sparse_stripes() {
+    TestSchedule::once(|| {
+        let pins = CallerPins::new(2);
+        let chunk = ChunkId::new(0);
+        let holds = [AtomicU32::new(0)];
+        let pin = |stripe| acquire_on_stripe(&pins, chunk, &holds, stripe).unwrap();
+        let release = |stripe| release_for_test(&pins, stripe, chunk, &holds);
+        release(pin(0)); // Warm the chunk.
+        let first = pin(0);
+        assert_eq!(first, 0);
+        release(first);
+        assert_eq!(pins.pinned_chunks(), 0);
+
+        let higher = [1, 32, CallerPins::STRIPE_COUNT - 1].map(pin);
+        for stripe in higher {
+            assert_eq!(pins.pinned_chunks(), 1);
+            release(stripe);
+        }
+        assert_eq!(pins.pinned_chunks(), 0);
+        assert_eq!(holds[0].load(Ordering::Acquire), 1, "idle striped hold");
+        pins.drain_chunk(chunk, |_| {
+            holds[0].fetch_sub(1, Ordering::AcqRel);
+        });
+        assert_eq!(holds[0].load(Ordering::Acquire), 0);
+    });
+}
+
+#[test]
 fn reclaim_windows_visit_each_chunk_before_the_first_repeat() {
     TestSchedule::once(|| {
         for count in [2, 7, 16, 17, 20, 255, 256, 257] {
@@ -311,6 +347,116 @@ fn parked_pins_cover_sequential_zero_copy_reads_across_the_reserve() {
 }
 
 #[cfg(feature = "shuttle")]
+fn wait_for_fast_pin(pins: &CallerPins, chunk: ChunkId, stripe: usize) -> u8 {
+    loop {
+        if let Some(hold) =
+            pins.try_acquire_striped_on(stripe, chunk, block(1), |_, _| true, |_| unreachable!())
+        {
+            return hold;
+        }
+        thread::yield_now();
+    }
+}
+
+#[cfg(feature = "shuttle")]
+#[test]
+fn pin_scan_counts_a_fast_reader_across_first_promotion_and_drain() {
+    TestSchedule::iterations(64, || {
+        let pins = CallerPins::new(2);
+        let chunk = ChunkId::new(0);
+        let holds = [AtomicU32::new(0)];
+        let pin = || acquire_on_stripe(&pins, chunk, &holds, 0).unwrap();
+        release_for_test(&pins, pin(), chunk, &holds);
+
+        thread::scope(|scope| {
+            scope.spawn(|| release_for_test(&pins, pin(), chunk, &holds));
+            let reader = wait_for_fast_pin(&pins, chunk, 0);
+            let drain = scope.spawn(|| pins.drain_chunk(chunk, |_| unreachable!()));
+            let scan = scope.spawn(|| pins.pinned_chunks());
+            assert_eq!(scan.join().unwrap(), 1);
+            drain.join().unwrap();
+            release_for_test(&pins, reader, chunk, &holds);
+        });
+        assert_eq!(pins.pinned_chunks(), 0);
+        assert_eq!(holds[0].load(Ordering::Acquire), 0);
+    });
+}
+
+#[cfg(feature = "shuttle")]
+#[test]
+fn pin_scan_counts_a_fast_reader_on_a_new_higher_stripe() {
+    TestSchedule::iterations(64, || {
+        let pins = CallerPins::new(2);
+        let chunk = ChunkId::new(0);
+        let holds = [AtomicU32::new(0)];
+        let pin = |stripe| acquire_on_stripe(&pins, chunk, &holds, stripe).unwrap();
+        let release = |stripe| release_for_test(&pins, stripe, chunk, &holds);
+        release(pin(0));
+        let high = CallerPins::STRIPE_COUNT - 1;
+        let old = high - 1;
+        // The scan reads the mask and then probes each idle lower stripe before the old one.
+        // The handoff can run at any of those steps.
+        for idle in 0..old {
+            release(pin(idle));
+        }
+        let first = pin(old);
+        thread::scope(|scope| {
+            let joiner = scope.spawn(|| pin(high));
+            let reader = scope.spawn(|| {
+                let last = wait_for_fast_pin(&pins, chunk, high);
+                release(first);
+                last
+            });
+            // The two holds overlap, so the chunk stays pinned for the whole scan.
+            assert_eq!(pins.pinned_chunks(), 1);
+            release(reader.join().unwrap());
+            release(joiner.join().unwrap());
+        });
+        assert_eq!(pins.pinned_chunks(), 0);
+        pins.drain_chunk(chunk, |_| {
+            holds[0].fetch_sub(1, Ordering::AcqRel);
+        });
+        assert_eq!(holds[0].load(Ordering::Acquire), 0);
+    });
+}
+
+#[cfg(feature = "shuttle")]
+#[test]
+fn two_joiners_can_open_the_same_stripe() {
+    TestSchedule::iterations(500, || {
+        let pins = CallerPins::new(3);
+        let chunk = ChunkId::new(0);
+        let holds = [AtomicU32::new(0)];
+        let pin = || acquire_on_stripe(&pins, chunk, &holds, 0).unwrap();
+        release_for_test(&pins, pin(), chunk, &holds);
+        let first = pin();
+        let join = || {
+            assert!(matches!(
+                pins.try_promote_or_join(
+                    chunk,
+                    block(1),
+                    1,
+                    |_, _| true,
+                    |_| unreachable!(),
+                    |_| unreachable!()
+                ),
+                PromoteOutcome::JoinedExisting { stripe: 1 }
+            ));
+        };
+        thread::scope(|scope| {
+            scope.spawn(join);
+            join();
+        });
+        pins.drain_chunk(chunk, |_| unreachable!());
+        for stripe in [first, 1, 1] {
+            release_for_test(&pins, stripe, chunk, &holds);
+        }
+        assert_eq!(pins.pinned_chunks(), 0);
+        assert_eq!(holds[0].load(Ordering::Acquire), 0);
+    });
+}
+
+#[cfg(feature = "shuttle")]
 #[test]
 fn concurrent_acquire_and_release_never_leak_or_exceed_limit() {
     TestSchedule::iterations(500, || {
@@ -327,7 +473,7 @@ fn concurrent_acquire_and_release_never_leak_or_exceed_limit() {
                     let mut held = Vec::new();
                     for chunk in chunks {
                         if let Some(stripe) = acquire_for_test(&pins, chunk, &table_holds) {
-                            assert!(pins.pinned_chunks() <= pins.limit());
+                            assert!((1..=pins.limit()).contains(&pins.pinned_chunks()));
                             held.push((stripe, chunk));
                         }
                     }

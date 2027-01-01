@@ -216,6 +216,46 @@ impl ChunkCtrl {
             promotion_delay: AtomicU32::new(0),
         }
     }
+
+    fn enable_stripe(&self, mask: u64, word: &AtomicU32) {
+        // A fast reader can enter as soon as the word opens. Publish its bit first.
+        // The drain waits for ENABLING to end before it takes the mask.
+        self.enabled_mask.store(mask, Ordering::Release);
+        let prev = word.fetch_add(STRIPE_ENABLED | 1, Ordering::Release);
+        debug_assert_eq!(prev & (STRIPE_ENABLED | STRIPE_DRAINING), 0);
+        self.phase.store(Self::STRIPED, Ordering::Release);
+    }
+
+    fn is_pinned(&self, stripe_pinned: impl Fn(usize) -> bool) -> bool {
+        let owners = self.token_owners.load(Ordering::Acquire);
+        if owners & UNSTRIPED_OWNER != 0 {
+            return true;
+        }
+        // The striped owner holds its token from before the first stripe opens
+        // until the last stripe drains.
+        if owners & STRIPED_OWNER == 0 {
+            return false;
+        }
+
+        let mask = self.enabled_mask.load(Ordering::Acquire);
+        if mask != 0 {
+            let mut bits = mask;
+            while bits != 0 {
+                let stripe = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                if stripe_pinned(stripe) {
+                    return true;
+                }
+            }
+            // A reader can open another stripe and then release the last hold on an old stripe.
+            // Check the mask after the scan before we report an idle chunk.
+            if self.enabled_mask.load(Ordering::Acquire) == mask {
+                return false;
+            }
+        }
+        // A drain clears the mask before the last reader releases its hold.
+        (0..CallerPins::STRIPE_COUNT).any(stripe_pinned)
+    }
 }
 
 pub(super) enum PromoteOutcome {
@@ -556,23 +596,24 @@ impl CallerPins {
             match ctrl.phase.load(Ordering::Acquire) {
                 ChunkCtrl::STRIPED => {
                     if ctrl.enabled_mask.load(Ordering::Acquire) & bit != 0 {
-                        if let Some(stripe) = self.try_acquire_striped_on(
+                        // Another joiner can publish the bit before it opens the word.
+                        // Retry only if this probe saw a closed word. A drain also closes
+                        // the word, and the Acquire load then makes the new phase visible.
+                        let observed = self.stripe_word(stripe_idx, chunk).load(Ordering::Acquire);
+                        if observed == 0 {
+                            continue;
+                        }
+                        return match self.acquire_after_probe(
                             stripe_idx,
                             chunk,
                             block,
-                            &is_published_for,
-                            &on_unpin,
+                            observed,
+                            is_published_for,
+                            on_unpin,
                         ) {
-                            return PromoteOutcome::JoinedExisting { stripe };
-                        }
-                        if ctrl.phase.load(Ordering::Acquire) == ChunkCtrl::DRAINING
-                            || self.stripe_word(stripe_idx, chunk).load(Ordering::Acquire)
-                                & STRIPE_ENABLED
-                                != 0
-                        {
-                            return PromoteOutcome::Exhausted;
-                        }
-                        continue;
+                            Some(stripe) => PromoteOutcome::JoinedExisting { stripe },
+                            None => PromoteOutcome::Exhausted,
+                        };
                     }
                     if ctrl
                         .phase
@@ -592,12 +633,7 @@ impl CallerPins {
                     }
                     let mask = ctrl.enabled_mask.load(Ordering::Relaxed);
                     if mask & bit == 0 {
-                        let prev = self
-                            .stripe_word(stripe_idx, chunk)
-                            .fetch_add(STRIPE_ENABLED | 1, Ordering::Release);
-                        debug_assert_eq!(prev & (STRIPE_ENABLED | STRIPE_DRAINING), 0);
-                        ctrl.enabled_mask.store(mask | bit, Ordering::Release);
-                        ctrl.phase.store(ChunkCtrl::STRIPED, Ordering::Release);
+                        ctrl.enable_stripe(mask | bit, self.stripe_word(stripe_idx, chunk));
                         return PromoteOutcome::JoinedExisting {
                             stripe: stripe_idx as u8,
                         };
@@ -657,12 +693,7 @@ impl CallerPins {
                     }
                     on_adopted(chunk);
                     ctrl.pending_drains.store(0, Ordering::Relaxed);
-                    let prev = self
-                        .stripe_word(stripe_idx, chunk)
-                        .fetch_add(STRIPE_ENABLED | 1, Ordering::Release);
-                    debug_assert_eq!(prev & (STRIPE_ENABLED | STRIPE_DRAINING), 0);
-                    ctrl.enabled_mask.store(bit, Ordering::Release);
-                    ctrl.phase.store(ChunkCtrl::STRIPED, Ordering::Release);
+                    ctrl.enable_stripe(bit, self.stripe_word(stripe_idx, chunk));
                     fence(Ordering::SeqCst);
                     // Paired with the fence in drain_chunk. Either eviction sees
                     // STRIPED or the promoter sees that eviction cleared PUBLISHED.
@@ -863,7 +894,9 @@ impl CallerPins {
         }
     }
 
-    /// Number of distinct chunks currently held by at least one live caller slice.
+    /// Counts distinct chunks with live caller slices. A slice that stays live throughout
+    /// the call always counts toward its chunk. The scan samples each stripe at a different
+    /// instant, so it can miss a handoff between stripes.
     #[expect(
         clippy::cast_possible_truncation,
         reason = "The tier limits chunk indices and counts to u32."
@@ -872,17 +905,7 @@ impl CallerPins {
         (0..self.ctrls.len() as u32)
             .map(ChunkId::new)
             .filter(|&chunk| {
-                let ctrl = &self.ctrls[chunk.index() as usize];
-                let owners = ctrl.token_owners.load(Ordering::Acquire);
-                if owners & UNSTRIPED_OWNER != 0 {
-                    return true;
-                }
-                // The striped owner holds its token from before the first stripe opens
-                // until the last stripe drains.
-                if owners & STRIPED_OWNER == 0 {
-                    return false;
-                }
-                (0..Self::STRIPE_COUNT).any(|stripe| {
+                self.ctrls[chunk.index() as usize].is_pinned(|stripe| {
                     let word = self.stripe_word(stripe, chunk).load(Ordering::Acquire);
                     (word & (STRIPE_ENABLED | STRIPE_DRAINING)) != 0
                         && (word & STRIPE_COUNT_MASK) > 0

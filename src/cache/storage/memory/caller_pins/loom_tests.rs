@@ -304,7 +304,16 @@ fn loom_caller_pins_concurrent_promotions_donate_single_shared_hold() {
 
 #[test]
 fn loom_caller_pins_second_stripe_join_races_eviction_drain() {
-    loom::model(|| {
+    stripe_join_races_eviction_drain(1);
+}
+
+#[test]
+fn loom_caller_pins_enabled_stripe_join_races_eviction_drain() {
+    stripe_join_races_eviction_drain(0);
+}
+
+fn stripe_join_races_eviction_drain(join_stripe: usize) {
+    loom::model(move || {
         let pins = Arc::new(CallerPins::new(2));
         pins.warm_for_test(ChunkId::new(0));
         let published = Arc::new(AtomicBool::new(true));
@@ -344,7 +353,7 @@ fn loom_caller_pins_second_stripe_join_races_eviction_drain() {
         match pins.try_promote_or_join(
             ChunkId::new(0),
             block(1),
-            1,
+            join_stripe,
             |_, _| published.load(LoomOrdering::Acquire),
             |_| {},
             |_| {
@@ -627,6 +636,97 @@ fn loom_caller_pins_second_stripe_join_races_idle_reclaim() {
         }
         assert_eq!(pins.pinned_chunks(), 0);
         assert_eq!(table_holds.load(LoomOrdering::Acquire), 0);
+        assert_eq!(pins.free_tokens.load(Ordering::Acquire), pins.limit());
+    });
+}
+
+/// The caller owns one hold on stripe 0.
+fn striped_on_first_stripe(chunk: ChunkId) -> Arc<CallerPins> {
+    let pins = Arc::new(CallerPins::new(2));
+    pins.warm_for_test(chunk);
+    let promoted =
+        pins.try_promote_or_join(chunk, block(1), 0, |_, _| true, |_| {}, |_| unreachable!());
+    assert!(matches!(
+        promoted,
+        PromoteOutcome::AdoptedAndStriped { stripe: 0 }
+    ));
+    pins
+}
+
+/// The caller owns one hold on stripe 1.
+fn join_second_stripe(pins: &CallerPins, chunk: ChunkId) {
+    let joined = pins.try_promote_or_join(
+        chunk,
+        block(1),
+        1,
+        |_, _| true,
+        |_| unreachable!(),
+        |_| unreachable!(),
+    );
+    assert!(matches!(
+        joined,
+        PromoteOutcome::JoinedExisting { stripe: 1 }
+    ));
+}
+
+#[test]
+fn loom_caller_pins_two_joiners_open_the_same_stripe() {
+    loom::model(|| {
+        let chunk = ChunkId::new(0);
+        let pins = striped_on_first_stripe(chunk);
+        let other = {
+            let pins = Arc::clone(&pins);
+            thread::spawn(move || join_second_stripe(&pins, chunk))
+        };
+        join_second_stripe(&pins, chunk);
+        other.join().unwrap();
+
+        for stripe in [0, 1, 1] {
+            pins.release_striped(stripe, chunk, |_| unreachable!());
+        }
+        assert_eq!(pins.pinned_chunks(), 0);
+        pins.drain_chunk(chunk, |_| {});
+        assert_eq!(pins.free_tokens.load(Ordering::Acquire), pins.limit());
+    });
+}
+
+#[test]
+fn loom_caller_pins_scan_counts_a_handoff_to_a_newly_enabled_stripe() {
+    loom::model(|| {
+        let chunk = ChunkId::new(0);
+        let pins = striped_on_first_stripe(chunk);
+        let reader = {
+            let pins = Arc::clone(&pins);
+            thread::spawn(move || {
+                // The reader takes the new stripe before it releases the old one.
+                let fast = pins.try_acquire_striped_on(
+                    1,
+                    chunk,
+                    block(1),
+                    |_, _| true,
+                    |_| unreachable!(),
+                );
+                match fast {
+                    Some(new) => {
+                        pins.release_striped(0, chunk, |_| unreachable!());
+                        new
+                    }
+                    None => 0,
+                }
+            })
+        };
+        let scan = {
+            let pins = Arc::clone(&pins);
+            thread::spawn(move || assert_eq!(pins.pinned_chunks(), 1))
+        };
+        join_second_stripe(&pins, chunk);
+        scan.join().unwrap();
+
+        for stripe in [reader.join().unwrap(), 1] {
+            pins.release_striped(stripe, chunk, |_| unreachable!());
+        }
+        assert_eq!(pins.pinned_chunks(), 0);
+        pins.drain_chunk(chunk, |_| {});
         assert_eq!(pins.free_tokens.load(Ordering::Acquire), pins.limit());
     });
 }
