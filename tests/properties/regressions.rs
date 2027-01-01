@@ -298,6 +298,7 @@ fn a_stopped_writer_counts_only_live_queued_victims() {
     use std::sync::mpsc;
     use std::time::Duration;
 
+    use t4::CacheMode;
     use t4::ObjectVersion;
     use t4::policy::Admit;
     use t4::policy::BlockKey;
@@ -308,6 +309,13 @@ fn a_stopped_writer_counts_only_live_queued_victims() {
     use t4::policy::MemoryVictim;
     use t4::policy::PlacementPolicy;
     use t4::policy::Tier;
+
+    #[derive(Clone, Copy)]
+    enum Mode {
+        Local,
+        Shared,
+        Takeover,
+    }
 
     struct PausedWriter {
         clock: ClockPolicy,
@@ -346,16 +354,24 @@ fn a_stopped_writer_counts_only_live_queued_victims() {
         }
     }
 
-    for retire in [false, true] {
+    let check = |mode: Mode, slots: u32, retired: u8| {
         let dir = tempfile::tempdir().unwrap();
-        let source = SingleObjectSource::new(ObjectContent::new(1, 17));
+        let builder = || {
+            let source = SingleObjectSource::new(ObjectContent::new(1, 17));
+            let builder = RemoteCache::builder(source)
+                .with_memory_capacity(u64::from(slots) * BLOCK_SIZE)
+                .with_disk_file(dir.path().join("cache"), 2 * BLOCK_SIZE)
+                .with_direct_io(false)
+                .with_queue_depth(slots);
+            match mode {
+                Mode::Local => builder,
+                Mode::Shared | Mode::Takeover => builder.with_multiprocess_sharing(),
+            }
+        };
+        let former = matches!(mode, Mode::Takeover).then(|| builder().build().unwrap());
         let (entered, ready) = mpsc::channel();
         let (release, wait) = mpsc::channel();
-        let cache = RemoteCache::builder(source)
-            .with_memory_capacity(BLOCK_SIZE)
-            .with_disk_file(dir.path().join("cache"), 2 * BLOCK_SIZE)
-            .with_direct_io(false)
-            .with_queue_depth(1)
+        let cache = builder()
             .with_placement_policy(move |sizes| PausedWriter {
                 clock: ClockPolicy::new(sizes.memory_chunks(), sizes.disk_chunks()),
                 entered,
@@ -363,21 +379,64 @@ fn a_stopped_writer_counts_only_live_queued_victims() {
             })
             .build()
             .unwrap();
+        if let Some(owner) = former {
+            assert_eq!(cache.stats().mode(), CacheMode::SharedClient);
+            block_on(owner.shutdown()).unwrap();
+            drop(owner);
+            for _ in 0..2 {
+                block_on(cache.known_size("disk", &ObjectVersion::Immutable));
+            }
+            assert_eq!(cache.stats().mode(), CacheMode::SharedOwner);
+        }
+        let client = matches!(mode, Mode::Shared).then(|| builder().build().unwrap());
         block_on(cache.open("disk", "v1", 17).read(0..17, None)).unwrap();
         ready.recv_timeout(TIMEOUT).unwrap();
-        for path in ["victim", "pressure"] {
-            block_on(cache.admit_committed(path, "v1", [Bytes::from_static(b"x")]));
+        // Fill every slot, then queue each victim behind the paused writer.
+        for index in 0..2 * slots {
+            block_on(cache.admit_committed(
+                format!("file-{index}"),
+                "v1",
+                [Bytes::from_static(b"x")],
+            ));
         }
-        assert_eq!(cache.stats().memory_used_bytes(), BLOCK_SIZE);
+        assert_eq!(
+            cache.stats().memory_used_bytes(),
+            u64::from(slots) * BLOCK_SIZE
+        );
         assert_eq!(cache.stats().evicted_blocks(), 0);
-        if retire {
-            block_on(cache.admit_committed("victim", ObjectVersion::Uncached, []));
+        let mut live = u64::from(slots);
+        for index in 0..slots {
+            if retired & (1 << index) != 0 {
+                let actor = client.as_ref().unwrap_or(&cache);
+                block_on(actor.admit_committed(
+                    format!("file-{index}"),
+                    ObjectVersion::Uncached,
+                    [],
+                ));
+                live -= 1;
+            }
+        }
+        assert_eq!(cache.stats().memory_used_bytes(), live * BLOCK_SIZE);
+        assert_eq!(cache.stats().evicted_blocks(), 0);
+        if let Some(client) = client {
+            assert_eq!(client.stats().evicted_blocks(), 0);
+            block_on(client.shutdown()).unwrap();
         }
         release.send(()).unwrap();
         assert!(block_on(cache.shutdown()).is_err());
         assert_eq!(cache.stats().memory_used_bytes(), 0);
-        assert_eq!(cache.stats().evicted_blocks(), u64::from(!retire));
-    }
+        assert_eq!(cache.stats().evicted_blocks(), live);
+    };
+
+    check(Mode::Local, 1, 0);
+    check(Mode::Local, 1, 1);
+    check(Mode::Shared, 3, 5);
+    check(Mode::Takeover, 2, 1);
+    arbtest::arbtest(|u| {
+        let mode = *u.choose(&[Mode::Local, Mode::Shared, Mode::Takeover])?;
+        check(mode, u.int_in_range(1..=4)?, u.arbitrary()?);
+        Ok(())
+    });
 }
 
 #[cfg(feature = "object-store")]

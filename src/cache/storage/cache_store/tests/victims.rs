@@ -214,10 +214,14 @@ impl ObjectCache {
         let disk = CacheFiles::in_memory(NonZeroU32::new(8).unwrap(), NonZeroU32::MIN, 1).unwrap();
         let policy = Arc::new(TestPolicy::new());
         policy.set_admit(admit);
-        let cache = Self::new(
+        let cache = Self::open(
             NonZeroU32::new(2).unwrap(),
-            disk,
+            Some(disk),
             Arc::clone(&policy) as Arc<dyn PlacementPolicy>,
+            Some(NonZeroUsize::MIN),
+            Clock::default(),
+            #[cfg(feature = "simulation")]
+            None,
         )
         .unwrap();
         (cache, policy)
@@ -283,11 +287,12 @@ fn a_rejected_demotion_discards_the_retired_source_under_the_log_lock() {
     });
 }
 
-#[test]
-fn only_a_live_demotion_counts_as_an_eviction() {
-    use crate::io::sync::thread;
+struct EvictionTrace;
 
-    TestSchedule::check(|| {
+impl EvictionTrace {
+    fn race_demotion() {
+        use crate::io::sync::thread;
+
         let (cache, policy) = ObjectCache::with_unlogged_disk(Admit::Memory);
         let file = cache.resolve(b"a", Some("v1"), 64).unwrap();
         read_through(&cache, &file, &[7; 64], 0..64);
@@ -302,7 +307,102 @@ fn only_a_live_demotion_counts_as_an_eviction() {
         tiers.retire_versions_locked(&[block.file_version()], tiers.changes_lock());
         assert_eq!(cache.stats().evicted_blocks(), u64::from(published));
         assert!(cache.check_at_rest().unwrap().is_empty());
-    });
+    }
+
+    // Each new path displaces its predecessor. Only the log can keep the
+    // previous disk block live. Each memory admission leaves before the next step.
+    fn run(logged: bool, steps: &[u8]) {
+        let (cache, policy) = if logged {
+            TruncationFixture::new(1)
+                .with_one_path()
+                .open_drives(&["cache"])
+        } else {
+            ObjectCache::with_unlogged_disk(Admit::Memory)
+        };
+        let tiers = cache.tiers();
+        let mut disk_full = false;
+        let mut evictions = 0;
+        for (index, &step) in steps.iter().enumerate() {
+            let path = format!("file-{index}");
+            let file = cache.resolve(path.as_bytes(), Some("v1"), 64).unwrap();
+            disk_full &= logged;
+            let direct = step % 3 == 0;
+            let spill = step % 3 == 1;
+            let retire = step & 4 != 0;
+            let replace = step & 8 != 0;
+            policy.set_admit(if direct { Admit::Disk } else { Admit::Memory });
+            read_through(&cache, &file, &[step; 64], 0..64);
+            let block = key(&file, 0);
+            if !direct {
+                let chunk = policy.pick_memory_victims(1)[0].chunk();
+                let victim = tiers.memory_placement().victim(chunk, block);
+                if retire {
+                    tiers.forget_before_scan(block);
+                } else {
+                    evictions += 1;
+                }
+                if spill {
+                    block_on(
+                        tiers.write_disk_batch(vec![disk_writer::PendingWrite::Victim(victim)]),
+                    );
+                } else {
+                    victim.evict();
+                }
+                // An abandoned queue entry must not count the same source again.
+                tiers.memory_placement().victim(chunk, block).evict();
+            }
+            if direct || (spill && !retire) {
+                disk_chunk(&cache, &file, 0);
+                evictions += u64::from(disk_full);
+                disk_full = true;
+                if direct && retire {
+                    if logged || !replace {
+                        cache.forget_path(path.as_bytes(), PathRetirement::All);
+                    } else {
+                        // Replacement wins the race with the scan on a logless tier.
+                        tiers.forget_before_scan(block);
+                        drop(tiers.allocate_disk().unwrap());
+                    }
+                    disk_full = false;
+                } else if replace {
+                    drop(tiers.allocate_disk().unwrap());
+                    evictions += 1;
+                    disk_full = false;
+                }
+            }
+            assert_eq!(
+                cache.stats().evicted_blocks(),
+                evictions,
+                "logged={logged} step={index} {steps:?}"
+            );
+            assert_eq!(cache.check_at_rest().unwrap().len(), usize::from(disk_full));
+        }
+    }
+}
+
+#[test]
+fn only_a_live_demotion_counts_as_an_eviction() {
+    TestSchedule::check(EvictionTrace::race_demotion);
+}
+
+#[test]
+fn live_eviction_conservation() {
+    use arbtest::arbitrary::Unstructured;
+
+    let check = |u: &mut Unstructured<'_>| {
+        let seed = u.arbitrary()?;
+        let steps: [u8; 12] = u.arbitrary()?;
+        TestSchedule::fuzzed(seed, EvictionTrace::race_demotion);
+        TestSchedule::fuzzed(seed, move || {
+            for logged in [false, true] {
+                EvictionTrace::run(logged, &steps);
+            }
+        });
+        Ok(())
+    };
+    // Replay the retirement windows for demotion, memory cleanup, and disk replacement.
+    arbtest::arbtest(check).seed(0x8d22_d20c_0001_0000);
+    arbtest::arbtest(check);
 }
 
 #[test]
