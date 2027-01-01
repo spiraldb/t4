@@ -139,6 +139,17 @@ impl EvictionQueue {
     fn clear(&mut self) {
         self.entries.clear();
         self.bytes.clear();
+        self.shrink_excess(0, 0);
+    }
+
+    fn shrink_excess(&mut self, pre_bytes: usize, entry_limit: usize) {
+        // The next cycle needs room for stale keys too. A smaller cycle releases a past spike.
+        if self.bytes.capacity() > pre_bytes.saturating_mul(2).max(Self::COMPACT_BYTES_FLOOR) {
+            self.bytes
+                .shrink_to(pre_bytes.max(Self::COMPACT_BYTES_FLOOR));
+        }
+        self.entries
+            .shrink_to(entry_limit.saturating_mul(2).max(64));
     }
 
     fn reserve(&mut self, additional: usize) {
@@ -169,44 +180,67 @@ impl EvictionQueue {
         let (fifo_gen, start, len) = self.entries.pop_front()?;
         let out = visit(fifo_gen, &self.bytes[start..start + len]);
         if self.entries.is_empty() {
-            self.bytes.clear();
+            self.clear();
         }
         Some(out)
     }
 
-    fn compact_if_needed(
-        &mut self,
-        entry_limit: usize,
-        mut is_live: impl FnMut(u64, &[u8]) -> bool,
-    ) {
-        let dead_prefix = self
-            .entries
-            .front()
-            .map_or(self.bytes.len(), |&(_, start, _)| start);
-        let too_many_entries = self.entries.len() > entry_limit;
-        let too_much_dead_bytes =
-            self.bytes.len() > Self::COMPACT_BYTES_FLOOR && dead_prefix >= self.bytes.len() / 2;
-        if !too_many_entries {
-            if too_much_dead_bytes && dead_prefix > 0 {
-                self.bytes.drain(..dead_prefix);
-                for (_, start, _) in &mut self.entries {
-                    *start -= dead_prefix;
-                }
+    fn compact_if_needed(&mut self, entry_limit: usize, is_live: impl FnMut(u64, &[u8]) -> bool) {
+        let pre_bytes = self.bytes.len();
+        if self.entries.len() > entry_limit {
+            self.compact_live(is_live);
+            if self.entries.is_empty() {
+                self.clear();
+                return;
             }
-            return;
-        }
-        let mut next_entries = VecDeque::with_capacity(self.entries.len().min(entry_limit));
-        let mut next_bytes = Vec::with_capacity(self.bytes.len().saturating_sub(dead_prefix));
-        for (fifo_gen, start, len) in self.entries.drain(..) {
-            let key = &self.bytes[start..start + len];
-            if is_live(fifo_gen, key) {
-                let next_start = next_bytes.len();
-                next_bytes.extend_from_slice(key);
-                next_entries.push_back((fifo_gen, next_start, len));
+        } else {
+            let dead_prefix = self
+                .entries
+                .front()
+                .map_or(pre_bytes, |&(_, start, _)| start);
+            if pre_bytes <= Self::COMPACT_BYTES_FLOOR || dead_prefix < pre_bytes / 2 {
+                return;
+            }
+            self.bytes.drain(..dead_prefix);
+            for (_, start, _) in &mut self.entries {
+                *start -= dead_prefix;
             }
         }
-        self.entries = next_entries;
-        self.bytes = next_bytes;
+        self.shrink_excess(pre_bytes, entry_limit);
+    }
+
+    fn compact_live(&mut self, mut is_live: impl FnMut(u64, &[u8]) -> bool) {
+        // The byte cursor never passes the next unread key. Only the gap between the packed
+        // prefix and the unread suffix can hold stale offsets. Drop removes it even if is_live panics.
+        struct Gap<'a> {
+            entries: &'a mut VecDeque<(u64, usize, usize)>,
+            kept: usize,
+            scanned: usize,
+        }
+
+        impl Drop for Gap<'_> {
+            fn drop(&mut self) {
+                self.entries.drain(self.kept..self.scanned);
+            }
+        }
+
+        let mut gap = Gap {
+            entries: &mut self.entries,
+            kept: 0,
+            scanned: 0,
+        };
+        let mut write_pos = 0;
+        while gap.scanned < gap.entries.len() {
+            let (generation, start, len) = gap.entries[gap.scanned];
+            if is_live(generation, &self.bytes[start..start + len]) {
+                self.bytes.copy_within(start..start + len, write_pos);
+                gap.entries[gap.kept] = (generation, write_pos, len);
+                gap.kept += 1;
+                write_pos += len;
+            }
+            gap.scanned += 1;
+        }
+        self.bytes.truncate(write_pos);
     }
 }
 
@@ -493,6 +527,9 @@ impl<V, I: SlotIndex<V>> BoundedPathMap<V, I> {
             })
             .map(|(_, slot)| {
                 state.live -= 1;
+                if state.live == 0 {
+                    state.queue.clear();
+                }
                 self.live.store(state.live, Ordering::Relaxed);
                 slot.value
             });
@@ -727,13 +764,15 @@ mod tests {
         TestSchedule::once(|| {
             let map = ObservedPathMap::new_observed(NonZeroUsize::new(4).unwrap());
 
-            // Repeatedly insert and remove the same key: queue stays <= max(16, 2 * cap).
+            map.insert(b"pin", 0);
             for step in 0..200u64 {
                 map.insert(b"churn", step);
                 assert_eq!(map.remove(b"churn").map(|entry| entry.value), Some(step));
                 assert!(map.queue_len() <= 16, "queue_len={}", map.queue_len());
             }
+            map.remove(b"pin");
             assert_eq!(map.len(), 0);
+            assert_eq!(map.queue_len(), 0);
 
             // Re-inserting `a` after removal gives it a fresh generation so stale queue slots
             // never evict the re-inserted `a` ahead of older `b`.
@@ -845,6 +884,198 @@ mod tests {
             map.retain(|_, _| false);
             assert_eq!(map.len(), 0);
         });
+    }
+
+    #[test]
+    fn pinned_front_keeps_room_for_the_next_churn_cycle() {
+        let mut queue = EvictionQueue::new();
+        let entry_limit = 2 * 1024;
+        let key = [1; 64];
+        queue.push_back(0, &key);
+        for cycle in 0..4 {
+            // After warmup, neither buffer needs to grow before the next compaction.
+            if cycle > 0 {
+                assert!(queue.entries.capacity() > entry_limit);
+                assert!(queue.bytes.capacity() >= (entry_limit + 1) * key.len());
+            }
+            for generation in 1..=entry_limit {
+                queue.push_back(generation as u64, &key);
+            }
+            queue.compact_if_needed(entry_limit, |generation, _| generation == 0);
+            assert_eq!(queue.len(), 1);
+            assert_eq!(queue.front(), (0, key.as_slice()));
+            assert!(queue.bytes.capacity() <= 2 * (entry_limit + 1) * key.len());
+            assert!(queue.entries.capacity() <= 2 * entry_limit);
+        }
+    }
+
+    #[test]
+    fn pinned_front_releases_excess_capacity_after_a_spike() {
+        arbtest::arbtest(|u| {
+            let capacity = u.int_in_range(17..=32)?;
+            let spike_len = EvictionQueue::COMPACT_BYTES_FLOOR + u.int_in_range(1..=4096)?;
+            TestSchedule::once(move || {
+                let map = ObservedPathMap::new_observed(NonZeroUsize::new(capacity).unwrap());
+                let entry_limit = 2 * map.capacity().get();
+                map.insert(b"pin", ());
+                let large = vec![7; spike_len];
+                map.lock_state().queue.reserve(2 * entry_limit);
+                for _ in map.queue_len()..entry_limit {
+                    map.insert(&large, ());
+                    map.remove(&large);
+                }
+                map.insert(b"last", ());
+                {
+                    let state = map.lock_state();
+                    let queue = &state.queue;
+                    assert_eq!(queue.bytes, b"pinlast");
+                    assert!(queue.bytes.capacity() >= large.len() * (entry_limit - 1));
+                    assert!(
+                        queue.bytes.capacity()
+                            <= 2 * (large.len() * (entry_limit - 1) + b"pinlast".len())
+                    );
+                    assert!(queue.entries.capacity() <= 2 * entry_limit);
+                }
+                map.remove(b"last");
+                for _ in map.queue_len()..=entry_limit {
+                    map.insert(b"small", ());
+                    map.remove(b"small");
+                }
+                assert!(
+                    map.lock_state().queue.bytes.capacity() <= EvictionQueue::COMPACT_BYTES_FLOOR
+                );
+                map.insert(&large, ());
+                map.remove(&large);
+                assert!(map.remove_if(b"pin", |_| true).is_some());
+                let state = map.lock_state();
+                assert_eq!(state.queue.len(), 0);
+                assert_eq!(state.queue.bytes_len(), 0);
+                assert!(state.queue.bytes.capacity() <= EvictionQueue::COMPACT_BYTES_FLOOR);
+                assert!(state.queue.entries.capacity() <= 64);
+            });
+            Ok(())
+        })
+        .budget_ms(if cfg!(miri) { 5 } else { 100 });
+    }
+
+    #[test]
+    fn interrupted_compaction_preserves_survivors_and_unvisited_keys() {
+        let mut queue = EvictionQueue::new();
+        for generation in 0..6 {
+            queue.push_back(generation, &generation.to_le_bytes());
+        }
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            queue.compact_if_needed(2, |generation, _| {
+                assert_ne!(generation, 4);
+                generation % 2 == 1
+            });
+        }));
+        assert!(result.is_err());
+        for generation in [1u64, 3, 4, 5] {
+            assert_eq!(
+                queue.front(),
+                (generation, generation.to_le_bytes().as_slice())
+            );
+            queue.pop_front_with(|_, _| ());
+        }
+        assert_eq!(queue.len(), 0);
+    }
+
+    #[test]
+    fn eviction_queue_matches_owned_keys() {
+        arbtest::arbtest(|u| {
+            let mut queue = EvictionQueue::new();
+            let mut model = VecDeque::<(u64, Vec<u8>)>::new();
+            for (op, arg, byte) in u.arbitrary::<[(u8, u8, u8); 128]>()? {
+                let pre_bytes = queue.bytes_len();
+                let mut max_bytes = queue.bytes.capacity();
+                let mut max_entries = queue.entries.capacity();
+                let live = |generation: u64, key: &[u8]| {
+                    let first = u64::from(key.first().copied().unwrap_or(0));
+                    (generation ^ first) & u64::from(byte % 8) == 0
+                };
+                match op % 16 {
+                    0 => {
+                        queue.clear();
+                        model.clear();
+                    }
+                    1..=3 => {
+                        let actual =
+                            queue.pop_front_with(|generation, key| (generation, key.to_vec()));
+                        assert_eq!(actual, model.pop_front());
+                    }
+                    4..=6 if !model.is_empty() => {
+                        max_bytes = max_bytes.max(2 * (pre_bytes + model[0].1.len()));
+                        queue.rotate_front();
+                        model.rotate_left(1);
+                    }
+                    7..=9 => {
+                        let limit = usize::from(arg % 8);
+                        queue.compact_if_needed(limit, live);
+                        if model.len() > limit || queue.bytes_len() < pre_bytes {
+                            max_bytes = 2 * pre_bytes;
+                            max_entries = 2 * limit;
+                        }
+                        if model.len() > limit {
+                            model.retain(|(generation, key)| live(*generation, key));
+                            let bytes: usize = model.iter().map(|(_, key)| key.len()).sum();
+                            assert_eq!(queue.bytes_len(), bytes);
+                        }
+                    }
+                    10 if !model.is_empty() => {
+                        let stop = usize::from(arg) % model.len();
+                        let mut visited = 0;
+                        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            queue.compact_if_needed(0, |generation, key| {
+                                if visited == stop {
+                                    std::panic::resume_unwind(Box::new(stop));
+                                }
+                                visited += 1;
+                                live(generation, key)
+                            });
+                        }));
+                        assert_eq!(result.unwrap_err().downcast_ref::<usize>(), Some(&stop));
+                        let unread = model.split_off(stop);
+                        model.retain(|(generation, key)| live(*generation, key));
+                        model.extend(unread);
+                    }
+                    _ => {
+                        let generation = u64::from(arg).wrapping_sub(1);
+                        let len = match byte % 16 {
+                            0 => 0,
+                            1 => EvictionQueue::COMPACT_BYTES_FLOOR + 1,
+                            _ => usize::from(byte),
+                        };
+                        let key = vec![byte; len];
+                        max_bytes = max_bytes.max(2 * (pre_bytes + len));
+                        max_entries = max_entries.max(2 * (model.len() + 1));
+                        queue.push_back(generation, &key);
+                        model.push_back((generation, key));
+                    }
+                }
+                if model.is_empty() {
+                    assert_eq!(queue.bytes_len(), 0);
+                    max_bytes = 0;
+                    max_entries = 0;
+                }
+                assert!(
+                    queue.bytes.capacity() <= max_bytes.max(EvictionQueue::COMPACT_BYTES_FLOOR)
+                );
+                assert!(queue.entries.capacity() <= max_entries.max(64));
+                assert_eq!(queue.len(), model.len());
+                let mut end = 0;
+                for (&(generation, start, len), (expected, key)) in queue.entries.iter().zip(&model)
+                {
+                    assert!(start >= end);
+                    end = start + len;
+                    assert_eq!(generation, *expected);
+                    assert_eq!(&queue.bytes[start..end], key);
+                }
+            }
+            Ok(())
+        })
+        .size_min(3 * 128)
+        .budget_ms(if cfg!(miri) { 5 } else { 100 });
     }
 
     #[test]
