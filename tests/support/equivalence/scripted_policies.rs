@@ -63,9 +63,18 @@ impl CacheCounters {
         snapshot: impl FnOnce() -> CacheStats,
         policy: Option<&PickableChunks>,
     ) {
-        // Sample admissions before the counters and picks after them. Disk writes can still finish.
-        let versions = policy.map(|policy| policy.versions.lock().unwrap());
-        let stats = snapshot();
+        let stats = match policy {
+            Some(policy) => policy.check_evictions(snapshot, &self.last_evicted),
+            None => {
+                let stats = snapshot();
+                let evicted = stats.evicted_blocks();
+                assert!(
+                    evicted >= self.last_evicted.swap(evicted, Ordering::Relaxed),
+                    "{stats:?}"
+                );
+                stats
+            }
+        };
         assert_eq!(
             stats.remote_gets(),
             self.gets.load(Ordering::Relaxed),
@@ -76,21 +85,6 @@ impl CacheCounters {
             self.bytes.load(Ordering::Relaxed),
             "{stats:?}"
         );
-        let evicted = stats.evicted_blocks();
-        assert!(
-            evicted >= self.last_evicted.swap(evicted, Ordering::Relaxed),
-            "{stats:?}"
-        );
-        if let (Some(policy), Some(versions)) = (policy, versions) {
-            fence(Ordering::SeqCst);
-            let minimum: u64 = versions.values().map(|v| v.minimum_evictions(stats)).sum();
-            // A stale selection or a returned victim costs no eviction.
-            let picks = policy.picks.load(Ordering::Acquire);
-            assert!(
-                (minimum..=picks).contains(&evicted),
-                "expected {minimum}..={picks} evictions, got {stats:?}"
-            );
-        }
     }
 }
 
@@ -112,6 +106,37 @@ struct VersionAdmissions {
 }
 
 impl VersionAdmissions {
+    fn disk_len(&self) -> usize {
+        self.disk.len()
+    }
+
+    fn single_pass_admissions(&self) -> u64 {
+        assert!(self.disk_reads.is_empty());
+        (self.memory.len() + self.disk.len()) as u64
+    }
+
+    fn record_disk_hit(&mut self, index: u32) {
+        self.disk_reads.insert(index);
+    }
+
+    fn record_admit(&mut self, tier: Tier, index: u32) -> bool {
+        match tier {
+            Tier::Memory => {
+                self.memory.insert(index);
+                false
+            }
+            Tier::Disk => {
+                // Only a later disk admission proves that the block left memory.
+                // A disk read can race this callback and promote the block first.
+                if self.memory.contains(&index) && !self.disk_reads.contains(&index) {
+                    self.left_memory.insert(index);
+                }
+                self.disk.insert(index);
+                true
+            }
+        }
+    }
+
     fn minimum_evictions(&self, stats: CacheStats) -> u64 {
         let memory =
             (self.memory.len() as u64).saturating_sub(stats.memory_capacity_bytes() / BLOCK_SIZE);
@@ -141,11 +166,11 @@ impl PickableChunks {
             .wait_timeout_while(
                 self.versions.lock().unwrap(),
                 std::time::Duration::from_secs(5),
-                |versions| !versions.values().any(|v| v.disk.len() >= count),
+                |versions| !versions.values().any(|v| v.disk_len() >= count),
             )
             .unwrap();
         assert!(
-            versions.values().any(|v| v.disk.len() >= count),
+            versions.values().any(|v| v.disk_len() >= count),
             "expected {count} disk admissions"
         );
     }
@@ -154,8 +179,7 @@ impl PickableChunks {
         let versions = self.versions.lock().unwrap();
         assert_eq!(versions.len(), 1);
         let version = versions.values().next().unwrap();
-        assert!(version.disk_reads.is_empty());
-        let admissions = (version.memory.len() + version.disk.len()) as u64;
+        let admissions = version.single_pass_admissions();
         let resident = (stats.memory_used_bytes() + stats.disk_used_bytes()) / BLOCK_SIZE;
         assert!(stats.evicted_blocks() > 0, "{stats:?}");
         assert_eq!(stats.evicted_blocks() + resident, admissions, "{stats:?}");
@@ -167,10 +191,60 @@ impl PickableChunks {
 }
 
 impl PickableChunks {
+    pub(super) fn check_evictions(
+        &self,
+        snapshot: impl FnOnce() -> CacheStats,
+        last_evicted: &AtomicU64,
+    ) -> CacheStats {
+        // Sample admissions before the counters and picks after them. Disk writes can still finish.
+        let versions = self.versions.lock().unwrap();
+        let stats = snapshot();
+        let evicted = stats.evicted_blocks();
+        assert!(
+            evicted >= last_evicted.swap(evicted, Ordering::Relaxed),
+            "{stats:?}"
+        );
+        fence(Ordering::SeqCst);
+        let minimum: u64 = versions.values().map(|v| v.minimum_evictions(stats)).sum();
+        // A stale selection or a returned victim costs no eviction.
+        let picks = self.picks.load(Ordering::Acquire);
+        assert!(
+            (minimum..=picks).contains(&evicted),
+            "expected {minimum}..={picks} evictions, got {stats:?}"
+        );
+        stats
+    }
+
     pub(super) fn of(&self, tier: Tier) -> MutexGuard<'_, BTreeSet<u32>> {
         match tier {
             Tier::Memory => self.memory.lock().unwrap(),
             Tier::Disk => self.disk.lock().unwrap(),
+        }
+    }
+
+    pub(super) fn record_picks(&self, wanted: usize) {
+        self.picks.fetch_add(wanted as u64, Ordering::Release);
+    }
+
+    pub(super) fn record_disk_hit(&self, block: BlockKey) {
+        self.versions
+            .lock()
+            .unwrap()
+            .entry(block.file_version())
+            .or_default()
+            .record_disk_hit(block.index());
+    }
+
+    pub(super) fn record_kept_read(&self) {
+        self.kept_reads.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(super) fn record_admit(&self, tier: Tier, chunk: ChunkId, block: BlockKey) {
+        self.of(tier).insert(chunk.index());
+        let mut versions = self.versions.lock().unwrap();
+        let version = versions.entry(block.file_version()).or_default();
+        if version.record_admit(tier, block.index()) {
+            self.disk_admitted.notify_all();
         }
     }
 }
@@ -221,9 +295,7 @@ impl ScriptedPolicy {
                 .checked_rem(count)
                 .map_or(0, |extra| 1 + extra),
         };
-        self.pickable
-            .picks
-            .fetch_add(wanted as u64, Ordering::Release);
+        self.pickable.record_picks(wanted);
         (0..wanted)
             .map(|_| {
                 let byte = self.next_byte();
@@ -258,15 +330,7 @@ impl PlacementPolicy for ScriptedPolicy {
 
     fn on_disk_hit(&self, chunk: ChunkId, read: &BlockRead<'_>) -> DiskHit {
         self.heard(Tier::Disk, chunk);
-        let block = read.block();
-        self.pickable
-            .versions
-            .lock()
-            .unwrap()
-            .entry(block.file_version())
-            .or_default()
-            .disk_reads
-            .insert(block.index());
+        self.pickable.record_disk_hit(read.block());
         if self.next_byte().is_multiple_of(2) {
             DiskHit::Stay
         } else {
@@ -277,7 +341,7 @@ impl PlacementPolicy for ScriptedPolicy {
     fn on_remote_read(&self, _read: &BlockRead<'_>) -> Admit {
         let admit = self.next_admit();
         if admit != Admit::Bypass {
-            self.pickable.kept_reads.fetch_add(1, Ordering::Relaxed);
+            self.pickable.record_kept_read();
         }
         admit
     }
@@ -288,24 +352,7 @@ impl PlacementPolicy for ScriptedPolicy {
 
     fn on_admit(&self, tier: Tier, chunk: ChunkId, block: BlockKey) {
         self.heard(tier, chunk);
-        self.pickable.of(tier).insert(chunk.index());
-        let mut versions = self.pickable.versions.lock().unwrap();
-        let version = versions.entry(block.file_version()).or_default();
-        let index = block.index();
-        match tier {
-            Tier::Memory => {
-                version.memory.insert(index);
-            }
-            Tier::Disk => {
-                // Only a later disk admission proves that the block left memory.
-                // A disk read can race this callback and promote the block first.
-                if version.memory.contains(&index) && !version.disk_reads.contains(&index) {
-                    version.left_memory.insert(index);
-                }
-                version.disk.insert(index);
-                self.pickable.disk_admitted.notify_all();
-            }
-        }
+        self.pickable.record_admit(tier, chunk, block);
     }
 
     fn pick_memory_victims(&self, count: usize) -> Vec<MemoryVictim> {
