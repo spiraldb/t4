@@ -207,7 +207,12 @@ impl ChunkId {
 struct CachePath;
 
 impl CachePath {
+    const MAX_LEN: usize = 1024;
     const IMMUTABLE_PREFIX: &[u8] = &[0xff];
+
+    fn is_immutable(key: &[u8]) -> bool {
+        key.starts_with(Self::IMMUTABLE_PREFIX)
+    }
 
     fn encode_immutable(path: impl AsRef<[u8]>) -> Vec<u8> {
         [Self::IMMUTABLE_PREFIX, path.as_ref()].concat()
@@ -217,7 +222,7 @@ impl CachePath {
         if let Some(path) = key.strip_prefix(Self::IMMUTABLE_PREFIX) {
             return Some(path.into());
         }
-        (key.len() < storage::PathTable::MAX_PATH_LEN).then(|| Self::encode_immutable(key).into())
+        (key.len() < Self::MAX_LEN).then(|| Self::encode_immutable(key).into())
     }
 
     fn logical_path(key: &[u8]) -> &[u8] {

@@ -98,6 +98,11 @@ pub(in crate::cache) struct ObjectCache {
     writer: Option<DiskWriter>,
 }
 
+struct WriteAdmission {
+    hint: VersionHint,
+    fresh_version: bool,
+}
+
 /// The index and the two tiers it names: what reads and the disk writer share.
 struct Tiers {
     paths: PathTable,
@@ -737,25 +742,28 @@ impl Tiers {
         path: &[u8],
         e_tag: &str,
         size: u64,
-    ) -> std::result::Result<(FileVersion, VersionHint), UncacheableObject> {
+    ) -> std::result::Result<(FileVersion, WriteAdmission), UncacheableObject> {
         let e_tag = PathTable::cacheable(path, Some(e_tag), size)?;
-        // One lock covers both keys. Otherwise two writers can each retire the
-        // opposite key before either writer publishes its own version.
-        let other = CachePath::opposite_key(path);
+        let prepared = self.paths.opposite_key_if_seen(path);
         let mut changes = self.changes_lock();
-        let tagged = !path.starts_with(CachePath::IMMUTABLE_PREFIX);
-        if tagged {
+        if !CachePath::is_immutable(path) {
             // The log lock excludes other writes and cold reads through publication.
             self.adopt_matching(&mut changes, path, e_tag, size);
         }
-        let (outcome, retired) =
-            self.paths
-                .admit_committed(path, e_tag, size, other.as_deref(), tagged);
-        let resolved = outcome.map(|version| (version, self.paths.write_hint(version)));
+        let (outcome, retired, other) = self.paths.admit_committed(path, e_tag, size, prepared);
+        let resolved = outcome.map(|(version, fresh_version)| {
+            (
+                version,
+                WriteAdmission {
+                    hint: self.paths.write_hint(version),
+                    fresh_version,
+                },
+            )
+        });
         self.retire_committed_locked(
             path,
             other.as_deref(),
-            outcome.ok().map(|v| v.id()),
+            outcome.ok().map(|(v, _)| v.id()),
             retired,
             changes,
         );

@@ -498,23 +498,288 @@ fn provisional_capacity_limits() {
 }
 
 #[test]
+fn at_rest_rejects_missing_path_kinds() {
+    TestSchedule::once(|| {
+        for path in [b"p".as_slice(), b"\xffp"] {
+            let table = PathTable::new();
+            let flag = table.kind_flag(CachePath::is_immutable(path));
+            let (pending, _) = table.stage_read(path, "", 1).unwrap();
+            flag.store(false, Ordering::Relaxed);
+            assert!(table.check_at_rest().is_err());
+            assert!(table.commit_provisional(path, "", pending).0);
+            assert!(table.check_at_rest().is_err());
+            table.clear();
+            table.check_at_rest().unwrap();
+            #[cfg(feature = "object-store")]
+            {
+                table.begin_write_admission(path);
+                flag.store(false, Ordering::Relaxed);
+                assert!(table.check_at_rest().is_err());
+                table.cancel_write_admission(path);
+            }
+        }
+    });
+}
+
+struct AdmissionPair {
+    fast: PathTable,
+    reference: PathTable,
+}
+
+impl AdmissionPair {
+    fn compare<T: std::fmt::Debug + PartialEq>(&self, operation: impl Fn(&PathTable) -> T) -> T {
+        let actual = operation(&self.fast);
+        assert_eq!(actual, operation(&self.reference));
+        actual
+    }
+
+    fn check_state(&self) {
+        self.compare(|table| {
+            table.check_at_rest().unwrap();
+            let mut versions = Vec::new();
+            table
+                .paths
+                .for_each_slot(|_, entry| versions.push((entry.id, 0)));
+            let staged = table.lock_provisional();
+            for slot in staged.entries.values().flatten() {
+                versions.push((slot.entry.id, slot.refs));
+            }
+            versions.sort_unstable();
+            (table.next_id(), table.eviction_pass(), versions)
+        });
+    }
+
+    fn run(&self, paths: &[&[u8]], steps: &[[u8; 3]]) {
+        let mut reads = Vec::new();
+        #[cfg(feature = "object-store")]
+        let mut tickets = Vec::new();
+        let retired = |ids: RetiredVersions| (ids.as_slice().to_vec(), ids.evicted());
+        self.check_state();
+        for &[action, selector, meta] in steps {
+            let index = usize::from(selector);
+            let path = paths[index % paths.len()];
+            let tag = ["", "a", "b"][usize::from(meta) % 3];
+            let size = [0, 1, 64, FileVersion::MAX_SIZE][usize::from(meta >> 6)];
+            match action % 16 {
+                0..=2 => {
+                    if let Ok((version, true)) = self.compare(|t| t.stage_read(path, tag, size)) {
+                        reads.push((path, tag, version));
+                    }
+                }
+                3 | 4 if !reads.is_empty() => {
+                    let (key, tag, version) = reads.swap_remove(index % reads.len());
+                    if action % 16 == 3 {
+                        self.compare(|t| {
+                            let (committed, ids) = t.commit_provisional(key, tag, version);
+                            (committed, retired(ids))
+                        });
+                    } else {
+                        self.compare(|t| t.release_provisional(key, tag, version));
+                    }
+                }
+                #[cfg(feature = "object-store")]
+                5 => tickets.push((path, self.compare(|t| t.begin_write_admission(path)))),
+                #[cfg(feature = "object-store")]
+                6 | 7 if !tickets.is_empty() => {
+                    let (key, ticket) = tickets.swap_remove(index % tickets.len());
+                    if action % 16 == 6 {
+                        self.compare(|t| {
+                            t.replace_for_write(key, tag, size, ticket)
+                                .map(|(version, ids)| (version, retired(ids)))
+                        });
+                    } else {
+                        self.compare(|t| t.cancel_write_admission(key));
+                    }
+                }
+                8 | 9 => {
+                    let scope = match (meta >> 3) % 4 {
+                        0 => PathRetirement::All,
+                        1 => PathRetirement::OnlyETag(tag),
+                        2 => PathRetirement::ExceptETag(tag),
+                        _ => PathRetirement::ExceptVersion { e_tag: tag, size },
+                    };
+                    self.compare(|t| retired(t.forget(path, scope)));
+                }
+                10 => {
+                    self.compare(|t| {
+                        let mut ids = t.clear();
+                        ids.sort_unstable();
+                        ids
+                    });
+                }
+                11 if meta < 64 => {
+                    self.compare(|t| {
+                        t.resume_ids_at(t.next_id().max(FileVersionId::LIMIT - u64::from(meta % 4)))
+                    });
+                }
+                _ => {
+                    let (result, _) = self.compare(|t| {
+                        // None also models a stale negative peek before the first opposite stage.
+                        let prepared = if action < 128 {
+                            t.opposite_key_if_seen(path)
+                        } else {
+                            None
+                        };
+                        let (version, ids, _) = t.admit_committed(path, tag, size, prepared);
+                        (version, retired(ids))
+                    });
+                    if let Err(error) = result {
+                        assert_eq!(error, UncacheableObject::VersionIdsExhausted);
+                    }
+                }
+            }
+            self.check_state();
+        }
+    }
+}
+
+#[test]
+fn admission_matches_unconditional_opposite_retirement() {
+    if TestSchedule::concurrent_only() {
+        return;
+    }
+    arbtest::arbtest(|u| {
+        let capacity = NonZeroUsize::new(u.int_in_range(1..=3)?).unwrap();
+        let paths: [&[u8]; 7] = [
+            b"",
+            b"\xff",
+            b"a",
+            b"\xffa",
+            b"b",
+            b"\xffb",
+            &[b'x'; PathTable::MAX_PATH_LEN],
+        ];
+        let start = u.int_in_range(0..=paths.len() - 1)?;
+        let count = u.int_in_range(0..=paths.len() - start)?;
+        let steps = u.bytes(u.len().clamp(3, 192))?.as_chunks::<3>().0.to_vec();
+        TestSchedule::once(move || {
+            let pair = AdmissionPair {
+                fast: PathTable::with_capacity(capacity),
+                reference: PathTable::with_capacity(capacity),
+            };
+            pair.reference.has_tagged.store(true, Ordering::Relaxed);
+            pair.reference.has_immutable.store(true, Ordering::Relaxed);
+            pair.compare(|t| {
+                t.restore_versions(
+                    count as u64,
+                    paths[start..start + count]
+                        .iter()
+                        .enumerate()
+                        .map(|(i, path)| {
+                            (
+                                *path,
+                                "",
+                                FileVersion::named(FileVersionId::new(i as u64), 1).unwrap(),
+                            )
+                        }),
+                );
+            });
+            pair.run(&paths, &steps);
+        });
+        Ok(())
+    });
+}
+
+#[test]
+fn admission_reuses_adopted_id_and_retires_matching_stage() {
+    TestSchedule::once(|| {
+        let table = PathTable::new();
+        let logged = FileVersion::named(FileVersionId::new(0), 64).unwrap();
+        table.resume_ids_at(1);
+        let (pending, _) = table.stage_read(b"p", "v", 64).unwrap();
+        assert_eq!(table.adopt(b"p", "v", logged), Some((logged, None)));
+        let (hit, retired, opposite) = table.admit_committed(b"p", "v", 64, None);
+        assert_eq!(hit, Ok((logged, false)));
+        assert_eq!(retired.as_slice(), &[pending.id()]);
+        assert!(opposite.is_none());
+        assert_eq!(table.next_id(), 2);
+        let (new, retired, opposite) = table.admit_committed(b"\xffp", "", 64, None);
+        assert!(new.unwrap().1);
+        assert_eq!(retired.as_slice(), &[logged.id()]);
+        assert_eq!(opposite.as_deref(), Some(b"p".as_slice()));
+    });
+}
+
+#[test]
+fn admission_checks_the_opposite_key_even_after_replay_overflow() {
+    TestSchedule::once(|| {
+        let table = PathTable::with_capacity(NonZeroUsize::MIN);
+        let versions = [b"p".as_slice(), b"\xffa", b"\xffq"];
+        table.restore_versions(
+            3,
+            versions.into_iter().enumerate().map(|(i, path)| {
+                (
+                    path,
+                    "",
+                    FileVersion::named(FileVersionId::new(i as u64), 64).unwrap(),
+                )
+            }),
+        );
+        let (admitted, retired, opposite) = table.admit_committed(b"\xffp", "", 64, None);
+        assert!(admitted.unwrap().1);
+        assert!(retired.as_slice().is_empty());
+        assert_eq!(opposite.as_deref(), Some(b"p".as_slice()));
+    });
+}
+
+#[cfg(feature = "object-store")]
+#[test]
+fn first_immutable_admission_fences_an_outstanding_tagged_ticket() {
+    TestSchedule::once(|| {
+        let table = PathTable::new();
+        let ticket = table.begin_write_admission(b"p");
+        table.admit_committed(b"\xffp", "", 64, None).0.unwrap();
+        assert!(table.replace_for_write(b"p", "v", 64, ticket).is_none());
+    });
+}
+
+#[cfg(feature = "shuttle")]
+#[test]
+fn first_opposite_stage_and_commit_share_the_admission_lock() {
+    TestSchedule::check(|| {
+        let table = PathTable::new();
+        thread::scope(|scope| {
+            let reader = scope.spawn(|| table.stage_read(b"\xffp", "", 64).unwrap().0);
+            let writer = scope.spawn(|| table.name(b"\xffp", "", 64).0);
+            let (tagged, _) = table.name(b"p", "v", 64);
+            let staged = reader.join().unwrap();
+            let immutable = writer.join().unwrap();
+            assert_eq!(table.contains_id(tagged.id()), tagged.id() > immutable.id());
+            assert_eq!(
+                table.contains_id(immutable.id()),
+                immutable.id() > tagged.id()
+            );
+            if staged.id() < tagged.id() {
+                assert!(!table.commit_provisional(b"\xffp", "", staged).0);
+            }
+        });
+        table.check_at_rest().unwrap();
+    });
+}
+
+#[test]
 fn tagged_admission_promotes_and_reuses_the_last_id() {
     TestSchedule::once(|| {
         let table = PathTable::new();
         let old = id_of(&table, "p", "v1", 64);
         let (other, _) = table.stage_read(b"p", "v2", 32).unwrap();
+        let prepared = table.opposite_key_if_seen(b"p");
+        assert!(prepared.is_none());
         let (immutable, _) = table.stage_read(b"\xffp", "", 64).unwrap();
         table.resume_ids_at(FileVersionId::LIMIT - 1);
         let (pending, _) = table.stage_read(b"p", "v2", 64).unwrap();
-        let admit_tagged = || table.admit_committed(b"p", "v2", 64, Some(b"\xffp"), true);
-        let (promoted, retired) = admit_tagged();
-        assert_eq!(promoted, Ok(pending));
+        let (promoted, retired, other_key) = table.admit_committed(b"p", "v2", 64, prepared);
+        assert_eq!(other_key.as_deref(), Some(b"\xffp".as_slice()));
+        assert_eq!(promoted, Ok((pending, false)));
         assert_eq!(retired.as_slice(), &[immutable.id(), other.id(), old]);
         assert!(!table.commit_provisional(b"p", "v2", other).0);
         assert!(!table.commit_provisional(b"\xffp", "", immutable).0);
         assert!(!table.commit_provisional(b"p", "v2", pending).0);
-        let (hit, retired) = admit_tagged();
-        assert_eq!(hit, Ok(pending));
+        let prepared = table.opposite_key_if_seen(b"p").unwrap();
+        let allocation = prepared.as_ptr();
+        let (hit, retired, other_key) = table.admit_committed(b"p", "v2", 64, Some(prepared));
+        assert_eq!(other_key.unwrap().as_ptr(), allocation);
+        assert_eq!(hit, Ok((pending, false)));
         assert!(retired.as_slice().is_empty());
         assert_eq!(table.find(b"p", "v2", 64), Some(pending));
         assert_eq!(table.next_id(), FileVersionId::LIMIT);
@@ -526,21 +791,22 @@ fn tagged_admission_promotes_and_reuses_the_last_id() {
 fn committed_replacement_retires_matching_reads_even_at_id_exhaustion() {
     TestSchedule::once(|| {
         let table = PathTable::new();
-        let original = id_of(&table, "p", "v1", 64);
-        let (pending, _) = table.stage_read(b"p", "v2", 64).unwrap();
-        let (new, retired) = table.admit_committed(b"p", "v2", 64, None, false);
-        let new = new.unwrap();
+        let original = table.resolve(b"\xffp", Some("v1"), 64).unwrap().id();
+        let (pending, _) = table.stage_read(b"\xffp", "v2", 64).unwrap();
+        let (new, retired, _) = table.admit_committed(b"\xffp", "v2", 64, None);
+        let (new, fresh) = new.unwrap();
+        assert!(fresh);
         assert!(new.id() > pending.id());
         assert_eq!(retired.as_slice(), &[pending.id(), original]);
-        assert!(!table.commit_provisional(b"p", "v2", pending).0);
+        assert!(!table.commit_provisional(b"\xffp", "v2", pending).0);
 
-        let (other, _) = table.stage_read(b"p", "v3", 64).unwrap();
+        let (other, _) = table.stage_read(b"\xffp", "v3", 64).unwrap();
         table.resume_ids_at(FileVersionId::LIMIT);
-        let (result, retired) = table.admit_committed(b"p", "v2", 64, None, false);
+        let (result, retired, _) = table.admit_committed(b"\xffp", "v2", 64, None);
         assert_eq!(result, Err(UncacheableObject::VersionIdsExhausted));
         assert_eq!(retired.as_slice(), &[other.id(), new.id()]);
-        assert!(table.find(b"p", "v2", 64).is_none());
-        assert!(!table.commit_provisional(b"p", "v3", other).0);
+        assert!(table.find(b"\xffp", "v2", 64).is_none());
+        assert!(!table.commit_provisional(b"\xffp", "v3", other).0);
         table.check_at_rest().unwrap();
     });
 }
@@ -566,7 +832,7 @@ fn mint_id_degrades_gracefully_at_max_file_version_id_without_panicking() {
             table.stage_read(b"overflow", "v1", 64),
             Err(UncacheableObject::VersionIdsExhausted)
         );
-        let (exhausted, retired) = table.admit_committed(b"last", "v2", 64, None, true);
+        let (exhausted, retired, _) = table.admit_committed(b"last", "v2", 64, None);
         assert_eq!(exhausted, Err(UncacheableObject::VersionIdsExhausted));
         assert_eq!(retired.as_slice(), &[last.id()]);
         assert_eq!(table.find(b"last", "v1", 64), None);

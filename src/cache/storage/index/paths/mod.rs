@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::num::NonZeroUsize;
 use std::ops::Deref;
@@ -10,6 +11,7 @@ use std::sync::atomic::AtomicU64 as StdAtomicU64;
 use bbtree::BBTreeMap;
 
 use super::file_version::FileVersion;
+use crate::cache::CachePath;
 use crate::cache::FileVersionId;
 use crate::cache::InsertOrAbort;
 use crate::cache::bounded_path_map::BoundedPathMap;
@@ -110,6 +112,12 @@ pub(in crate::cache) enum UncacheableObject {
     ProvisionalTableFull,
     VersionIdsExhausted,
 }
+
+type CommittedAdmission<'a> = (
+    Result<(FileVersion, bool), UncacheableObject>,
+    RetiredVersions,
+    Option<Cow<'a, [u8]>>,
+);
 
 /// Inline buffer for `FileVersionId`s retired during single-path overwrites so common 0–2 version
 /// retirements allocate nothing on the heap.
@@ -422,6 +430,9 @@ struct ProvisionalEntry {
 struct ProvisionalVersions {
     entries: HashMap<Box<[u8]>, Vec<ProvisionalEntry>>,
     max_paths: usize,
+    // AdmissionTickets hides its keys. Remember every ticket kind, even after it closes.
+    #[cfg(any(test, feature = "__fuzz", feature = "simulation"))]
+    ticket_kinds: [bool; 2],
     #[cfg(feature = "object-store")]
     admissions: AdmissionTickets,
 }
@@ -434,6 +445,8 @@ impl ProvisionalVersions {
         Self {
             entries: HashMap::new(),
             max_paths: max_tracked_paths.saturating_mul(2).max(Self::MIN_CAP),
+            #[cfg(any(test, feature = "__fuzz", feature = "simulation"))]
+            ticket_kinds: [false; 2],
             #[cfg(feature = "object-store")]
             admissions: AdmissionTickets::default(),
         }
@@ -459,6 +472,10 @@ impl ProvisionalVersions {
 
     #[cfg(feature = "object-store")]
     fn begin_write(&mut self, path: &[u8]) -> u64 {
+        #[cfg(any(test, feature = "__fuzz", feature = "simulation"))]
+        {
+            self.ticket_kinds[usize::from(CachePath::is_immutable(path))] = true;
+        }
         self.admissions.begin(path)
     }
 
@@ -656,11 +673,14 @@ pub(in crate::cache) struct PathTable {
     provisional: Mutex<ProvisionalVersions>,
     provisional_paths: AtomicUsize,
     next_id: AtomicU64,
+    // These flags survive eviction and clear. The log can still name an absent key.
+    has_tagged: AtomicBool,
+    has_immutable: AtomicBool,
 }
 
 impl PathTable {
     /// Object stores' limit.
-    pub(in crate::cache) const MAX_PATH_LEN: usize = 1024;
+    pub(in crate::cache) const MAX_PATH_LEN: usize = CachePath::MAX_LEN;
     pub(in crate::cache) const MAX_ETAG_LEN: usize = 1024;
     /// Minimum default tracked path capacity (`65_536`).
     pub(in crate::cache) const DEFAULT_MIN_CAPACITY: usize = 65_536;
@@ -685,6 +705,8 @@ impl PathTable {
             provisional: Mutex::new(ProvisionalVersions::with_capacity(max_paths.get())),
             provisional_paths: AtomicUsize::new(0),
             next_id: AtomicU64::new(0),
+            has_tagged: AtomicBool::new(false),
+            has_immutable: AtomicBool::new(false),
         }
     }
 
@@ -735,6 +757,7 @@ impl PathTable {
         version: FileVersion,
     ) -> Option<(FileVersion, Option<FileVersionId>)> {
         let _provisional = self.lock_provisional();
+        self.note_kind(path);
         match self.paths.mutate(
             path,
             |size, entry| Some(Self::match_version(*size, entry, e_tag, version.size())),
@@ -809,13 +832,30 @@ impl PathTable {
 
     #[cfg(any(test, feature = "__fuzz", feature = "simulation"))]
     pub(in crate::cache::storage) fn check_at_rest(&self) -> Result<usize, String> {
-        if self.lock_provisional().path_count() != self.provisional_paths.load(Ordering::Acquire) {
+        let provisional = self.lock_provisional();
+        if provisional.path_count() != self.provisional_paths.load(Ordering::Acquire) {
             return Err("provisional path count differs from the staged paths".into());
         }
         let mut expected = Vec::new();
         self.paths.for_each_slot(|size, entry| {
             expected.push((entry.id.get(), *size, Arc::clone(entry)));
         });
+        for immutable in [false, true] {
+            if self.kind_flag(immutable).load(Ordering::Acquire) {
+                continue;
+            }
+            let kind_matches = |path: &[u8]| CachePath::is_immutable(path) == immutable;
+            if provisional.ticket_kinds[usize::from(immutable)]
+                || provisional.entries.keys().any(|path| kind_matches(path))
+                || expected
+                    .iter()
+                    .any(|(_, _, entry)| kind_matches(entry.path()))
+            {
+                let kind = if immutable { "immutable" } else { "tagged" };
+                return Err(format!("the table lacks the flag for {kind} keys"));
+            }
+        }
+        drop(provisional);
         expected.sort_unstable_by_key(|(id, ..)| *id);
         let mut actual = Vec::new();
         self.paths.index().entries.scan::<u64, ()>(.., |id, entry| {
@@ -898,7 +938,10 @@ impl PathTable {
 
     #[cfg(feature = "object-store")]
     pub(in crate::cache::storage) fn begin_write_admission(&self, path: &[u8]) -> u64 {
-        self.lock_provisional().begin_write(path)
+        let mut provisional = self.lock_provisional();
+        // An opposite write must fence the ticket even before it names a version.
+        self.note_kind(path);
+        provisional.begin_write(path)
     }
 
     #[cfg(feature = "object-store")]
@@ -922,39 +965,71 @@ impl PathTable {
         if !provisional.complete_write(path, ticket) {
             return None;
         }
-        Some(self.publish_locked(
-            &mut provisional,
-            path,
-            e_tag,
-            size,
-            false,
-            RetiredVersions::default(),
-        ))
+        let mut retired = RetiredVersions::default();
+        let version = self.publish_locked(&mut provisional, path, e_tag, size, false, &mut retired);
+        Some((version.map(|(version, _)| version), retired))
     }
 
-    /// A tagged write can share a committed or staged identity. An immutable write
-    /// must replace both, even when the new bytes have the same size.
-    pub(in crate::cache::storage) fn admit_committed(
+    fn kind_flag(&self, immutable: bool) -> &AtomicBool {
+        if immutable {
+            &self.has_immutable
+        } else {
+            &self.has_tagged
+        }
+    }
+
+    fn note_kind(&self, path: &[u8]) {
+        let seen = self.kind_flag(CachePath::is_immutable(path));
+        if !seen.load(Ordering::Relaxed) {
+            seen.store(true, Ordering::Release);
+        }
+    }
+
+    pub(in crate::cache::storage) fn opposite_key_if_seen<'a>(
         &self,
-        path: &[u8],
+        path: &'a [u8],
+    ) -> Option<Cow<'a, [u8]>> {
+        if self
+            .kind_flag(!CachePath::is_immutable(path))
+            .load(Ordering::Acquire)
+        {
+            CachePath::opposite_key(path)
+        } else {
+            None
+        }
+    }
+
+    /// Only a tagged write can reuse a committed or staged identity.
+    /// The caller uses the same opposite key for retirement in the log.
+    pub(in crate::cache::storage) fn admit_committed<'a>(
+        &self,
+        path: &'a [u8],
         e_tag: &str,
         size: u64,
-        other_key: Option<&[u8]>,
-        reuse_matching: bool,
-    ) -> (Result<FileVersion, UncacheableObject>, RetiredVersions) {
+        prepared: Option<Cow<'a, [u8]>>,
+    ) -> CommittedAdmission<'a> {
         let mut provisional = self.lock_provisional();
         let mut retired = RetiredVersions::default();
-        if let Some(key) = other_key {
+        // The first opposite key can appear after the caller checks outside the lock.
+        let other = prepared.or_else(|| self.opposite_key_if_seen(path));
+        let tagged = !CachePath::is_immutable(path);
+        if let Some(key) = other.as_deref() {
             self.forget_locked(&mut provisional, key, PathRetirement::All, &mut retired);
         }
-        let (version, retired) =
-            self.publish_locked(&mut provisional, path, e_tag, size, reuse_matching, retired);
+        let version =
+            self.publish_locked(&mut provisional, path, e_tag, size, tagged, &mut retired);
         (
             version.ok_or(UncacheableObject::VersionIdsExhausted),
             retired,
+            other,
         )
     }
 
+    /// Only a newly allocated ID has no previous block claims.
+    #[expect(
+        clippy::expect_used,
+        reason = "The provisional lock excludes other ID allocations."
+    )]
     fn publish_locked(
         &self,
         provisional: &mut ProvisionalVersions,
@@ -962,39 +1037,52 @@ impl PathTable {
         e_tag: &str,
         size: u64,
         reuse_matching: bool,
-        mut retired: RetiredVersions,
-    ) -> (Option<FileVersion>, RetiredVersions) {
+        retired: &mut RetiredVersions,
+    ) -> Option<(FileVersion, bool)> {
         assert!(size <= FileVersion::MAX_SIZE);
-        let staged = if reuse_matching {
+        self.note_kind(path);
+        let mut staged = if reuse_matching {
             provisional.forget_with(path, PathRetirement::ExceptVersion { e_tag, size }, |id| {
                 retired.push(id)
             });
-            let staged = provisional.take(path, |entry| entry.is_version(e_tag, size));
-            if let Some(version) = self.find(path, e_tag, size) {
-                // Log adoption can restore a committed ID beside an older pending read.
-                if let Some(unused) = staged {
-                    retired.push(unused.id);
-                }
-                return (Some(version), retired);
-            }
-            staged
+            provisional.take(path, |entry| entry.is_version(e_tag, size))
         } else {
             provisional.forget_with(path, PathRetirement::All, |id| retired.push(id));
             None
         };
-        let Some(entry) = staged.or_else(|| {
-            self.mint_id()
-                .map(|id| FileEntry::new(id, path, e_tag, size))
-        }) else {
-            if let Some(previous) = self.paths.remove(path) {
+        let reuse = |stored_size: &u64, entry: &Arc<FileEntry>| {
+            if reuse_matching {
+                Self::match_version(*stored_size, entry, e_tag, size)
+            } else {
+                None
+            }
+        };
+        // The map requires an infallible constructor. At exhaustion only a hit can survive.
+        if staged.is_none() && self.next_id() >= FileVersionId::LIMIT {
+            let mut hit = None;
+            if let Some(previous) = self.paths.remove_if(path, |entry| {
+                hit = reuse(&entry.size, entry);
+                hit.is_none()
+            }) {
                 retired.push(previous.id);
             }
-            return (None, retired);
-        };
-        entry.touch();
-        let version = FileVersion::named(entry.id, size);
-        retired.record(self.paths.mutate(path, |_, _| None::<()>, |_| entry));
-        (version, retired)
+            return hit.map(|version| (version, false));
+        }
+        let fresh_version = staged.is_none();
+        let mut published = None;
+        let hit = retired.record(self.paths.mutate(path, reuse, |_| {
+            let entry = staged.take().unwrap_or_else(|| {
+                FileEntry::new(self.mint_id().expect("available ID"), path, e_tag, size)
+            });
+            entry.touch();
+            published = FileVersion::named(entry.id, size).map(|version| (version, fresh_version));
+            entry
+        }));
+        // Log adoption can restore a committed ID beside an older pending read.
+        if let Some(unused) = staged {
+            retired.push(unused.id);
+        }
+        hit.map(|version| (version, false)).or(published)
     }
 
     /// Resolves a read without replacing an existing committed version in `paths`: if `(e_tag,
@@ -1019,6 +1107,7 @@ impl PathTable {
         if let Some(version) = self.find(path, e_tag, size) {
             return Ok((version, false));
         }
+        self.note_kind(path);
         let id = provisional.stage(path, e_tag, size, || self.mint_id())?;
         drop(provisional);
         let version =
@@ -1161,8 +1250,9 @@ impl PathTable {
         e_tag: &str,
         size: u64,
     ) -> (FileVersion, RetiredVersions) {
-        let (version, retired) = self.admit_committed(path, e_tag, size, None, true);
-        (version.unwrap(), retired)
+        let (version, retired, _) =
+            self.admit_committed(path, e_tag, size, self.opposite_key_if_seen(path));
+        (version.unwrap().0, retired)
     }
 
     pub(in crate::cache::storage) fn known_size(
@@ -1187,14 +1277,19 @@ impl PathTable {
     pub(in crate::cache::storage) fn restore_versions<'a>(
         &self,
         next_id: u64,
-        versions: impl ExactSizeIterator<Item = (&'a [u8], &'a str, FileVersion)>,
+        versions: impl ExactSizeIterator<Item = (&'a [u8], &'a str, FileVersion)> + Clone,
     ) {
+        let _provisional = self.lock_provisional();
         self.resume_ids_at(next_id);
         if versions.len() > self.capacity().get() {
             self.paths
                 .index()
                 .has_evicted
                 .store(true, Ordering::Release);
+        }
+        // Observe even the overflow prefix that restore_unique skips in release builds.
+        for (path, ..) in versions.clone() {
+            self.note_kind(path);
         }
         self.paths
             .restore_unique(versions.map(|(path, e_tag, version)| {
