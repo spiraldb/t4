@@ -1,5 +1,6 @@
-//! Policies a user may replace: [`PlacementPolicy`] (where blocks live) and [`ReadPolicy`]
-//! (how a read is served). Tiers are exclusive: a block is in one tier at a time.
+//! Defines policies that a caller can replace: [`PlacementPolicy`] (where blocks live) and
+//! [`ReadPolicy`] (how the cache serves reads). Tiers are exclusive: a block lives in one tier at
+//! a time.
 
 mod clock;
 mod fixed_placement;
@@ -27,17 +28,28 @@ pub use super::BlockKey;
 pub use super::ChunkId;
 pub use super::FileVersionId;
 
-/// Every victim picked, the cache frees or gives back with [`Self::on_admit`], so a policy may
-/// forget a chunk when it picks it. A picked chunk may hold no block by then; the cache skips it.
+/// The cache frees each picked victim or returns it through [`Self::on_admit`].
+/// A policy can forget a chunk as soon as it picks that chunk.
+/// If a picked chunk holds no block when eviction runs, the cache skips it.
 pub trait PlacementPolicy: Send + Sync {
     /// On the hit path: keep it cheap.
     fn on_memory_hit(&self, chunk: ChunkId, read: &BlockRead<'_>);
 
-    /// Asked before the read, so a move reads the chunk straight into memory in one I/O.
+    /// Decides whether a disk hit stays on disk or requests promotion into memory in one I/O.
     fn on_disk_hit(&self, chunk: ChunkId, read: &BlockRead<'_>) -> DiskHit;
 
-    /// Returns `true` if the entire cold read bypasses admission without per-block state.
+    /// Returns `true` if a cold miss for `read` and `intent` bypasses block caching.
+    ///
     /// The cache supplies a nonempty range with `read.start < read.end <= file_size`.
+    /// Warm hits and matching concurrent fills still use the cache.
+    /// If the persistence log still records an evicted version, the cache restores it as a warm
+    /// hit before it bypasses.
+    /// That restoration inserts the path entry back and can evict another tracked path.
+    ///
+    /// When a read bypasses, the cache fetches `read` directly and does not widen to 1 MiB.
+    /// A bypassed cold read allocates no new path version, stages no provisional entry, and admits
+    /// no blocks.
+    /// It preserves pinned version or `If-Match` validation and 4 KiB page-offset alignment.
     ///
     /// The default returns `false` so [`Self::on_remote_read`] decides for each block.
     fn bypasses_cold_read(&self, read: Range<u64>, intent: Option<ReadIntent>) -> bool {
@@ -45,7 +57,8 @@ pub trait PlacementPolicy: Send + Sync {
         false
     }
 
-    /// Also asked of blocks a GET fetches past the read ([`BlockRead::asked`]).
+    /// Decides how to admit a remote block, including widened blocks past the read
+    /// ([`BlockRead::asked`]).
     fn on_remote_read(&self, read: &BlockRead<'_>) -> Admit;
 
     /// Where a newly written block goes when write-through admission caches it.
@@ -55,10 +68,13 @@ pub trait PlacementPolicy: Send + Sync {
         Admit::Memory
     }
 
+    /// Records that the cache stored `block` in `chunk` on `tier`.
     fn on_admit(&self, tier: Tier, chunk: ChunkId, block: BlockKey);
 
+    /// Selects up to `count` memory chunks to evict and whether each victim moves to disk or drops.
     fn pick_memory_victims(&self, count: usize) -> Vec<MemoryVictim>;
 
+    /// Selects up to `count` disk chunks to evict.
     fn pick_disk_victims(&self, count: usize) -> Vec<ChunkId>;
 
     /// Whether a block admitted to memory falls back to disk when memory is still full after
@@ -93,16 +109,18 @@ impl TierSizes {
         }
     }
 
+    /// Returns the number of 1 MiB chunks in the memory tier.
     pub fn memory_chunks(&self) -> NonZeroU32 {
         self.memory_chunks
     }
 
-    /// The number of disk chunks, or `None` for a memory-only cache.
+    /// Returns the number of 1 MiB disk chunks, or `None` for a memory-only cache.
     pub fn disk_chunks(&self) -> Option<NonZeroU32> {
         self.disk_chunks
     }
 }
 
+/// Describes one block of a read for [`PlacementPolicy`].
 #[derive(Clone, Debug)]
 pub struct BlockRead<'a> {
     block: BlockKey,
@@ -132,33 +150,38 @@ impl<'a> BlockRead<'a> {
         }
     }
 
+    /// Returns the caller's read intent, if supplied.
     pub fn intent(&self) -> Option<ReadIntent> {
         self.intent
     }
 
-    /// False for a block a GET fetches past the read's bytes, widened.
+    /// Returns `false` for a block that a GET widens past the caller's requested bytes.
     pub fn asked(&self) -> bool {
         self.asked
     }
 
+    /// Returns the block key for this block.
     pub fn block(&self) -> BlockKey {
         self.block
     }
 
+    /// Returns the total file size in bytes.
     pub fn file_size(&self) -> u64 {
         self.file_size
     }
 
+    /// Returns the caller's requested byte range, clamped to the file.
     pub fn read(&self) -> Range<u64> {
         self.read.clone()
     }
 
+    /// Returns the object path bytes.
     pub fn path(&self) -> &'a [u8] {
         self.path
     }
 }
 
-/// Context passed to [`PlacementPolicy::on_write`] for each block of a write-through object.
+/// Describes one block of a write-through object for [`PlacementPolicy::on_write`].
 #[derive(Clone, Debug)]
 pub struct BlockWrite<'a> {
     block: BlockKey,
@@ -175,22 +198,28 @@ impl<'a> BlockWrite<'a> {
         }
     }
 
+    /// Returns the block key for this block.
     pub fn block(&self) -> BlockKey {
         self.block
     }
 
+    /// Returns the total file size in bytes.
     pub fn file_size(&self) -> u64 {
         self.file_size
     }
 
+    /// Returns the object path bytes.
     pub fn path(&self) -> &'a [u8] {
         self.path
     }
 }
 
+/// Identifies a cache storage tier.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tier {
+    /// Selects the in-memory chunk pool.
     Memory,
+    /// Selects the local disk chunk tier.
     Disk,
 }
 
@@ -208,25 +237,43 @@ impl Tier {
     }
 }
 
+/// Selects the action for [`PlacementPolicy::on_disk_hit`] when a read hits a disk block.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DiskHit {
+    /// Reads the block from disk and does not promote it to memory.
     Stay,
+    /// Requests promotion from disk to memory as part of the read.
+    /// If memory allocation fails, the cache serves the block from disk.
     Promote,
 }
 
+/// Selects the placement action for [`PlacementPolicy::on_remote_read`] and
+/// [`PlacementPolicy::on_write`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Admit {
+    /// Requests admission into the memory tier.
+    /// If memory allocation fails, the cache spills to disk when the policy allows it or passes
+    /// the bytes and stores nothing.
     Memory,
-    /// If the cache has no disk tier, use [`Admit::Discard`].
+    /// Requests admission into the disk tier and claims an in-flight block slot on reads and
+    /// write-through.
+    /// Without a disk tier, the cache passes the bytes to waiting readers and stores nothing.
+    /// It does the same when disk space or log capacity is unavailable.
     Disk,
-    /// Fetch whole blocks (sharing one in-flight fetch across concurrent reads), caching none.
+    /// Caches no bytes.
+    /// On remote reads, the cache fetches whole blocks and shares one in-flight fetch across
+    /// concurrent readers.
+    /// Write-through skips admission.
     Discard,
-    /// For asked blocks, fetch only the requested bytes without widening to whole blocks or
-    /// claiming in-flight block slots, caching nothing. For blocks a [`ReadPolicy`] widened into
-    /// another GET, drop their bytes without claiming an in-flight slot or caching them.
+    /// Caches no bytes and skips in-flight block claims.
+    /// On remote reads, asked blocks fetch only the requested byte range.
+    /// Blocks that a [`ReadPolicy`] widens into another GET drop their bytes, and a read whose
+    /// blocks all bypass commits no path entry.
+    /// Write-through skips admission.
     Bypass,
 }
 
+/// Pairs a memory chunk chosen for eviction with the action to take on it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MemoryVictim {
     chunk: ChunkId,
@@ -234,22 +281,29 @@ pub struct MemoryVictim {
 }
 
 impl MemoryVictim {
+    /// Creates a memory eviction decision for `chunk` with `action`.
     pub fn new(chunk: ChunkId, action: VictimAction) -> Self {
         Self { chunk, action }
     }
 
+    /// Returns the memory chunk to evict.
     pub fn chunk(&self) -> ChunkId {
         self.chunk
     }
 
+    /// Returns whether to demote the chunk to disk or drop it.
     pub fn action(&self) -> VictimAction {
         self.action
     }
 }
 
+/// Selects the disposition of a memory chunk chosen by [`PlacementPolicy::pick_memory_victims`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VictimAction {
-    /// Without a disk tier, drop the victim.
+    /// Requests demotion to the disk tier.
+    /// A full disk-writer queue can keep the victim in memory.
+    /// The cache can discard the victim if no disk tier exists or disk admission fails.
     ToDisk,
+    /// Discards the victim and does not write it to disk.
     Drop,
 }

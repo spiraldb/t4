@@ -13,14 +13,18 @@ use super::ReadIntent;
 use super::Tier;
 use super::TierSizes;
 
-/// Places every fetched block as one [`Admit`] says, and never moves a disk hit to memory:
-/// for benchmarks that measure one tier alone.
+/// Places every fetched block according to one [`Admit`] value and never promotes disk hits to
+/// memory.
+///
+/// When configured with [`Admit::Bypass`], [`PlacementPolicy::bypasses_cold_read`] returns
+/// `true` so cold misses skip provisional path staging and leave tracked paths untouched.
 pub struct FixedPlacementPolicy {
     clock: ClockPolicy,
     admit: Admit,
 }
 
 impl FixedPlacementPolicy {
+    /// Creates a placement policy for `sizes` that applies `admit` to every remote read and write.
     pub fn new(sizes: TierSizes, admit: Admit) -> Self {
         Self {
             clock: ClockPolicy::new(sizes.memory_chunks(), sizes.disk_chunks()),
@@ -40,6 +44,7 @@ impl PlacementPolicy for FixedPlacementPolicy {
         DiskHit::Stay
     }
 
+    /// Returns `true` when this policy uses [`Admit::Bypass`].
     fn bypasses_cold_read(&self, _read: Range<u64>, _intent: Option<ReadIntent>) -> bool {
         self.admit == Admit::Bypass
     }

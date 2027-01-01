@@ -1,26 +1,47 @@
-/// The version policy for a file in a [`RemoteCache`](crate::RemoteCache).
+/// Selects the version policy for a file in a [`RemoteCache`](crate::RemoteCache).
 ///
 /// A string selects [`Tag`](Self::Tag). If the source supplies no tag, the caller
 /// must choose between [`Immutable`](Self::Immutable) and [`Uncached`](Self::Uncached).
 /// Paths or tags over the byte limits bypass the cache.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum ObjectVersion {
-    /// Cache the file under this tag. [`RemoteStorage::get`](crate::RemoteStorage::get)
+    /// Caches the file under this tag. [`RemoteStorage::get`](crate::RemoteStorage::get)
     /// receives `Some(tag)` and must validate the tag. The path and tag each
     /// have a limit of 1,024 bytes. For a given path and size, the same tag
     /// must always identify the same bytes, even after a restart.
+    ///
+    /// [`RemoteCache::known_size`](crate::RemoteCache::known_size) matches only a cached tagged
+    /// entry for the path with the exact same tag.
+    /// [`RemoteCache::admit_committed`](crate::RemoteCache::admit_committed) retires the
+    /// immutable entry and any tagged entry with a different tag or size.
+    /// On an in-process cache or shared owner, a matching `(path, tag, size)` entry keeps its
+    /// blocks and fills gaps.
+    /// On a shared client, `admit_committed` admits no blocks and retires superseded keys on the
+    /// owner.
     Tag(String),
     /// The caller promises that the path always names the same bytes, even after a restart.
     /// The cache reserves one byte for the `0xff` prefix, so the path limit is 1,023 bytes.
     /// [`RemoteStorage::get`](crate::RemoteStorage::get) receives `None`.
+    ///
+    /// [`RemoteCache::known_size`](crate::RemoteCache::known_size) queries the separate immutable
+    /// entry for the path.
+    /// On an in-process cache or shared owner,
+    /// [`RemoteCache::admit_committed`](crate::RemoteCache::admit_committed) replaces both cached
+    /// entries for the path with a fresh entry, even if the size matches.
+    /// On a shared client, `admit_committed` retires both cached entries on the owner and admits
+    /// no blocks.
     Immutable,
-    /// Read directly from [`RemoteStorage::get`](crate::RemoteStorage::get) with `None`.
-    /// A committed write retires both cached keys on the owner and admits no blocks.
+    /// Reads directly from [`RemoteStorage::get`](crate::RemoteStorage::get) with `None`.
+    /// [`RemoteCache::known_size`](crate::RemoteCache::known_size) always returns `None`.
+    ///
+    /// [`RemoteCache::admit_committed`](crate::RemoteCache::admit_committed) admits no blocks and
+    /// retires both cached keys for the path.
+    /// On a shared client, `admit_committed` retires both keys on the owner and admits no blocks.
     Uncached,
 }
 
 impl ObjectVersion {
-    /// Return the tag for [`RemoteStorage::get`](crate::RemoteStorage::get), or `None` for an untagged read.
+    /// Returns the tag for [`RemoteStorage::get`](crate::RemoteStorage::get), or `None` for an untagged read.
     pub fn as_tag(&self) -> Option<&str> {
         match self {
             Self::Tag(tag) => Some(tag.as_str()),
@@ -28,7 +49,7 @@ impl ObjectVersion {
         }
     }
 
-    /// Return whether this policy permits the cache to store blocks.
+    /// Returns whether this policy permits the cache to store blocks.
     pub fn is_cached(&self) -> bool {
         !matches!(self, Self::Uncached)
     }

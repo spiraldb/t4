@@ -1,16 +1,26 @@
-//! Deterministic Simulation Testing (DST) engine and fault-injecting disk/I/O simulator.
+//! Provides a deterministic simulation engine and fault-injecting disk and I/O simulator.
 //!
 //! Construct a [`Simulation`] with a fixed seed and pass it to
-//! [`crate::CacheBuilder::with_simulation`] to run [`crate::RemoteCache`] or
-//! (with `object-store`) `T4Caching` with zero background OS threads, a virtual clock and timer
-//! queue, deterministic file identities and boot IDs, and injectable disk/log faults.
+//! [`crate::CacheBuilder::with_simulation`].
 //!
-//! By default, [`Simulation::new`] executes submitted simulated I/O and disk-writer batches
-//! cooperatively when awaited so single-task `block_on` callers never deadlock. For full
-//! host-controlled scheduling, completion reordering, and mid-flight crash testing on a
-//! single-threaded executor, construct [`Simulation::manual`] (or call
-//! [`Simulation::set_manual_stepping`]) and drive progress explicitly with [`Simulation::step`],
-//! [`Simulation::run_until_idle`], and [`Simulation::advance_time`].
+//! Both [`crate::RemoteCache`] and (with `object-store`) `T4Caching` then run with zero
+//! background OS threads.
+//! The simulation provides a virtual clock and timer queue, deterministic file identities and
+//! boot IDs, and injectable disk or log faults.
+//!
+//! By default, [`Simulation::new`] advances simulated disk I/O and disk-writer batches
+//! automatically so disk I/O does not deadlock single-task `block_on` callers.
+//! Virtual timers do not advance automatically, so callers still advance virtual time with
+//! [`Simulation::advance_time`].
+//!
+//! For host-controlled scheduling, completion reordering, and crash testing on one thread, use
+//! [`Simulation::manual`] or [`Simulation::set_manual_stepping`].
+//! Drive disk progress explicitly with [`Simulation::step`] and [`Simulation::run_until_idle`].
+//!
+//! [`crate::CacheBuilder::with_simulation`] keeps [`crate::policy::FetchRuns`] as the default read
+//! policy.
+//! Tests can pass `.with_read_policy(RaceStragglers::default())` without
+//! [`crate::CacheBuilder::with_sleep`] to drive late GET races on virtual time.
 
 mod driver;
 mod faults;
@@ -63,8 +73,8 @@ pub(crate) trait SimWriterTask: Send {
     fn on_panic(&mut self);
 }
 
-/// Deterministic simulated environment driving virtual time, in-memory disk storage,
-/// cooperative zero-thread async I/O, fault injection, and crash/reboot lifecycles.
+/// Drives deterministic virtual time, in-memory disk storage, zero-thread async I/O, fault
+/// injection, and crash or reboot lifecycles.
 #[derive(Clone)]
 pub struct Simulation {
     core: Arc<SimCore>,
@@ -86,13 +96,14 @@ impl Simulation {
     ///
     /// In auto-stepping mode, awaiting disk reads, disk writes, or `shutdown()` cooperatively
     /// advances simulated I/O and writer batches without spawning background OS threads.
+    /// Virtual timers still wait for explicit [`Self::advance_time`] calls.
     pub fn new(seed: u64) -> Self {
         Self::with_mode(seed, false)
     }
 
     /// Creates a deterministic simulation seeded with `seed` in manual-stepping mode.
     ///
-    /// The host advances disk I/O and `DiskWriter` batches with [`Self::step`] or [`Self::run_until_idle`].
+    /// The host advances disk I/O and disk-writer batches with [`Self::step`] or [`Self::run_until_idle`].
     /// A clean shutdown also drains the final requests for each worker that closes.
     pub fn manual(seed: u64) -> Self {
         Self::with_mode(seed, true)
@@ -153,15 +164,15 @@ impl Simulation {
         self.core.pending_io_count()
     }
 
-    /// Returns `true` if there is any pending simulated disk I/O, ready `DiskWriter` batch,
-    /// or runnable `DiskWriter` batch future waiting to be stepped.
+    /// Returns `true` if the simulation has any pending disk I/O or runnable disk-writer batch.
     pub fn has_pending_work(&self) -> bool {
         self.core.has_pending_work()
     }
 
-    /// Deterministically advances one unit of pending simulated background work (polling a
-    /// runnable cooperative `DiskWriter` batch or executing one pending disk I/O according to the
-    /// configured [`IoCompletionOrder`]). Returns `true` if progress was made.
+    /// Advances one unit of pending simulated background work deterministically.
+    /// Each step polls a runnable disk-writer batch or runs one pending disk I/O in the
+    /// configured [`IoCompletionOrder`].
+    /// Returns `true` if the step made progress.
     pub fn step(&self) -> bool {
         self.core.step()
     }
@@ -182,9 +193,11 @@ impl Simulation {
         self.core.scheduler().completion_order
     }
 
-    /// Overrides the simulated free disk space on the default device `0` (`None` restores the
-    /// default 1 TiB virtual drive; `Some(bytes)` simulates low disk headroom and `ENOSPC` once
-    /// exhausted).
+    /// Overrides the simulated free disk space on the default device `0`.
+    /// `None` restores the default 1 TiB virtual drive.
+    /// `Some(bytes)` sets the remaining simulated free bytes on device `0`.
+    /// A write fails with a storage-full I/O error if its required allocation exceeds the
+    /// remaining free space.
     pub fn set_free_space(&self, bytes: Option<u64>) {
         self.core.disk().set_free_space_override(bytes);
     }
@@ -206,8 +219,7 @@ impl Simulation {
         self.core.disk().set_overwrites_allocate_blocks(enabled);
     }
 
-    /// Returns `true` if simulated files on the default device `0` are configured with
-    /// Copy-on-Write overwrite semantics.
+    /// Returns `true` if the default simulated device `0` uses Copy-on-Write overwrite semantics.
     pub fn overwrites_allocate_blocks(&self) -> bool {
         self.core.disk().overwrites_allocate_blocks()
     }
@@ -223,8 +235,7 @@ impl Simulation {
             .set_device_overwrites_allocate_blocks(device, enabled);
     }
 
-    /// Returns `true` if simulated files on filesystem `device` are configured with Copy-on-Write
-    /// overwrite semantics.
+    /// Returns `true` if simulated filesystem `device` uses Copy-on-Write overwrite semantics.
     pub fn device_overwrites_allocate_blocks(&self, device: u64) -> bool {
         self.core.disk().is_cow_device(device)
     }
@@ -288,8 +299,8 @@ impl Simulation {
             .push_chunk_write(ChunkWriteFault::Error(kind));
     }
 
-    /// Truncates the next simulated async chunk write to at most `max_bytes` so `BackendLoop`
-    /// exercises partial-write resumption (or `WriteZero` when `max_bytes == 0`).
+    /// Truncates the next simulated async chunk write to at most `max_bytes` to exercise
+    /// partial-write resumption (or `WriteZero` when `max_bytes == 0`).
     pub fn short_write_next_chunk(&self, max_bytes: usize) {
         self.core
             .faults()
@@ -336,16 +347,19 @@ impl Simulation {
         self.core.faults().stats()
     }
 
-    /// Simulates an abrupt `SIGKILL` process crash: immediately aborts all live simulated
-    /// I/O workers and disk writers in the current process epoch, discards unlanded in-flight
-    /// I/Os and unflushed log records, and releases all `flock` file locks while preserving
-    /// `boot_id` and already-landed disk/log bytes.
+    /// Simulates an abrupt `SIGKILL` process crash.
+    /// This aborts live simulated I/O workers and disk writers in the current process epoch and
+    /// discards unlanded I/Os and unflushed log records.
+    /// It releases all `flock` file locks and preserves `boot_id` and already-landed disk and
+    /// log bytes.
     pub fn crash_process(&self) {
         self.core.crash_process(false);
     }
 
-    /// Simulates a host reboot: crashes the current process via [`Self::crash_process`] and
-    /// rotates the virtual `boot_id` UUID so the next cache built on this simulation starts cold.
+    /// Simulates a host reboot.
+    /// This crashes the simulated process, releases all `flock` file locks, and discards pending
+    /// disk writes.
+    /// It also rotates the virtual `boot_id` UUID so the next cache starts cold.
     pub fn reboot_host(&self) {
         self.core.crash_process(true);
     }

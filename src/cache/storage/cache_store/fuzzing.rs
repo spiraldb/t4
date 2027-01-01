@@ -42,11 +42,13 @@ use crate::io::io_worker::IoWorker;
 use crate::io::sync::Arc;
 use crate::sim::Simulation;
 
+#[doc(hidden)]
 #[derive(Debug)]
 pub struct FuzzedLogBase {
     body: Vec<u8>,
 }
 
+#[doc(hidden)]
 pub struct FuzzedVersion {
     id: u64,
     size: u64,
@@ -147,6 +149,7 @@ impl FuzzedLogBase {
     }
 }
 
+#[doc(hidden)]
 #[derive(Debug)]
 pub enum FuzzedLogEntry {
     Path {
@@ -165,6 +168,7 @@ pub enum FuzzedLogEntry {
     },
 }
 
+#[doc(hidden)]
 pub struct FuzzedLogRecords {
     chunks: NonZeroU32,
     source: LogRecordSource,

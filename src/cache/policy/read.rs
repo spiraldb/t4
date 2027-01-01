@@ -9,28 +9,51 @@ use vstd::prelude::*;
 
 use crate::cache::BLOCK_SIZE_U64;
 
-/// What a read is for, as its caller says through `GetOptions::extensions`.
+/// Describes the goal of a read.
+///
+/// Pass it to [`RemoteFile::read`](crate::RemoteFile::read), `FileHandle::read`, or
+/// `GetOptions::extensions` with the `object-store` feature.
+///
+/// The GET size limits below apply to planned [`FetchRuns`] cache GETs.
+/// Direct bypassed reads fetch the requested range directly and skip the read planner.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReadIntent {
+    /// Marks a latency-sensitive read, such as interactive or metadata reads.
+    /// Default policies cap planned [`FetchRuns`] cache GETs at [`FetchRuns::NORMAL_GET_MOST`]
+    /// (4 MiB) and allow straggler racing.
     Latency,
+    /// Marks a bulk streaming read.
+    /// Default policies cap planned [`FetchRuns`] cache GETs at [`FetchRuns::BULK_GET_MOST`]
+    /// (32 MiB) and skip straggler racing.
     Throughput,
+    /// Marks a cache-warming read.
+    /// Default policies cap planned [`FetchRuns`] cache GETs at [`FetchRuns::BULK_GET_MOST`]
+    /// (32 MiB), skip straggler racing, and exempt the read from
+    /// [`ClockPolicy::with_bypass_below`](crate::policy::ClockPolicy::with_bypass_below).
     Warm,
 }
 
 /// Hooks take `&self`: a policy brings its own state and concurrency.
 pub trait ReadPolicy: Send + Sync {
-    /// GETs covering each remote block in `read` once, within the file; they may widen, split or
-    /// merge runs. Large or sparse reads are planned one bounded sub-run at a time, with widening
-    /// clamped between adjacent sub-runs. A block in flight may be covered only by racing it with
-    /// more requests than it has.
+    /// Plans remote GETs that cover each [`BlockSource::Remote`] block in `read` once, within the
+    /// file.
+    /// Plans can widen, split, or merge runs.
+    /// The cache plans large or sparse reads one bounded sub-run at a time and clamps widening
+    /// between adjacent sub-runs.
+    /// A plan can cover a [`BlockSource::InFlight`] block only when the planned GET sends strictly
+    /// more requests than are already in flight.
+    /// If the returned plan is invalid, the cache falls back to [`FetchRuns::default`].
     fn plan(&self, read: &LocatedRead<'_>) -> ReadPlan;
 
-    /// In shared mode, the task polling the read delivers its disk events in wire order; if the
-    /// caller drops or cancels the read early, remaining queued disk events are discarded without
-    /// synthesizing a terminal event.
+    /// Observes lifecycle events ([`IoEvent`]) for remote GETs and local disk reads.
+    ///
+    /// In shared mode, the task that polls the read delivers its disk events in wire order.
+    /// If the caller drops or cancels the read early, the client discards remaining queued disk
+    /// events and does not synthesize a terminal event.
     fn on_io(&self, event: &IoEvent<'_>);
 }
 
+/// Describes block locations for one bounded sub-run of a read, passed to [`ReadPolicy::plan`].
 #[derive(Clone, Debug)]
 pub struct LocatedRead<'r> {
     path: &'r [u8],
@@ -60,19 +83,22 @@ impl<'r> LocatedRead<'r> {
         }
     }
 
+    /// Returns the object path bytes.
     pub fn path(&self) -> &'r [u8] {
         self.path
     }
 
+    /// Returns the total file size in bytes.
     pub fn file_size(&self) -> u64 {
         self.file_size
     }
 
-    /// The file's bytes the read asked for within this located run, clamped to the file.
+    /// Returns the requested byte range within this located sub-run, clamped to the file.
     pub fn asked(&self) -> Range<u64> {
         self.asked.clone()
     }
 
+    /// Returns the caller's read intent, if supplied.
     pub fn intent(&self) -> Option<ReadIntent> {
         self.intent
     }
@@ -84,6 +110,7 @@ impl<'r> LocatedRead<'r> {
         }
     }
 
+    /// Returns the contiguous range of 1 MiB block indices covered by this located sub-run.
     #[expect(
         clippy::expect_used,
         reason = "The file size limit bounds the block count to u32."
@@ -93,11 +120,13 @@ impl<'r> LocatedRead<'r> {
         self.first..self.first + count
     }
 
+    /// Returns the [`BlockSource`] for `block`, or `None` if `block` is outside [`Self::blocks`].
     pub fn source(&self, block: u32) -> Option<BlockSource> {
         let index = block.checked_sub(self.first)?;
         self.sources.get(index as usize).copied()
     }
 
+    /// Returns the total number of 1 MiB blocks in the file.
     #[expect(
         clippy::expect_used,
         reason = "The file size limit bounds the block count to u32."
@@ -107,6 +136,7 @@ impl<'r> LocatedRead<'r> {
             .expect("a file's block numbers fit a u32")
     }
 
+    /// Returns the byte range covered by `block`, clamped to the file size.
     pub fn block_bytes(&self, block: u32) -> Range<u64> {
         let start = u64::from(block) * BLOCK_SIZE_U64;
         start.min(self.file_size)..(start + BLOCK_SIZE_U64).min(self.file_size)
@@ -128,6 +158,7 @@ impl<'r> LocatedRead<'r> {
         ValidatedReadPlan::validate(gets, self.first, self.sources, self.file_blocks()).is_some()
     }
 
+    /// Yields maximal contiguous ranges of [`BlockSource::Remote`] blocks in [`Self::blocks`].
     pub fn remote_runs(&self) -> impl Iterator<Item = Range<u32>> + '_ {
         let mut blocks = self.blocks().zip(self.sources.iter()).peekable();
         std::iter::from_fn(move || {
@@ -144,13 +175,31 @@ impl<'r> LocatedRead<'r> {
     }
 }
 
+/// Describes the block state that the read planner observes when it schedules remote GETs.
 #[cfg_attr(verus_only, verus_verify)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BlockSource {
+    /// Requires no planned GET.
+    /// This state covers memory hits, landed bytes, held gap spans, and blocks that use separate
+    /// bypass GETs.
+    /// Built-in planners skip this block.
+    /// Custom policies can include this block in a planned GET.
+    /// The cache splits GETs around separate bypass requests and discards other redundant bytes.
     Memory,
+    /// Resides in the disk tier, so the cache serves this block locally.
+    /// Built-in planners skip this block.
+    /// Custom policies can include it in a planned GET, and the cache discards those redundant
+    /// bytes.
     Disk,
+    /// This reader already claimed this block to fetch from remote storage.
+    /// The planner must group and schedule it in exactly one remote GET.
     Remote,
-    InFlight { requests: u32 },
+    /// Another reader or write-through admission already holds an active claim on this block.
+    /// The planner can skip it to wait, or cover it in a GET with `race > requests`.
+    InFlight {
+        /// Holds the reserved request count across active claims on this block.
+        requests: u32,
+    },
 }
 
 #[cfg_attr(verus_only, verus_verify)]
@@ -323,16 +372,19 @@ impl ValidatedReadPlan {
     }
 }
 
+/// Holds the remote GET requests chosen by [`ReadPolicy::plan`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ReadPlan {
     gets: Vec<PlannedGet>,
 }
 
 impl ReadPlan {
+    /// Creates a read plan from a list of planned remote GETs.
     pub fn new(gets: Vec<PlannedGet>) -> Self {
         Self { gets }
     }
 
+    /// Returns the planned remote GETs.
     pub fn gets(&self) -> &[PlannedGet] {
         &self.gets
     }
@@ -342,7 +394,10 @@ impl ReadPlan {
     }
 }
 
-/// Its blocks fetched by `race` identical requests at once, the first answer taken.
+/// Plans a GET for `blocks` where the scheduler starts `race` request futures and accepts the
+/// first successful response.
+///
+/// Some futures can expire before the storage backend receives them.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PlannedGet {
     blocks: Range<u32>,
@@ -351,6 +406,10 @@ pub struct PlannedGet {
 }
 
 impl PlannedGet {
+    /// Plans a GET for `blocks` where the scheduler starts `race` request futures immediately and
+    /// accepts the first successful response.
+    ///
+    /// Some futures can expire before the storage backend receives them.
     pub fn new(blocks: Range<u32>, race: NonZeroU8) -> Self {
         Self {
             blocks,
@@ -359,8 +418,11 @@ impl PlannedGet {
         }
     }
 
-    /// One more request for the bytes not in `after` since it was sent; sent only if the cache
-    /// has a timer ([`crate::CacheBuilder::with_sleep`]).
+    /// Sends one additional request for bytes still missing `after` the initial request starts.
+    /// The scheduler uses the shortest configured delay when it merges GETs that permit late
+    /// races.
+    /// This option requires a timer from [`crate::CacheBuilder::with_sleep`] or
+    /// `CacheBuilder::with_simulation`.
     #[must_use]
     pub fn with_late_race(mut self, after: Duration) -> Self {
         self.set_late_race(after);
@@ -371,18 +433,23 @@ impl PlannedGet {
         self.late = Some(after);
     }
 
+    /// Plans a single non-raced GET for `blocks`.
     pub fn once(blocks: Range<u32>) -> Self {
         Self::new(blocks, NonZeroU8::MIN)
     }
 
+    /// Returns the 1 MiB block range covered by this GET.
     pub fn blocks(&self) -> Range<u32> {
         self.blocks.clone()
     }
 
+    /// Returns the number of request futures that the scheduler starts immediately.
     pub fn race(&self) -> NonZeroU8 {
         self.race
     }
 
+    /// Returns the configured delay before an extra racer starts, if set.
+    /// Merged GETs use the shortest configured delay among the merged requests.
     pub fn late_race(&self) -> Option<Duration> {
         self.late
     }
@@ -404,18 +471,24 @@ impl Default for FetchRuns {
 }
 
 impl FetchRuns {
+    /// Sets the 4 MiB maximum GET size for normal and [`ReadIntent::Latency`] reads.
     pub const NORMAL_GET_MOST: u64 = 4 << 20;
     /// Each bulk GET can request at most 32 MiB.
     /// This limit lets several GETs share the default network budget.
     pub const BULK_GET_MOST: u64 = 32 << 20;
+    /// Sets the 2 MiB trailing window size that [`Self::racing_footers`] treats as a Parquet or
+    /// Vortex footer.
     pub const FOOTER_BYTES: u64 = 2 << 20;
-    /// Typical request count when opting in to [`Self::racing_footers`].
+    /// Sets the typical request count (`2`) for [`Self::racing_footers`].
     pub const FOOTER_RACE: NonZeroU8 = NonZeroU8::new(2).unwrap();
     const FOOTED: [&[u8]; 2] = [b".parquet", b".vortex"];
 
-    /// Races `race` requests for a Parquet or Vortex file's last [`Self::FOOTER_BYTES`] in a GET
-    /// of their own on reads with no intent or [`ReadIntent::Latency`]; with 1, footers are
-    /// fetched as ordinary runs without splitting.
+    /// Races `race` requests for the remote blocks in the read that intersect the final 2 MiB
+    /// ([`Self::FOOTER_BYTES`]) of a Parquet or Vortex object.
+    /// Each remote run that intersects that window gets a dedicated raced GET.
+    /// That GET spans up to three blocks when block boundaries straddle the cutoff.
+    /// This applies only to reads with no intent or [`ReadIntent::Latency`].
+    /// A `race` value of `1` fetches footers as ordinary runs and does not split them.
     pub fn racing_footers(race: NonZeroU8) -> Self {
         Self { footer_race: race }
     }
@@ -472,6 +545,7 @@ impl ReadPolicy for FetchRuns {
     fn on_io(&self, _event: &IoEvent<'_>) {}
 }
 
+/// Reports one lifecycle event to [`ReadPolicy::on_io`].
 #[derive(Clone, Debug)]
 pub struct IoEvent<'e> {
     io: Io<'e>,
@@ -483,27 +557,41 @@ impl<'e> IoEvent<'e> {
         Self { io, phase }
     }
 
+    /// Returns the operation that produced this event.
     pub fn io(&self) -> &Io<'e> {
         &self.io
     }
 
+    /// Returns the lifecycle phase reached by the operation.
     pub fn phase(&self) -> IoPhase {
         self.phase
     }
 }
 
+/// Describes an I/O operation reported in an [`IoEvent`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Io<'e> {
+    /// Reports a remote range GET request.
     Get {
+        /// Holds the object path bytes.
         path: &'e [u8],
+        /// Holds the byte range requested from remote storage.
         bytes: Range<u64>,
+        /// Holds the zero-based racer index (`0` for the primary request, higher for racers).
         racer: u8,
     },
-    /// `drive` numbers the cache's files in the order they were given.
-    DiskRead { drive: u32, bytes: u32 },
+    /// Reports a local disk chunk read.
+    DiskRead {
+        /// Holds the zero-based disk file index in the order given to
+        /// [`crate::CacheBuilder::with_disk_file`].
+        drive: u32,
+        /// Holds the number of bytes requested from disk.
+        bytes: u32,
+    },
 }
 
 impl Io<'_> {
+    /// Returns the number of bytes covered by this operation.
     pub fn bytes(&self) -> u64 {
         match self {
             Self::Get { bytes, .. } => bytes.end - bytes.start,
@@ -512,30 +600,50 @@ impl Io<'_> {
     }
 }
 
+/// Describes the lifecycle phase of an [`Io`] operation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IoPhase {
+    /// The operation started.
     Started,
+    /// A remote GET received its response headers.
     Answered {
+        /// Holds the elapsed time from start until response headers arrived.
         after: Duration,
     },
+    /// The operation finished its byte transfer.
     Finished {
+        /// Holds the number of bytes transferred.
         bytes: u64,
+        /// Holds the elapsed time from start until transfer completed.
         after: Duration,
     },
-    /// A GET's blocks cached. Of `received`, `landing` went to caching its pieces as they came;
-    /// `waited` is its time queued for the cap on bytes in flight, before it started.
+    /// A GET completed its transfer and any block commit.
+    ///
+    /// Direct and bypassed GETs also emit this phase when the cache collects their bytes and
+    /// admits no blocks.
+    /// `landing` includes in-stream piece handling during `received` and any post-stream block
+    /// commit time before `after`.
     Landed {
+        /// Holds the elapsed time from start until response headers arrived.
         answered: Duration,
+        /// Holds the elapsed time from start until the full response body arrived.
         received: Duration,
+        /// Holds the time spent to process received pieces and commit blocks after the stream
+        /// ends.
         landing: Duration,
+        /// Holds the total elapsed time from start until transfer and commit completed.
         after: Duration,
+        /// Holds the time spent queued for the in-flight network byte cap before the GET started.
         waited: Duration,
     },
+    /// The operation failed with an error.
     Failed {
+        /// Holds the elapsed time from start until the failure.
         after: Duration,
     },
-    /// Given up on before it ended, as a race's losers are.
+    /// The cache canceled the operation before completion, such as a losing racer.
     Cancelled {
+        /// Holds the elapsed time from start until cancellation.
         after: Duration,
     },
 }

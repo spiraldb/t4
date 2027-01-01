@@ -28,6 +28,7 @@ use crate::io::test_schedule::TestSchedule;
 #[cfg(any(test, feature = "__fuzz"))]
 mod session_generator;
 
+#[doc(hidden)]
 #[derive(Debug)]
 pub struct FuzzedSession {
     seed: u64,
@@ -39,6 +40,7 @@ pub struct FuzzedSession {
 }
 
 /// A read of the well-behaved client's, of the files it shares with the other.
+#[doc(hidden)]
 #[derive(Clone, Debug)]
 pub struct FuzzedRead {
     file: u8,

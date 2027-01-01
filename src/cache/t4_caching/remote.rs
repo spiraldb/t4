@@ -29,16 +29,16 @@ use crate::cache::storage::VersionHint;
 use crate::io::error as io_error;
 use crate::io::sync::Arc;
 
-/// A source of byte ranges. The caller supplies all metadata at open time.
+/// Provides byte ranges from remote storage when the caller supplies metadata at open time.
 #[async_trait]
 pub trait RemoteStorage: Send + Sync {
-    /// Return exactly the requested bytes in order. If the version differs,
-    /// return an error. For immutable and uncached reads, T4 passes `None`.
+    /// Fetches the requested byte range in order and returns an error if the version differs.
+    /// For immutable and uncached reads, `t4` passes `None`.
     ///
-    /// Returned streams must produce pieces independently without blocking on
-    /// earlier `Bytes` pieces being dropped: T4 may retain received chunks
-    /// across a block (for example, while coalescing merged GETs or handing a
-    /// discarded block's pieces to waiting reads).
+    /// Returned streams must produce pieces independently and must not wait for earlier `Bytes`
+    /// pieces to drop.
+    /// T4 can retain received pieces across a block while it coalesces merged GETs or forwards a
+    /// discarded block to waiting reads.
     async fn get(
         &self,
         path: &str,
@@ -47,7 +47,7 @@ pub trait RemoteStorage: Send + Sync {
     ) -> RemoteResult<RemoteByteStream>;
 }
 
-/// A cache over a read-only source. A clone shares the cache.
+/// Caches reads over a read-only [`RemoteStorage`] source. A clone shares the cache.
 #[derive(Clone)]
 pub struct RemoteCache {
     inner: Arc<RemoteBackend>,
@@ -72,10 +72,11 @@ impl fmt::Debug for RemoteCache {
     }
 }
 
-/// See [`CacheBuilder`] for configuration methods.
+/// Configures a [`RemoteCache`] instance through [`CacheBuilder`].
 pub type RemoteCacheBuilder = CacheBuilder<RemoteCache>;
 
 impl RemoteCache {
+    /// Creates a [`RemoteCacheBuilder`] backed by `storage`.
     pub fn builder(storage: Arc<dyn RemoteStorage>) -> RemoteCacheBuilder {
         CacheBuilder::new("RemoteCacheBuilder", |resources| Self {
             inner: Arc::new(RemoteBackend {
@@ -91,7 +92,7 @@ impl RemoteCache {
         self.inner.stats()
     }
 
-    /// Open a file with caller-supplied metadata. This call sends no HEAD request.
+    /// Opens a file with caller-supplied metadata and sends no `HEAD` request.
     /// [`ObjectVersion`] defines the tag and path limits and the contract for untagged files.
     pub fn open(
         &self,
@@ -114,12 +115,15 @@ impl RemoteCache {
         }
     }
 
-    /// This method returns the cached size without a request to [`RemoteStorage`].
-    /// A shared client queries the owner. A missing entry or an unavailable owner yields `None`.
+    /// Returns the cached byte size for `path` and `version` and sends no request to
+    /// [`RemoteStorage`].
+    /// A shared client queries the owner and returns `None` when absent or when the owner is
+    /// unavailable.
     ///
-    /// - [`ObjectVersion::Tag`] returns a size only if the cached tagged entry for `path` has the same tag.
+    /// - [`ObjectVersion::Tag`] returns a size only if the cached tagged entry for `path` has the
+    ///   exact same tag.
     /// - [`ObjectVersion::Immutable`] checks the separate immutable entry for `path`.
-    /// - [`ObjectVersion::Uncached`] always returns `None`.
+    /// - [`ObjectVersion::Uncached`] and over-limit keys always return `None`.
     pub async fn known_size(&self, path: &str, version: &ObjectVersion) -> Option<u64> {
         let immutable;
         let (key, e_tag) = match version {
@@ -135,9 +139,12 @@ impl RemoteCache {
 
     /// Drains pending disk writes, closes disk allocation, and flushes the persistence log.
     ///
-    /// In simulation mode this performs a clean shutdown, unlike `Drop` or
-    /// `Simulation::crash_process`. In multiprocess shared mode, the owner shuts down the disk
-    /// tier while clients disconnect cleanly without disturbing the owner's disk tier.
+    /// In simulation mode, this performs a clean shutdown, unlike `Drop` or
+    /// `Simulation::crash_process`.
+    /// In multiprocess shared mode, the owner shuts down the disk tier.
+    /// A shared client flushes pending retirements on best effort when an owner is reachable, then
+    /// disconnects and leaves the owner's disk tier intact.
+    /// If disconnected with no reachable owner, a shared client still returns `Ok(())`.
     pub async fn shutdown(&self) -> crate::Result<()> {
         self.inner.shutdown().await
     }
@@ -161,29 +168,36 @@ impl RemoteCache {
         self.inner.wait_until_at_rest(timeout)
     }
 
-    /// Admit the bytes of a committed write. Call this method only after remote storage
-    /// confirms the write. Pass the exact bytes in offset order.
+    /// Admits the bytes of a committed write.
+    ///
+    /// Call this method only after remote storage confirms the write.
+    /// Pass the exact bytes in offset order.
     ///
     /// This call skips empty pieces and returns a file with the total size of the pieces.
-    /// It sends no request to [`RemoteStorage`]. The contract for [`ObjectVersion`] also
-    /// applies to this file.
+    /// It sends no request to [`RemoteStorage`].
+    /// The contract for [`ObjectVersion`] also applies to this file.
     ///
-    /// A shared client admits no blocks and retires superseded keys on the owner.
+    /// A shared client admits no blocks and waits for the owner to retire superseded keys.
+    /// If the owner is unavailable, the client retains those retirements for retry.
     ///
-    /// - [`ObjectVersion::Tag`] retires the immutable entry and any entry with a different tag or size.
-    ///   If the path, tag, and size match, the cache keeps resident blocks and fills gaps.
-    /// - [`ObjectVersion::Immutable`] replaces both cached entries with a fresh entry, even if the size matches.
-    /// - [`ObjectVersion::Uncached`] and objects over the path, tag, or size limits retire both keys and admit no blocks.
+    /// - [`ObjectVersion::Tag`] retires the immutable entry and any entry with a different tag or
+    ///   size. On a local cache or shared owner, a matching `(path, tag, size)` entry keeps
+    ///   resident blocks and fills gaps.
+    /// - [`ObjectVersion::Immutable`] retires both cached entries. A local cache or shared owner
+    ///   replaces them with a fresh entry, even if the size matches.
+    /// - [`ObjectVersion::Uncached`] and objects over the path, tag, or size limits retire both
+    ///   keys and admit no blocks.
     ///
     /// Admission is best-effort. A later read fetches missing blocks from [`RemoteStorage`].
-    /// The cache can skip blocks for these reasons.
+    /// The cache can skip blocks for these reasons:
     ///
     /// - The [`PlacementPolicy`](crate::policy::PlacementPolicy) bypasses or discards a block.
     /// - A read of the same block is already in flight.
     /// - If `pieces` yields more than 16,384 non-empty pieces, the owner admits only metadata.
     ///   A matching tagged entry keeps its blocks.
     /// - The path or tag exceeds the limit for [`ObjectVersion`].
-    /// - The total size exceeds `FileVersion::MAX_SIZE`.
+    /// - The total size exceeds the maximum cacheable file size of `(2^24 - 1)` MiB
+    ///   (`17_592_184_995_840` bytes, about 16 TiB).
     pub async fn admit_committed(
         &self,
         path: impl Into<String>,
@@ -325,7 +339,7 @@ impl PayloadPieces {
     }
 }
 
-/// A file with caller-supplied metadata.
+/// Represents a file with caller-supplied metadata on a [`RemoteCache`].
 #[derive(Clone)]
 pub struct RemoteFile {
     direct_local_cache: Option<Arc<ObjectCache>>,
@@ -355,6 +369,7 @@ impl RemoteFile {
             .or_else(|| self.cache.inner.local_cache())
     }
 
+    /// Returns the object path supplied to open this file.
     #[expect(
         clippy::same_name_method,
         reason = "The public accessor also implements the internal reader contract."
@@ -363,16 +378,17 @@ impl RemoteFile {
         &self.path
     }
 
-    /// Return the version policy that the caller supplied for this file.
+    /// Returns the version policy that the caller supplied for this file.
     pub fn object_version(&self) -> &ObjectVersion {
         &self.version
     }
 
-    /// Return the explicit tag, or `None` for immutable and uncached files.
+    /// Returns the explicit tag, or `None` for immutable and uncached files.
     pub fn version(&self) -> Option<&str> {
         self.version.as_tag()
     }
 
+    /// Returns the file size in bytes.
     pub fn size(&self) -> u64 {
         self.size
     }
@@ -396,8 +412,14 @@ impl RemoteFile {
         Ok(range.start..end)
     }
 
-    /// Read from local memory only. A miss or invalid range returns `None`.
-    /// When `Some(bytes)` is returned, the bytes' address agrees with their file offset mod 4 KiB.
+    /// Reads `range` from local memory and starts no disk or network I/O.
+    ///
+    /// Clamps `range.end` to [`Self::size`].
+    /// Returns `None` for an empty or out-of-bounds range, for [`ObjectVersion::Uncached`], or on
+    /// a shared client.
+    /// Also returns `None` when any requested block is absent from local memory.
+    /// When this method returns `Some(bytes)`, the first byte's address matches its file offset
+    /// modulo 4 KiB.
     pub fn try_read_memory(&self, range: Range<u64>) -> Option<Bytes> {
         if !self.version.is_cached() {
             return None;
@@ -408,8 +430,11 @@ impl RemoteFile {
         cache.try_read_memory(path, tag, self.size, range, Some(&self.version_hint))
     }
 
-    /// Read a nonempty range, clamped to the file size. The bytes' address agrees with their file
-    /// offset mod 4 KiB.
+    /// Reads a nonempty `range` and clamps `range.end` to [`Self::size`].
+    ///
+    /// Returns [`crate::Error::RangeOutOfBounds`] (wrapped in [`RemoteError`]) if `range` is empty
+    /// or starts at or past [`Self::size`]. The first byte's address matches its file offset
+    /// modulo 4 KiB.
     pub async fn read(&self, range: Range<u64>, intent: Option<ReadIntent>) -> RemoteResult<Bytes> {
         let range = self.bounded(range)?;
         if self.version.is_cached()

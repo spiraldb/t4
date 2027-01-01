@@ -74,8 +74,12 @@ impl Network {
     }
 }
 
+/// Wraps a boxed error returned by [`RemoteStorage`](crate::RemoteStorage) or
+/// [`RemoteFile`](crate::RemoteFile).
 pub type RemoteError = Box<dyn std::error::Error + Send + Sync>;
+/// Represents a result with a [`RemoteError`] error type.
 pub type RemoteResult<T> = Result<T, RemoteError>;
+/// Wraps a boxed byte stream returned by [`RemoteStorage::get`](crate::RemoteStorage::get).
 pub type RemoteByteStream = futures_util::stream::BoxStream<'static, RemoteResult<Bytes>>;
 
 /// A single open file, with any per-request options bound by the adapter.

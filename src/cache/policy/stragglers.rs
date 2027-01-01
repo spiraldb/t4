@@ -21,12 +21,17 @@ pub struct RaceStragglers {
 }
 
 impl RaceStragglers {
+    /// Sets the number of recent completed GET samples retained in each rolling latency window.
     pub const HEARD: usize = 64;
     const MIN_RATE_BYTES: u64 = 256 << 10;
-    /// The initial delay before the cache learns the request and transfer times.
+    /// Sets the 500 ms initial delay used before the cache collects GET latency samples.
     pub const START: Duration = Duration::from_millis(500);
 
     /// Uses `quantile` for both the base latency window and transfer time per MiB.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `quantile` is not strictly between `0.0` and `1.0` (including `NaN`).
     pub fn at(quantile: f64) -> Self {
         assert!(
             quantile > 0.0 && quantile < 1.0,
@@ -39,17 +44,18 @@ impl RaceStragglers {
         }
     }
 
+    /// Configures the underlying [`FetchRuns`] planner used to split runs and race footers.
     #[must_use]
     pub fn planning_as(self, fetches: FetchRuns) -> Self {
         Self { fetches, ..self }
     }
 
-    /// The delay for a one-block GET.
+    /// Returns the late-race delay for a one-block GET.
     pub fn trigger(&self) -> Duration {
         self.trigger_for(BLOCK_SIZE_U64)
     }
 
-    /// The delay for a GET of exactly `bytes` bytes.
+    /// Returns the late-race delay for a GET of `bytes` bytes.
     pub fn trigger_for(&self, bytes: u64) -> Duration {
         let estimates = self.heard().estimates();
         estimates.trigger_for(bytes)
@@ -62,7 +68,11 @@ impl RaceStragglers {
     }
 }
 
-/// The default policy for a cache with a timer.
+/// Defaults to [`Self::at`]`(0.9)`.
+///
+/// [`crate::CacheBuilder`] selects this policy by default only when the caller configures
+/// [`crate::CacheBuilder::with_sleep`] and sets no read policy.
+/// `CacheBuilder::with_simulation` supplies a virtual timer but keeps [`FetchRuns`] as the default.
 impl Default for RaceStragglers {
     fn default() -> Self {
         Self::at(0.9)

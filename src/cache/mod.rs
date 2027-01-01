@@ -163,6 +163,7 @@ const BLOCK_SIZE_U64: u64 = 1024 * 1024;
 )]
 const BLOCK_SIZE: usize = BLOCK_SIZE_U64 as usize;
 
+/// Identifies a 1 MiB chunk slot within a cache tier.
 #[cfg_attr(verus_only, verus_verify)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ChunkId(u32);
@@ -182,6 +183,7 @@ impl View for ChunkId {
 
 #[cfg_attr(verus_only, verus_verify)]
 impl ChunkId {
+    /// Creates a chunk identifier from its zero-based slot index.
     #[cfg_attr(verus_only, verus_spec(chunk =>
         ensures
             chunk@ == index,
@@ -190,6 +192,7 @@ impl ChunkId {
         Self(index)
     }
 
+    /// Returns the zero-based slot index of this chunk.
     #[cfg_attr(verus_only, verus_spec(index =>
         ensures
             index == self@,
@@ -222,7 +225,8 @@ impl CachePath {
     }
 }
 
-/// The id the cache gave a file's path and e_tag; never reused.
+/// Identifies one cached file version by `(path, tag, size)`, or `(path, size)` for
+/// [`ObjectVersion::Immutable`](crate::ObjectVersion::Immutable). The cache never reuses an id.
 #[cfg_attr(verus_only, verus_verify)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct FileVersionId(u64);
@@ -238,6 +242,7 @@ impl FileVersionId {
             self.0 < Self::LIMIT
         }
 
+        #[doc(hidden)]
         pub closed spec fn spec_get(self) -> u64 {
             self.0
         }
@@ -256,6 +261,7 @@ impl FileVersionId {
         Self(id)
     }
 
+    /// Returns the numeric file version identifier.
     // `0x100_0000_0000` equals `Self::LIMIT`, which is private to `crate::cache`.
     #[cfg_attr(verus_only, verifier::when_used_as_spec(spec_get))]
     #[cfg_attr(verus_only, verus_spec(id =>
@@ -272,8 +278,8 @@ impl FileVersionId {
     }
 }
 
-/// Block `index` of a file version, packed in one `u64` so a chunk's owner
-/// is one atomic word.
+/// Identifies block `index` of a file version, packed in one `u64` so chunk ownership fits in one
+/// atomic word.
 #[cfg_attr(verus_only, verus_verify)]
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct BlockKey(u64);
@@ -349,6 +355,7 @@ impl BlockKey {
         self.0
     }
 
+    /// Returns the file version that owns this block.
     #[cfg_attr(verus_only, verus_spec(version =>
         ensures
             version == self@.0,
@@ -357,6 +364,7 @@ impl BlockKey {
         FileVersionId(self.0 / u64::from(Self::INDEX_LIMIT))
     }
 
+    /// Returns the zero-based 1 MiB block index within the file.
     #[cfg_attr(verus_only, verus_spec(index =>
         ensures
             index == self@.1,

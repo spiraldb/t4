@@ -8,6 +8,7 @@ use super::super::FrameSocket;
 use super::ClientFrame;
 use super::OwnerFrame;
 
+#[doc(hidden)]
 pub struct FuzzedFrame {
     body: Bytes,
 }

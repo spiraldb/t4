@@ -1,6 +1,7 @@
 //! `t4`: a cache for object stores, in memory and optionally on a local NVMe drive.
 //! Use [`RemoteCache`] for a range source or `T4Caching` with the `object-store` feature.
 
+#![deny(missing_docs)]
 // The loop in FreeChunks::word_with_a_free_chunk uses a Verus attribute on an expression.
 #![cfg_attr(verus_only, feature(proc_macro_hygiene))]
 
@@ -74,7 +75,7 @@ pub mod __fuzz {
     pub use crate::cache::SharedSettings;
 }
 
-/// The size of a cache page in bytes.
+/// Defines the 4 KiB size of a cache page in bytes.
 #[cfg_attr(verus_only, verus_verify)]
 pub const PAGE_SIZE: usize = 4096;
 
@@ -86,7 +87,7 @@ pub const PAGE_SIZE: usize = 4096;
 )]
 const PAGE_SIZE_U32: u32 = PAGE_SIZE as u32;
 
-/// The size of a cache page in bytes as a `u64`.
+/// Defines the 4 KiB size of a cache page in bytes as a `u64`.
 #[cfg_attr(verus_only, verus_verify)]
 pub const PAGE_SIZE_U64: u64 = PAGE_SIZE as u64;
 

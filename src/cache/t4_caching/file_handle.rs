@@ -15,7 +15,8 @@ use crate::cache::policy::ReadIntent;
 use crate::cache::storage::ObjectCache;
 use crate::io::sync::Arc;
 
-/// A remote file opened through a [`T4Caching`]. A strong ETag pins reads via `If-Match`.
+/// Represents a remote file opened through a [`T4Caching`]. A strong ETag pins reads via
+/// `If-Match`.
 /// Without a strong ETag, reads bypass the cache and send unconditional range `GET`s.
 /// These reads can observe concurrent overwrites.
 #[derive(Clone)]
@@ -38,7 +39,18 @@ impl fmt::Debug for FileHandle {
 }
 
 impl T4Caching {
-    /// Opens the file at `location`, with a HEAD only if no list or read through the cache saw it.
+    /// Opens the file at `location`.
+    ///
+    /// Reuses cached metadata from an earlier `HEAD`, listing, or read through this [`T4Caching`]
+    /// and sends no new `HEAD`.
+    /// Concurrent cold `open` calls and empty-[`Extensions`] probes for the same path share one
+    /// in-flight `HEAD` within the same observation and invalidation generation.
+    /// Waiters receive the probe's metadata unless the cache holds a newer verified entry when
+    /// they poll.
+    /// If that probe fails, each waiting caller issues its own `HEAD` request so store errors do
+    /// not serialize.
+    /// An intervening write or invalidation advances the generation so later metadata requests use
+    /// a new probe.
     pub async fn open(&self, location: &Path) -> object_store::Result<FileHandle> {
         let (file, _) = self.known_file(location, &Extensions::default()).await?;
         Ok(FileHandle::new(self.handle_backend(), file))
@@ -51,9 +63,18 @@ impl T4Caching {
     /// Without a strong ETag, reads bypass the cache and send range `GET`s with no condition,
     /// because the object can change between them.
     ///
-    /// A write through this [`T4Caching`] makes it stop trusting older `listed` metadata for
-    /// that path. That memory lasts only as long as this instance: a restart or another
-    /// instance does not have it.
+    /// A write or delete through this [`T4Caching`] clears cached metadata for the path and fences
+    /// earlier probes and listings.
+    /// It also retires cached blocks for the path or replaces them via write-through.
+    /// A later `open_listed` call with stale metadata still returns a handle synchronously.
+    /// If the cache already holds newer verified metadata, the handle keeps the listed metadata as
+    /// a detached hint.
+    ///
+    /// If `listed` carries a stale strong ETag, a cold [`FileHandle::read`] misses in the block
+    /// cache.
+    /// That read fails with [`object_store::Error::Precondition`] for an overwritten object, or
+    /// [`object_store::Error::NotFound`] for a deleted object.
+    /// Without a strong ETag, the read forwards unconditionally and can succeed.
     ///
     /// A `get_opts` with `If-Match` that the cache serves returns the object's [`Attributes`](object_store::Attributes)
     /// if an earlier `GET` or `HEAD` returned them, and empty attributes otherwise. It asks
@@ -82,6 +103,7 @@ impl FileHandle {
         }
     }
 
+    /// Returns the [`ObjectMeta`] captured at handle creation.
     pub fn meta(&self) -> &ObjectMeta {
         self.file.meta()
     }
@@ -105,8 +127,13 @@ impl FileHandle {
         cache.try_read_memory(path, e_tag, size, range, Some(hint))
     }
 
-    /// `range` of the file, clamped to its end. The bytes' address agrees with their file offset
-    /// mod 4 KiB.
+    /// Reads `range` of the file and clamps `range.end` to the file size.
+    ///
+    /// Returns [`object_store::Error::Generic`] if `range` is empty or starts at or past the file
+    /// size. In multiprocess shared mode, `read` attempts to deliver any pending path retirement
+    /// attached to this handle to the owner before it returns a range error. If the owner is
+    /// unavailable, the client retains the retirement for retry. The first byte's address matches
+    /// its file offset modulo 4 KiB.
     pub async fn read(
         &self,
         range: Range<u64>,

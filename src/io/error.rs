@@ -1,9 +1,9 @@
 use std::fmt;
 
-/// The result of a cache operation that can return an [`Error`].
+/// Represents the result of a cache operation that can return an [`Error`].
 pub type Result<T> = std::result::Result<T, Error>;
 
-/// An error from a cache operation.
+/// Describes an error from a cache operation.
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum Error {
@@ -13,7 +13,9 @@ pub enum Error {
     RangeOutOfBounds,
     /// An argument is invalid. The message explains why.
     InvalidArgument(&'static str),
-    /// Another cache, in this process or another, owns a cache file.
+    /// Another cache owns a cache file, or a shared-mode connection timed out after
+    /// [`crate::CacheBuilder::OWNER_WAIT`]. Shared mode also returns this error when another OS
+    /// user owns the socket or the owner uses an incompatible protocol version.
     Busy,
 }
 

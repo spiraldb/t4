@@ -78,8 +78,9 @@ struct CacheResources {
 }
 
 /// Configures a [`RemoteCache`] or (with `object-store`) a `T4Caching`.
+///
 /// Set [`Self::with_memory_capacity`] alone for a memory-only cache.
-/// Add one or more [`Self::with_disk_file`] calls for a disk tier on Unix.
+/// Add one or more [`Self::with_disk_file`] calls for a disk tier on Unix or with simulation.
 ///
 /// For `T4Caching`, `with_write_through` and `with_write_through_limit` admit blocks only
 /// in a local cache or the shared owner process. A connected client queues path
@@ -181,17 +182,19 @@ impl<T> CacheBuilder<T> {
 
     /// By default, even a one-byte read can use zero-copy output.
     pub const DEFAULT_ZERO_COPY_MIN_BYTES: usize = 0;
-    /// The NIC's rate t4 assumes unless told, in bytes a second: 50 Gbit/s.
+    /// Sets the 50 Gbit/s default network rate, in bytes per second.
     pub const DEFAULT_NETWORK_RATE: u64 = 50_000_000_000 / 8;
+    /// Sets the default 32 ms unloaded GET round-trip time used with
+    /// [`Self::DEFAULT_NETWORK_RATE`].
     pub const DEFAULT_UNLOADED_GET_TIME: Duration = Duration::from_millis(32);
-    /// The default read policy's normal GET, so that merging never undoes its split.
+    /// Sets the 4 MiB default merged-GET cap to match the default read policy's normal GET limit.
     pub const DEFAULT_MERGED_UP_TO: u64 = FetchRuns::NORMAL_GET_MOST;
-    /// Default appended log record bytes before online compaction runs: 64 MiB.
+    /// Sets the default 64 MiB appended log record threshold before online compaction runs.
     pub const DEFAULT_MAX_LOG_BYTES: u64 = CacheFiles::DEFAULT_MAX_LOG_BYTES;
-    /// Minimum default tracked path capacity (`65_536`).
+    /// Sets the `65_536` minimum default tracked path capacity.
     pub const DEFAULT_MIN_TRACKED_PATHS: usize = PathTable::DEFAULT_MIN_CAPACITY;
-    /// How long a cache built for sharing tries to reach its owner before `Error::Busy`: an
-    /// owner starting or leaving refuses connections a while.
+    /// Sets the 10-second timeout for a shared client to reach its owner before
+    /// [`crate::Error::Busy`].
     pub const OWNER_WAIT: Duration = Duration::from_secs(10);
 
     /// The memory capacity must be at least 1 MiB. The cache uses whole 1 MiB blocks.
@@ -200,65 +203,80 @@ impl<T> CacheBuilder<T> {
         self
     }
 
-    /// The cache copies results shorter than `min_bytes` into a page-aligned `ReadOutput` buffer.
-    /// This applies to shared client spans (`ServedInSpan`) and single-block memory hits from these methods.
+    /// Copies results shorter than `min_bytes` into a tight page-aligned buffer.
+    /// Larger results can return a zero-copy slice of a 1 MiB memory chunk or shared client span.
     ///
-    /// - `try_read_memory`
-    /// - `FileHandle::read`
-    /// - `RemoteFile::read`
-    /// - `T4Caching::get_range`
-    /// - `ObjectStore::get_opts`
-    /// - `ObjectStore::get_ranges` on `T4Caching`
+    /// This threshold applies to shared client spans and single-block memory hits from these
+    /// methods:
     ///
-    /// For coalesced ranges, `T4Caching::get_ranges` applies the threshold to each result after it splits merged reads.
-    /// If a copy fails, the result retains the original buffer.
+    /// - [`RemoteFile::try_read_memory`] and [`RemoteFile::read`]
+    /// - `FileHandle::try_read_memory` and `FileHandle::read`
+    /// - `T4Caching::get_range`, `ObjectStore::get_opts`, and `ObjectStore::get_ranges`
     ///
-    /// The copy uses only the 4 KiB pages that cover the result. Even a short result
-    /// can cross a page boundary. The address satisfies
-    /// `bytes.as_ptr() as u64 % 4096 == offset % 4096`.
+    /// For coalesced ranges, `T4Caching::get_ranges` applies the threshold to each split
+    /// sub-slice shorter than `min_bytes` after it merges reads.
+    /// If copy allocation fails, the result retains the original buffer.
     ///
-    /// The copy immediately releases the caller's pin on the 1 MiB pool chunk or shared span.
-    /// The protocol retains its own span until `Ended`. If the client cannot allocate
-    /// the copy, it returns the shared span.
+    /// The copy uses only the 4 KiB pages that cover the result.
+    /// Even a short result can cross a page boundary.
+    /// The address satisfies `bytes.as_ptr() as u64 % 4096 == offset % 4096`.
     ///
-    /// The default is [`Self::DEFAULT_ZERO_COPY_MIN_BYTES`] (zero). Results at or above
-    /// the threshold use zero-copy `Bytes` when the pool or region reserve permits it.
-    /// Retained slices can pin about 7/8 of the memory pool or fragment the 1 GiB client region.
-    /// They can also keep the `mmap` alive after the cache drops.
+    /// A copy immediately releases the caller's pin on the 1 MiB memory chunk or shared span.
+    /// In shared mode, the client retains the protocol span until the read finishes.
+    /// If copy allocation fails, the client returns the shared span instead.
     ///
-    /// If you retain raw Parquet or Vortex footer slices, try `16 * 1024` or `32 * 1024`.
-    /// To copy every such result, use `usize::MAX`.
+    /// The default is [`Self::DEFAULT_ZERO_COPY_MIN_BYTES`] (zero).
+    /// Results at or above the threshold use zero-copy [`Bytes`] when the memory pool or shared
+    /// region reserve permits it.
+    /// Retained slices can pin roughly 7/8 of the memory pool, fragment the 1 GiB client region,
+    /// and keep memory mappings alive after the cache drops.
+    ///
+    /// If callers retain raw Parquet or Vortex footer slices, try `16 * 1024` or `32 * 1024`.
+    /// To copy every eligible result, use `usize::MAX`.
     pub fn with_zero_copy_min_bytes(mut self, min_bytes: usize) -> Self {
         self.zero_copy_min_bytes = min_bytes;
         self
     }
 
-    /// Adds a Unix cache file with a capacity of at least 1 MiB, one file per drive.
+    /// Adds a cache file with a capacity of at least 1 MiB, one file per drive.
+    /// Native disk files require Unix. On non-Unix targets, a disk tier requires `with_simulation`.
     /// The cache stripes blocks equally across files. Every file must specify the same
-    /// number of whole 1 MiB blocks (`Error::InvalidArgument` otherwise); trailing
+    /// number of whole 1 MiB blocks ([`crate::Error::InvalidArgument`] otherwise). Trailing
     /// sub-block bytes stay unused.
     ///
-    /// `build` locks each file and fails if the path is replaced while it opens. A file that was
-    /// truncated or replaced since the last run starts the cache cold. While the cache is open, no
-    /// other process may write, truncate, or replace its files: `t4` does not detect that.
+    /// `build` locks each file and fails if another process replaces the path while `build` opens
+    /// it. If another process truncates or replaces a file between runs, the cache starts cold.
+    /// While the cache is open, other processes must not write, truncate, or replace its files:
+    /// `t4` does not detect external changes.
     ///
-    /// Files take room as blocks are written. A block allocates new space on a drive only while
-    /// that filesystem keeps 64 MiB and two blocks free; already-allocated extents remain reusable.
+    /// Cache files allocate space on demand without upfront extent preallocation.
+    /// New allocations require at least 66 MiB (64 MiB plus two blocks) of free filesystem space
+    /// before each write.
+    /// In-place filesystems reuse already-allocated extents when free space drops below that
+    /// threshold.
+    /// Copy-on-write and unknown filesystems skip extent reuse and require that headroom before
+    /// every write.
     /// The check is best effort: another writer on the same filesystem can still fill it.
     pub fn with_disk_file(mut self, path: impl Into<PathBuf>, capacity: u64) -> Self {
         self.disk_files.push(DiskFile::new(path.into(), capacity));
         self
     }
 
-    /// The disk tier's log, which lets a cache built again on the same files keep their blocks.
-    /// Unless set there is no log, and each build starts cold. Its directory must exist, and the
-    /// log is rewritten through `<log>.tmp` beside it. The running cache (or shared-mode owner)
-    /// must exclusively own both pathnames while open. External processes must not modify or
-    /// replace them. A log names its cache files, so a build on other files never takes it back.
+    /// Configures the disk tier's persistence log so a later build can reuse logged blocks on the
+    /// same files during the same boot.
+    /// When unset, the cache keeps no log and each build starts cold.
+    /// Native persistence logs require Linux or macOS and at least one disk file.
+    /// On other platforms, a log requires `with_simulation`.
     ///
-    /// Each log must serve one backing `ObjectStore` namespace across restarts.
-    /// The cache identifies objects by `(path, e_tag, size)`. Two stores can assign
-    /// the same key to different bytes.
+    /// The log's parent directory must exist, and compaction rewrites the log through `<log>.tmp`
+    /// beside it. The running cache (or shared-mode owner) must exclusively own both pathnames
+    /// while open. External processes must not modify or replace them. A log names its cache
+    /// files, so a build on other files never takes it back.
+    ///
+    /// Each log must serve one backing [`RemoteStorage`] or `ObjectStore` namespace across
+    /// restarts. The cache identifies objects by `(path, e_tag, size)` (or `(path, size)` for
+    /// [`ObjectVersion::Immutable`](crate::ObjectVersion::Immutable)). Two stores can assign the
+    /// same key to different bytes.
     pub fn with_log_file(mut self, path: impl Into<PathBuf>) -> Self {
         self.log_file = Some(path.into());
         self
@@ -272,57 +290,73 @@ impl<T> CacheBuilder<T> {
     /// The limits for registered versions and distinct paths can trigger compaction sooner.
     /// If rotation fails repeatedly, the writer can pause new registrations until a retry succeeds.
     ///
-    /// If [`Self::with_max_tracked_paths`] is small compared to a base that holds many blocks, the
-    /// tracked-path limit takes precedence over `base_bytes` amortization, so the bound on path
-    /// memory holds. A batch record or the final flush may exceed `max_bytes` before the next
-    /// compaction or build.
+    /// If [`Self::with_max_tracked_paths`] is small relative to a dense log base, the tracked-path
+    /// limit overrides `base_bytes` amortization.
+    /// That keeps path memory bounded.
+    /// A batch record or the final flush can exceed `max_bytes` before the next compaction or
+    /// build.
     pub fn with_max_log_bytes(mut self, max_bytes: u64) -> Self {
         self.max_log_bytes = max_bytes;
         self
     }
 
-    /// This limit bounds the number of live entries in the path index.
-    /// With `object-store`, it also bounds the number of `ObjectMeta` and `Attributes` entries in `T4Caching`.
+    /// Bounds the number of live entries in the path index.
+    /// With `object-store`, this limit also bounds `ObjectMeta` and `Attributes` entries in
+    /// `T4Caching`.
     ///
     /// The path index gives recently read paths a second chance at eviction.
     /// Eviction frees blocks unless the persistence log records their version.
     /// A later lookup can recover a logged ID and reuse its resident blocks.
     /// The metadata cache uses strict FIFO order.
     ///
-    /// The limit must exceed zero. The path index and the `T4Caching` metadata cache
-    /// both default to `max(65_536, 4 * total_chunks)` in local and shared caches.
-    /// Each process counts the memory and disk chunks in its configuration.
+    /// The limit must exceed zero.
+    /// When unset, each capacity defaults to `max(65_536, 4 * total_chunks)`
+    /// ([`Self::DEFAULT_MIN_TRACKED_PATHS`]), where `total_chunks` sums this builder's memory
+    /// capacity and disk files.
+    /// Local caches and shared owners apply this default to the path index when they open tiers.
+    /// With `object-store`, [`Self::build`] also computes this default upfront for `T4Caching`
+    /// metadata across local caches, shared owners, and shared clients.
     pub fn with_max_tracked_paths(mut self, max_paths: usize) -> Self {
         self.max_tracked_paths = Some(max_paths);
         self
     }
 
-    /// The most I/Os in flight to all cache files together; 64 unless set.
+    /// Sets the maximum concurrent I/Os across all cache files. Defaults to 64.
     pub fn with_queue_depth(mut self, queue_depth: u32) -> Self {
         self.queue_depth = queue_depth;
         self
     }
 
-    /// Whether the cache files bypass the page cache; true unless set.
+    /// Sets whether cache files bypass the OS page cache. Defaults to `true`.
+    ///
+    /// Uses `O_DIRECT` on Linux and `F_NOCACHE` on macOS.
+    /// Other Unix platforms do not support direct I/O.
+    /// On those platforms, [`Self::build`] returns [`crate::Error::InvalidArgument`] when it opens
+    /// native disk files unless `direct_io` is `false`.
+    /// Memory-only and simulated caches do not open native disk files.
     pub fn with_direct_io(mut self, direct_io: bool) -> Self {
         self.direct_io = direct_io;
         self
     }
 
-    /// Sets the threshold in bytes for the default [`ClockPolicy`](crate::policy::ClockPolicy).
-    /// For cold reads smaller than `bytes`, the cache sends an exact-range GET and skips
-    /// block admission. The threshold does not apply to [`ReadIntent::Warm`] reads.
-    /// The default threshold of zero disables bypass.
+    /// Sets the cold-bypass threshold in bytes for the default
+    /// [`ClockPolicy`](crate::policy::ClockPolicy).
     ///
-    /// With a nonzero threshold and [`Self::with_placement_policy`], [`Self::build`]
-    /// returns [`crate::Error::InvalidArgument`].
+    /// Cold misses strictly smaller than `bytes` bypass caching, except for [`ReadIntent::Warm`]
+    /// reads.
+    /// See [`PlacementPolicy::bypasses_cold_read`] for the cold-bypass contract, including warm
+    /// hits, persistence-log restoration, and alignment.
+    /// The default threshold of `0` disables bypass.
+    ///
+    /// With a nonzero threshold and [`Self::with_placement_policy`], [`Self::build`] returns
+    /// [`crate::Error::InvalidArgument`].
     pub fn with_bypass_below(mut self, bytes: u64) -> Self {
         self.bypass_below = bytes;
         self
     }
 
-    /// A CLOCK per tier unless set. A cache built for sharing may build it later, on another
-    /// thread, when it takes over from an owner that went.
+    /// Uses a CLOCK policy per tier unless set. A cache built for sharing can build this policy
+    /// later, on another thread, when it takes over from a departed owner.
     pub fn with_placement_policy<P: PlacementPolicy + 'static>(
         mut self,
         build: impl FnOnce(TierSizes) -> P + Send + 'static,
@@ -361,11 +395,13 @@ impl<T> CacheBuilder<T> {
     /// but its HTTP stream stays open. So the network byte cap is a soft limit on admission
     /// until the GETs that resume drain below it.
     ///
-    /// Set `timeout` to several seconds: it bounds how long a dead owner stalls its waiters. A
-    /// reader claims its in-flight blocks before the network queue admits its GET, and a GET
-    /// reports progress only once body chunks land, after the remote's TTFB. So `timeout` should
-    /// exceed a normal queue wait, plus the remote's TTFB, plus a 1 MiB transfer. For tail
-    /// latency under a second, use [`RaceStragglers`].
+    /// A reader claims its in-flight blocks before the network queue admits its GET.
+    /// A GET reports progress only once body chunks land, after the remote's TTFB.
+    ///
+    /// Set `timeout` to several seconds to bound how long a dead owner stalls its waiters.
+    /// Choose a `timeout` longer than a normal queue wait, plus the remote's TTFB, plus a 1 MiB
+    /// transfer.
+    /// For tail latency under a second, use [`RaceStragglers`].
     ///
     /// Requires a nonzero `timeout` and a timer from [`Self::with_sleep`] or simulation.
     /// A stalled reader that later resumes or drops finishes cleanly without corrupting cached blocks.
@@ -380,25 +416,43 @@ impl<T> CacheBuilder<T> {
         self
     }
 
-    /// Caps the bytes t4's GETs have in flight at `bytes_per_second * unloaded_get_time`, what
-    /// fills the NIC; GETs past it wait. 50 Gbit/s and 32 ms, 200 MB, unless set.
+    /// Sets a soft cap of `bytes_per_second * unloaded_get_time` on in-flight GET bytes to match
+    /// the NIC budget.
+    /// Primary and up-front parallel GETs wait in the queue until the remaining budget fits them.
+    /// Late backup GET racers, such as those scheduled by [`RaceStragglers`], bypass this cap so
+    /// straggler recovery does not wait behind a full queue.
+    /// When no other charge is active, the queue admits a single oversized GET so large requests
+    /// cannot deadlock.
+    /// The default rate is 50 Gbit/s with a 32 ms unloaded GET time (200 MB).
     pub fn with_network_rate(mut self, bytes_per_second: u64, unloaded_get_time: Duration) -> Self {
         self.network_rate = (bytes_per_second, unloaded_get_time);
         self
     }
 
-    /// Waiting GETs of one request for adjacent bytes go as one GET of `up_to` bytes at most;
-    /// each apart if 0.
+    /// Merges queued single-request GETs for adjacent bytes of the same file version into one GET
+    /// of at most `up_to` bytes.
+    /// The in-flight byte cap from [`Self::with_network_rate`] also bounds merged GETs.
+    ///
+    /// Defaults to [`Self::DEFAULT_MERGED_UP_TO`] (4 MiB).
+    ///
+    /// Set `0` to send each queued GET separately.
     pub fn with_waiting_gets_merged(mut self, up_to: u64) -> Self {
         self.merged_up_to = up_to;
         self
     }
 
-    /// The first process owns the cache. Other processes on the same files connect as clients.
-    /// A client's tier settings apply only after it takes ownership.
+    /// Shares the disk cache across processes on Unix. The first process owns the cache. Other
+    /// processes on the same files connect as clients. A client's tier settings apply only after it
+    /// takes ownership.
     ///
-    /// All processes on the shared socket must use the same backing `ObjectStore` namespace.
-    /// The owner identifies objects by `(path, e_tag, size)` without a store identifier.
+    /// Requires Unix and at least one disk file via [`Self::with_disk_file`].
+    /// If a builder also sets `with_simulation`, [`Self::build`] returns
+    /// [`crate::Error::InvalidArgument`].
+    ///
+    /// All processes on the shared socket must use the same backing [`RemoteStorage`] or
+    /// `ObjectStore` namespace. The owner identifies objects by `(path, e_tag, size)` (or
+    /// `(path, size)` for [`ObjectVersion::Immutable`](crate::ObjectVersion::Immutable)) without a
+    /// store identifier.
     pub fn with_multiprocess_sharing(mut self) -> Self {
         self.sharing = true;
         self
@@ -411,6 +465,9 @@ impl<T> CacheBuilder<T> {
     /// The virtual timer supports timeouts and explicit read policies. The default policy stays
     /// [`FetchRuns`] unless the caller sets [`Self::with_sleep`], which overrides the timer
     /// and selects [`RaceStragglers`] by default.
+    ///
+    /// If a builder also sets [`Self::with_multiprocess_sharing`], [`Self::build`] returns
+    /// [`crate::Error::InvalidArgument`].
     #[cfg(feature = "simulation")]
     pub fn with_simulation(mut self, sim: &crate::sim::Simulation) -> Self {
         self.clock = Some(sim.clock());
@@ -419,6 +476,17 @@ impl<T> CacheBuilder<T> {
         self
     }
 
+    /// Validates the configuration, opens any configured disk files or shared socket, and builds
+    /// the cache.
+    ///
+    /// Returns [`crate::Error::InvalidArgument`] for invalid capacities, unsupported options, or
+    /// incompatible settings.
+    /// Without multiprocess sharing, `build` returns [`crate::Error::Busy`] if another cache owns
+    /// a file.
+    /// In shared mode, the builder first tries to acquire ownership.
+    /// If the files are busy, it tries to connect to the owner and returns [`crate::Error::Busy`]
+    /// if no owner responds within [`Self::OWNER_WAIT`].
+    /// Returns [`crate::Error::Io`] on filesystem or socket errors.
     pub fn build(mut self) -> crate::Result<T> {
         let memory_chunks = Self::chunks(self.memory_capacity)?;
         if self.bypass_below > 0 && self.placement.is_some() {

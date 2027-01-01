@@ -316,14 +316,31 @@ impl Drop for HeadWaiter<'_> {
     }
 }
 
-/// A cache of an [`ObjectStore`]'s reads, in memory and optionally on disk, and an [`ObjectStore`]
-/// itself. A clone shares the cache.
+/// Caches reads from an [`ObjectStore`] in memory and optionally on disk, and implements
+/// [`ObjectStore`] itself. A clone shares the cache.
+///
+/// Concurrent cold metadata probes (`HEAD`) for the same path share one in-flight `HEAD` when
+/// [`Extensions`] is empty.
+/// Sharing applies within one observation and invalidation generation.
+/// Waiters receive the probe's metadata unless the cache holds a newer verified entry when they
+/// poll.
+/// If that probe fails, each waiting caller issues its own `HEAD` request so store errors do not
+/// serialize.
+/// An intervening write or invalidation advances the generation so later metadata requests use a
+/// new probe.
+/// Probes with non-empty [`Extensions`] run independently.
+///
+/// [`ObjectStore::get_ranges`] coalesces adjacent byte ranges when each gap is at most
+/// [`OBJECT_STORE_COALESCE_DEFAULT`] (1 MiB), for both tagged and untagged objects.
+/// This threshold bounds each gap between adjacent ranges, not the total merged span.
+/// When [`CacheBuilder::with_zero_copy_min_bytes`] is nonzero, `get_ranges` copies split
+/// sub-slices shorter than that threshold into tight page-aligned buffers.
 #[derive(Clone)]
 pub struct T4Caching {
     backend: Arc<ObjectBackend>,
 }
 
-/// See [`CacheBuilder`] for configuration methods.
+/// Configures a [`T4Caching`] instance through [`CacheBuilder`].
 ///
 /// ```no_run
 /// # fn example(s3: std::sync::Arc<dyn object_store::ObjectStore>) -> t4::Result<()> {
@@ -339,7 +356,7 @@ pub struct T4Caching {
 pub type T4CachingBuilder = CacheBuilder<T4Caching>;
 
 impl CacheBuilder<T4Caching> {
-    /// Default aggregate staging budget enabled by [`Self::with_write_through`]: 64 MiB.
+    /// Sets the 64 MiB default aggregate staging budget enabled by [`Self::with_write_through`].
     pub const DEFAULT_WRITE_THROUGH_LIMIT: u64 = 64 << 20;
 
     /// Enables best-effort write-through caching with the 64 MiB default staging budget
@@ -349,13 +366,33 @@ impl CacheBuilder<T4Caching> {
     /// All clones share the byte budget and a limit of 16,384 pieces.
     /// A cache error or a budget limit cannot cause a committed remote write to fail.
     ///
-    /// [`PutResult`] carries no `last_modified`, so writes invalidate cached metadata instead of
-    /// fabricating [`ObjectMeta`]. The first read after an admitted write issues one `HEAD` and
-    /// zero body `GET`s while blocks remain resident. Concurrent writes to the same path can
-    /// displace the mapping and require a `GET`. Subsequent reads issue zero `HEAD`s and zero
-    /// `GET`s while metadata and blocks remain cached.
+    /// [`PutResult`] carries no `last_modified`, so writes invalidate cached metadata, and
+    /// write-through admits data blocks and does not populate the metadata cache.
+    /// On cold metadata, the first valid in-bounds unconditional read issues one `HEAD` and zero
+    /// body `GET`s while blocks stay resident.
+    /// Any conditional read on cold metadata forwards to the inner store.
+    /// Concurrent writes to the same path can displace the cached mapping and require a `GET`.
     ///
-    /// If a probe repeats the previous ETag during a write, the cache can issue a `HEAD` before admission.
+    /// The metadata cache can hold a verified strong-ETag entry with cached attributes, such as
+    /// after one `HEAD`.
+    /// While that metadata and its blocks stay cached, valid in-bounds unconditional reads issue
+    /// zero inner requests.
+    /// Body reads with that single matching strong `If-Match` ETag also issue zero inner requests
+    /// while metadata and blocks stay cached.
+    /// If only `LIST` supplied metadata and all requested blocks remain resident, `get` and
+    /// `get_opts` issue one `HEAD` for attributes.
+    /// [`T4Caching::get_range`] and [`FileHandle::read`](crate::FileHandle::read) need no
+    /// attributes.
+    ///
+    /// Unconditional reads whose range crosses the cached size refresh metadata via `HEAD`.
+    /// With a verified entry, matching `If-Match` reads clamp the range end to the pinned size.
+    /// Those reads reject a range start at or beyond EOF locally without a `HEAD`.
+    /// All other conditional options, including `If-Match: *`, multi-tag or weak `If-Match`, and
+    /// conditional `HEAD`, forward to the inner store.
+    /// Any request with an explicit [`GetOptions::version`] also forwards to the inner store.
+    ///
+    /// If a concurrent probe or listing runs during a write, the cache can issue a `HEAD` before
+    /// admission.
     /// A failed probe skips admission and preserves the result of the write.
     ///
     /// Write-through populates the local cache or the cache in the shared owner process.
@@ -399,10 +436,14 @@ impl fmt::Display for T4Caching {
 }
 
 impl T4Caching {
-    /// The cache assumes that objects stay immutable outside this instance.
-    /// Writes through this instance invalidate old data. Conditional responses and
-    /// reads past EOF can reveal external changes. A handle from `open_listed`
-    /// can pin a different ETag and size without a metadata request.
+    /// Creates a [`T4CachingBuilder`] that wraps `inner`.
+    ///
+    /// The cache treats objects as immutable outside this instance. Writes through this instance
+    /// invalidate old data. Conditional responses and reads past EOF can also reveal external
+    /// changes. A handle from [`Self::open_listed`] can pin a different ETag and size without a
+    /// metadata request.
+    ///
+    /// Call [`Self::invalidate`] or [`Self::invalidate_all`] after external writes or deletes.
     pub fn builder(inner: Arc<dyn ObjectStore>) -> T4CachingBuilder {
         CacheBuilder::new("T4CachingBuilder", |resources| {
             let known = Arc::new(KnownFiles::new(
@@ -433,9 +474,11 @@ impl T4Caching {
             .with_metadata(known.len(), known.capacity().get())
     }
 
-    /// Reads `range` of `location`, without fetching [`Attributes`](object_store::Attributes) that `get_range` discards
-    /// (avoiding the extra `HEAD` that [`object_store::ObjectStoreExt::get_range`] incurs via
-    /// [`ObjectStore::get_opts`] when metadata came from a listing).
+    /// Reads `range` of `location` and skips [`Attributes`](object_store::Attributes) that
+    /// `get_range` discards.
+    /// When only a listing supplied metadata and all requested blocks stay resident, this avoids
+    /// the extra `HEAD` that [`object_store::ObjectStoreExt::get_range`] sends via
+    /// [`ObjectStore::get_opts`].
     pub async fn get_range(
         &self,
         location: &Path,
@@ -455,8 +498,14 @@ impl T4Caching {
         self.read_bytes_miss(location, range, ready).await
     }
 
-    /// The size of the version of `location` the cache holds, asking the inner store nothing: a
-    /// file changed since the cache read it answers the old version's size.
+    /// Returns the size of `location` from the block-cache path index and sends no request to the
+    /// inner store.
+    ///
+    /// A shared client queries the owner and returns `None` when absent or when the owner is
+    /// unavailable. This queries block-cache entries rather than object metadata. A `HEAD` or
+    /// listing alone does not populate the path index unless a read, write-through admission, or
+    /// persistence-log replay indexed the path. A file changed externally reports the cached
+    /// version's size.
     pub async fn known_size(&self, location: &Path) -> Option<u64> {
         self.backend
             .cache
@@ -493,9 +542,12 @@ impl T4Caching {
 
     /// Drains pending disk writes, closes disk allocation, and flushes the persistence log.
     ///
-    /// In simulation mode this performs a clean shutdown, unlike `Drop` or
-    /// `Simulation::crash_process`. In multiprocess shared mode, the owner shuts down the disk
-    /// tier while clients flush pending retirements and disconnect cleanly.
+    /// In simulation mode, this performs a clean shutdown, unlike `Drop` or
+    /// `Simulation::crash_process`.
+    /// In multiprocess shared mode, the owner shuts down the disk tier.
+    /// A shared client flushes pending retirements on best effort when an owner is reachable, then
+    /// disconnects cleanly.
+    /// If disconnected with no reachable owner, a shared client still returns `Ok(())`.
     pub async fn shutdown(&self) -> crate::Result<()> {
         self.backend.cache.shutdown().await
     }
