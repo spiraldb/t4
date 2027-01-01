@@ -74,41 +74,51 @@ If the write to `<log>.tmp` fails before the rename, the previous owner stamps a
    Version resolution and retirement follow explicit rules by namespace and
    caller mode. Tagged entries key under `path`, while `RemoteCache`
    `ObjectVersion::Immutable` entries key under `0xff || path`. Each key has at
-   most one live ID in the log, and retirement covers IDs that `PathTable`
-   already evicted from the directory:
-   - **Reads (`resolve_provisional` / `adopt_matching`):** If the log still
-     knows an evicted ID matching `(path, tag, size)` (or
-     `(0xff || path, "", size)` for `ObjectVersion::Immutable`), the read
-     restores that ID from the log and reuses its resident blocks.
-   - **`T4Caching` write-through (`resolve_fresh_write`):** Always allocates a
-     fresh `FileVersionId` and retires all previous IDs for `path` (including
-     evicted persisted IDs), even if the replacement stays in RAM.
+   most one live ID in the log. Retirement also covers IDs that `PathTable`
+   evicts from the directory:
+   - **Reads (`resolve_for_read` and `adopt_matching`):** A read restores an
+     evicted ID from the log if the log still holds a matching `(path, tag,
+     size)` entry. `ObjectVersion::Immutable` matches `(0xff || path, "",
+     size)` and reuses resident blocks. When
+     `PlacementPolicy::bypasses_cold_read` returns `true` and no entry or
+     active fill matches, `resolve_for_read` skips `PersistenceLog::changes`
+     unless `PathTable::has_evicted()` is `true`. It skips `provisional`
+     staging and commits no 0-block `PathTable` entry.
+   - **`T4Caching` write-through (`resolve_fresh_write`):** Successful write
+     admission retires all previous IDs for `path`. This rule covers evicted
+     IDs in the log even if the replacement stays in RAM. If ID capacity
+     remains, the cache allocates a fresh `FileVersionId`.
    - **`RemoteCache::admit_committed` (in-process cache or shared-mode owner):**
-     A connected shared client only computes `file.size()` and returns without
-     retiring either namespace. On an in-process cache or the shared owner,
-     admission runs under one `changes_lock()` plus `provisional` lock
-     acquisition and a single `Free` flush:
+     A shared client admits no blocks. It sums piece lengths, queues
+     superseded-key retirement on the owner, and runs best-effort
+     `sync_forgets()` before it returns. On an in-process cache or shared owner,
+     admission holds one `PersistenceLog::changes` lock (or `Tiers::retire_lock`
+     without a log) across `adopt_matching` and `PathTable::admit_committed`.
+     When retirement removes a logged version with pending frees, it flushes
+     the log once:
      - `ObjectVersion::Tag(tag)` retires any `Immutable` (`0xff || path`) entry
        and any `Tag` entry with a different `(tag, size)`. If a matching
-       `(path, tag, size)` exists in `PathTable`, `provisional`, or the
-       persistence log (`adopt_matching`), it restores or reuses that
-       `FileVersionId` and keeps its resident blocks intact.
+       `(path, tag, size)` exists in `PathTable`, `provisional`, or the log
+       (`adopt_matching`), it reuses that `FileVersionId` and keeps its blocks.
      - `ObjectVersion::Immutable` never calls `adopt_matching`. It retires both
-       `Immutable` (`0xff || path`) and `Tag` (`path`) entries and always mints
-       a fresh `FileVersionId`, replacing resident blocks even when the byte
-       size is identical.
-     - `ObjectVersion::Uncached` (or an uncacheable path, tag, or size) retires
-       both namespaces and admits no blocks.
+       `Immutable` (`0xff || path`) and `Tag` (`path`) entries. When ID
+       capacity remains, it mints a fresh `FileVersionId` and replaces resident
+       blocks even when the byte size stays identical.
+     - `ObjectVersion::Uncached` (or an uncacheable path, tag, or size) admits
+       no blocks and retires all cacheable keys for the path. A 1,024-byte path
+       retires only the tagged key because `0xff || path` exceeds the
+       1,024-byte key limit (immutable keys require `path.len() <= 1,023`).
+       Paths over 1,024 bytes are uncacheable and need no retirement.
 
    Retirement flushes all pending `Free` records for a known ID to the OS
-   page cache before it returns, including earlier frees from promotion or
-   eviction. `Free` records are never blocked by compaction-retry metadata caps
-   or the `Add` byte cap (decision 8), so retired or overwritten disk chunks
-   always flush before reuse or retirement return and cannot resurrect on
+   page cache before it returns. That flush covers earlier frees from promotion
+   or eviction. Compaction-retry metadata caps and the `Add` byte cap
+   (decision 8) never block `Free` records. Retired or overwritten disk chunks
+   therefore flush before reuse or retirement return and cannot resurrect on
    same-boot crash replay. On an already `Sealed` log (decision 6),
-   `retire_versions` calls `mark_failed()` only if retiring a version still in
-   `known_versions`, leaving the sealed log intact if the path had no logged
-   disk version.
+   `retire_versions` calls `mark_failed()` only when it retires a version still
+   in `known_versions`. If the path has no logged disk version, the sealed log
+   stays intact.
 
 4. **Appends never call `fsync`.** After a process dies, the OS page cache
    retains appended log bytes, and completed direct-I/O chunk writes are
@@ -244,39 +254,48 @@ If the write to `<log>.tmp` fails before the rename, the previous owner stamps a
    or `max(64, max_tracked_paths / 8)` registration attempts.
    A retirement flush can trigger one early retry per base.
 
-   During a compaction deferral (`append.retry.is_some()`, published lock-free
-   via `PersistenceLog::throttled` and exposed as
-   `CacheStats::persistence_throttled()`), two separate ceilings bound log
-   growth:
-   - **Metadata caps (stop new path and version registrations only):** When
-     `logged_paths` reaches `2 * logged_paths_limit` or `registered_versions`
-     reaches `2 * registered_version_threshold` (`accepts_new_paths`), new
-     registrations stop while already-registered versions can still write
-     blocks under the byte ceiling.
-   - **Hard `Add` record byte cap (stops all disk block writes, including
-     already-registered versions):** `limit = threshold + max(threshold, 1 MiB)`,
-     where `threshold = max(max_log_bytes, base_bytes)`, enforces a hard
-     ceiling on appended log bytes across all disk block writes.
-     `LogAppend::block_write_capacity` computes remaining `Add` capacity after
-     pending entries, optional new `Path`/`Free` entries, and 12-byte record
-     headers (`16 MiB` record splits). Foreground `CacheFiles::takes_a_block`
-     checks `LogChanges::can_queue_block()` while throttled, refusing new
-     blocks when capacity is `0` while decrementing `retry.paths_left` and
-     waking `t4-disk-writer` once `retry_due()` triggers so compaction retries
-     and recovers automatically once `<log>.tmp` succeeds.
+   On a compaction deferral (`append.retry.is_some()`),
+   `PersistenceLog::retry_pending` publishes that state lock-free for
+   `CacheStats::persistence_throttled()`. The separate
+   `PersistenceLog::throttled` flag also covers sealed and failed logs. Two
+   separate ceilings bound log growth:
+   - **Metadata caps (stop new path and version registrations only):**
+     Registrations stop when `logged_paths` hits `2 * logged_paths_limit` or
+     `registered_versions` hits `2 * registered_version_threshold`
+     (`accepts_new_paths`). Already-registered versions can still write blocks
+     under the byte ceiling.
+   - **Hard `Add` record byte cap (stops all disk block writes):** With
+     `threshold = max(max_log_bytes, base_bytes)`, the hard `Add` admission
+     limit is `limit = threshold + max(threshold, 1 MiB)`. At that limit, even
+     already-registered versions stop disk block writes, while `Free` records
+     still append. `LogAppend::block_write_capacity` computes remaining `Add`
+     capacity minus pending entries, optional new `Path`/`Free` entries, and
+     12-byte record headers (`16 MiB` record splits).
+
+     When `block_write_capacity()` is `0` during deferral, foreground
+     `CacheFiles::takes_a_block` calls `LogChanges::can_queue_block()` and
+     skips new block writes until `retry_due()` triggers. Each skipped check
+     decrements `retry.paths_left` over the retry interval
+     (`max(64, max_tracked_paths / 8)` operations). Once due,
+     `can_queue_block()` admits probe blocks while the retry is due to wake
+     `t4-disk-writer` for another compaction attempt. While capacity stays `0`,
+     `write_disk_batch` discards those blocks, appends no `Add` records, and
+     calls `compact_log()`.
+
      `Tiers::write_disk_batch` reserves exact log bytes via
-     `LogChanges::reserve_block` before calling `evict_for_write`. During a
-     retry, `evict_for_write` also caps eviction to `batch = 1` and stops after
-     one `Free`, avoiding needless eviction of warm disk victims when the log
-     byte cap is full. Both post-flush and pre-publication clamp to
+     `LogChanges::reserve_block` before it calls `evict_for_write`. On a retry,
+     `evict_for_write` caps eviction to `batch = 1` and stops after one
+     `Free`. That avoids needless eviction of warm disk victims when the byte
+     cap is full. Both post-flush and pre-publication clamp to
      `block_write_capacity()`.
 
    Each batch or refusal at a limit counts toward the next retry, and a
    successful rotation permits new registrations and block writes again.
-   `Free` records remain unrestricted past both metadata and byte caps so
-   eviction, promotion, and path retirement always flush `Free` records and
-   keep crash replay sound. Shutdown can still seal the live log for warm
-   recovery.
+   Neither metadata caps nor the byte cap restrict `Free` records. Disk
+   eviction, promotion, and path retirement queue `Free` records. The log
+   flushes pending `Free` records before chunk reuse or logged-version
+   retirement so crash replay stays sound. Shutdown can still seal the live log
+   for warm recovery.
 
    Live log damage, removal of `<log>`, or a change to the destination identity
    invalidates the log and closes disk writes. In all three cases, the writer
@@ -334,14 +353,13 @@ If the write to `<log>.tmp` fails before the rename, the previous owner stamps a
     `T4Caching::stats()` or `RemoteCache::stats()` (`src/cache/stats.rs`):
     - `CacheStats::persistence_healthy() -> bool`: returns `false` once
       `PersistenceLog::failed` latches (on `AppendState::Failed`, `Abandoned`,
-      or simulated `abandon_unflushed`); returns `true` when persistence is
-      unconfigured or cleanly `Sealed`.
+      or simulated `abandon_unflushed`). It returns `true` when the cache
+      configures no persistence log or holds a clean `Sealed` log.
     - `CacheStats::persistence_throttled() -> bool`: returns `true` while
-      compaction retry deferral (`retry.is_some()`) is active and limiting new
-      disk admissions.
+      compaction retry deferral (`retry.is_some()`) limits new disk admissions.
     - `CacheStats::disk_healthy() -> bool`: returns `false` once a fatal error
-      closes `CacheFiles` disk allocation (`CacheFiles::fail`); returns `true`
-      for memory-only caches and after clean `shutdown().await`.
+      closes `CacheFiles` disk allocation (`CacheFiles::fail`). It returns
+      `true` for memory-only caches and after clean `shutdown().await`.
 
 13. **Owner pages and file lengths identify stale logs and short files at open.**
     A cache file can be shared across different file sets in the same boot. For
@@ -506,5 +524,5 @@ files. Stage 2 removed those syncs.
 | `src/cache/storage/cache_store/disk_writer/` | `PendingDisk`, `t4-disk-writer`, lazy `t4-disk-waker`, `LandedBlock`, `write_disk_batch` (`batch.rs`), and `Drop` drain | 3, 6, 9, 12, 13 |
 | `src/cache/storage/cache_store/publication.rs` | Unified block publication and per-chunk eviction (`evict_disk_reader`) | 3, 12 |
 | `src/cache/t4_caching/shutdown_tests.rs` | Multi-waker and writer-panic teardown tests for `shutdown().await` and `Drop` | 6, 9, 12 |
-| `tests/simulation_dst.rs`, `tests/simulation_dst/` | Seeded deterministic crash, torn-write, compaction-fault, headroom, and reboot tests (`seeded_replay.rs`, `crash_recovery.rs`, `disk_faults.rs`, `headroom.rs`, etc.; `14-simulation-and-verification.md`) | 5, 7, 8, 13 |
+| `tests/simulation_dst.rs`, `tests/simulation_dst/` | Seeded deterministic crash, torn-write, compaction-fault, headroom, and reboot tests (`seeded_replay.rs`, `crash_recovery.rs`, `disk_faults.rs`, `headroom.rs`, etc., `14-simulation-and-verification.md`) | 5, 7, 8, 13 |
 | `bench/src/bin/disk_restart.rs`, `bench/disk_restart/` | Restart and log-replay benchmark | Measurements |

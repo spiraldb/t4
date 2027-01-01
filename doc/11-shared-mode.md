@@ -26,8 +26,8 @@ the owner and fetch missing blocks themselves using their own credentials.
 
 **Prerequisites:** Shared mode (`CacheBuilder::with_multiprocess_sharing`)
 runs on Unix only and requires at least one disk file. `CacheBuilder::build`
-rejects both memory-only shared mode and combining shared mode with
-`CacheBuilder::with_simulation` with `Error::InvalidArgument`.
+rejects memory-only shared mode and rejects shared mode with
+`CacheBuilder::with_simulation`, both with `Error::InvalidArgument`.
 
 An earlier key-value prototype (`doc/02-multi-process.md`, removed in
 `45a0009`) used a separate `t4-server` daemon. Shared mode keeps its file
@@ -41,11 +41,11 @@ Spiral's `ManagedStore`), and an idle-exiting daemon drops warm cache state
 | Term | Definition |
 |---|---|
 | **Owner** | The process holding the exclusive `flock` on the cache files. It runs both storage and fetch halves and serves clients. |
-| **Client** | A process whose open found the cache files locked. It runs the fetch half and communicates with the owner. |
+| **Client** | A process whose open finds the cache files locked. It runs the fetch half and communicates with the owner. |
 | **Storage half** | Owner-only components: `ObjectCache`, index, memory and disk tiers, chunk tables, `PlacementPolicy`, eviction, and `InFlight` |
 | **Fetch half** | Per-process components: `T4Caching` / `RemoteCache`, `ReadPolicy`, `GetQueue`, and GET racing |
 | **Region** | A 1 GiB client-allocated shared memory mapping shared with the owner for read outputs and staged fetch bytes |
-| **Claim** | Ownership of an `InFlight` slot for an absent block so only one process fetches it |
+| **Claim** | Ownership of an `InFlight` slot for an absent block so one process coordinates its primary fill |
 | **Landing** | Temporary storage where fetched bytes accumulate before the storage half commits them |
 
 ## Decisions
@@ -70,28 +70,35 @@ Spiral's `ManagedStore`), and an idle-exiting daemon drops warm cache state
      the owner so `GetQueue` merge keys agree across processes). It serves
      resident memory and disk hits (zero-copy for owner single-block memory
      hits, copied into the output span for clients) and returns a `StoreRound`.
-   - **Plan and claim (`plan_gets`):** `TierWork::locate` gathers block
-     sources into a `LocatedRun` holding claims in `HeldRun`. The caller's
+   - **Plan and claim (`plan_gets`).** `TierWork::locate` gathers block
+     sources into a `LocatedRun` that holds claims in `HeldRun`. The caller's
      fetch half runs `ReadPolicy::plan` locally (`LocatedRun::planned_by`)
-     and passes the plan to `TierWork::take_gets`. Before sending `TakeGets`,
-     the client checks `ClientFrame::plan_fits(&plan) && read.accepts(&plan)`
-     and falls back locally to `FetchRuns::default()` if a custom policy
-     returns an invalid or `> 4 MiB` plan so the owner does not disconnect the
-     session. The owner checks every plan with `LocatedRead::accepts` (backed
-     by `ValidatedReadPlan::validate`) in `O(gets log gets + sources)` time
-     before touching block ranges. Any invalid, out-of-bounds, or oversized
-     plan falls back to `FetchRuns::default()`.
+     and passes the plan to `TierWork::take_gets`. Before it sends `TakeGets`,
+     the client checks `ClientFrame::plan_fits(&plan) && read.accepts(&plan)`.
+     If a custom policy returns an invalid or `> 4 MiB` plan, the client falls
+     back locally to `FetchRuns::default()` and keeps its session.
+
+     On the wire, `FrameReceiver` rejects client frames above
+     `ClientFrame::MAX_BODY_BYTES` (`4 MiB`) with `InvalidData` and closes
+     the session. For decoded
+     `TakeGets` plans, the owner checks `LocatedRead::accepts`
+     (`ValidatedReadPlan::validate`) in `O(gets log gets + sources)` time
+     before it touches block ranges. Invalid or out-of-bounds decoded plans
+     fall back to `FetchRuns::default()`.
    - **Land, commit, and abandon (`CacheStoreFetch`).** As the last byte of
-     each interior block arrives during `Land`/`LandStaged`,
-     `FetchedBlocks::land` calls `settle` for that block, so a memory hit or a
-     disk write can occur before the GET ends. The final block settles only in
-     `Commit` (`FetchedBlocks::finish`) after length validation. On clients,
-     `ClientFetch::finish` verifies `self.landed == range.end - range.start`
-     before sending `Commit` and returns `Err(InvalidData)` on a truncated
-     fetch even if `owner_gone` is set or the owner disconnected; a failed
-     `Commit` RPC is excused as `Ok(())` only when the fetch is byte-complete.
-     A failed or abandoned GET leaves incomplete blocks uncached. The fetch
-     half sees only `BlocksToFetch` on retries.
+     each interior block arrives during `Land` or `LandStaged`,
+     `FetchedBlocks::land` settles that block. A memory hit or a disk write can
+     therefore occur before the GET ends. The final block settles only in
+     `Commit` (`FetchedBlocks::finish`) after length validation.
+
+     On clients, `ClientFetch::finish` checks
+     `self.landed == range.end - range.start` before it sends `Commit`. It
+     returns `Err(InvalidData)` on a truncated fetch even if the session sees
+     `owner_gone` or the owner disconnects. A failed `Commit` RPC returns
+     `Ok(())` only when the fetch is byte-complete. A failed or abandoned GET
+     leaves incomplete blocks uncached. On retries, the owner sends
+     `OwnerFrame::Retry` with `NextStep` (`Plan` or `Fetch`) to the client
+     fetch half.
    - **Disk events.** The owner sends the read number with each
      `OwnerFrame::DiskRead`. The client reader queues up to 4096 events per
      active read and wakes its task through `WakerRelay`. The task calls
@@ -104,7 +111,10 @@ Spiral's `ManagedStore`), and an idle-exiting daemon drops warm cache state
 
    Other `CacheStore` operations in shared mode:
    - **`shutdown().await`** drains the disk tier on the owner. A client
-     attempts to flush pending retirements. If the client takes ownership
+     unconditionally calls `sync_forgets().await` on all Unix builds, even
+     without `object-store`, for a best-effort retirement flush. If an owner is
+     unreachable, `sync_forgets()` stops after one reconnect probe and
+     `shutdown()` can still return `Ok(())`. If the client takes ownership
      during that flush, it also drains the disk tier. Otherwise, the client
      disconnects and stops regular read sessions.
 
@@ -114,26 +124,47 @@ Spiral's `ManagedStore`), and an idle-exiting daemon drops warm cache state
      never publishes a session or attempts to take the file lock.
    - **`try_read_memory` and `try_read_resident_block`:** Both methods return
      `None` on clients because clients have no shared memory pool access. On
-     the owner, single-block memory hits return zero-copy `Bytes` backed by
+     the owner, single-block memory hits return zero-copy `Bytes` under
      `CallerPins` when `len >= zero_copy_min_bytes`
      (`CacheBuilder::with_zero_copy_min_bytes`, default `0`) and pin reserve
-     permits; shorter slices copy into a page-aligned `ReadOutput`.
+     permits. Shorter slices copy into a page-aligned `ReadOutput`.
    - **`admit_written` (write-through):** The owner admits written bytes
      locally. `ObjectCache::admit_written` runs only on an in-process cache or
-     the shared owner; connected clients skip admission (so
-     `RemoteCache::admit_committed` only computes `file.size()`). In
-     `T4Caching` (`put_opts` / `put_multipart_opts`), connected clients skip
-     payload staging and block admission but still queue `ForgetPath`
-     retirement on the owner.
+     the shared owner. On `RemoteCache::admit_committed`, shared clients skip
+     block admission, sum piece lengths, and queue retirement of superseded
+     keys on the owner. They run best-effort `sync_forgets()` confirmation when
+     an owner is reachable.
+
+     Cacheable `ObjectVersion::Tag` writes send `ExceptVersion { e_tag, size }`
+     for `path`. When `path.len() <= 1,023`, they also send `All` for the
+     immutable key. `ObjectVersion::Immutable`, `ObjectVersion::Uncached`, and
+     over-limit writes send `All` for each cacheable key (tagged only at 1,024
+     bytes, none above 1,024 bytes). In `T4Caching` (`put_opts` and
+     `put_multipart_opts`), connected clients skip payload staging and block
+     admission but still queue `ForgetPath` retirement on the owner.
    - **`forget_path` and `forget_all_paths`:** The owner retires matching
      entries from its local `PathTable` directly. Connected clients send
-     `ClientFrame::ForgetPath` (with `All`, `OnlyETag`, `ExceptETag`, or
-     `ExceptVersion` retirement scopes) and `ClientFrame::ForgetAllPaths` so
-     client-side writes, deletes, and conditional-read invalidations retire
-     stale mappings on the owner in wire order ahead of subsequent `KnownSize`
-     or `StartRead` calls.
-   - **`Admit::Bypass`:** Shared mode supports `Admit::Bypass`. Cold asked
-     blocks with `Admit::Bypass` issue exact-range GETs without claiming
+     `ClientFrame::ForgetPath` (`All`, `OnlyETag`, `ExceptETag`, or
+     `ExceptVersion`) and `ClientFrame::ForgetAllPaths`. Writes, deletes, and
+     conditional invalidations therefore retire stale owner mappings in wire
+     order before later `KnownSize` or `StartRead` calls. Both `forget_path`
+     and `sync_forgets` work across all Unix builds (even
+     `--no-default-features`) and unify `RemoteCache` and `T4Caching`
+     retirement flushes.
+   - **`Admit::Bypass`:** Shared mode supports `Admit::Bypass`. When
+     `PlacementPolicy::bypasses_cold_read` returns `true`, the owner skips
+     `PersistenceLog::changes` before any path eviction (`!has_evicted()`).
+     After a path eviction, it still restores any matching persisted version
+     from the log first. If no live, persisted, or active fill matches, the
+     owner skips `PathTable::provisional` staging, mints zero
+     `FileVersionId`s, and replies `OwnerFrame::Bypass`.
+
+     The client routes `ReadFallback::Bypass(range)` through
+     `Cache::fetch_direct`. That path preserves version checks (`T4Caching`
+     `If-Match` and `Precondition` retries, or `RemoteStorage::get`
+     `version: Option<&str>`), metadata capture, and 4 KiB page-offset
+     alignment. Other cold
+     asked blocks with `Admit::Bypass` also issue exact-range GETs and claim no
      shared `InFlight` slots.
    - **`with_in_flight_wait_timeout`:** The active owner's configured timeout
      governs shared `InFlight` block waits. A client's timeout applies to
@@ -147,51 +178,57 @@ Spiral's `ManagedStore`), and an idle-exiting daemon drops warm cache state
    receive its bytes without refetching. Credentials never leave the client
    process.
 
-4. **One fetch runs per absent block across all processes.** `InFlight` lives
-   in the owner. The first reader across any process claims an absent block.
-   All other readers wait on that claim and receive the result at commit. If
-   a client disconnects, the owner drops its read tasks and abandons all of
-   its uncommitted claims so waiting readers retry.
+4. **One shared claim coordinates each absent block across processes.**
+   `InFlight` lives in the owner. The first reader across any process claims an
+   absent block, and other readers under default policies wait on that claim.
+   The claimant issues the primary GET, plus at most one late backup GET under
+   `RaceStragglers`. A custom `ReadPolicy` in any process can also join an
+   active claim with extra racers (`race > requests`). If a client disconnects,
+   the owner drops its read tasks and abandons its uncommitted claims so other
+   readers retry.
 
 5. **Control runs over a Unix socket, and bulk bytes move in a shared
    region.**
    - **Framing, inbox caps, open reads, and timeouts:** Each frame carries an
-     8-byte little-endian length prefix followed by the payload
-     (`shared/protocol/frames/`). Incoming owner frames are bounded by
-     `FrameSocket::MOST_BYTES` (2 GiB, for fallback inline read outputs), while
-     the owner caps incoming client frames in `ClientSession::serve_reads` at
-     `4 MiB` (`MOST_CLIENT_FRAME_BYTES`). Per-session queued read-inbox hard
-     caps are `ClientReads::MAX_QUEUED_INBOX_FRAMES = 4,096` and
-     `ClientReads::MAX_QUEUED_INBOX_BYTES = 32 MiB`, while
+     8-byte little-endian length prefix before the payload
+     (`shared/protocol/frames/`). `FrameSocket::MOST_BYTES` bounds incoming
+     owner frames at 2 GiB (for fallback inline read outputs). The owner caps
+     incoming client frames in `ClientSession::serve_reads` at `4 MiB`
+     (`MOST_CLIENT_FRAME_BYTES`). Per-session queued read-inbox hard caps are
+     `ClientReads::MAX_QUEUED_INBOX_FRAMES = 4,096` and
+     `ClientReads::MAX_QUEUED_INBOX_BYTES = 32 MiB`.
      `ClientReads::is_inbox_backpressured()` trips at half those caps
-     (`2,048` frames or `16 MiB`). Once `ServedRead::land` finishes a round
-     (`Finish` plus all open fetches settled), `ReadFrames::close_round()` sets
-     `round_closed = true` (reopened only on `RoundEnd::Retry`) and fails
-     immediately with `ReadFrames::AFTER_ROUND` if extra frames are already
-     queued. `ReadInbox::deliver` checks `frames.round_closed` before
-     `QueuedFrameCharge::reserve`, rejecting unsolicited post-round frames
+     (`2,048` frames or `16 MiB`).
+
+     Once `ServedRead::land` finishes a round (`Finish` plus all open fetches
+     settled), `ReadFrames::close_round()` sets `round_closed = true` (reopened
+     only on `RoundEnd::Retry`). It fails immediately with
+     `ReadFrames::AFTER_ROUND` if extra frames already sit in the queue.
+     `ReadInbox::deliver` checks `frames.round_closed` before
+     `QueuedFrameCharge::reserve` and rejects unsolicited post-round frames
      immediately before they accumulate or trip session-wide backpressure.
-     Concurrent open reads are bounded by `MAX_OPEN_READS = 256`: clients
-     enforce `256` as a soft limit (falling back to remote), and the owner
-     enforces it as a hard per-session limit (closing the session if exceeded).
-     Requests carry monotonic call numbers and complete out of order.
-     `FrameReceiver` allocates `64 KiB` (`READ_AHEAD`) initially and grows
-     incrementally as bytes arrive rather than pre-allocating declared lengths.
-     `CallTable::check_progress` distinguishes armed calls (`StartRead`,
+
+     `MAX_OPEN_READS = 256` bounds concurrent open reads. Clients enforce `256`
+     as a soft limit and fall back to remote. The owner enforces it as a hard
+     per-session limit and closes the session if a client exceeds it. Requests
+     carry monotonic call numbers and complete out of order. `FrameReceiver`
+     allocates `64 KiB` (`READ_AHEAD`) initially and grows incrementally as
+     bytes arrive. It never pre-allocates declared lengths.
+
+     `CallTable::check_progress` separates armed calls (`StartRead`,
      `TakeGets`, `Commit`, `KnownSize`, `Oversized`) from unarmed `Finish`
-     calls, issuing an armed empty-path `KnownSize` probe after `30 s` of
-     socket silence if only unarmed calls wait; `FrameSocket::IO_TIMEOUT`
+     calls. After `30 s` of socket silence while only unarmed calls wait, it
+     sends an armed empty-path `KnownSize` probe. `FrameSocket::IO_TIMEOUT`
      (`30 s`) also bounds stalled writes and incomplete frames
-     (`check_incomplete_frame`). On client disconnect, RPC silence past
-     `OwnerConnection::CALL_TIMEOUT` (`30 s` with zero owner socket byte
-     progress while an armed call awaits the owner), or a reader-thread panic,
-     `OwnerFramesShutdown` runs on drop to call `calls.fail_all()` and
-     `frames.shut_down()` unwind-safely.
+     (`check_incomplete_frame`). `OwnerFramesShutdown` runs on drop after a
+     client disconnect, a reader-thread panic, or `OwnerConnection::CALL_TIMEOUT`
+     (`30 s` of silence during an armed call). Its drop handler calls
+     `calls.fail_all()` and `frames.shut_down()` unwind-safely.
    - **Read protocol:**
      - `StartRead` names the path, tag, size, range, intent, and optional output span.
        The owner returns one of four replies.
-       - `Started` supplies a file version and either `NextStep::Plan(LocatedRun)` or `NextStep::Fetch`.
-       - `Bypass` requests a direct GET for the exact range. The client retains the version condition and page offset.
+       - `Started` supplies a file version and either `NextStep::Plan(LocatedRun)` or `NextStep::Fetch`. `ClientRead::start` verifies `version.size() == size`, and `ClientOutput::into_bytes` checks exact `asked` byte extent. On a truncated reply or failed owner round, `Cache::read_through_slow` returns `Ok(None)` so each adapter picks its fallback. `RemoteFile` and `FileHandle` use `fetch_direct`, while `T4Caching::get_range` uses `forward_bytes`.
+       - `Bypass` requests a direct GET for the exact range. The client routes it through `Cache::fetch_direct` and retains the version condition and page offset.
        - `Uncacheable` leaves the fallback to the adapter.
        - `Failed` reports a read error.
      - `TakeGets` sends the client's `ReadPlan` for one run. The owner
@@ -201,51 +238,62 @@ Spiral's `ManagedStore`), and an idle-exiting daemon drops warm cache state
        at complete `1 MiB` (`BLOCK_SIZE`) boundaries plus one final tail frame
        when `self.landed == expected` to bound frame count per fetch. When the
        region lacks space, `ClientFetch::land` splits inline `Land` payloads
-       into pieces of at most `1 MiB` (`BLOCK_SIZE`). `FrameSender` hard caps
-       are `MAX_QUEUED_FRAMES = 4,096` and `MAX_QUEUED_BYTES = 32 MiB`; bulk
-       `Land`/`LandStaged` traffic backpressures at half (`2,048` frames or
-       `16 MiB` via `has_bulk_room`), reserving the upper half for control
-       frames. The owner settles complete interior blocks before `Commit`;
-       `Commit` checks the GET length, settles the final block, and returns
-       the result in `Committed`.
-     - `Oversized` is sent via `ReadNumber::abort_oversized` when an oversized
-       remote response arrives after block 0 could be settled. The owner aborts
-       the read task, retires the version (`retire_oversized_fetch`), and
-       replies `OwnerFrame::Failed`. If `Oversized` does not receive
-       `Ok(OwnerFrame::Failed)` (owner disconnected or stopping),
-       `ReadNumber::abort_oversized` calls `owner.retire_unacknowledged(path)`
-       -> `ClientRetirements::retire_path`. If this process took over
-       ownership, it retires directly on the local `Weak<ObjectCache>`.
-       Otherwise, it records `OwnedPathRetirement::All` in the
-       `ClientRetirements` outbox (available across all feature profiles) for
-       replay to the next owner or local takeover. When
-       `ClientSession::serve_reads` exits due to `self.stopping` (as well as
-       EOF, send error, or peer close), it calls
-       `frames.fill_queued(MOST_CLIENT_FRAME_BYTES)` and
-       `drain_closing_retirements` to apply already-buffered `ForgetPath`,
-       `ForgetAllPaths`, and `Oversized` frames in wire order before shutting
-       down or persisting the log.
+       into pieces of at most `1 MiB` (`BLOCK_SIZE`).
+
+       `FrameSender` hard caps are `MAX_QUEUED_FRAMES = 4,096` and
+       `MAX_QUEUED_BYTES = 32 MiB`. Bulk `Land` and `LandStaged` traffic
+       backpressures at half (`2,048` frames or `16 MiB` via `has_bulk_room`)
+       and reserves the upper half for control frames. The owner settles
+       complete interior blocks before `Commit`. `Commit` checks the GET
+       length, settles the final block, and returns the result in `Committed`.
+     - `ReadNumber::abort_oversized` sends `Oversized` when an oversized remote
+       response arrives on a merged GET or after the first block settles. The
+       owner aborts the read task, retires the version
+       (`retire_oversized_fetch`), and replies `OwnerFrame::Failed`. Before it
+       awaits the RPC, `ReadNumber::abort_oversized` arms a `PendingAbort`
+       drop guard. If the future drops at `.await` on owner disconnect, sibling
+       error, or caller cancellation, or receives anything other than
+       `OwnerFrame::Failed`, `PendingAbort::drop` calls
+       `owner.retire_unacknowledged(path)`. That guard retires directly on a
+       local takeover or records `OwnedPathRetirement::All` in
+       `ClientRetirements` across all Unix builds.
+
+       When `ClientSession::serve_reads` exits on `self.stopping`, send error,
+       or backpressured peer close (`!poll_incoming`), it calls
+       `frames.fill_queued(MOST_CLIENT_FRAME_BYTES)` before
+       `drain_closing_retirements`. On clean EOF or a socket read error from
+       `frames.fill()`, it calls `drain_closing_retirements` directly. Those
+       drains apply buffered `ForgetPath`, `ForgetAllPaths`, and `Oversized`
+       frames in wire order before session exit or log persistence.
      - `Finish` pipelines with `StartRead` (or follows `Retry`) and returns
        once tier work and fetches settle: either `Retry` for the next round
        or `Served` / `ServedInSpan`.
-     - `EndRead` synchronously drops any still-live read task on the owner
-       (releasing unshared heap output reservations—capped at
-       `ClientReads::MAX_HEAP_OUTPUT_BYTES = 32 MiB` per session for reads with
-       `output: None`—and claims immediately in wire order before later frames
-       in the same batch) and returns `Ended` once all buffers referencing the
-       read's spans drop.
-     - `KnownSize` queries the owner's cached file size for a path.
+     - `EndRead` synchronously drops any still-live read task and its claims on
+       the owner in wire order. Each session caps unshared heap outputs
+       (`output: None`) at `ClientReads::MAX_HEAP_OUTPUT_BYTES = 32 MiB`.
+       `HeapOutputGuard` releases each reservation when the last
+       `Arc<OutputMemory>` drops, so an in-flight disk read can hold its
+       reservation past `Ended`. The owner returns `Ended` once all buffers
+       that reference the read's shared-region spans drop.
+     - `KnownSize` queries the owner's cached file size for a path with an
+       optional `e_tag` (protocol version 10). When `e_tag` is present
+       (`RemoteCache::known_size`), the owner returns a size only if the cached
+       tag matches. When `e_tag` is `None` (`T4Caching::known_size` or an
+       empty-path barrier), the owner matches by path alone.
      - `ForgetPath` and `ForgetAllPaths` retire entries in the owner's
        `PathTable` and persistence log in wire order. The owner resolves
        versions after it processes the control frames in a batch. A retirement
        also blocks publication of the retired version by an earlier read
        in that batch.
-       The client combines retirements by path up to `with_max_tracked_paths`
-       and `ClientRetirements::MAX_COALESCED_REPLAY_BYTES` (`8 MiB`).
-       On overflow of either limit, it records `ForgetAllPaths`. A new
+
+       The client combines retirements by path up to `with_max_tracked_paths`.
+       Path-count overflow clears the per-path map and collapses it to
+       `ForgetAllPaths` for both wire replay and local takeover. A new
        connection replays unconfirmed retirements before the first request. If
-       the client takes ownership, it applies those retirements before it
-       serves reads.
+       the wire replay exceeds `ClientRetirements::MAX_COALESCED_REPLAY_BYTES`
+       (`8 MiB`), the client sends `ForgetAllPaths` on the wire only. It keeps
+       the per-path map intact so local takeover (`flush_to_local`) still
+       applies per-path retirements selectively before it serves reads.
 
        After local admission, the client attaches the connection number and
        retirement generation to the call. A valid `StartRead` (`Started`,
@@ -260,25 +308,29 @@ Spiral's `ManagedStore`), and an idle-exiting daemon drops warm cache state
        can retry immediately.
 
        Both `list` and `list_with_offset` synchronize retirements once per
-       ready batch before yielding its items. The client synchronizes once per
+       ready batch before they yield its items. The client synchronizes once per
        `list_with_delimiter` result, and `T4Caching::invalidate`,
        `T4Caching::invalidate_all`, and `delete_stream` synchronize via
        `sync_forgets().await`. Whenever `FileHandle::read` misses the local
        resident fast path (always on shared clients), `FileHandle::read_slow`
-       awaits `self.store.sync_retirement(&self.file)` before validating or
-       clamping `range` via `ObjectRead::bounded_bytes_of`. Even empty, invalid
-       (`start >= end`), or out-of-bounds (`start >= size`) reads therefore
-       synchronize outstanding cross-process retirements on that file before
-       returning the range error. If retirements remain, an empty-path
-       `KnownSize` request acts as a barrier. Otherwise, the client sends no
-       request.
-     - `Failed` reports a cache error, so the client reads from the remote
-       store instead.
+       awaits `self.store.sync_retirement(&self.file)` before it validates or
+       clamps `range` via `ObjectRead::bounded_bytes_of`. Empty, invalid
+       (`start >= end`), or past-EOF (`start >= size`) reads therefore
+       synchronize cross-process retirements on that file before they return
+       the error. If retirements remain, an empty-path `KnownSize` request acts
+       as a barrier. Otherwise, the client sends no request.
+     - `OwnerFrame::Failed` depends on the RPC. On `StartRead`, `TakeGets`, or
+       read-round `Finish`, it fails the shared read round so the client falls
+       back to a direct remote read. On `Commit`, it returns a wrong-length
+       `InvalidData` error with no remote fallback. On `Oversized`, it
+       acknowledges owner path retirement and clears `PendingAbort`.
      - Reads over 1 GiB (`MOST_READ_BYTES`) bypass shared mode on the client,
-       and the owner rejects them before planning. `FrameReader::next_step`
+       and the owner rejects them before plan dispatch. `FrameReader::next_step`
        also rejects empty `FetchSpec` ranges and `bytes.end > FileVersion::MAX_SIZE`.
-       Any malformed or out-of-state frame closes the connection without
-       panicking the owner (fuzzed by `shared_owner`).
+       If a read task ends while its round stays open, `ReadInbox::deliver`
+       drops late round frames cleanly. Any malformed frame, post-round frame,
+       or other out-of-state frame closes the connection without panics
+       (`shared_owner` fuzzes this path).
    - **Shared region (1 GiB, `ClientRegion::BYTES`)**
      For reads, the client creates a shared memory object that cannot shrink.
      It passes the descriptor alongside the descriptor for the cache file.
@@ -307,19 +359,19 @@ Spiral's `ManagedStore`), and an idle-exiting daemon drops warm cache state
    - **Read outputs in spans:** `StartRead` names a page-aligned output span.
      The owner fills the span via `OwnerRegion::output` and replies
      `ServedInSpan`. In `RegionSpan::into_output_bytes`, empty slices
-     (`len == 0`) return `Bytes::new()` without pinning a span. Otherwise, the
-     client returns zero-copy `Bytes` holding an `Arc<RegionSpan>` only when
-     `len >= zero_copy_min_bytes` (`CacheBuilder::with_zero_copy_min_bytes`,
-     default `0`; recommended `16 KiB`–`32 KiB` when retaining raw footer slices
-     and `usize::MAX` to copy all eligible results) and
-     `free_pages >= max(1, total_pages / 8)`.
+     (`len == 0`) return `Bytes::new()` and pin no span. Otherwise, the
+     client returns zero-copy `Bytes` that own `Arc<RegionSpan>` only when
+     `len >= zero_copy_min_bytes` and `free_pages >= max(1, total_pages / 8)`.
+     `CacheBuilder::with_zero_copy_min_bytes` defaults to `0`, while thresholds
+     like `16 KiB` to `32 KiB` (or `usize::MAX` for all hits) copy eligible
+     slices out.
 
-     If `len < zero_copy_min_bytes` or the free page count falls below the
-     transport reserve (`max(1, total_pages / 8)` pages), the client copies
-     the result into a page-aligned heap `ReadOutput` with volatile reads. The
-     copy preserves the file offset modulo `4 KiB` and releases the caller's
-     span reference immediately. If allocation fails, the client falls back to
-     returning the shared span.
+     Otherwise, the client copies the result into a page-aligned heap
+     `ReadOutput` with volatile reads. That copy triggers when
+     `len < zero_copy_min_bytes` or free pages fall below the
+     `max(1, total_pages / 8)` reserve. The copy preserves the file offset
+     modulo `4 KiB` and releases the caller's span reference immediately. If
+     allocation fails, the client returns the shared span instead.
 
      On drop, `ReadNumber` transfers its reference to `LentSpans`.
      `LentSpans` holds that reference until `OwnerFrame::Ended`.
@@ -356,14 +408,14 @@ Spiral's `ManagedStore`), and an idle-exiting daemon drops warm cache state
      owner still opens and serves its cache unshared. For any other listener
      error, the owner releases its file locks and reports the error.
    - **macOS (and other non-Linux Unix):** On macOS, the owner binds
-     `t4-<dev>-<ino>.sock` inside the user temporary directory returned by
-     `confstr(_CS_DARWIN_USER_TEMP_DIR)`. Using `confstr` rather than
-     `$TMPDIR` ensures desktop apps and shells such as `nix` or `sudo` agree on
-     the path. Only the user can write in this directory, and the path stays
-     within the 104-byte Unix socket limit. Other non-Linux Unix targets fall
-     back to `std::env::temp_dir()` for socket placement and share the
+     `t4-<dev>-<ino>.sock` inside the user temporary directory from
+     `confstr(_CS_DARWIN_USER_TEMP_DIR)`. That `confstr` path ensures desktop
+     apps and shells such as `nix` or `sudo` agree even when `$TMPDIR` differs.
+     Only the user can write in this directory, and the path stays within the
+     104-byte Unix socket limit. Other non-Linux Unix targets fall back to
+     `std::env::temp_dir()` for socket placement and share the
      `ftruncate -> EINVAL` region probe. Because the owner already holds the
-     file lock, unlinking a stale socket file before binding is safe.
+     file lock, it safely unlinks any stale socket file before it binds.
    - **Connection retry loop:** A client that fails `flock` connects to the
      owner. On transient refusal (owner starting or shutting down), it
      retries `flock` and `connect` every `10 ms` up to `CacheBuilder::OWNER_WAIT`
@@ -405,12 +457,15 @@ Spiral's `ManagedStore`), and an idle-exiting daemon drops warm cache state
      Version 7 introduced `ForgetPath` and `ForgetAllPaths`. Version 6 refined
      read limits. Version 5 fixed premature span release on disconnect.
 
-     The owner's tier settings and placement policy govern the cache while it
-     lives. A client's tier settings apply only if it later takes over
-     ownership, except `with_zero_copy_min_bytes`, which applies immediately on
-     connected clients (`OwnerConnection::with_zero_copy_min_bytes`).
+     The owner's storage-half tier capacities and placement policy govern the
+     shared tiers while it lives. A client's storage-tier capacities and
+     placement policy apply only if it later takes over ownership. Client
+     `with_zero_copy_min_bytes`, `with_max_tracked_paths` (local `KnownFiles`
+     and `ClientRetirements` bounds), and fetch-half settings (`ReadPolicy`,
+     `GetQueue`, and local stall timeouts) apply immediately on connected
+     clients.
 
-7. **Every failure falls back to the remote store.**
+7. **Owner and session failures fall back to the remote store (except wrong-length `Commit` errors).**
    - **Owner exits or crashes:** In-flight client calls fail and their reads
      fall back to the client's remote store. A later read starts one
      `t4-handoff` worker and awaits the local takeover result. If the lock
@@ -436,13 +491,13 @@ Spiral's `ManagedStore`), and an idle-exiting daemon drops warm cache state
      the same fallback path as owner exit.
    - **macOS lost `shutdown` wakeup and immediate shutdown bells:** On macOS,
      `shutdown(2)` can race with a concurrent socket read on another thread. If
-     another descriptor keeps the peer open, the reader may fail to wake. To
+     another descriptor keeps the peer open, the reader can fail to wake. To
      prevent hangs, `OwnerListener` holds only a `Weak<FrameSocket>` per
      session so exiting sessions close the socket, and socket waits re-check
-     every second (`FrameSocket::RECHECK`). Both owner sessions and client
-     socket threads also poll `ShutdownWake` / `ShutdownBell`
-     (`shutdown_wake.rs`) alongside the socket (`poll_with_wake` /
-     `wait_to_retry`) to wake blocked waits immediately on shutdown.
+     every second (`FrameSocket::RECHECK`). Owner sessions and client socket
+     threads also poll `ShutdownWake` / `ShutdownBell` (`shutdown_wake.rs`)
+     alongside the socket (`poll_with_wake` / `wait_to_retry`) to wake
+     immediately on shutdown.
 
 8. **Processes share a same-user trust boundary and bounded sessions.**
    Processes running under the same user account trust each other, matching
@@ -462,27 +517,29 @@ Spiral's `ManagedStore`), and an idle-exiting daemon drops warm cache state
 
 9. **`KnownFiles` sizing and lock-free `CacheStats` reflect each process's
    role.**
-   - **`KnownFiles` default capacity:** When `T4Caching` opens as the shared
-     owner (`local_cache()` is `Some`), `KnownFiles` uses
-     `ObjectCache::paths_capacity()` (`with_max_tracked_paths` if set,
-     otherwise `max(65_536, 4 * (memory_chunks + disk_chunks))`). When
-     `T4Caching` opens as a connected shared client (`local_cache()` is
-     `None`), `KnownFiles` uses `with_max_tracked_paths` if set, otherwise
-     `CacheBuilder::DEFAULT_MIN_TRACKED_PATHS` (`65_536`), and retains that
-     capacity even if the client later takes over ownership.
+   - **`KnownFiles` default capacity:** At `CacheBuilder::build`, `t4` computes
+     default `KnownFiles` capacity from configured `memory_capacity` and
+     `disk_files` (`CacheFiles::disk_chunks`) via
+     `ObjectCache::default_tracked_paths`. Every role—in-process, shared owner,
+     and connected shared client—therefore defaults to
+     `max(65_536, 4 * (memory_chunks + disk_chunks))` and keeps that capacity
+     across failover takeover. An explicit `with_max_tracked_paths` fixes the
+     limit across all roles.
    - **Lock-free `CacheStats` and `CacheMode`:** Both `RemoteCache::stats()`
      and `T4Caching::stats()` return a lock-free `CacheStats` snapshot without
-     I/O or IPC. `CacheStats::mode()` returns `CacheMode::{InProcess,
-     SharedOwner, SharedClient, SharedDisconnected}` (connection state is
-     tracked lock-free via `SharedCacheStore::connected()`). On `SharedClient`
-     and `SharedDisconnected`, local tier, index, and metadata counters report
-     `0`, health flags report `disk_healthy() == true`,
-     `persistence_healthy() == true`, and `persistence_throttled() == false`,
-     and network counters (`network_bytes_in_flight()`,
-     `network_gets_waiting()`, `remote_gets()`, `remote_bytes_read()`) report
-     that process's own remote network activity. On `SharedOwner`, local tiers,
-     path index, health flags, `T4Caching` metadata counters (`0` on
-     `RemoteCache`), and the owner's own local network activity are reported.
+     I/O or IPC. `SharedCacheStore::connected()` tracks connection state
+     lock-free for `CacheStats::mode()`, which returns `CacheMode::{InProcess,
+     SharedOwner, SharedClient, SharedDisconnected}`. On `SharedClient` and
+     `SharedDisconnected`, local tier, path-index, in-flight, and eviction
+     counters report `0`. Health flags report `disk_healthy() == true`,
+     `persistence_healthy() == true`, and `persistence_throttled() == false`.
+     Network counters (`network_bytes_in_flight()`, `network_gets_waiting()`,
+     `remote_gets()`, `remote_bytes_read()`) report that process's own remote
+     activity, and `T4Caching` reports that process's own `metadata_entries()`
+     and `metadata_capacity()` (`0` on `RemoteCache`). On `SharedOwner`,
+     `stats()` reports local tiers, path index, health flags, `T4Caching`
+     metadata counters (`0` on `RemoteCache`), and the owner's own remote
+     network activity.
 
 ## Measurements
 

@@ -9,7 +9,7 @@
 
 - **Saturates memory and multi-NVMe disk tiers:** Exclusive 1 MiB block tiers with zero-copy single-block memory hits (~235 ns at 1 MiB on bare-metal ARM64, [baselines](bench/baselines/README.md)), direct-to-output `O_DIRECT` disk reads, and round-robin striping over Linux `io_uring` (47.8 GiB/s across 12 NVMe drives from one I/O worker, [doc/04](doc/04-multi-device.md)).
 - **Cuts tail latency on noisy object stores:** Automatic request coalescing, range splitting, queued-GET merging, p90 straggler racing (with `.with_sleep(...)`), and opt-in Parquet/Vortex footer racing.
-- **Survives restarts and scales across processes:** Boot-scoped persistence log on Linux and macOS with online compaction (~2 ms warm restarts on bare-metal NVMe across clean shutdowns and `SIGKILL`, [baselines](bench/baselines/README.md)), optional write-through caching, and zero-daemon Unix multiprocess sharing over shared memory.
+- **Survives restarts and scales across processes:** A crash-safe, boot-scoped persistence log with online compaction avoids cold origin re-warming on Linux and macOS. Index rebuilds take `~4–6 ms` on reopen ([baselines](bench/baselines/README.md)). `t4` also supports write-through caching and zero-daemon Unix multiprocess sharing over shared memory.
 - **Pluggable and runtime-agnostic:** Drop-in `object_store` 0.14 wrapper (`T4Caching`) or `object_store`-free core API (`RemoteCache`), customizable `PlacementPolicy` and `ReadPolicy` traits, and a built-in deterministic simulation engine (`simulation`).
 - **Verified end to end:** Checked by Verus formal proofs, Loom weak-memory model checking, Miri, seeded Shuttle concurrency tests, deterministic fault/crash simulation, and continuous fuzzing ([doc/14](doc/14-simulation-and-verification.md)).
 
@@ -33,9 +33,11 @@ fn open_memory_cache(s3: Arc<dyn ObjectStore>) -> t4::Result<T4Caching> {
 }
 ```
 
-On Linux and macOS, a persistence log requires at least one disk file. Multiprocess sharing works on Unix with at least one disk file; other Unix platforms require `.with_direct_io(false)` because native direct I/O is supported only on Linux and macOS. All disk files must have the same capacity in whole 1 MiB blocks. Each log or shared socket must serve one `ObjectStore` or `RemoteStorage` namespace. The cache key `(path, e_tag, size)` can identify different bytes in different stores.
+On Linux and macOS, a persistence log requires at least one disk file. Full shared-memory client reads require at least one disk file on Linux (`memfd` seals) or macOS (immutable-size `shm_open`, where same-size `ftruncate` returns `EINVAL`). Other Unix targets require `.with_direct_io(false)` because only Linux and macOS support native direct I/O. On other `libc::getpeereid` Unix targets (such as FreeBSD, whose `shm_open` allows same-size `ftruncate`), the owner rejects the shared-memory region. Connected clients still coordinate path retirements over the socket, while client reads bypass the owner (`Uncacheable`) and fetch directly.
 
-`CacheBuilder` defaults to `ClockPolicy` for placement and `FetchRuns` for reads. Setting `.with_sleep(...)` changes the default read policy to `RaceStragglers::at(0.9)`. Setting `.with_simulation(&sim)` supplies a virtual timer without changing the default from `FetchRuns`. An explicit `.with_read_policy(...)` overrides the default.
+All disk files must have the same capacity in whole 1 MiB blocks. Each log or shared socket must serve one `ObjectStore` or `RemoteStorage` namespace. The cache key `(path, e_tag, size)` can identify different bytes in different stores.
+
+`CacheBuilder` defaults to `ClockPolicy` for placement and `FetchRuns` for reads. `.with_sleep(...)` changes the default read policy to `RaceStragglers::at(0.9)`. `.with_simulation(&sim)` supplies a virtual timer and keeps `FetchRuns` as the default. An explicit `.with_read_policy(...)` overrides the default.
 
 ```rust,no_run
 use std::future::Future;
@@ -71,11 +73,21 @@ async fn read_header(
 
 ### Memory pinning and zero-copy threshold
 
-Single-block memory hits and shared-client spans default to zero-copy (`CacheBuilder::DEFAULT_ZERO_COPY_MIN_BYTES = 0`), pinning the underlying 1 MiB memory chunk or shared-region span until the caller drops the returned `Bytes`. Call `.with_zero_copy_min_bytes(min_bytes)` (for example, `16 << 10` or `32 << 10` when retaining Parquet or Vortex footers) to copy slices shorter than `min_bytes` into tight page-aligned buffers and release the chunk or span pin immediately. Pass `usize::MAX` to copy all eligible hits.
+Single-block memory hits and shared-region spans default to zero-copy (`CacheBuilder::DEFAULT_ZERO_COPY_MIN_BYTES = 0`) when the memory pool's caller-pin reserve or the shared region's free-page reserve permits.
+A memory hit pins its 1 MiB chunk until `Bytes` drops. A shared-region read keeps its span until both `Bytes` drops and the read ends.
+
+Call `.with_zero_copy_min_bytes(min_bytes)` to copy slices shorter than `min_bytes` into tight page-aligned buffers and release the caller's hold immediately.
+Try `16 << 10` or `32 << 10` for Parquet or Vortex footers. Pass `usize::MAX` to copy all hits.
+
+In `T4Caching::get_ranges`, a nonzero threshold also copies coalesced sub-slices shorter than `min_bytes` into compact page-offset-aligned buffers.
+Those split results then release any 1 MiB pool chunk, shared-region span, or large heap gap buffer.
+If copy allocation fails on a shared-region span or split `get_ranges` slice, the cache keeps the original slice.
 
 ### Invalidation
 
-Call `store.invalidate(&path).await` or `store.invalidate_all().await` (`T4Caching::invalidate` / `T4Caching::invalidate_all`) after external writes or deletes. Both methods are `async` and perform no invalidation until awaited. They clear local metadata, fence earlier probes, cancel pending write-through admissions, and wait for the shared owner to confirm block retirement (retaining the request for retry if disconnected).
+Call `store.invalidate(&path).await` or `store.invalidate_all().await` (`T4Caching::invalidate` / `T4Caching::invalidate_all`) after external writes or deletes.
+
+Both methods are `async` and invalidate nothing until a caller awaits them. They clear local metadata, fence earlier probes, and cancel pending write-through admissions. Shared clients also queue owner retirement and confirm it when an owner is reachable. If disconnected, they retain the request for later retry.
 
 ### Read from a custom source
 
@@ -84,10 +96,13 @@ Writes through this instance invalidate the old version.
 Conditional responses and reads past EOF can reveal external changes.
 A caller can use `open_listed` to pin a version with a strong ETag and size.
 The hint leaves verified metadata intact until a read confirms the change.
-Cold `HEAD` probes coalesce single-flight per path when `GetOptions::extensions` is empty.
-For strongly tagged objects, `ObjectStore::get_ranges` disables gap coalescing (`coalesce = 0`) so misses merge at 1 MiB block granularity without fetching unused gaps.
 
-The default `object-store` feature provides `T4Caching`. Without a strong ETag, `T4Caching` reads the bytes directly from the store. `T4Caching::open` and `T4Caching::open_listed` return a `FileHandle` for repeated reads of the same object version. Call `store.known_size(&path).await` (`T4Caching::known_size`) to query a cached object's size from the path index without remote I/O (querying the owner in shared mode).
+Concurrent `HEAD` probes that share the same path and metadata generation coalesce single-flight when `GetOptions::extensions` is empty.
+If the shared `HEAD` fails with a store error, waiting callers issue parallel direct `HEAD` requests so retries do not serialize.
+`ObjectStore::get_ranges` passes `OBJECT_STORE_COALESCE_DEFAULT` (`1 MiB`) to `coalesce_ranges` for both tagged and untagged objects.
+When `with_zero_copy_min_bytes` is nonzero, `get_ranges` copies split sub-slices shorter than that threshold into compact page-offset-aligned buffers.
+
+The default `object-store` feature provides `T4Caching`. Without a strong ETag, `T4Caching` reads the bytes directly from the store. `T4Caching::open` and `T4Caching::open_listed` return a `FileHandle` for repeated reads, and a strong ETag on that handle pins reads to one object version. `T4Caching::known_size` reads a cached object's size without remote I/O and queries the owner in shared mode.
 
 With `default-features = false`, `t4` drops the `object_store` dependency. You can still enable the `io-uring` feature on Linux. A `RemoteStorage` implementation supplies one method, `get(path, version, range)`, which returns a byte stream. The implementation must return an error if the version does not match.
 
@@ -110,7 +125,7 @@ async fn read_remote(source: Arc<dyn RemoteStorage>, size: u64) -> RemoteResult<
 }
 ```
 
-The caller provides the file size, so `open` sends no `HEAD` request. Call `RemoteFile::try_read_memory` (or `FileHandle::try_read_memory` on `T4Caching`) to read resident blocks synchronously from memory without async I/O. Call `cache.known_size(&path, &version).await` (`RemoteCache::known_size`) to query the cached object size from the path index without remote I/O. Shared clients query the owner; `Tag(_)` checks the tagged entry, `Immutable` checks the immutable entry, and `Uncached` returns `None`.
+The caller provides the file size, so `open` sends no `HEAD` request. `RemoteFile::try_read_memory` (and `FileHandle::try_read_memory` on `T4Caching`) reads resident blocks synchronously from memory with zero async I/O. `RemoteCache::known_size` queries the cached object size from the path index with zero remote I/O, and shared clients query the owner. `ObjectVersion::Tag(tag)` returns a size only when the cached tagged entry matches `tag`. `ObjectVersion::Immutable` checks the immutable entry, and `ObjectVersion::Uncached` always returns `None`.
 
 `ObjectVersion` controls caching and validation for each `RemoteCache` file:
 
@@ -124,7 +139,7 @@ Write-through is best effort. It admits the bytes of a committed write into memo
 
 `T4Caching` supports write-through for a local cache or the owner of a shared cache. With `.with_write_through()`, the cache can admit committed single and multipart writes that return a strong ETag. A connected client skips payload staging and queues retirement of the stale path on the owner. The client does not populate the owner's cache blocks.
 
-Write-through is off by default. With `.with_write_through()`, all clones share a 64 MiB staging budget. `.with_write_through_limit(bytes)` sets a different budget. Staging or local cache errors never fail a committed remote write. While the blocks remain resident, the first read after an admitted write sends at most one `HEAD` and no body `GET`.
+Write-through is off by default. With `.with_write_through()`, all clones share a 64 MiB staging budget. `.with_write_through_limit(bytes)` sets a different budget. Staging or local cache errors never fail a committed remote write. While the blocks remain resident, the first unconditional read after an admitted write sends at most one `HEAD` and no body `GET`. A conditional `If-Match` read on cold metadata forwards directly to the origin (`0` `HEAD`s and `1` body `GET`).
 
 ```rust,no_run
 use std::sync::Arc;
@@ -147,13 +162,17 @@ async fn write_through(
 }
 ```
 
-On `RemoteCache`, call `admit_committed` after the remote write succeeds. It accepts any `IntoIterator<Item = Bytes>` (vectored pieces, capped at 16,384 non-empty pieces), sends no `HEAD` or `GET` request, and returns a `RemoteFile` ready to read. On a local cache or shared-mode owner:
+On `RemoteCache`, call `admit_committed` after the remote write succeeds.
 
-- `ObjectVersion::Tag` retires the immutable entry and any entry with a different tag or size, while reusing a matching `(path, tag, size)` entry and filling missing blocks.
-- `ObjectVersion::Immutable` replaces both cached entries with a fresh entry even if the size matches.
+`admit_committed` accepts any `IntoIterator<Item = Bytes>`, sends no `HEAD` or `GET` request, and returns a `RemoteFile` ready to read. If the iterator yields more than 16,384 non-empty pieces (up to `FileVersion::MAX_SIZE`), the owner skips block admission. It still admits metadata, retires superseded versions for the path, and keeps the blocks of an already-matching tagged entry. On a local cache or shared-mode owner:
+
+- `ObjectVersion::Tag` retires the immutable entry and any entry with a different tag or size. It reuses a matching `(path, tag, size)` entry and fills missing blocks.
+- `ObjectVersion::Immutable` retires both cached entries and admits a fresh entry (when ID capacity remains) even if the size matches.
 - `ObjectVersion::Uncached` retires both cached entries and admits no blocks.
 
-A connected shared client only computes `file.size()` and does not admit blocks. Caching and write-through admission apply to paths and tags up to 1,024 bytes (1,023 bytes for `ObjectVersion::Immutable` on `RemoteCache`). Longer paths or tags bypass read caching without failing, and on `RemoteCache::admit_committed` retire cached keys for that path on the owner without admitting blocks.
+A shared client admits no blocks. It queues retirement of superseded keys on the owner and awaits best-effort confirmation before it returns `RemoteFile`. If no owner is reachable after one reconnect probe, it returns with those retirements queued for later retry.
+
+Caching and write-through admission apply to paths and tags up to 1,024 bytes, or 1,023 bytes for `ObjectVersion::Immutable` on `RemoteCache`. Longer paths or tags bypass read caching and do not fail. On `RemoteCache::admit_committed`, writes over the tag, `FileVersion::MAX_SIZE`, or immutable path limit retire all cacheable keys for that path and admit no blocks. A 1,024-byte path retires only the tagged key, and paths over 1,024 bytes are uncacheable under both keys and need no retirement.
 
 ```rust,no_run
 use bytes::Bytes;
@@ -178,7 +197,7 @@ Both `T4Caching::stats()` and `RemoteCache::stats()` return a lock-free `CacheSt
 - Health and throttling flags (`disk_healthy`, `persistence_healthy`, `persistence_throttled`).
 - Tracked paths, metadata counts, in-flight blocks, network bytes in flight, waiting GETs, and cumulative remote GETs and bytes read (`remote_gets`, `remote_bytes_read`).
 
-Shared clients report zero for local tiers and indexes and report their own network activity.
+Shared clients report zero for local tiers, path indexes, in-flight blocks, and evictions. They still report their own network activity and, on `T4Caching`, their own metadata entries and capacity.
 
 ```rust,no_run
 use t4::{CacheMode, T4Caching};
@@ -188,13 +207,19 @@ fn inspect_stats(store: &T4Caching) -> bool {
     stats.mode() == CacheMode::InProcess
         && stats.disk_healthy()
         && stats.persistence_healthy()
-        && stats.memory_pinned_bytes() <= stats.memory_used_bytes()
+        && stats.memory_pinned_bytes() <= stats.memory_capacity_bytes()
 }
 ```
 
 ### Deterministic simulation
 
-The `simulation` feature allows an external test harness to drive `t4` deterministically. Build a `t4::sim::Simulation` from a seed and pass it to `.with_simulation(&sim)`. A simulated cache starts no background OS threads. It runs on a deterministic virtual clock and timer queue (`sim.advance_time`, `sim.next_timer_deadline`). Its disk runs in memory with deterministic file identities and boot IDs, and the harness can inject disk, log, and crash faults. `.with_simulation(&sim)` keeps `FetchRuns` as the default read policy so simulated tests do not trigger unexpected straggler races. Add `.with_read_policy(RaceStragglers::default())` (without `.with_sleep(...)`, which overrides the virtual timer) to test late racing on virtual time.
+The `simulation` feature allows an external test harness to drive `t4` deterministically. A simulated cache starts no background OS threads. It runs on a deterministic virtual clock and timer queue (`sim.advance_time`, `sim.next_timer_deadline`). Its disk runs in memory with deterministic file identities and boot IDs, and the harness can inject disk, log, and crash faults.
+
+Build a `t4::sim::Simulation` from a seed. Pass it to `.with_simulation(&sim)`.
+
+`.with_simulation(&sim)` keeps `FetchRuns` as the default read policy so simulated tests do not trigger unexpected straggler races.
+
+Add `.with_read_policy(RaceStragglers::default())` to test late GET races on virtual time. Omit `.with_sleep(...)` so the virtual timer stays active.
 
 ```toml
 t4 = { version = "0.4", features = ["simulation"] }
@@ -239,9 +264,9 @@ fn drive_simulation(source: Arc<dyn RemoteStorage>) -> t4::Result<()> {
 
 ### Built-in defaults
 
-- **`ClockPolicy`** (default `PlacementPolicy`): Maintains a CLOCK hand per tier. A disk block promotes to memory on its second hit since the hand last passed it, so single-pass scans do not evict hot memory blocks. When memory is full and a disk tier is present, `ClockPolicy` spills new blocks to disk automatically. Call `CacheBuilder::with_bypass_below(bytes)` to bypass the 1 MiB block cache with exact-range GETs for cold reads smaller than `bytes` (excluding `ReadIntent::Warm`). A nonzero `with_bypass_below` cannot be combined with a custom `with_placement_policy`; custom `ClockPolicy` builders can still call `ClockPolicy::with_bypass_below(bytes)`.
-- **`FetchRuns`** is the default read policy unless `.with_sleep(...)` or `.with_read_policy(...)` is set (including in simulation mode). It splits normal and `ReadIntent::Latency` runs into GETs of at most 4 MiB (`FetchRuns::NORMAL_GET_MOST`) and splits `ReadIntent::Throughput` and `ReadIntent::Warm` runs into GETs of at most 32 MiB (`FetchRuns::BULK_GET_MOST`).
-- **`RaceStragglers::at(0.9)`** is the default read policy when `.with_sleep(...)` is set (unless overridden with `.with_read_policy(...)`). It uses the same GETs as `FetchRuns::default()`. For normal and latency reads, it starts one backup GET after a delay that depends on request size and recent p90 samples.
+- **`ClockPolicy`** (default `PlacementPolicy`): Maintains a CLOCK hand per tier. A disk block promotes to memory on its second hit after a clock-hand sweep, so single-pass disk scans skip promotion into memory. When memory is full and a disk tier is present, `ClockPolicy` spills new blocks to disk automatically. `CacheBuilder::with_bypass_below(bytes)` configures `ClockPolicy` to bypass the cache with exact-range GETs on cold reads below `bytes` (except `ReadIntent::Warm`). A nonzero `with_bypass_below` cannot combine with a custom `with_placement_policy`. Custom `ClockPolicy` builders can still use `ClockPolicy::with_bypass_below(bytes)`.
+- **`FetchRuns`** is the default read policy unless the builder sets `.with_sleep(...)` or `.with_read_policy(...)` (even in simulation mode). It splits normal and `ReadIntent::Latency` runs into GETs of at most 4 MiB (`FetchRuns::NORMAL_GET_MOST`). It splits `ReadIntent::Throughput` and `ReadIntent::Warm` runs into GETs of at most 32 MiB (`FetchRuns::BULK_GET_MOST`).
+- **`RaceStragglers::at(0.9)`** becomes the default read policy when the builder sets `.with_sleep(...)` without `.with_read_policy(...)`. It uses the same GETs as `FetchRuns::default()`. For normal and latency reads, it starts one backup GET after a delay that depends on request size and recent p90 samples.
 
 `FetchRuns::racing_footers(FetchRuns::FOOTER_RACE)` opts into parallel requests for the last 2 MiB of `.parquet` and `.vortex` files.
 
@@ -278,7 +303,10 @@ fn build_with_policies(
 Tiers are exclusive: a 1 MiB block resides in memory or on disk, never both.
 
 ```rust
-use t4::policy::{Admit, BlockKey, BlockRead, BlockWrite, ChunkId, DiskHit, MemoryVictim, Tier};
+use std::ops::Range;
+use t4::policy::{
+    Admit, BlockKey, BlockRead, BlockWrite, ChunkId, DiskHit, MemoryVictim, ReadIntent, Tier,
+};
 
 pub trait PlacementPolicy: Send + Sync {
     /// Records a memory hit on the hot path. Keep this method fast.
@@ -286,6 +314,13 @@ pub trait PlacementPolicy: Send + Sync {
 
     /// Decides whether a disk hit stays on disk or promotes to memory.
     fn on_disk_hit(&self, chunk: ChunkId, read: &BlockRead<'_>) -> DiskHit;
+
+    /// Returns true when the entire cold read bypasses admission without per-block state.
+    /// Defaults to false so on_remote_read decides per block.
+    fn bypasses_cold_read(&self, read: Range<u64>, intent: Option<ReadIntent>) -> bool {
+        let _ = (read, intent);
+        false
+    }
 
     /// Decides how to handle a remotely fetched block: Admit::Memory, Admit::Disk,
     /// Admit::Discard, or Admit::Bypass (exact-range fetch without 1 MiB widening).
@@ -346,7 +381,7 @@ Callers can pass a `ReadIntent` (`Latency`, `Throughput`, or `Warm`) via `GetOpt
 | --- | --- |
 | Linux | Memory tier, disk tier (`io_uring` + `O_DIRECT`, or the blocking thread pool if the feature is off or setup returns `EPERM` or `ENOSYS`), persistence log, multiprocess sharing, and `simulation`. |
 | macOS | Memory tier, disk tier (blocking thread pool + `F_NOCACHE`), persistence log, multiprocess sharing, and `simulation`. |
-| Other Unix | Memory tier, buffered disk tier (requires `.with_direct_io(false)` because direct I/O is unsupported), multiprocess sharing (with `.with_direct_io(false)`), and `simulation`. Native persistence log is not supported (`boot_id` returns `Unsupported`). |
+| Other Unix | Memory tier, buffered disk tier (requires `.with_direct_io(false)`), and `simulation`. With `.with_direct_io(false)` on `libc::getpeereid` targets (such as FreeBSD, where `shm_open` allows same-size `ftruncate`), the owner rejects the shared-memory region. Connected clients still coordinate path retirements over the socket, while client reads bypass the owner (`Uncacheable`) and fetch directly. These targets do not support native direct I/O or the persistence log (`boot_id` returns `Unsupported`). |
 | Windows | Memory tier and `simulation` (with simulated disk). Native disk tier, persistence log, and multiprocess sharing are not supported. |
 
 ## Tests and Verification
@@ -365,7 +400,7 @@ See [doc/14-simulation-and-verification.md](doc/14-simulation-and-verification.m
 ## Limitations
 
 1. **Fixed 1 MiB block granularity.** Cache slots are 1 MiB. Small point reads inside larger files widen to 1 MiB unless you bypass them with `CacheBuilder::with_bypass_below`, `ClockPolicy::with_bypass_below`, or a custom policy that returns `Admit::Bypass`.
-2. **Platform support.** Native direct I/O and the native persistence log require Linux or macOS; buffered disk caching and multiprocess sharing work on other Unix platforms with `.with_direct_io(false)`. See [Feature Flags and Platform Support](#feature-flags-and-platform-support) for per-platform backends and capabilities.
+2. **Platform support.** Native direct I/O, the native persistence log, and full shared-memory client reads require Linux (`memfd` seals) or macOS (immutable-size `shm_open`). Other Unix targets support buffered disk caching with `.with_direct_io(false)`, while owners reject the shared-memory region where `shm_open` allows same-size `ftruncate` (such as FreeBSD). Connected `libc::getpeereid` clients there still coordinate path retirements over the socket, while client reads bypass the owner (`Uncacheable`) and fetch directly. See [Feature Flags and Platform Support](#feature-flags-and-platform-support) for per-platform backends and capabilities.
 3. **Boot-scoped persistence.** The persistence log preserves cached disk blocks across clean shutdowns and process kills within one host boot. A host reboot starts cold.
 
 ## License

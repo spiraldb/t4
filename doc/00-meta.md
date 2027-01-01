@@ -11,20 +11,20 @@
 
 `t4` exposes two front ends over the same cache engine (`03-cache.md`):
 
-- `T4Caching` (enabled by the default `object-store` feature): an `object_store::ObjectStore` 0.14 adapter for S3, GCS, Azure, or any other `ObjectStore`. It also exposes `open`, `open_listed` (returning a `FileHandle` for repeated range reads without extra `HEAD` requests), `get_range` (range-only read without an `Attributes` `HEAD`), `known_size`, `invalidate`, `invalidate_all`, and `stats() -> CacheStats`.
-- `RemoteCache` / `RemoteStorage` / `RemoteFile` (also available with `default-features = false`): a core API independent of both async runtimes and `object_store`. Callers implement `RemoteStorage::get`, open files with an explicit `ObjectVersion` (`Tag(String)`, `Immutable`, or `Uncached`) plus byte length (`open(path, version, size)`), and can call `admit_committed`, `known_size`, and `stats() -> CacheStats`.
+- `T4Caching` (with the default `object-store` feature): an `object_store::ObjectStore` 0.14 adapter for S3, GCS, Azure, or any other `ObjectStore`. It exposes `open` and `open_listed` for `FileHandle` range reads without extra `HEAD` requests. It also provides `get_range` (without an `Attributes` `HEAD`), `known_size`, `invalidate`, `invalidate_all`, and `stats() -> CacheStats`.
+- `RemoteCache` / `RemoteStorage` / `RemoteFile` (also available with `default-features = false`): a core API independent of both async runtimes and `object_store`. Callers implement `RemoteStorage::get` and pass an explicit `ObjectVersion` (`Tag(String)`, `Immutable`, or `Uncached`) to `open(path, version, size)`. The cache also exposes `admit_committed`, `known_size`, and `stats() -> CacheStats`.
 
 Core capabilities built into the engine:
 
 - Memory-only and two-tier modes: omitting disk files runs `t4` in memory-only mode with zero disk worker threads. Adding one or more disk files enables a striped local disk tier (`04-multi-device.md`).
-- Pluggable policies and tuning: `PlacementPolicy` controls admission, promotion, spillover, and eviction, using lock-free CLOCK by default (with `CacheBuilder::with_bypass_below(bytes)` as a shortcut on default `ClockPolicy`). `ReadPolicy` controls range splitting, merging, widening, and straggler racing (`06-read-modes.md`). `CacheBuilder::with_zero_copy_min_bytes(min_bytes)` sets a copy-out threshold so small retained slices do not pin 1 MiB memory chunks or shared-region spans. Both front ends expose lock-free `CacheStats` / `CacheMode` snapshots, and `t4::Error` is `#[non_exhaustive]` with `std::error::Error::source()` forwarding on `Error::Io`.
-- Write-through: enabling `.with_write_through()` on `T4Caching` stages and admits committed remote writes on a best-effort basis in process-local caches or on the shared-mode owner so the first read avoids refetching written bytes (`03-cache.md`). Connected shared clients skip staging and queue path retirement on the owner. A configurable staging limit (64 MiB by default) bounds buffered writes. On `RemoteCache`, `admit_committed` admits caller-committed vectored writes directly.
+- Pluggable policies and tuning: `PlacementPolicy` controls admission, promotion, spillover, and eviction, and defaults to lock-free CLOCK. `CacheBuilder::with_bypass_below(bytes)` and `PlacementPolicy::bypasses_cold_read` route cold bypasses directly without provisional staging. `ReadPolicy` controls range splitting, merging, widening, and straggler racing (`06-read-modes.md`). `CacheBuilder::with_zero_copy_min_bytes(min_bytes)` copies short single-block memory hits, shared spans, and split `get_ranges` sub-slices out of 1 MiB chunks, shared regions, or heap gap buffers. Both front ends expose lock-free `CacheStats` and `CacheMode` snapshots. `t4::Error` is `#[non_exhaustive]` and forwards `Error::Io` through `std::error::Error::source()`.
+- Write-through: `.with_write_through()` on `T4Caching` stages and admits committed remote writes best-effort in local caches or on the shared owner (`03-cache.md`). Connected shared clients skip staging and queue path retirement on the owner. A configurable staging limit (64 MiB by default) bounds buffered writes. On `RemoteCache`, `admit_committed` admits caller-committed vectored writes locally or retires superseded keys on the shared owner.
 - Boot-scoped persistence: an append-only persistence log keeps the disk tier warm across clean `shutdown().await` exits and `SIGKILL` crashes within one host boot (`13-persistence.md`). A host reboot starts the cache cold.
 - Unix multiprocess sharing: several processes on one host share a cache over a Unix domain socket and shared memory (`11-shared-mode.md`). One owner holds the cache file locks and serves clients. Clients fetch remote misses using their own credentials.
 
 ## Crate layout and features
 
-- **Crate and MSRV:** `t4` `0.4.0`, Rust edition `2024`, MSRV `1.95` (`rust-version = "1.95"`). CI tests pinned stable Rust `1.100.1` (`.github/workflows/rust-ci.yml`) and Nix nightly (`flake.nix`).
+- **Crate and MSRV:** `t4` `0.4.0`, Rust edition `2024`, MSRV `1.95` (`rust-version = "1.95"`). CI checks `t4 --lib` on Rust `1.95.0` across `--no-default-features`, default features, and `--no-default-features --features simulation`. CI also tests pinned stable Rust `1.100.1` (`.github/workflows/rust-ci.yml`) and Nix nightly (`flake.nix`).
 - **Workspace members:** `.` (`t4`), `bench` (`t4-bench`), `ephyra` (`t4-ephyra`), `fuzz` (`t4-fuzz`), and `models` (`t4-models`).
 - **Feature flags:**
   - `default = ["io-uring", "object-store"]`.
@@ -33,13 +33,13 @@ Core capabilities built into the engine:
   - `simulation`: enables the public `t4::sim` deterministic simulation engine (`Simulation`).
   - `shuttle`: switches concurrency primitives to Shuttle for PCT testing.
   - `verus`: enables the `vstd` dependency for Verus proofs.
-  - `__fuzz`: internal-only (`#[doc(hidden)]`, enables `object-store`, `simulation`, and `arbitrary`); not part of the public API.
+  - `__fuzz`: internal-only (`#[doc(hidden)]`, enables `object-store`, `simulation`, and `arbitrary`). It is not part of the public API.
 
 ## Documentation
 
 ### Current-state documentation
 
-Numbers `01` and `02` were removed before the cache pivot, so current docs start at `00` and continue at `03`.
+Current docs start at `00` and continue at `03` because the cache pivot omits historical numbers `01` and `02`.
 
 - [`00-meta.md`](00-meta.md): overview, performance goals, platform targets, verification summary, and document index.
 - [`03-cache.md`](03-cache.md): core cache architecture, memory and disk tiers, metadata and index, placement policies, write-through, `T4Caching`, and `RemoteCache`.
@@ -71,7 +71,7 @@ Related crate and harness guides:
 
 - **Linux**: primary design and performance target. Linux builds use `io_uring` (optional default `io-uring` feature), `O_DIRECT`, multi-NVMe striping, boot-scoped persistence logs, and Unix multiprocess sharing. If `io_uring_setup` returns `EPERM` or `ENOSYS` at runtime, `t4` uses the blocking thread pool. Performance work and bare-metal benchmarks target Linux.
 - **macOS**: supported and tested in CI for desktop workloads. macOS builds use the fallback `GenericIoDriver` blocking thread pool with `F_NOCACHE` instead of `io_uring` and `O_DIRECT`. They support the disk tier, persistence log, and multiprocess sharing, prioritizing correctness over peak throughput.
-- **Windows**: supported and tested in CI for memory-only mode (`VirtualAlloc` via `windows-sys`) and deterministic simulation (`--features simulation`). Only the OS disk tier, OS persistence log, and Unix multiprocess sharing are Unix-only; under `--features simulation`, Windows also supports the simulated disk tier and persistence log. Windows CI also tests `--features shuttle --lib`, `t4-models`, and `--features simulation,__fuzz` (`simulation_dst` and `properties`).
+- **Windows**: CI builds and tests memory-only mode (`VirtualAlloc` via `windows-sys`) and deterministic simulation (`--features simulation`). Only the OS disk tier, OS persistence log, and Unix multiprocess sharing require Unix. Under `--features simulation`, Windows also runs the simulated disk tier and persistence log. Windows CI checks standalone `--no-default-features` `shuttle` and `simulation` Clippy legs, plus `--features shuttle --lib`, `t4-models`, and `--features simulation,__fuzz` (`simulation_dst` and `properties`).
 
 ## Verification
 
