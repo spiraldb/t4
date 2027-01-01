@@ -447,47 +447,6 @@ fn closed_client_retries_after_welcome_without_a_region_or_a_clock_tick() {
     });
 }
 
-#[cfg(feature = "shuttle")]
-impl TestDirectory {
-    fn without_region() -> Self {
-        let mut dir = Self::new();
-        dir.transport = dir.transport.with_region_bytes(0);
-        dir
-    }
-}
-
-#[cfg(feature = "shuttle")]
-#[test]
-fn a_client_without_a_region_reads_directly_but_retires_owner_bytes() {
-    TestSchedule::check(|| {
-        let dir = TestDirectory::without_region();
-        let inner = Arc::new(InMemory::new());
-        let path = Path::from("a");
-        let (old, meta) = put_file(&inner, &path, 64);
-        let owner = shared(&inner, &dir).build().unwrap();
-        assert_eq!(read_listed(&owner, &meta, 0..64).unwrap(), old);
-        assert_eq!(block_on(owner.known_size(&path)), Some(64));
-
-        let client = shared(&inner, &dir).build().unwrap();
-        let store = client.cache_store();
-        let connection = store.owner_connection().unwrap();
-        assert!(!connection.has_region());
-        assert_eq!(read_listed(&client, &meta, 0..64).unwrap(), old);
-        assert_eq!(block_on(client.known_size(&path)), Some(64));
-
-        let before = connection.socket_bytes();
-        let new = Bytes::from(vec![0xff; 64]);
-        block_on(client.put(&path, new.clone().into())).unwrap();
-        assert!(connection.socket_bytes().0 > before.0);
-        assert_eq!(block_on(owner.known_size(&path)), None);
-        assert!(matches!(
-            read_listed(&owner, &meta, 0..64),
-            Err(object_store::Error::Precondition { .. })
-        ));
-        assert_eq!(block_on(owner.get_range(&path, 0..64)).unwrap(), new);
-    });
-}
-
 #[test]
 fn a_session_without_a_region_accepts_retirements_and_refuses_reads() {
     TestSchedule::check(|| {

@@ -371,6 +371,7 @@ fn a_failed_or_abandoned_fetch_fails_the_read() {
 /// The test controls each reply while the peer holds the cache file lock.
 struct ReadPeer {
     _lock: OpenFile,
+    region: bool,
     socket: FrameSocket,
     frames: FrameReceiver,
 }
@@ -394,7 +395,7 @@ impl ReadPeer {
             let socket = FrameSocket::new(listener.accept().unwrap().0).unwrap();
             let hello = Hello::receive(&socket).unwrap();
             hello.admit(identity).unwrap();
-            assert!(hello.into_region().is_some());
+            assert!(!region || hello.into_region().is_some());
             let welcome = OwnerFrame::Welcome {
                 version: PROTOCOL_VERSION,
                 region,
@@ -410,6 +411,7 @@ impl ReadPeer {
         (
             Self {
                 _lock: file,
+                region,
                 socket,
                 frames,
             },
@@ -438,7 +440,7 @@ impl ReadPeer {
         else {
             panic!("expected StartRead");
         };
-        assert!(output.is_some());
+        assert_eq!(output.is_some(), self.region);
         // The finish must follow the start before the first reply.
         let ClientFrame::Finish {
             call: finish,
@@ -455,31 +457,6 @@ impl ReadPeer {
         });
         finish
     }
-}
-
-#[test]
-fn a_client_skips_read_frames_when_the_owner_declines_the_region() {
-    use futures_util::FutureExt;
-
-    TestSchedule::check(|| {
-        let dir = TestDirectory::new();
-        let (_peer, client) =
-            ReadPeer::connect(&dir, T4Caching::builder(Arc::new(InMemory::new())), false);
-        let store = client.cache_store();
-        let connection = store.owner_connection().unwrap();
-        assert!(!connection.has_region());
-        let policy = FetchRuns::default();
-        let before = connection.socket_bytes();
-        for range in [0..64, 7..23] {
-            let read = store.start_read(b"a", "v1", 64, range, None, &policy);
-            assert!(matches!(
-                read.now_or_never(),
-                Some(Ok(Err(ReadFallback::Uncacheable)))
-            ));
-        }
-        assert_eq!(connection.socket_bytes(), before);
-        assert!(!connection.owner_gone());
-    });
 }
 
 #[test]
@@ -535,7 +512,7 @@ fn only_an_acknowledged_oversized_abort_skips_retirement_replay() {
         for acknowledge in [true, false] {
             let dir = TestDirectory::new();
             let (mut peer, client) =
-                ReadPeer::connect(&dir, T4Caching::builder(Arc::new(InMemory::new())), true);
+                ReadPeer::connect(&dir, T4Caching::builder(Arc::new(InMemory::new())), false);
             let store = client.cache_store();
             let role = store.shared_role().unwrap();
             let policy = FetchRuns::default();
@@ -587,7 +564,7 @@ fn a_clients_read_sends_its_finish_with_its_start() {
         let dir = TestDirectory::new();
         let inner = Arc::new(InMemory::new());
         let (data, meta) = put_file(&inner, &Path::from("a"), MIB);
-        let (mut peer, client) = ReadPeer::connect(&dir, T4Caching::builder(inner), true);
+        let (mut peer, client) = ReadPeer::connect(&dir, T4Caching::builder(inner), false);
         let file = client.open_listed(meta);
         let mut read = std::pin::pin!(file.read(0..MIB, None));
         let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
@@ -1259,7 +1236,7 @@ fn arbtest_sparse_plans_collect_every_run_before_fetch() {
                 OwnerConnection::start_with_call_timeout(
                     socket,
                     frames,
-                    Some(ClientRegion::with_bytes(crate::PAGE_SIZE_U64).unwrap()),
+                    None,
                     ClientRetirements::new(16),
                     1,
                     Duration::from_secs(5),

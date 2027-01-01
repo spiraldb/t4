@@ -57,8 +57,7 @@ impl<'c> ClientRead<'c> {
         intent: Option<ReadIntent>,
         reads: &'c dyn ReadPolicy,
     ) -> Result<ReadStart<ClientRound<'c>>> {
-        if !owner.has_region()
-            || range.end - range.start > MOST_READ_BYTES
+        if range.end - range.start > MOST_READ_BYTES
             || PathTable::cacheable(path, Some(e_tag), size).is_err()
         {
             return Ok(Err(ReadFallback::Uncacheable));

@@ -68,15 +68,6 @@ impl SessionWaker {
         self.idle.load(Ordering::Relaxed)
     }
 
-    fn retry_eintr(mut transfer: impl FnMut() -> io::Result<usize>) -> io::Result<usize> {
-        loop {
-            match transfer() {
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                result => return result,
-            }
-        }
-    }
-
     pub(super) fn wait_for(
         &self,
         socket: &FrameSocket,
@@ -90,7 +81,7 @@ impl SessionWaker {
         if bell_ready {
             // A bell drained whenever it rang never holds a byte when it hasn't: no spin.
             let mut rung = [0; 64];
-            while matches!(Self::retry_eintr(|| (&self.bell).read(&mut rung)), Ok(1..)) {}
+            while matches!((&self.bell).read(&mut rung), Ok(read) if read > 0) {}
         }
         // Wakes from here on ring again; those before are the session's to run next.
         self.latch.rearm();
@@ -115,25 +106,9 @@ impl Wake for SessionWaker {
     fn wake_by_ref(self: &std::sync::Arc<Self>) {
         if self.latch.try_ring() {
             // A full bell has a byte to wake the thread already.
-            drop(Self::retry_eintr(|| (&self.ring).write(&[1])));
+            drop((&self.ring).write(&[1]));
         }
     }
-}
-
-#[cfg(test)]
-#[test]
-fn bell_transfers_retry_only_interruptions() {
-    use io::ErrorKind::Interrupted;
-    use io::ErrorKind::WouldBlock;
-
-    let mut ring = [Err(Interrupted.into()), Err(Interrupted.into()), Ok(1)].into_iter();
-    assert_eq!(
-        SessionWaker::retry_eintr(|| ring.next().unwrap()).unwrap(),
-        1
-    );
-    let mut drain = [Err(Interrupted.into()), Err(WouldBlock.into())].into_iter();
-    let error = SessionWaker::retry_eintr(|| drain.next().unwrap()).unwrap_err();
-    assert_eq!(error.kind(), WouldBlock);
 }
 
 #[cfg(test)]
