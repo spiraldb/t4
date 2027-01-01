@@ -17,6 +17,7 @@ use futures_util::stream::BoxStream;
 use object_store::CopyOptions;
 use object_store::GetOptions;
 use object_store::GetResult;
+use object_store::GetResultPayload;
 use object_store::ListResult;
 use object_store::MultipartUpload;
 use object_store::ObjectMeta;
@@ -59,6 +60,7 @@ impl RequestMarker {
 }
 
 type ExposedTags = Arc<Mutex<BTreeMap<String, Option<String>>>>;
+type Versions = Arc<Mutex<BTreeMap<String, (usize, Version, ObjectMeta)>>>;
 type FetchCounts = Arc<Mutex<BTreeMap<(String, u64), u32>>>;
 
 // Only a forwarded answer retains the store's response extensions. Cache hits and
@@ -73,17 +75,53 @@ pub(super) enum ConditionalOutcome {
     Precondition { retired_all: bool },
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct ListFormat {
+    pub(super) omit_tag: bool,
+    pub(super) subsecond: bool,
+}
+
+impl ListFormat {
+    // HTTP dates lose the fraction that LIST can report for the same object.
+    fn apply(self, meta: &mut ObjectMeta) {
+        let Some(tag) = KnownFiles::single_etag(meta.e_tag.as_deref()) else {
+            return;
+        };
+        if self.subsecond {
+            let seq = tag.trim_matches('"').parse::<u64>().unwrap();
+            meta.last_modified += std::time::Duration::from_millis(((seq + 1) % 4) * 250);
+        }
+        if self.omit_tag {
+            meta.e_tag = None;
+        }
+    }
+
+    fn matches(self, stored: &ObjectMeta, meta: &ObjectMeta) -> bool {
+        let mut listed = stored.clone();
+        self.apply(&mut listed);
+        listed == *meta
+    }
+}
+
 #[derive(Debug, Default)]
 pub(super) struct Remote {
     store: InMemory,
     /// Each version put, by e-tag, with its file.
-    versions: Mutex<BTreeMap<String, (usize, Version, ObjectMeta)>>,
+    versions: Versions,
+    list: ListFormat,
     tags: ExposedTags,
     untagged_versions: Vec<(usize, Version, ObjectMeta)>,
     fetched: FetchCounts,
 }
 
 impl Remote {
+    pub(super) fn new(list: ListFormat) -> Self {
+        Self {
+            list,
+            ..Self::default()
+        }
+    }
+
     pub(super) fn path(file: usize) -> Path {
         Path::from(format!("file-{file}"))
     }
@@ -114,9 +152,8 @@ impl Remote {
             .trim_matches('"')
             .parse::<u64>()
             .unwrap();
-        meta.last_modified = (std::time::UNIX_EPOCH
-            + std::time::Duration::from_millis((seq / 3) * 5500 + (seq % 3) * 250))
-        .into();
+        meta.last_modified =
+            (std::time::UNIX_EPOCH + std::time::Duration::from_secs((seq + 1) / 4)).into();
     }
 
     pub(super) fn write_weak(&mut self, file: usize, version: Version) {
@@ -161,20 +198,8 @@ impl Remote {
     }
 
     pub(super) fn pinned_version(&self, file: usize, meta: &ObjectMeta, since: usize) -> Version {
-        let version = if let Some(tag) = &meta.e_tag {
-            let versions = self.versions.lock().unwrap();
-            let (index, version, stored) = &versions[tag];
-            assert_eq!(*index, file);
-            assert_eq!(meta, stored);
-            version.clone()
-        } else {
-            let (_, version, _) = self
-                .untagged_versions
-                .iter()
-                .find(|(index, _, stored)| *index == file && stored == meta)
-                .expect("untagged open must match a recorded write");
-            version.clone()
-        };
+        let (index, version) = self.observed_version(meta, &[since; Model::FILES], false);
+        assert_eq!(index, file);
         assert!(
             version.step() >= since,
             "open predates the process observation"
@@ -210,7 +235,8 @@ impl Remote {
         let mut seen = [false; Model::FILES];
         let mut listed = Vec::new();
         for meta in objects {
-            let (file, version) = self.metadata_step(meta, current);
+            let (file, observed) = self.observed_version(meta, current, true);
+            let version = observed.step();
             assert!(!seen[file], "duplicate LIST entry for file {file}");
             assert!(
                 (current[file]..=end[file]).contains(&version),
@@ -236,21 +262,39 @@ impl Remote {
         meta: &ObjectMeta,
         current: &[usize; Model::FILES],
     ) -> (usize, usize) {
-        if let Some(tag) = meta.e_tag.as_ref() {
+        let (file, version) = self.observed_version(meta, current, false);
+        (file, version.step())
+    }
+
+    fn observed_version(
+        &self,
+        meta: &ObjectMeta,
+        current: &[usize; Model::FILES],
+        listed: bool,
+    ) -> (usize, Version) {
+        if let Some(tag) = &meta.e_tag {
             let versions = self.versions.lock().unwrap();
             let (file, version, stored) = &versions[tag];
-            assert_eq!(stored, meta);
-            (*file, version.step())
-        } else {
-            // Two writes can share a timestamp and size. Only the first match
-            // since the earliest eligible step sets a lower bound.
-            let (file, version, _) = self
-                .untagged_versions
-                .iter()
-                .find(|(file, version, stored)| version.step() >= current[*file] && stored == meta)
-                .expect("untagged listed metadata must match a recorded untagged version");
-            (*file, version.step())
+            // A cached snapshot can come from HEAD or LIST. A live LIST must
+            // preserve the store's exact tag and timestamp projection.
+            if listed || meta != stored {
+                assert!(
+                    self.list.matches(stored, meta),
+                    "unexpected metadata {meta:?} for {stored:?}"
+                );
+            }
+            return (*file, version.clone());
         }
+        // Two writes can share a timestamp and size. Use the earliest eligible match.
+        self.versions
+            .lock()
+            .unwrap()
+            .values()
+            .chain(&self.untagged_versions)
+            .filter(|(_, _, stored)| self.list.matches(stored, meta))
+            .min_by_key(|(file, version, _)| (version.step() < current[*file], version.step()))
+            .map(|(file, version, _)| (*file, version.clone()))
+            .expect("untagged metadata must match a recorded write")
     }
 
     pub(super) async fn conditional(
@@ -273,6 +317,32 @@ impl Remote {
             Condition::Mismatch => options.with_if_match(Some("absent")),
             Condition::NoneMatch => options.with_if_none_match(Some(tag.clone())),
             Condition::NoneMismatch => options.with_if_none_match(Some("absent")),
+            Condition::MatchAny => options.with_if_match(Some("*")),
+            Condition::MatchList => options.with_if_match(Some(format!("absent, {tag}"))),
+            Condition::NoneMatchAny => options.with_if_none_match(Some("*")),
+            Condition::NoneMatchList => options.with_if_none_match(Some(format!("absent, {tag}"))),
+            Condition::UnmodifiedSince | Condition::ModifiedAfter => {
+                let date = current
+                    .as_ref()
+                    .map(|meta| meta.last_modified)
+                    .unwrap_or_else(|| std::time::UNIX_EPOCH.into());
+                let offset = std::time::Duration::from_secs(u64::from(matches!(
+                    kind,
+                    Condition::ModifiedAfter
+                )));
+                options.with_if_unmodified_since(Some(date - offset))
+            }
+            Condition::Historical => {
+                let oldest = self
+                    .versions
+                    .lock()
+                    .unwrap()
+                    .values()
+                    .filter(|(index, ..)| *index == file)
+                    .min_by_key(|(_, version, _)| version.step())
+                    .and_then(|(_, _, meta)| meta.e_tag.clone());
+                options.with_version(Some(oldest.unwrap_or_else(|| "missing".into())))
+            }
         };
         match (
             view.get_opts(&path, options.clone()).await,
@@ -281,6 +351,9 @@ impl Remote {
             (Ok(expected), Ok(got)) => {
                 assert_eq!(expected.meta, got.meta);
                 let forwarded = got.extensions.get::<RemoteAnswer>().is_some();
+                if options.version.is_some() {
+                    assert!(forwarded, "historical reads must reach the store");
+                }
                 let meta = got.meta.clone();
                 if !head {
                     assert_eq!(expected.bytes().await.unwrap(), got.bytes().await.unwrap());
@@ -366,6 +439,8 @@ impl Remote {
         ProcessStore {
             store: self.store.clone(),
             tags: Arc::clone(&self.tags),
+            versions: Arc::clone(&self.versions),
+            list: self.list,
             fetched: Arc::clone(&self.fetched),
             gate: Mutex::default(),
             require_marker: Default::default(),
@@ -380,6 +455,8 @@ impl Remote {
 #[derive(Debug)]
 pub(super) struct ProcessStore {
     store: InMemory,
+    versions: Versions,
+    list: ListFormat,
     tags: ExposedTags,
     fetched: FetchCounts,
     gate: Mutex<Gate>,
@@ -551,7 +628,38 @@ impl ObjectStore for ProcessStore {
                 Some(marker.1)
             );
         }
-        if (options.if_match.is_some() || options.if_none_match.is_some())
+        // InMemory ignores version IDs. Serve a recorded revision even after a delete.
+        if let Some(id) = options.version {
+            let (_, version, mut meta) = self
+                .versions
+                .lock()
+                .unwrap()
+                .get(&id)
+                .filter(|(_, _, meta)| &meta.location == location)
+                .cloned()
+                .ok_or_else(|| object_store::Error::NotFound {
+                    path: location.to_string(),
+                    source: "unknown historical version".into(),
+                })?;
+            meta.version = Some(id);
+            let bytes = if options.head {
+                Bytes::new()
+            } else {
+                version.bytes().clone()
+            };
+            let mut answer = GetResult {
+                payload: GetResultPayload::Stream(futures_util::stream::iter([Ok(bytes)]).boxed()),
+                range: 0..meta.size,
+                meta,
+                attributes: Default::default(),
+                extensions: Default::default(),
+            };
+            answer.extensions.insert(RemoteAnswer);
+            return Ok(answer);
+        }
+        if (options.if_match.is_some()
+            || options.if_none_match.is_some()
+            || options.if_unmodified_since.is_some())
             && let Ok(mut head) = self.store.head(location).await
         {
             Self::expose(&self.tags, &mut head);
@@ -566,6 +674,7 @@ impl ObjectStore for ProcessStore {
             options.check_preconditions(&head)?;
             // Keep the native strong condition for fetch accounting.
             options.if_none_match = None;
+            options.if_unmodified_since = None;
         }
         let mut got = self.store.get_opts(location, options.clone()).await?;
         got.extensions.insert(RemoteAnswer);
@@ -593,10 +702,12 @@ impl ObjectStore for ProcessStore {
 
     fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
         let tags = Arc::clone(&self.tags);
+        let format = self.list;
         self.store
             .list(prefix)
             .map_ok(move |mut meta| {
                 Self::expose(&tags, &mut meta);
+                format.apply(&mut meta);
                 meta
             })
             .boxed()
@@ -608,6 +719,7 @@ impl ObjectStore for ProcessStore {
         let mut listed = self.store.list_with_delimiter(prefix).await?;
         for meta in &mut listed.objects {
             Self::expose(&self.tags, meta);
+            self.list.apply(meta);
         }
         Ok(listed)
     }
@@ -701,7 +813,7 @@ mod tests {
             let mut remote = Remote::default();
             let mut model = Model::default();
             remote.write_untagged(0, model.write_untagged(0, 1, 64));
-            remote.write_untagged(0, model.write_untagged(0, 2, 64));
+            remote.write_untagged(0, model.write_untagged(0, 2, 65));
             remote.pinned_version(0, &remote.untagged_versions[0].2, 2);
         });
     }
@@ -715,9 +827,8 @@ mod tests {
                 remote.write_untagged(1, model.write_untagged(1, step, 64));
             }
             let meta = remote.untagged_versions[0].2.clone();
-            for (_, _, stored) in &mut remote.untagged_versions {
-                stored.last_modified = meta.last_modified;
-            }
+            assert_eq!(meta, remote.untagged_versions[1].2);
+            assert_eq!(meta, remote.untagged_versions[2].2);
             let mut current = [0; Model::FILES];
             current[1] = 2;
             assert_eq!(remote.metadata_step(&meta, &current), (1, 2));

@@ -221,6 +221,15 @@ impl ScenarioRun<'_> {
                 self.release_gets();
                 let slot = self.slot(process);
                 let file = file % Model::FILES;
+                // Historical answers give no evidence about the current path or its outbox.
+                if matches!(kind, Condition::Historical) {
+                    let Some(proc) = self.process(slot) else {
+                        return;
+                    };
+                    let cache = proc.cache.clone();
+                    drop(self.drive(slot, self.remote.conditional(&cache, file, kind, head)));
+                    return;
+                }
                 let Some(flush) = self.begin_read(slot) else {
                     return;
                 };

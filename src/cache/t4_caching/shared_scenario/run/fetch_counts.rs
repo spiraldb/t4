@@ -4,6 +4,7 @@ use super::super::fetches::ReadRequest;
 use super::super::fetches::ReadWindow;
 use super::Flush;
 use super::Model;
+use super::Remote;
 use super::ScenarioRead;
 use super::ScenarioRun;
 use super::SharedOperation;
@@ -13,6 +14,8 @@ use super::WideGets;
 pub(super) struct FetchCount {
     observed: usize,
     extra: usize,
+    // Disruption count and fills already spent at the last quiet cached read.
+    settled: Option<(usize, usize)>,
 }
 
 #[derive(Default)]
@@ -200,7 +203,21 @@ impl ScenarioRun<'_> {
         through: usize,
     ) {
         let proc = self.process(slot).unwrap();
+        // A path read after a cold tagless LIST can forward the entire request.
+        // That GET supplies bytes without a fill, even on a connected client.
+        let can_fill = match request {
+            ReadRequest::Canceled(..) | ReadRequest::Conditional(_) => false,
+            ReadRequest::Listed(..) => true,
+            ReadRequest::Path(..) | ReadRequest::Ranges(_) => {
+                !self.settings.list.omit_tag
+                    || proc
+                        .cache
+                        .verified_file(&Remote::path(file))
+                        .is_none_or(|known| known.strong_etag().is_some())
+            }
+        };
         let mut read = PendingRead {
+            can_fill,
             file,
             request,
             started,
@@ -223,7 +240,16 @@ impl ScenarioRun<'_> {
                     .slices
                     .iter()
                     .any(|slice| slice.region == Some(read.process));
-            if !proc.connected() || proc.is_closed_client() || proc.shutdown_started {
+            if self.settings.region_bytes() == Some(0)
+                || !proc.connected()
+                || proc.is_closed_client()
+                || proc.shutdown_started
+                // A spawned call can hold the old owner past Drop or Kill.
+                // The client still sees a connection until that call returns.
+                || proc.expected_owner.is_some_and(|(slot, built)| {
+                    self.process(slot).is_none_or(|owner| owner.built != built)
+                })
+            {
                 read.allow_direct();
             }
         }
@@ -295,11 +321,14 @@ impl ScenarioRun<'_> {
             let Some(file) = self.model.single_write_file(content) else {
                 continue;
             };
-            let disruptions = self
-                .disruptions
-                .iter()
-                .filter(|&&(at, affected)| at > written && affected[file])
-                .count();
+            let mut latest = written;
+            let mut total = 0;
+            for &(at, affected) in &self.disruptions {
+                if at > written && affected[file] {
+                    latest = latest.max(at);
+                    total += 1;
+                }
+            }
             // Unused allowances cannot excuse later GETs after the readers finish.
             let previous = self.fetch_history.entry((content, block)).or_default();
             let uncached = windows
@@ -321,17 +350,29 @@ impl ScenarioRun<'_> {
             let new_gets = count as usize - previous.observed;
             previous.extra += uncached.min(new_gets);
             // A cold outer block consumes its initial fill, even in a wide plan.
-            let fills = 1 + disruptions;
+            let (watermark, spent) = previous.settled.unwrap_or((0, 1));
+            let disruptions = total - watermark;
+            let fills = spent + disruptions;
             let excess = (count as usize).saturating_sub(fills + previous.extra);
-            previous.extra += (widened + retries).min(excess);
+            // A timeout replaces a GET in this window. A later disruption
+            // (such as a reboot after Join) still permits the next fill.
+            let repeats = new_gets.saturating_sub(uncached + 1);
+            previous.extra += (widened + retries).min(excess.max(repeats));
             previous.observed = count as usize;
             let extra = previous.extra;
             assert!(
-                count as usize <= 1 + disruptions + extra,
+                count as usize <= fills + extra,
                 "after step {step}, {after:?}: block {block} of {content:?} fetched {count} \
-                 times, {extra} extra GETs and {disruptions} disruptions since it was written at step {written}; \
+                 times, {extra} extra GETs and {disruptions} disruptions after the watermark (write step {written}); \
                  every block fetched: {fetched:?}"
             );
+            // A disruption during or after the read can discard its fill before Join.
+            if windows
+                .iter()
+                .any(|window| window.read.started > latest && window.cached(content, block))
+            {
+                previous.settled = Some((total, previous.observed - extra));
+            }
         }
     }
 }

@@ -671,7 +671,12 @@ impl ChaosWorker {
                             bytes_floor,
                             "conditional body",
                         ),
-                        Err(err) => Self::assert_allowed_transient_error(err),
+                        Err(err) if if_match => Self::assert_body_error(err),
+                        Err(
+                            object_store::Error::NotFound { .. }
+                            | object_store::Error::Generic { store: "chaos", .. },
+                        ) => {}
+                        Err(err) => panic!("unexpected conditional body error: {err:?}"),
                     }
                 }
             }
@@ -682,7 +687,9 @@ impl ChaosWorker {
             Err(object_store::Error::Precondition { .. }) if if_match => {
                 self.oracle.note_precondition(actor, idx, &opts);
             }
-            Err(err) => Self::assert_allowed_transient_error(err),
+            Err(object_store::Error::NotFound { .. }) => {}
+            Err(object_store::Error::Generic { store: "chaos", .. }) if !head => {}
+            Err(err) => panic!("unexpected conditional error: {err:?}"),
         }
         false
     }
@@ -704,7 +711,7 @@ impl ChaosWorker {
         match self.exec.drive(handle.read(0..512, None)) {
             Ok(bytes) => check(&bytes),
             Err(err) => {
-                Self::assert_allowed_transient_error(err);
+                Self::assert_body_error(err);
                 return false;
             }
         }
@@ -739,7 +746,7 @@ impl ChaosWorker {
                 self.oracle.note_missing_source(actor, from, source_before);
             }
             Err(object_store::Error::AlreadyExists { .. }) if create => {}
-            Err(error) => Self::assert_allowed_transient_error(error),
+            Err(error) => panic!("unexpected copy error: {error:?}"),
         }
         self.head(store, actor, from);
         self.head(store, actor, to);
@@ -751,7 +758,8 @@ impl ChaosWorker {
             Ok(meta) => {
                 self.oracle.verify_meta(idx, &meta, floor, "chaos head");
             }
-            Err(error) => Self::assert_allowed_transient_error(error),
+            Err(object_store::Error::NotFound { .. }) => {}
+            Err(error) => panic!("unexpected metadata error: {error:?}"),
         }
     }
 
@@ -783,7 +791,8 @@ impl ChaosWorker {
                 self.conditional_read(store, actor, idx, original.meta, true, Condition::Match);
             }
             Ok(_) => {}
-            Err(error) => Self::assert_allowed_transient_error(error),
+            Err(object_store::Error::NotFound { .. }) => {}
+            Err(error) => panic!("unexpected metadata error: {error:?}"),
         }
     }
 
@@ -808,7 +817,8 @@ impl ChaosWorker {
             .drive(store.get_opts(path, GetOptions::new().with_head(true)))
         {
             Ok(answer) => self.oracle.verify_answer(idx, &answer, floor, false),
-            Err(error) => Self::assert_allowed_transient_error(error),
+            Err(object_store::Error::NotFound { .. }) => {}
+            Err(error) => panic!("unexpected metadata error: {error:?}"),
         }
     }
 
@@ -927,6 +937,46 @@ impl ChaosWorker {
         }
     }
 
+    fn get_range(&self, store: &T4Caching, actor: usize, idx: usize) {
+        let path = self.oracle.catalog().path(idx);
+        let floor = self.oracle.unpinned_floor(actor, idx);
+        let before = self.oracle.highest_seq(idx);
+        let range = match self.rng.below(4) {
+            0 => 64..2048,
+            // The first byte exists even on the smallest object.
+            2 => (8 * 1024 - 512)..(MIB + 512),
+            3 if self
+                .oracle
+                .current(idx)
+                .is_some_and(|record| record.meta.size >= MIB + 512) =>
+            {
+                (MIB - 512)..(MIB + 512)
+            }
+            _ => 0..4096,
+        };
+        match self.exec.drive(store.get_range(path, range.clone())) {
+            Ok(bytes) => self.oracle.verify_read_bytes(
+                idx,
+                Some(range),
+                None,
+                &bytes,
+                floor,
+                "chaos get_range",
+            ),
+            // Only a shrink can put the start of the last range past EOF.
+            Err(object_store::Error::Generic {
+                store: "InMemory", ..
+            }) if range.start >= VersionCatalog::SIZES[0] as u64
+                && self
+                    .oracle
+                    .lock_path(idx)
+                    .by_seq
+                    .range(before + 1..)
+                    .any(|(_, record)| record.meta.size <= range.start) => {}
+            Err(err) => Self::assert_body_error(err),
+        }
+    }
+
     fn execute_step(&mut self, store: &T4Caching, actor_id: usize, step: usize) {
         // Start on one path so even short schedules race a cold HEAD and LIST
         // against caller hints and conditional responses. Other workers then mix in writes.
@@ -986,7 +1036,7 @@ impl ChaosWorker {
                         "chaos get",
                     );
                 } else {
-                    Self::assert_allowed_transient_error(res.unwrap_err());
+                    Self::assert_body_error(res.unwrap_err());
                 }
             }
             ChaosOp::FaultyRead => self.faulty_read(store, actor_id, path_idx),
@@ -1004,43 +1054,10 @@ impl ChaosWorker {
                     ][self.rng.below(3)],
                 );
             }
-            // `get_range` (including ranges crossing 1 MiB when file is multi-block)
-            ChaosOp::GetRange => {
-                let (floor_bytes, _) = self.oracle.floors(actor_id, path_idx);
-                let range = match self.rng.below(4) {
-                    0 => 64..2048,
-                    // Valid on all catalog sizes (>= 8 KiB) and crosses 1 MiB on multi-block versions.
-                    2 => (8 * 1024 - 512)..(MIB + 512),
-                    // Tight unaligned span straddling the exact 1 MiB block boundary on multi-block versions.
-                    3 if self
-                        .oracle
-                        .current_expected(path_idx)
-                        .0
-                        .is_some_and(|bytes| bytes.len() as u64 >= MIB + 512) =>
-                    {
-                        (MIB - 512)..(MIB + 512)
-                    }
-                    _ => 0..4096,
-                };
-                let expected_range = range.clone();
-                let res = self.exec.drive(store.get_range(&path, range));
-                match res {
-                    Ok(bytes) => {
-                        self.oracle.verify_read_bytes(
-                            path_idx,
-                            Some(expected_range),
-                            None,
-                            &bytes,
-                            floor_bytes,
-                            "chaos get_range",
-                        );
-                    }
-                    Err(err) => Self::assert_allowed_transient_error(err),
-                }
-            }
+            ChaosOp::GetRange => self.get_range(store, actor_id, path_idx),
             // `get_ranges` across two sub-ranges
             ChaosOp::GetRanges => {
-                let (floor_bytes, _) = self.oracle.floors(actor_id, path_idx);
+                let floor_bytes = self.oracle.unpinned_floor(actor_id, path_idx);
                 let ranges = [0..256, 4096..4608];
                 let res = self.exec.drive(store.get_ranges(&path, &ranges));
                 match res {
@@ -1053,7 +1070,7 @@ impl ChaosWorker {
                             "chaos get_ranges",
                         );
                     }
-                    Err(err) => Self::assert_allowed_transient_error(err),
+                    Err(err) => Self::assert_body_error(err),
                 }
             }
             ChaosOp::Head => self.head(store, actor_id, path_idx),
@@ -1116,7 +1133,7 @@ impl ChaosWorker {
                             "chaos open read",
                         );
                     }
-                    Err(err) => Self::assert_allowed_transient_error(err),
+                    Err(err) => Self::assert_body_error(err),
                 }
             }
             ChaosOp::PutMultipart => self.multipart(store, actor_id, path_idx),
@@ -1127,7 +1144,14 @@ impl ChaosWorker {
                 let handle = store.open_listed(hint);
                 assert!(handle.try_read_memory(0..512).is_none());
                 let error = self.exec.drive(handle.read(0..512, None)).unwrap_err();
-                Self::assert_allowed_transient_error(error);
+                assert!(
+                    matches!(
+                        error,
+                        object_store::Error::NotFound { .. }
+                            | object_store::Error::Precondition { .. }
+                    ),
+                    "unexpected wrong-size error: {error:?}"
+                );
             }
             ChaosOp::ReadListedUntagged => {
                 let mut hint = self.oracle.pick_known_meta(path_idx, true);
@@ -1186,7 +1210,7 @@ impl ChaosWorker {
             // Mid-poll `cancel_after_polls(1..=3)` under `HostileExecutor` task lock
             ChaosOp::CancelMidPoll => {
                 let polls = 1 + self.rng.below(3);
-                let (floor_bytes, _) = self.oracle.floors(actor_id, path_idx);
+                let floor_bytes = self.oracle.unpinned_floor(actor_id, path_idx);
                 if self.rng.chance(2, 3) {
                     if let Some(Ok(bytes)) = self
                         .exec
@@ -1255,13 +1279,13 @@ impl ChaosWorker {
         }
     }
 
-    fn assert_allowed_transient_error(err: object_store::Error) {
+    fn assert_body_error(err: object_store::Error) {
         assert!(
             matches!(
                 err,
                 object_store::Error::NotFound { .. }
                     | object_store::Error::Precondition { .. }
-                    | object_store::Error::Generic { .. }
+                    | object_store::Error::Generic { store: "chaos", .. }
             ),
             "unexpected error variant during chaos workload: {err:?}"
         );

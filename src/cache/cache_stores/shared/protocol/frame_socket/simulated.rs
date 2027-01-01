@@ -398,18 +398,17 @@ impl FrameSocket {
     pub(in crate::cache::cache_stores::shared) fn ready(&self, poll_incoming: bool) -> bool {
         let mut state = self.incoming.state.lock().unwrap();
         state.session = Some(thread::current());
-        (poll_incoming && !state.bytes.is_empty())
-            || self.closed_for_me(&state, Some(Self::RECHECK))
+        (poll_incoming && !state.bytes.is_empty()) || self.closed_for_me(&state, Self::RECHECK)
     }
 
     /// Shuttle wakes a parked thread spuriously, which would show it a shutdown whose wakeup
     /// was lost: such a thread sees it only once noticed, or once a wait of `timeout` is up.
-    fn closed_for_me(&self, state: &PipeState, timeout: Option<Duration>) -> bool {
+    fn closed_for_me(&self, state: &PipeState, timeout: Duration) -> bool {
         let me = thread::current().id();
         let now = self.clock.now();
-        let waiting = |since: Duration| timeout.is_none_or(|timeout| now < since + timeout);
         state.closed
-            && !(state.unnoticed.iter()).any(|&(thread, since)| thread == me && waiting(since))
+            && !(state.unnoticed.iter())
+                .any(|&(thread, since)| thread == me && now < since + timeout)
     }
 
     /// The thread wakes at the clock's next advance, to look again, as a `poll` that waits
@@ -444,13 +443,17 @@ impl Read for &FrameSocket {
     fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
         let timeout = *self.timeout.lock().unwrap();
         let deadline = timeout.map(|timeout| self.clock.now() + timeout);
+        let recheck = timeout.unwrap_or(FrameSocket::RECHECK);
         let mut state = self.incoming.state.lock().unwrap();
-        while state.bytes.is_empty() && !self.closed_for_me(&state, timeout) {
+        while state.bytes.is_empty() && !self.closed_for_me(&state, recheck) {
             if let Some(deadline) = deadline {
                 self.clock.register_timer();
                 if self.clock.now() >= deadline {
                     return Err(io::ErrorKind::WouldBlock.into());
                 }
+            } else if state.closed {
+                // Mirror `unix.rs`: `ShutdownBell` bounds lost shutdown wakes by `RECHECK`.
+                self.clock.register_timer();
             }
             let current = thread::current();
             if !state

@@ -377,6 +377,12 @@ impl LinearizabilityOracle {
         )
     }
 
+    // An unpinned range must respect this actor's metadata invalidations too.
+    fn unpinned_floor(&self, actor: usize, idx: usize) -> u64 {
+        let (bytes, meta) = self.floors(actor, idx);
+        bytes.max(meta)
+    }
+
     fn note_invalidation(&self, actor: usize, idx: usize, before: u64) {
         // Another worker on this instance can advance the floor during the call.
         let mut hist = self.lock_path(idx);
