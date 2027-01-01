@@ -177,8 +177,9 @@ impl RangeCollector {
         mut body: R::Body<'_>,
         range: Range<u64>,
         place: &get_queue::GetPlace,
+        clock: &Clock,
         mut copy: impl FnMut(&mut ReadOutput, u64, &[u8]) + Send,
-    ) -> Result<Bytes, R::Error> {
+    ) -> Result<(Bytes, Duration), R::Error> {
         // Preserve the file offset within the page. Only the local end needs page padding.
         let base = PageAlign::down(range.start);
         let mut at = range.start - base;
@@ -196,8 +197,10 @@ impl RangeCollector {
             }
         }
         bounds.finish().map_err(mismatch)?;
-        Ok(output
+        let received_at = clock.now();
+        let bytes = output
             .into_bytes()
-            .expect("an output that lent no buffer is its caller's once filled"))
+            .expect("an output that lent no buffer is its caller's once filled");
+        Ok((bytes, received_at))
     }
 }

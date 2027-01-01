@@ -73,10 +73,10 @@ impl<'f, F: CacheStoreFetch> BodyLanding<'f, F> {
         &mut self,
         bytes: &Range<u64>,
         first: impl Future<Output = Result<(R::Body<'a>, IoReport<'a>), R::Error>>,
-        late: impl Future<Output = Option<(Bytes, IoReport<'a>)>>,
+        late: impl Future<Output = Option<(Bytes, IoReport<'a>, Duration)>>,
         dispatched: &AtomicBool,
         waited: Duration,
-    ) -> Result<(IoReport<'a>, Duration), R::Error> {
+    ) -> Result<(IoReport<'a>, Duration, Duration), R::Error> {
         let mut late = pin!(late);
         // A failed hedge cannot win the race. Stop tracking it before the primary resumes.
         let winner = {
@@ -89,8 +89,8 @@ impl<'f, F: CacheStoreFetch> BodyLanding<'f, F> {
             };
             self.land_first::<R, _>(bytes, first, pin!(success)).await
         };
-        let (rest, report) = match winner {
-            Ok(Either::Left(report)) => return Ok((report, waited)),
+        let (rest, report, received_at) = match winner {
+            Ok(Either::Left((report, received_at))) => return Ok((report, received_at, waited)),
             Ok(Either::Right(answer)) => answer,
             Err(PrimaryFailure::Recoverable(error)) if dispatched.load(Ordering::Relaxed) => {
                 late.await.ok_or(error)?
@@ -105,7 +105,7 @@ impl<'f, F: CacheStoreFetch> BodyLanding<'f, F> {
             report.failed();
             return Err(error);
         }
-        Ok((report, Duration::ZERO))
+        Ok((report, received_at, Duration::ZERO))
     }
 
     /// Only the waits race the late request: a piece dropped half landed would leave `landed`
@@ -115,7 +115,7 @@ impl<'f, F: CacheStoreFetch> BodyLanding<'f, F> {
         bytes: &Range<u64>,
         first: impl Future<Output = Result<(R::Body<'a>, IoReport<'a>), R::Error>>,
         mut late: Pin<&mut impl Future<Output = Late>>,
-    ) -> Result<Either<IoReport<'a>, Late>, PrimaryFailure<R::Error>> {
+    ) -> Result<Either<(IoReport<'a>, Duration), Late>, PrimaryFailure<R::Error>> {
         let (mut pieces, report) = match select(pin!(first), late.as_mut()).await {
             Either::Left((first, _)) => first.map_err(PrimaryFailure::Recoverable)?,
             Either::Right((late, _)) => return Ok(Either::Right(late)),
@@ -126,7 +126,7 @@ impl<'f, F: CacheStoreFetch> BodyLanding<'f, F> {
             let piece = match select(pieces.try_next(), late.as_mut()).await {
                 Either::Left((Ok(Some(piece)), _)) => piece,
                 Either::Left((Ok(None), _)) => match bounds.finish() {
-                    Ok(()) => return Ok(Either::Left(report)),
+                    Ok(()) => return Ok(Either::Left((report, self.clock.now()))),
                     Err(error) => {
                         break PrimaryFailure::Recoverable(R::wrong_length(error.to_string()));
                     }
@@ -187,16 +187,21 @@ impl Network {
             .first_answer(reader, reader.path().as_bytes(), &range, NonZeroU8::MIN)
             .await?;
         let mut landing = Duration::ZERO;
-        let result = RangeCollector::collect::<R>(answer, range, &place, |output, at, piece| {
-            let started = self.clock.now();
-            output.copy_in(at, piece);
-            landing += self.clock.now() - started;
-        })
+        let result = RangeCollector::collect::<R>(
+            answer,
+            range,
+            &place,
+            &self.clock,
+            |output, at, piece| {
+                let started = self.clock.now();
+                output.copy_in(at, piece);
+                landing += self.clock.now() - started;
+            },
+        )
         .await;
-        let received_at = self.clock.now();
         drop(place);
         match result {
-            Ok(bytes) => {
+            Ok((bytes, received_at)) => {
                 report.landed(received_at, landing, waited);
                 Ok(bytes)
             }
@@ -212,16 +217,20 @@ impl Network {
         reader: &R,
         mut blocks: impl CacheStoreFetch,
     ) -> Result<(), R::Error> {
-        let waiting = self.clock.now();
-        let Some((place, joined, late_race)) = self.turn::<R>(&mut blocks).await? else {
+        let Some((place, joined, late_race, waited)) = self.turn::<R>(&mut blocks).await? else {
             // Its bytes came with another GET's.
             return blocks.finish().await.map_err(R::cache_error);
         };
         let own = blocks.range();
-        let bytes = joined.start().unwrap_or(own.start)..own.end;
+        let (bytes, late_race) = match joined.start() {
+            Some(start) => (
+                start..own.end,
+                late_race.map(|min| self.reads.merged_late_race(own.end - start, min)),
+            ),
+            None => (own, late_race),
+        };
         let path = reader.path().as_bytes();
         let primary_start = self.clock.now();
-        let waited = primary_start - waiting;
         let racers = blocks.race();
         let landed = AtomicU64::new(0);
         let mut body = BodyLanding::new(&place, joined, blocks, &self.clock, &landed);
@@ -238,7 +247,7 @@ impl Network {
                 return None;
             }
             dispatched.store(true, Ordering::Relaxed);
-            let (body, report) = self
+            let (body, report, received_at) = self
                 .late_answer(reader, path, rest, racers.get(), &place)
                 .await?;
             // Only complete primary pieces advance the count. The collector checked the
@@ -248,23 +257,23 @@ impl Network {
                 report.failed();
                 return None;
             };
-            Some((body.slice(skip..), report))
+            Some((body.slice(skip..), report, received_at))
         };
         let first = self.first_answer(reader, path, &bytes, racers);
-        let (report, waited) = body
+        let (report, received_at, waited) = body
             .race::<R>(&bytes, first, late, &dispatched, waited)
             .await?;
         let (blocks, joined, mut landing) = body.into_parts();
-        let received_at = self.clock.now();
-        // The cap is on bytes in flight: give the place back before caching the blocks.
+        // The byte cap covers the transfer only.
         drop(place);
+        // EOF validates every slice. Each reader can now commit independently.
+        joined.hand_all();
         let finish_started = self.clock.now();
         if let Err(error) = blocks.finish().await.map_err(R::cache_error) {
             report.failed();
             return Err(error);
         }
         landing += self.clock.now().saturating_sub(finish_started);
-        joined.hand_all();
         report.landed(received_at, landing, waited);
         Ok(())
     }
@@ -272,12 +281,14 @@ impl Network {
     async fn turn<R: RangeReader>(
         &self,
         blocks: &mut impl CacheStoreFetch,
-    ) -> Result<Option<(GetPlace, JoinedParts, Option<Duration>)>, R::Error> {
+    ) -> Result<Option<(GetPlace, JoinedParts, Option<Duration>, Duration)>, R::Error> {
         let late_race = blocks.late_race().filter(|_| self.sleep.is_some());
         let wait = self.wait_timeout.zip(self.sleep.as_ref());
         let mut allow_merge = true;
+        let mut waited = Duration::ZERO;
         loop {
-            match self
+            let turn_start = self.clock.now();
+            let turn = self
                 .gets
                 .try_turn(
                     blocks.file(),
@@ -288,13 +299,14 @@ impl Network {
                     wait,
                 )
                 .await
-                .map_err(R::cache_error)?
-            {
+                .map_err(R::cache_error)?;
+            waited += self.clock.now().saturating_sub(turn_start);
+            match turn {
                 GetTurn::Send {
                     place,
                     joined,
                     late_race,
-                } => return Ok(Some((place, joined, late_race))),
+                } => return Ok(Some((place, joined, late_race, waited))),
                 GetTurn::Joined(get) => match get.wait_bytes(wait).await {
                     JoinedOutcome::Bytes(pieces) => {
                         for piece in pieces {
@@ -302,8 +314,7 @@ impl Network {
                         }
                         return Ok(None);
                     }
-                    JoinedOutcome::Abandoned => continue,
-                    JoinedOutcome::TimedOut => {
+                    JoinedOutcome::Abandoned | JoinedOutcome::TimedOut => {
                         allow_merge = false;
                         continue;
                     }
@@ -364,10 +375,12 @@ impl Network {
         rest: Range<u64>,
         racer: u8,
         place: &GetPlace,
-    ) -> Option<(Bytes, IoReport<'a>)> {
+    ) -> Option<(Bytes, IoReport<'a>, Duration)> {
         let (answer, report) = self.start_racer(reader, path, &rest, racer).await.ok()?;
-        match RangeCollector::collect::<R>(answer, rest, place, ReadOutput::copy_in).await {
-            Ok(body) => Some((body, report)),
+        match RangeCollector::collect::<R>(answer, rest, place, &self.clock, ReadOutput::copy_in)
+            .await
+        {
+            Ok((body, received_at)) => Some((body, report, received_at)),
             Err(_) => {
                 report.failed();
                 None

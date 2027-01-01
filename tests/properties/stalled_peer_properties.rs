@@ -167,6 +167,13 @@ impl ReadPolicy for PeerReads {
         plan
     }
 
+    fn merged_late_race(&self, merged_bytes: u64, earliest: Duration) -> Duration {
+        match self.mode {
+            PeerPolicy::RaceStragglers => self.stragglers.merged_late_race(merged_bytes, earliest),
+            PeerPolicy::FetchRuns | PeerPolicy::CustomLateRace => earliest,
+        }
+    }
+
     fn on_io(&self, event: &IoEvent<'_>) {
         #[cfg(feature = "simulation")]
         if matches!(
@@ -556,25 +563,28 @@ impl StalledPeerHarness {
             let delays = delays.lock().unwrap();
             if scenario.read_policy != PeerPolicy::FetchRuns {
                 assert_eq!(delays.len(), 2);
-                let minimum = *delays.iter().min().unwrap();
                 assert_eq!(calls[2].0, 2 * BLOCK_SIZE + PAGE_SIZE..scenario.file_size);
                 let elapsed = calls[2].1 - calls[1].1;
-                assert!(elapsed <= minimum);
-                // The host clock subtracts elapsed time before the call to the sleep provider.
-                // A simulated clock stays fixed until the driver advances the virtual timer.
+                let expected = match scenario.read_policy {
+                    PeerPolicy::CustomLateRace => {
+                        let minimum = *delays.iter().min().unwrap();
+                        assert_eq!(minimum, Duration::from_millis(500));
+                        minimum
+                    }
+                    #[cfg(feature = "simulation")]
+                    PeerPolicy::RaceStragglers => {
+                        let span = scenario.file_size - 2 * BLOCK_SIZE;
+                        Duration::from_micros(10_000 + 100_000 * span / BLOCK_SIZE)
+                    }
+                    #[cfg(not(feature = "simulation"))]
+                    PeerPolicy::RaceStragglers => RaceStragglers::START,
+                    PeerPolicy::FetchRuns => unreachable!(),
+                };
+                // The host clock deducts elapsed time before the first timer poll.
+                #[cfg(not(feature = "simulation"))]
+                assert!(elapsed <= expected);
                 #[cfg(feature = "simulation")]
-                assert_eq!(elapsed, minimum);
-                if scenario.read_policy == PeerPolicy::CustomLateRace {
-                    assert_eq!(minimum, Duration::from_millis(500));
-                }
-                #[cfg(feature = "simulation")]
-                if scenario.read_policy == PeerPolicy::RaceStragglers {
-                    let tail = scenario.file_size - 3 * BLOCK_SIZE;
-                    assert_eq!(
-                        minimum,
-                        Duration::from_micros(10_000 + 100_000 * tail / BLOCK_SIZE)
-                    );
-                }
+                assert_eq!(elapsed, expected);
             }
             if scenario.read_policy == PeerPolicy::FetchRuns
                 || scenario.stall_target == StallTarget::LateRacerError

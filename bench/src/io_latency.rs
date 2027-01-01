@@ -91,6 +91,10 @@ impl<P: ReadPolicy> ReadPolicy for TimedReads<P> {
         self.plans.plan(read)
     }
 
+    fn merged_late_race(&self, merged_bytes: u64, earliest: Duration) -> Duration {
+        self.plans.merged_late_race(merged_bytes, earliest)
+    }
+
     fn on_io(&self, event: &IoEvent<'_>) {
         self.latencies.record(event);
         self.plans.on_io(event);

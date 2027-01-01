@@ -17,36 +17,26 @@ use crate::cache::policy::ReadPolicy;
 use crate::io::test_schedule::TestSchedule;
 use crate::io::time::Clock;
 
-// Keep the first request pending so the network must arm its late timer.
-#[derive(Default)]
-struct PendingReader(Mutex<Vec<Range<u64>>>);
+pub(super) struct Fetch<'a> {
+    get: PlannedGet,
+    commit: Option<&'a TaskCompletion<()>>,
+}
 
-impl RangeReader for PendingReader {
-    type Error = crate::Error;
-    type Body<'a> = futures_util::stream::Empty<crate::Result<Bytes>>;
-
-    fn path(&self) -> &str {
-        "f"
+impl<'a> Fetch<'a> {
+    pub(super) fn new(get: PlannedGet) -> Self {
+        Self { get, commit: None }
     }
 
-    async fn get(&self, range: Range<u64>) -> crate::Result<Self::Body<'_>> {
-        self.0.lock().unwrap().push(range);
-        pending().await
-    }
-
-    fn cache_error(error: crate::Error) -> crate::Error {
-        error
-    }
-    fn wrong_length(message: String) -> crate::Error {
-        panic!("{message}")
+    #[cfg(not(any(feature = "shuttle", loom)))]
+    pub(super) fn with_commit(mut self, commit: &'a TaskCompletion<()>) -> Self {
+        self.commit = Some(commit);
+        self
     }
 }
 
-struct Fetch(PlannedGet);
-
-impl CacheStoreFetch for Fetch {
+impl CacheStoreFetch for Fetch<'_> {
     fn range(&self) -> Range<u64> {
-        let blocks = self.0.blocks();
+        let blocks = self.get.blocks();
         u64::from(blocks.start) * MIB..u64::from(blocks.end) * MIB
     }
 
@@ -54,10 +44,10 @@ impl CacheStoreFetch for Fetch {
         file(1)
     }
     fn race(&self) -> NonZeroU8 {
-        self.0.race()
+        self.get.race()
     }
     fn late_race(&self) -> Option<Duration> {
-        self.0.late_race()
+        self.get.late_race()
     }
     async fn land(&mut self, bytes: Bytes) -> crate::Result<()> {
         let range = self.range();
@@ -65,7 +55,112 @@ impl CacheStoreFetch for Fetch {
         Ok(())
     }
     async fn finish(self) -> crate::Result<()> {
+        if let Some(commit) = self.commit {
+            return poll_fn(|cx| commit.poll_result(cx)).await;
+        }
         Ok(())
+    }
+}
+
+impl Network {
+    pub(super) fn hold_capacity(&self, size: u64) -> GetPlace {
+        sent(self.reserve_capacity(size).now_or_never().unwrap()).0
+    }
+
+    pub(super) fn reserve_capacity(&self, size: u64) -> BoxFuture<'_, GetTurn> {
+        self.gets.turn(file(2), 0..size, ONE, false, None).boxed()
+    }
+}
+
+// Tests poll the stream after each change to the available prefix.
+#[derive(Default)]
+pub(super) struct MergedReader {
+    data: Bytes,
+    available: AtomicU64,
+    requests: Mutex<Vec<Range<u64>>>,
+    phases: Mutex<Vec<IoPhase>>,
+}
+
+impl MergedReader {
+    pub(super) fn new(size: u64) -> Self {
+        Self {
+            data: Bytes::from(vec![7; size as usize]),
+            available: AtomicU64::new(size),
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn expose(&self, end: u64) {
+        self.available.store(end, Ordering::Relaxed);
+    }
+
+    pub(super) fn release_eof(&self) {
+        self.expose(u64::MAX);
+    }
+
+    pub(super) fn phases(&self) -> Vec<IoPhase> {
+        self.phases.lock().unwrap().clone()
+    }
+
+    pub(super) fn requests(&self) -> Vec<Range<u64>> {
+        self.requests.lock().unwrap().clone()
+    }
+
+    pub(super) fn network(self: &Arc<Self>, clock: Clock) -> Network {
+        let size = self.data.len() as u64;
+        Network::new(
+            Arc::<Self>::clone(self),
+            NonZeroU64::new(size).unwrap(),
+            size,
+            None,
+            None,
+            clock,
+        )
+    }
+}
+
+impl ReadPolicy for MergedReader {
+    fn plan(&self, _: &LocatedRead<'_>) -> ReadPlan {
+        unreachable!()
+    }
+
+    fn on_io(&self, event: &IoEvent<'_>) {
+        self.phases.lock().unwrap().push(event.phase());
+    }
+}
+
+impl RangeReader for MergedReader {
+    type Error = crate::Error;
+    type Body<'a> = futures_util::stream::BoxStream<'a, crate::Result<Bytes>>;
+
+    fn path(&self) -> &str {
+        "f"
+    }
+
+    async fn get(&self, range: Range<u64>) -> crate::Result<Self::Body<'_>> {
+        let mut at = range.start;
+        let end = range.end;
+        self.requests.lock().unwrap().push(range);
+        Ok(Box::pin(futures_util::stream::poll_fn(move |_| {
+            let available = self.available.load(Ordering::Relaxed);
+            let next = end.min(available);
+            if at < next {
+                let bytes = self.data.slice(at as usize..next as usize);
+                at = next;
+                Poll::Ready(Some(Ok(bytes)))
+            } else if available == u64::MAX {
+                Poll::Ready(None)
+            } else {
+                Poll::Pending
+            }
+        })))
+    }
+
+    fn cache_error(error: crate::Error) -> crate::Error {
+        error
+    }
+    fn wrong_length(message: String) -> crate::Error {
+        panic!("{message}")
     }
 }
 
@@ -110,7 +205,12 @@ impl RangeReader for FetchScenario {
             poll_fn(|cx| self.hedge.poll_result(cx))
                 .await
                 .map_err(Self::cache_error)?;
-            return Ok(stream::iter([Ok(Bytes::from_static(rest.as_bytes()))]).boxed());
+            return Ok(stream::once(async move {
+                #[cfg(all(unix, feature = "shuttle"))]
+                self.clock.advance(Duration::from_millis(7));
+                Ok(Bytes::from_static(rest.as_bytes()))
+            })
+            .boxed());
         }
         assert_eq!(range, 0..4);
         if matches!(self.end, PrimaryEnd::HeaderError) {
@@ -239,7 +339,7 @@ impl FetchScenario {
             None,
             scenario.clock.clone(),
         );
-        let busy = at_once(&network.gets, file(2), 0..4);
+        let busy = network.hold_capacity(4);
         let mut fetch = network.fetch(&*scenario, &*scenario).boxed();
         assert!(polled(&mut fetch).is_none());
         #[cfg(all(unix, feature = "shuttle"))]
@@ -283,23 +383,36 @@ impl FetchScenario {
         if matches!(hedge, Hedge::Healthy) && !matches!(end, PrimaryEnd::Oversized) {
             result.unwrap();
             assert_eq!(*self.received.lock().unwrap(), b"abcd");
-            let Some(IoPhase::Landed {
-                after,
-                landing,
-                waited,
-                ..
-            }) = late.last()
+            let [
+                IoPhase::Started,
+                IoPhase::Answered { .. },
+                IoPhase::Finished {
+                    after: finished, ..
+                },
+                IoPhase::Landed {
+                    after,
+                    received,
+                    landing,
+                    waited,
+                    ..
+                },
+            ] = late.as_slice()
             else {
                 panic!("{events:?}")
             };
             assert_eq!(*waited, Duration::ZERO);
+            assert_eq!(finished, received);
             assert!(landing <= after);
             #[cfg(all(unix, feature = "shuttle"))]
-            if matches!(
-                end,
-                PrimaryEnd::Pending | PrimaryEnd::BodyError | PrimaryEnd::Short
-            ) {
-                assert_eq!(*landing, Duration::from_millis(3));
+            {
+                assert_eq!(*received, Duration::from_millis(7));
+                let ms = if matches!(end, PrimaryEnd::HeaderError | PrimaryEnd::Empty) {
+                    11
+                } else {
+                    3
+                };
+                assert_eq!(*landing, Duration::from_millis(ms));
+                assert_eq!(*received + *landing, *after);
             }
         } else {
             let error = result.unwrap_err();
@@ -328,17 +441,18 @@ fn check_pair(low: PlannedGet, high: PlannedGet, timed: bool) {
             armed.lock().unwrap().push(delay);
             pending().boxed()
         });
+        let clock = Clock::default();
         let network = Network::new(
             Arc::new(FetchRuns::default()),
             NonZeroU64::new(2 * MIB).unwrap(),
             2 * MIB,
             timed.then_some(sleep),
             None,
-            Clock::default(),
+            clock.clone(),
         );
-        let reader = PendingReader::default();
-        let blocker = at_once(&network.gets, file(2), 0..2 * MIB);
-        let fetch = |get| network.fetch(&reader, Fetch(get)).boxed();
+        let reader = MergedReader::default();
+        let blocker = network.hold_capacity(2 * MIB);
+        let fetch = |get| network.fetch(&reader, Fetch::new(get)).boxed();
         let mut lower = fetch(low.clone());
         let mut upper = fetch(high.clone());
         let order = if high_first {
@@ -350,11 +464,11 @@ fn check_pair(low: PlannedGet, high: PlannedGet, timed: bool) {
             assert!(polled(waiter).is_none());
         }
         drop(blocker);
-        let before = network.clock.now();
+        let before = clock.now();
         assert!(polled(&mut lower).is_none());
         assert!(polled(&mut upper).is_none());
-        let elapsed = network.clock.now() - before;
-        let mut requests = reader.0.lock().unwrap();
+        let elapsed = clock.now() - before;
+        let mut requests = reader.requests();
         let expected = [low.late_race(), high.late_race()]
             .into_iter()
             .flatten()
@@ -374,7 +488,7 @@ fn check_pair(low: PlannedGet, high: PlannedGet, timed: bool) {
             pair => panic!("unexpected late timer {pair:?}"),
         }
         if timed && low.late_race().is_some() != high.late_race().is_some() {
-            assert_eq!(*requests, [0..MIB, MIB..2 * MIB]);
+            assert_eq!(requests, [0..MIB, MIB..2 * MIB]);
         } else {
             assert_eq!(requests.as_slice(), std::slice::from_ref(&(0..2 * MIB)));
         }
@@ -474,7 +588,7 @@ fn repeated_hedge_wins_exclude_the_primary_delay_from_the_next_trigger() {
             let get = policy.plan(&read).gets()[0].clone();
             let start = reader.clock.now();
             network
-                .fetch(&reader, Fetch(get))
+                .fetch(&reader, Fetch::new(get))
                 .now_or_never()
                 .unwrap()
                 .unwrap();
@@ -538,5 +652,101 @@ fn adjacent_plans_still_merge_after_a_p90_change() {
         assert_eq!(low.late_race(), Some(Duration::from_micros(61_203)));
         assert_eq!(high.late_race(), Some(Duration::from_micros(61_940)));
         check_pair(low, high, true);
+    });
+}
+
+#[test]
+fn four_merged_blocks_use_the_full_transfer_deadline() {
+    TestSchedule::once(|| {
+        let size = 4 * MIB;
+        let clock = Clock::default();
+        let policy = Arc::new(RaceStragglers::default());
+        let sample = IoEvent::new(
+            Io::Get {
+                path: b"f",
+                bytes: 0..MIB,
+                racer: 0,
+            },
+            IoPhase::Landed {
+                answered: Duration::from_millis(10),
+                received: Duration::from_millis(110),
+                landing: Duration::ZERO,
+                after: Duration::from_millis(110),
+                waited: Duration::ZERO,
+            },
+        );
+        for _ in 0..RaceStragglers::HEARD {
+            policy.on_io(&sample);
+        }
+        let now = Arc::new(Mutex::new(Duration::ZERO));
+        let timer = Arc::clone(&now);
+        let epoch = clock.clone();
+        let deadlines = Arc::new(Mutex::new(Vec::new()));
+        let armed = Arc::clone(&deadlines);
+        let sleep: Sleep = Arc::new(move |delay| {
+            let deadline = epoch.now() + delay;
+            armed.lock().unwrap().push(deadline);
+            let timer = Arc::clone(&timer);
+            poll_fn(move |_| {
+                if *timer.lock().unwrap() >= deadline {
+                    Poll::Ready(())
+                } else {
+                    Poll::Pending
+                }
+            })
+            .boxed()
+        });
+        let network = Network::new(
+            Arc::<RaceStragglers>::clone(&policy),
+            NonZeroU64::new(size).unwrap(),
+            size,
+            Some(sleep),
+            None,
+            clock.clone(),
+        );
+        let reader = MergedReader::new(size);
+        reader.expose(0);
+        let busy = network.hold_capacity(size);
+        let mut reads: Vec<_> = (0..4)
+            .map(|i| {
+                let start = u64::from(i) * MIB;
+                let read = LocatedRead::new(
+                    b"f",
+                    size,
+                    start..start + MIB,
+                    None,
+                    i,
+                    &[BlockSource::Remote],
+                );
+                let get = policy.plan(&read).gets()[0].clone();
+                assert_eq!(get.late_race(), Some(Duration::from_millis(110)));
+                let mut fetch = network.fetch(&reader, Fetch::new(get)).boxed();
+                assert!(polled(&mut fetch).is_none());
+                fetch
+            })
+            .collect();
+        drop(busy);
+        let mut high = reads.pop().unwrap();
+        let before = clock.now();
+        assert!(polled(&mut high).is_none());
+        let after = clock.now();
+        let trigger = Duration::from_millis(410);
+        // A preemption can consume the entire delay before the first timer poll.
+        if after - before >= trigger && deadlines.lock().unwrap().is_empty() {
+            assert_eq!(reader.requests(), [0..size, 0..size]);
+            return;
+        }
+        assert!(matches!(deadlines.lock().unwrap().as_slice(),
+            [deadline] if (before + trigger..=after + trigger).contains(deadline)));
+        *now.lock().unwrap() = before + Duration::from_millis(110);
+        reader.expose(MIB);
+        assert!(polled(&mut high).is_none());
+        *now.lock().unwrap() = before + trigger;
+        reader.release_eof();
+        polled(&mut high).unwrap().unwrap();
+        for mut read in reads {
+            polled(&mut read).unwrap().unwrap();
+        }
+        assert_eq!(reader.requests(), std::slice::from_ref(&(0..size)));
     });
 }

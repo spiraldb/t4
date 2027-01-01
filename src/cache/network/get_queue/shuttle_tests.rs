@@ -12,6 +12,7 @@ use futures_util::future::Either;
 use futures_util::future::ready;
 use futures_util::future::select;
 use shuttle::future::block_on;
+use shuttle::rand::Rng;
 
 use super::GetQueue;
 use super::GetTurn;
@@ -45,6 +46,7 @@ fn blocks(from: u64, to: u64) -> Bytes {
 async fn fetch(queue: &Arc<GetQueue>, block: u64) -> Bytes {
     let own = block * BLOCK..(block + 1) * BLOCK;
     let trigger = |block| (block >= 2).then_some(Duration::from_millis(block));
+    let mut allow_merge = true;
     loop {
         match queue
             .try_turn(
@@ -52,7 +54,7 @@ async fn fetch(queue: &Arc<GetQueue>, block: u64) -> Bytes {
                 own.clone(),
                 NonZeroU8::MIN,
                 trigger(block),
-                true,
+                allow_merge,
                 None,
             )
             .await
@@ -69,14 +71,16 @@ async fn fetch(queue: &Arc<GetQueue>, block: u64) -> Bytes {
                 assert_eq!(late_race, trigger(from));
                 let mut body = blocks(from, block + 1);
                 joined.take_front(&mut body);
-                joined.hand_all();
                 drop(place);
+                joined.hand_all();
                 return body;
             }
             GetTurn::Joined(get) => {
+                assert!(allow_merge);
                 if let Some(pieces) = get.bytes().await {
                     return pieces.concat().into();
                 }
+                allow_merge = false;
             }
         }
     }
@@ -134,43 +138,71 @@ fn shuttle_timed_out_turns_and_joined_waits_never_leak_in_flight() {
                 shuttle::future::yield_now().await;
             })
         });
+        // Some schedules start full so that the first two turns must merge.
+        let busy = shuttle::rand::thread_rng()
+            .gen_bool(0.5)
+            .then(|| super::tests::at_once(&queue, file(), 0..MOST));
         let fetches: Vec<_> = (0..4)
             .map(|block| {
                 let queue = Arc::clone(&queue);
                 let sleep = Arc::clone(&sleep);
-                thread::spawn(move || {
+                let cancel = shuttle::rand::thread_rng().gen_bool(0.5);
+                let mut fetch = async move {
                     let own = block * BLOCK..(block + 1) * BLOCK;
-                    let got = block_on(async {
-                        let wait = Some((timeout, &sleep));
-                        let mut allow_merge = true;
-                        loop {
-                            match queue
-                                .turn(file(), own.clone(), NonZeroU8::MIN, allow_merge, wait)
-                                .await
-                            {
-                                GetTurn::Send {
-                                    place, mut joined, ..
-                                } => {
-                                    let from = joined.start().unwrap_or(own.start) / BLOCK;
-                                    let mut body = blocks(from, block + 1);
-                                    place.note_progress();
-                                    joined.take_front(&mut body);
-                                    joined.hand_all();
-                                    drop(place);
-                                    return body;
+                    let wait = Some((timeout, &sleep));
+                    let mut allow_merge = true;
+                    loop {
+                        match queue
+                            .turn(file(), own.clone(), NonZeroU8::MIN, allow_merge, wait)
+                            .await
+                        {
+                            GetTurn::Send {
+                                place, mut joined, ..
+                            } => {
+                                assert!(allow_merge || joined.start().is_none());
+                                let from = joined.start().unwrap_or(own.start) / BLOCK;
+                                let mut body = blocks(from, block + 1);
+                                place.note_progress();
+                                joined.take_front(&mut body);
+                                // Cancel an admitted sender with a full but unvalidated prefix.
+                                if cancel && joined.start().is_some() {
+                                    return None;
                                 }
-                                GetTurn::Joined(get) => match get.wait_bytes(wait).await {
-                                    JoinedOutcome::Bytes(pieces) => return pieces.concat().into(),
-                                    JoinedOutcome::Abandoned => continue,
-                                    JoinedOutcome::TimedOut => {
-                                        allow_merge = false;
-                                        continue;
+                                drop(place);
+                                joined.hand_all();
+                                return Some(body);
+                            }
+                            GetTurn::Joined(get) => {
+                                assert!(allow_merge);
+                                match get.wait_bytes(wait).await {
+                                    JoinedOutcome::Bytes(pieces) => {
+                                        return Some(pieces.concat().into());
                                     }
-                                },
+                                    JoinedOutcome::Abandoned | JoinedOutcome::TimedOut => {
+                                        allow_merge = false;
+                                    }
+                                }
                             }
                         }
-                    });
-                    assert_eq!(got, blocks(block, block + 1), "block {block}'s own bytes");
+                    }
+                }
+                .boxed();
+                if busy.is_some() {
+                    assert!(fetch.as_mut().now_or_never().is_none());
+                }
+                fetch
+            })
+            .collect();
+        drop(busy);
+        let fetches: Vec<_> = fetches
+            .into_iter()
+            .enumerate()
+            .map(|(block, fetch)| {
+                thread::spawn(move || {
+                    if let Some(got) = block_on(fetch) {
+                        let block = block as u64;
+                        assert_eq!(got, blocks(block, block + 1), "block {block}'s own bytes");
+                    }
                 })
             })
             .collect();

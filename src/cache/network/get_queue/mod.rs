@@ -368,7 +368,7 @@ impl GetQueue {
         let mut turns = Vec::with_capacity(members.len() + 1);
         let mut parts = Vec::with_capacity(members.len());
         for member in members {
-            // All members agree on whether to race. The earliest trigger wins.
+            // All members agree on whether to race. The policy can adjust the minimum for the span.
             late_race = late_race.min(member.late_race);
             let handoff = Arc::new(Handoff::new(
                 place.active.tracked(),
