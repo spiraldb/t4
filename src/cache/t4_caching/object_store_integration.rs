@@ -67,6 +67,8 @@ use crate::io::error as io_error;
 use crate::io::sync::Arc;
 use crate::io::sync::Mutex;
 use crate::io::sync::MutexGuard;
+use crate::io::sync::atomic::AtomicBool;
+use crate::io::sync::atomic::Ordering;
 use crate::io::waker_relay::WakerRelay;
 
 pub(super) struct ObjectBackend {
@@ -1064,12 +1066,13 @@ impl ObjectStore for T4Caching {
                 return self.forward(location, options).await;
             };
             self.backend.sync_retirement(&file).await;
+            // Only the store knows where a suffix starts or whether a caller hint truncates the read.
             if listed
-                && (file.meta().size == 0
-                    || options
-                        .range
-                        .as_ref()
-                        .is_some_and(|range| Self::range_crosses_eof(range, file.meta().size)))
+                && match &options.range {
+                    None => file.meta().size == 0,
+                    Some(GetRange::Suffix(_)) => true,
+                    Some(range) => Self::range_crosses_eof(range, file.meta().size),
+                }
             {
                 return self.forward(location, options).await;
             }
@@ -1100,29 +1103,43 @@ impl ObjectStore for T4Caching {
             },
             None => 0..file.meta().size,
         };
-        if is_listed && range.is_empty() {
-            return self.forward(location, options).await;
-        }
 
         // Validate the first window before the caller sees the headers.
         let first_end = range.end.min(range.start.saturating_add(Self::WINDOW));
-        let answer = OnceLock::new();
-        let reader = ObjectRead {
-            answer: Some(&answer),
-            ..ObjectRead::new(&self.backend, &file, &options.extensions, None)
-        };
-        let first = range.start..first_end;
-        let read = reader.read_cached(first).await;
-        let bytes = match read {
-            Ok(Some(bytes)) => bytes,
-            Ok(None) => return self.forward(location, options).await,
-            Err(object_store::Error::Precondition { .. }) if options.if_match.is_none() => {
-                return self.forward(location, options).await;
+        let capture = ReadCapture::default();
+        let bytes = if range.is_empty() {
+            // A verified empty read still needs attributes and the retirement barrier below.
+            Bytes::new()
+        } else {
+            let reader = ObjectRead::new(&self.backend, &file, &options.extensions, None)
+                .with_capture(&capture);
+            match reader.read_cached(range.start..first_end).await {
+                Ok(Some(bytes)) => bytes,
+                Ok(None) => return self.forward(location, options).await,
+                // get_if_match accepts only the exact pinned tag. A store rejection is final.
+                // A local mismatch can instead mean that the caller supplied the wrong size.
+                Err(object_store::Error::Precondition { .. })
+                    if options.if_match.is_none() || (is_listed && capture.saw_mismatch()) =>
+                {
+                    return self.forward(location, options).await;
+                }
+                // A speculative block can start past EOF before any GET validates the hint.
+                // Stores can report this as a generic error. Retry the caller's exact request.
+                Err(object_store::Error::Generic { .. })
+                    if is_listed && capture.origin_failed_before_headers() =>
+                {
+                    let result = self.forward(location, options).await;
+                    if result.is_err() {
+                        // Discard the hint. A transient error does not invalidate cached bytes.
+                        self.backend.known.forget_unverified_hint(&file);
+                    }
+                    return result;
+                }
+                Err(error) => return Err(error),
             }
-            Err(error) => return Err(error),
         };
 
-        let told = match answer.into_inner() {
+        let told = match capture.into_answer() {
             Some(answer) => answer,
             // A caller hint does not require a HEAD for attributes.
             None if is_listed => self.backend.known.refreshed(&file),
@@ -1419,9 +1436,44 @@ impl ObjectBackend {
     }
 }
 
+/// Concurrent GETs in the first window share the first valid answer and the source of any error.
+#[derive(Default)]
+struct ReadCapture {
+    answer: OnceLock<Arc<KnownFile>>,
+    mismatch: AtomicBool,
+    origin_generic: AtomicBool,
+}
+
+impl ReadCapture {
+    fn record_answer(&self, answer: Arc<KnownFile>) {
+        drop(self.answer.set(answer));
+    }
+
+    fn into_answer(self) -> Option<Arc<KnownFile>> {
+        self.answer.into_inner()
+    }
+
+    fn note_mismatch(&self) {
+        self.mismatch.store(true, Ordering::Relaxed);
+    }
+
+    fn saw_mismatch(&self) -> bool {
+        self.mismatch.load(Ordering::Relaxed)
+    }
+
+    fn note_origin_error(&self, error: &object_store::Error) {
+        if matches!(error, object_store::Error::Generic { .. }) {
+            self.origin_generic.store(true, Ordering::Relaxed);
+        }
+    }
+
+    fn origin_failed_before_headers(&self) -> bool {
+        self.answer.get().is_none() && self.origin_generic.load(Ordering::Relaxed)
+    }
+}
+
 pub(super) struct ObjectRead<'a> {
-    /// The first GET supplies metadata for this read even if the fence rejects it.
-    answer: Option<&'a OnceLock<Arc<KnownFile>>>,
+    capture: Option<&'a ReadCapture>,
     store: &'a ObjectBackend,
     file: &'a Arc<KnownFile>,
     extensions: &'a Extensions,
@@ -1474,12 +1526,17 @@ impl<'a> ObjectRead<'a> {
         intent: Option<ReadIntent>,
     ) -> Self {
         Self {
-            answer: None,
+            capture: None,
             store,
             file,
             extensions,
             intent: intent.or_else(|| extensions.get::<ReadIntent>().copied()),
         }
+    }
+
+    fn with_capture(mut self, capture: &'a ReadCapture) -> Self {
+        self.capture = Some(capture);
+        self
     }
 
     async fn read_pinned(&self, range: Range<u64>) -> object_store::Result<Bytes> {
@@ -1565,6 +1622,9 @@ impl RangeReader for ObjectRead<'_> {
         let answer = match self.store.inner.get_opts(&meta.location, options).await {
             Ok(answer) => answer,
             Err(error) => {
+                if let Some(capture) = self.capture {
+                    capture.note_origin_error(&error);
+                }
                 let conditions = GetOptions::new().with_if_match(tag);
                 if known.forget_on_error(&meta.location, &conditions, &error) {
                     self.file.clear_detached_hint();
@@ -1589,6 +1649,9 @@ impl RangeReader for ObjectRead<'_> {
                 known.forget_if_current(self.file);
             }
             known.sync_forgets().await;
+            if let Some(capture) = self.capture {
+                capture.note_mismatch();
+            }
             return Err(object_store::Error::Precondition {
                 path: meta.location.to_string(),
                 source: reason.into(),
@@ -1596,8 +1659,8 @@ impl RangeReader for ObjectRead<'_> {
         }
         let snapshot = known.remember_answer(&meta.location, &answer, &before);
         self.store.sync_retirement(&snapshot).await;
-        if let Some(capture) = self.answer {
-            drop(capture.set(snapshot));
+        if let Some(capture) = self.capture {
+            capture.record_answer(snapshot);
         }
         Ok(known.observe_file_stream(self.file, answer.into_stream()))
     }

@@ -484,6 +484,115 @@ fn if_match_can_hit_a_listed_version_from_an_independent_log() {
 }
 
 #[test]
+fn a_caller_hint_cannot_reject_the_current_if_match() {
+    use std::sync::Arc;
+
+    use bytes::Bytes;
+    use object_store::Attribute;
+    use object_store::Attributes;
+    use object_store::GetOptions;
+    use object_store::GetRange;
+    use object_store::ObjectStore;
+    use object_store::ObjectStoreExt;
+    use object_store::memory::InMemory;
+    use object_store::path::Path;
+    use t4_models::BLOCK_SIZE;
+
+    arbtest(|u| {
+        let small = u.int_in_range(1..=8192u64)?;
+        let end = *u.choose(&[0, 1, 4096, small, BLOCK_SIZE + small])?;
+        let size = usize::try_from(end).unwrap();
+        let small_hint = u.int_in_range(0..=8192u64)?;
+        let hinted = *u.choose(&[
+            end,
+            small_hint,
+            2 * BLOCK_SIZE + small_hint,
+            5 * BLOCK_SIZE + small_hint,
+        ])?;
+        let stale_tag: bool = u.arbitrary()?;
+        let verify_empty: bool = u.arbitrary()?;
+        let range = u
+            .choose(&[
+                None,
+                Some(GetRange::Bounded(0..1)),
+                Some(GetRange::Bounded(BLOCK_SIZE + 17..BLOCK_SIZE + 33)),
+                Some(GetRange::Bounded(end..end)),
+                Some(GetRange::Bounded(end..u64::MAX)),
+                Some(GetRange::Offset(end / 2)),
+                Some(GetRange::Offset(hinted / 2)),
+                Some(GetRange::Offset(hinted)),
+                Some(GetRange::Suffix(0)),
+                Some(GetRange::Suffix(end / 2)),
+                Some(GetRange::Suffix(end + 1)),
+                Some(GetRange::Suffix(hinted)),
+                Some(GetRange::Suffix(u64::MAX)),
+            ])?
+            .clone();
+        let origin = Arc::new(InMemory::new());
+        let shared = cfg!(unix) && u.arbitrary()?;
+        let client = shared && u.arbitrary()?;
+        let dir = shared.then(|| tempfile::tempdir().unwrap());
+        let build = || {
+            let mut builder = t4::T4Caching::builder(Arc::<InMemory>::clone(&origin))
+                .with_memory_capacity(8 * BLOCK_SIZE);
+            if let Some(dir) = &dir {
+                builder = builder
+                    .with_disk_file(dir.path().join("cache"), 4 * BLOCK_SIZE)
+                    .with_log_file(dir.path().join("cache.log"))
+                    .with_direct_io(false)
+                    .with_multiprocess_sharing();
+            }
+            builder.build().unwrap()
+        };
+        let _owner = client.then(build);
+        let cache = build();
+        let path = Path::from("hint");
+        block_on(async {
+            let attrs = Attributes::from_iter([(Attribute::ContentType, "text/plain")]);
+            origin
+                .put_opts(&path, Bytes::from(vec![7; size]).into(), attrs.into())
+                .await
+                .unwrap();
+            let mut hint = origin.head(&path).await.unwrap();
+            let opts = GetOptions::new()
+                .with_if_match(hint.e_tag.clone())
+                .with_range(range);
+            hint.size = hinted;
+            if stale_tag {
+                hint.e_tag = Some("old".into());
+            }
+            cache.open_listed(hint);
+            let expected = origin.get_opts(&path, opts.clone()).await;
+            if verify_empty
+                && expected
+                    .as_ref()
+                    .is_ok_and(|answer| answer.range.is_empty())
+            {
+                cache.list_with_delimiter(None).await.unwrap();
+            }
+            let actual = cache.get_opts(&path, opts).await;
+            match expected {
+                Ok(expected) => {
+                    let actual = actual.unwrap();
+                    assert_eq!(actual.meta, expected.meta);
+                    assert_eq!(actual.attributes, expected.attributes);
+                    assert_eq!(actual.range, expected.range);
+                    assert_eq!(
+                        actual.bytes().await.unwrap(),
+                        expected.bytes().await.unwrap()
+                    );
+                }
+                Err(error) => assert_eq!(actual.unwrap_err().to_string(), error.to_string()),
+            }
+        });
+        Ok(())
+    })
+    .budget_ms(PropertyBudget::ms(250))
+    .size_min(16)
+    .run();
+}
+
+#[test]
 fn suffix_refreshes_the_etag_after_an_empty_overwrite() {
     use t4_models::ByteRange;
     use t4_models::FileName;

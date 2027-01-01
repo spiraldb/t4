@@ -192,14 +192,26 @@ impl KnownFile {
 
     /// Only LIST omits attributes. An absent version in that response adds no evidence.
     fn covers(&self, meta: &ObjectMeta, attributes: Option<&Attributes>) -> bool {
-        if attributes.is_none() && meta.e_tag.is_none() && self.has_strong_etag {
-            // LIST can include fractions of a second that HTTP Last-Modified omits.
-            return self.meta.size == meta.size
-                && self.meta.last_modified.timestamp() == meta.last_modified.timestamp()
-                && self.compatible_version(meta);
+        if self.meta.size != meta.size {
+            return false;
+        }
+        if attributes.is_none() && self.has_strong_etag {
+            // HTTP Last-Modified omits fractions. Two precise tagged times must agree.
+            let cached = self.meta.last_modified;
+            let listed = meta.last_modified;
+            if cached.timestamp() != listed.timestamp() {
+                return false;
+            }
+            if meta.e_tag.is_none() {
+                return self.compatible_version(meta);
+            }
+            return self.meta.e_tag == meta.e_tag
+                && (self.meta.version == meta.version || meta.version.is_none())
+                && (cached == listed
+                    || cached.timestamp_subsec_nanos() == 0
+                    || listed.timestamp_subsec_nanos() == 0);
         }
         self.meta.last_modified == meta.last_modified
-            && self.meta.size == meta.size
             && self.meta.e_tag == meta.e_tag
             && (self.meta.version == meta.version
                 || (attributes.is_none() && meta.version.is_none()))
@@ -994,6 +1006,19 @@ impl KnownFiles {
     /// A delete or a missing object invalidates every version of the path.
     pub(super) fn forget_path(&self, location: &Path) {
         self.forget_write(location, Some(PathRetirement::All));
+    }
+
+    /// A failed retry only discredits the exact hint that supplied the speculative range.
+    pub(super) fn forget_unverified_hint(&self, file: &Arc<KnownFile>) {
+        let location = &file.meta().location;
+        let key = Self::key(location);
+        let mut writes = self.stripe_for(key).writes.lock();
+        if let Some(tag) = file.strong_etag()
+            && let Some((current, true)) = self.get_if_match(location, tag)
+            && Arc::ptr_eq(&current, file)
+        {
+            self.apply_path_invalidation(&mut writes, key, MetasMutation::Remove, None);
+        }
     }
 
     /// HEAD can replace a LIST snapshot of the same version. An untagged snapshot owns no blocks.

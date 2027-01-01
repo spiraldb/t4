@@ -685,6 +685,9 @@ fn list_preserves_omitted_fields_only_for_unchanged_objects() {
             inner.on_get(|mem, path, opts| {
                 Box::pin(async move {
                     let mut answer = mem.get_opts(path, opts).await?;
+                    // HTTP Last-Modified omits the fractional second that LIST reports.
+                    let nanos = answer.meta.last_modified.timestamp_subsec_nanos();
+                    answer.meta.last_modified -= Duration::from_nanos(u64::from(nanos));
                     answer.meta.version = Some("version".into());
                     answer
                         .attributes
