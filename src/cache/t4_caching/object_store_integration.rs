@@ -87,11 +87,6 @@ enum KnownProbe {
     Ready(Arc<KnownFile>),
 }
 
-enum ReadTarget<'a> {
-    Bytes,
-    Metadata(&'a Extensions),
-}
-
 type HeadResult = object_store::Result<Arc<KnownFile>>;
 type HeadRequest = BoxFuture<'static, object_store::Result<GetResult>>;
 type HeadStripe = Mutex<Vec<Arc<HeadFlight>>>;
@@ -689,10 +684,7 @@ impl T4Caching {
     ) -> object_store::Result<(Arc<KnownFile>, bool)> {
         match self.probe_known_file(location) {
             KnownProbe::Ready(file) => Ok((file, true)),
-            probe => {
-                Box::pin(self.resolve_known_file(location, probe, ReadTarget::Metadata(extensions)))
-                    .await
-            }
+            probe => Box::pin(self.resolve_known_file(location, probe, extensions)).await,
         }
     }
 
@@ -702,23 +694,14 @@ impl T4Caching {
         &self,
         location: &Path,
         probe: KnownProbe,
-        target: ReadTarget<'_>,
+        extensions: &Extensions,
     ) -> object_store::Result<(Arc<KnownFile>, bool)> {
         let (file, cached) = match probe {
             KnownProbe::Ready(file) => return Ok((file, true)),
             KnownProbe::NeedsSync(file) => (file, true),
             KnownProbe::Cold => {
-                let extensions = match target {
-                    ReadTarget::Bytes => &Extensions::default(),
-                    ReadTarget::Metadata(extensions) => extensions,
-                };
                 let told = self.ask_store(location, extensions).await?;
-                // A live lease proves the ETag and size. Newer metadata can share that lease.
-                let file = match target {
-                    ReadTarget::Bytes if told.is_live_verified() => told,
-                    _ => self.backend.known.get(location).unwrap_or(told),
-                };
-                (file, false)
+                (self.backend.known.get(location).unwrap_or(told), false)
             }
         };
         self.backend.sync_retirement(&file).await;
@@ -794,7 +777,7 @@ impl T4Caching {
         Box::pin(async move {
             let checked = matches!(probe, KnownProbe::Ready(_));
             let (mut file, cached) = self
-                .resolve_known_file(location, probe, ReadTarget::Bytes)
+                .resolve_known_file(location, probe, &Extensions::default())
                 .await?;
             let refresh = cached && Self::bounded_crosses_eof(&range, file.meta().size);
             if refresh {
