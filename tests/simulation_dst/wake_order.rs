@@ -16,6 +16,33 @@ use t4::policy::ReadPolicy;
 use super::*;
 
 #[test]
+fn auto_drained_disk_io_completes_without_a_self_wake() {
+    let sim = Simulation::new(100);
+    let data = PatternBuilder::bytes(60, BLOCK as usize);
+    let store = ReferenceStore::new([("obj".into(), Some("v1".into()), data.clone())]);
+    let cache = RemoteCache::builder(store)
+        .with_memory_capacity(BLOCK)
+        .with_disk_file("auto.cache", 4 * BLOCK)
+        .with_placement_policy(|sizes| FixedPlacementPolicy::new(sizes, Admit::Disk))
+        .with_simulation(&sim)
+        .build()
+        .unwrap();
+    let file = cache.open("obj", "v1", BLOCK);
+    // The miss writes the block. The next read hits the disk.
+    for reads in [0, 1] {
+        let (flag, waker) = TestWaker::flag();
+        let mut read = std::pin::pin!(file.read(0..PAGE_SIZE as u64, None));
+        let Poll::Ready(result) = read.as_mut().poll(&mut Context::from_waker(&waker)) else {
+            panic!("automatic I/O must finish on the first poll");
+        };
+        assert_eq!(result.unwrap(), data.slice(..PAGE_SIZE));
+        assert_eq!(sim.io_stats().chunk_writes(), 1);
+        assert_eq!(sim.io_stats().chunk_reads(), reads);
+        assert!(!flag.is_woken());
+    }
+}
+
+#[test]
 fn reentrant_io_completion_waker_does_not_deadlock() {
     let sim = Simulation::manual(101);
     let data = PatternBuilder::bytes(61, BLOCK as usize);

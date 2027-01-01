@@ -422,16 +422,13 @@ impl<T> WorkerTask<T> {
             .completion
             .as_ref()
             .unwrap_or_else(|| panic!("{name} polled after completion"));
-        let poll = completion.poll_result(cx);
         #[cfg(feature = "simulation")]
-        let poll = if poll.is_pending()
+        if !completion.is_ready()
             && let Some(sim) = &self.sim
         {
             sim.auto_drain_io_if_enabled();
-            completion.poll_result(cx)
-        } else {
-            poll
-        };
+        }
+        let poll = completion.poll_result(cx);
         if poll.is_ready() {
             self.completion = None;
         }

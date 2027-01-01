@@ -64,7 +64,7 @@ impl Error {
                 std::io::ErrorKind::Interrupted => libc::EINTR,
                 std::io::ErrorKind::BrokenPipe => libc::EPIPE,
                 std::io::ErrorKind::StorageFull => libc::ENOSPC,
-                std::io::ErrorKind::Unsupported => libc::ENOTSUP,
+                std::io::ErrorKind::Unsupported => libc::EOPNOTSUPP,
                 _ => libc::EIO,
             }
         }
@@ -74,9 +74,13 @@ impl Error {
                 std::io::ErrorKind::NotFound => 2,         // ERROR_FILE_NOT_FOUND
                 std::io::ErrorKind::PermissionDenied => 5, // ERROR_ACCESS_DENIED
                 std::io::ErrorKind::AlreadyExists => 183,  // ERROR_ALREADY_EXISTS
+                std::io::ErrorKind::WouldBlock => 10035,   // WSAEWOULDBLOCK
                 std::io::ErrorKind::InvalidInput => 87,    // ERROR_INVALID_PARAMETER
+                std::io::ErrorKind::TimedOut => 10060,     // WSAETIMEDOUT
+                std::io::ErrorKind::Interrupted => 10004,  // WSAEINTR
                 std::io::ErrorKind::BrokenPipe => 109,     // ERROR_BROKEN_PIPE
                 std::io::ErrorKind::StorageFull => 112,    // ERROR_DISK_FULL
+                std::io::ErrorKind::Unsupported => 120,    // ERROR_CALL_NOT_IMPLEMENTED
                 _ => 1117,                                 // ERROR_IO_DEVICE
             }
         }
@@ -130,12 +134,20 @@ mod tests {
             ErrorKind::NotFound,
             ErrorKind::PermissionDenied,
             ErrorKind::AlreadyExists,
+            ErrorKind::WouldBlock,
             ErrorKind::InvalidInput,
+            ErrorKind::TimedOut,
+            #[cfg(unix)]
+            ErrorKind::Interrupted,
             ErrorKind::BrokenPipe,
             ErrorKind::StorageFull,
+            ErrorKind::Unsupported,
         ] {
             let err = std::io::Error::from_raw_os_error(Error::raw_os_error(kind));
             assert_eq!(err.kind(), kind);
         }
+        // Rust does not decode WSAEINTR as Interrupted on Windows.
+        #[cfg(windows)]
+        assert_eq!(Error::raw_os_error(ErrorKind::Interrupted), 10004);
     }
 }

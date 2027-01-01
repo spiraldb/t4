@@ -105,9 +105,9 @@ impl SimDriver {
                 };
                 // SAFETY: `BackendLoop` owns the read buffer until this completion is reaped.
                 let done = unsafe { entry.execute_in_memory(file, Some(max_bytes)) };
-                if let Ok(n) = done {
-                    self.io.faults().record_chunk_read(n);
-                }
+                self.io
+                    .faults()
+                    .record_chunk_read(done.as_ref().copied().unwrap_or(0));
                 CompletionEvent::encode_io_result(done)
             }
             SubmissionEntry::Write {
@@ -277,6 +277,30 @@ mod tests {
                 let worker = IoWorker::new(depth, vec![open(&sim), open(&sim)]).unwrap();
                 assert_eq!(sim.core().snapshot_workers().len(), 1);
                 drop(worker);
+            }
+        });
+    }
+
+    #[test]
+    fn failed_reads_count_one_attempt_and_no_bytes() {
+        TestSchedule::once(|| {
+            let sim = Simulation::new(72);
+            let file = sim
+                .file_system()
+                .open_cache_file(Path::new("failed"), true)
+                .unwrap();
+            let worker = IoWorker::new(NonZeroU32::MIN, vec![file]).unwrap();
+            sim.fail_next_chunk_read(io::ErrorKind::PermissionDenied);
+            for (offset, kind) in [
+                (0, io::ErrorKind::PermissionDenied),
+                (1, io::ErrorKind::InvalidInput),
+            ] {
+                let before = sim.io_stats();
+                let buf = AlignedBuf::new_zeroed(PAGE_SIZE_NZ_U32).unwrap();
+                let task = worker.read_at(buf, FilePosition::new(0, offset)).unwrap();
+                assert!(matches!(task.now_or_never(), Some(Err(Error::Io(e))) if e.kind() == kind));
+                assert_eq!(sim.io_stats().chunk_reads(), before.chunk_reads() + 1);
+                assert_eq!(sim.io_stats().bytes_read(), before.bytes_read());
             }
         });
     }

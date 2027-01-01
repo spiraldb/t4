@@ -584,8 +584,7 @@ impl InMemoryDisk {
     #[cfg(feature = "simulation")]
     pub(crate) fn truncate_file(&mut self, path: &Path, size: u64) -> io::Result<()> {
         let inode = self.named(path)?;
-        self.set_inode_size(inode, size);
-        Ok(())
+        self.set_inode_size(inode, size)
     }
 
     #[cfg(feature = "simulation")]
@@ -595,7 +594,7 @@ impl InMemoryDisk {
     }
 
     pub(crate) fn read_file(&self, path: &Path) -> io::Result<Vec<u8>> {
-        Ok(self.inode(self.named(path)?).data.read_all())
+        self.inode(self.named(path)?).data.read_all()
     }
 
     fn named(&self, path: &Path) -> io::Result<u64> {
@@ -696,7 +695,8 @@ impl InMemoryDisk {
         }
     }
 
-    fn set_inode_size(&mut self, inode_id: u64, size: u64) {
+    fn set_inode_size(&mut self, inode_id: u64, size: u64) -> io::Result<()> {
+        SparsePages::check_extent(size, 0)?;
         let (device, before) = {
             let inode = self.inode(inode_id);
             (inode.device, inode.data.allocated())
@@ -704,9 +704,11 @@ impl InMemoryDisk {
         self.inode_mut(inode_id).data.set_size(size);
         let after = self.inode(inode_id).data.allocated();
         self.credit_freed_bytes(device, before.saturating_sub(after));
+        Ok(())
     }
 
     fn write_inode_at(&mut self, inode_id: u64, bytes: &[u8], offset: u64) -> io::Result<()> {
+        SparsePages::check_extent(offset, bytes.len())?;
         let inode = self.inode(inode_id);
         let device = inode.device;
         let cow = self.is_cow_device(device);
@@ -724,7 +726,7 @@ impl InMemoryDisk {
     }
 
     fn write_whole_inode(&mut self, inode_id: u64, bytes: &[u8]) -> io::Result<()> {
-        self.set_inode_size(inode_id, 0);
+        self.set_inode_size(inode_id, 0)?;
         self.write_inode_at(inode_id, bytes, 0)
     }
 }
@@ -829,9 +831,7 @@ impl OpenFile {
     }
 
     pub(crate) fn set_size(&self, size: u64) -> io::Result<()> {
-        let mut disk = self.active_disk()?;
-        disk.set_inode_size(self.0.inode, size);
-        Ok(())
+        self.active_disk()?.set_inode_size(self.0.inode, size)
     }
 
     pub(crate) fn identity(&self) -> io::Result<FileIdentity> {
@@ -885,6 +885,7 @@ impl OpenFile {
         offset: u64,
         max_bytes: usize,
     ) -> io::Result<usize> {
+        SparsePages::check_extent(offset, buf_len)?;
         self.0.check_direct(offset, buf_ptr.cast_const(), buf_len)?;
         let disk = self.active_disk()?;
         let cap = max_bytes.min(buf_len);
@@ -922,6 +923,8 @@ impl OpenFile {
         max_bytes: usize,
     ) -> io::Result<usize> {
         self.0.check_writable()?;
+        // Check the full request before a fault can shorten it.
+        SparsePages::check_extent(offset, buf_len)?;
         self.0.check_direct(offset, buf_ptr, buf_len)?;
         #[cfg(all(test, feature = "shuttle"))]
         self.0.wait_if_paused();
@@ -959,6 +962,7 @@ impl OpenFile {
                 Some(LogAppendFault::Tear(keep_bytes)) => {
                     let keep = keep_bytes.min(bytes.len());
                     let end = disk.inode(self.0.inode).data.size();
+                    SparsePages::check_extent(end, bytes.len())?;
                     disk.write_inode_at(self.0.inode, &bytes[..keep], end)?;
                     Err(io::Error::new(
                         io::ErrorKind::WriteZero,
@@ -1084,22 +1088,38 @@ struct SparsePages {
 }
 
 impl SparsePages {
+    const MAX_FILE_OFFSET: u64 = i64::MAX as u64;
+    // A virtual memory reservation does not guarantee physical memory for sparse holes.
+    const MAX_READ_ALL_BYTES: u64 = 1 << 30;
+
+    fn check_extent(offset: u64, len: usize) -> io::Result<()> {
+        if offset
+            .checked_add(len as u64)
+            .is_none_or(|end| end > Self::MAX_FILE_OFFSET)
+        {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        Ok(())
+    }
+
     fn size(&self) -> u64 {
         self.size
     }
 
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "The simulation materializes the entire file in memory."
-    )]
-    fn read_all(&self) -> Vec<u8> {
-        let size = self.size as usize;
-        let mut bytes = Vec::with_capacity(size);
+    fn read_all(&self) -> io::Result<Vec<u8>> {
+        if self.size > Self::MAX_READ_ALL_BYTES {
+            return Err(io::ErrorKind::OutOfMemory.into());
+        }
+        let size = usize::try_from(self.size).map_err(|_| io::ErrorKind::OutOfMemory)?;
+        let mut bytes = Vec::new();
+        bytes
+            .try_reserve_exact(size)
+            .map_err(|_| io::ErrorKind::OutOfMemory)?;
         // SAFETY: `bytes` has capacity for `size` writable bytes.
         let read = unsafe { self.read_at_ptr(bytes.as_mut_ptr(), size, 0) };
         // SAFETY: `read_at_ptr` initialized `read` bytes at the start of `bytes`.
         unsafe { bytes.set_len(read) };
-        bytes
+        Ok(bytes)
     }
 
     /// As `pread`: short past the end; a page never written reads as zeros.
@@ -1304,6 +1324,56 @@ mod tests {
         assert_eq!(disk.read_file(b).unwrap(), b"b");
         assert_eq!(disk.inode(disk.named(a).unwrap()).names, 2);
         assert_eq!(disk.inode(disk.named(b).unwrap()).names, 1);
+    }
+
+    #[test]
+    fn sparse_file_offsets_stop_at_the_signed_limit() {
+        let fs = FileSystem::default();
+        let path = Path::new("offsets");
+        let file = fs.write_and_open_read_append(path, b"head").unwrap();
+        let limit = i64::MAX as u64;
+        let invalid = std::io::ErrorKind::InvalidInput;
+        let mut buf = [0; 4];
+        for offset in [limit + 1, u64::MAX - 1, u64::MAX] {
+            assert_eq!(file.set_size(offset).unwrap_err().kind(), invalid);
+            assert_eq!(file.read_at(&mut buf, offset).unwrap_err().kind(), invalid);
+            assert_eq!(file.write_at(&[], offset).unwrap_err().kind(), invalid);
+            assert_eq!(file.write_at(b"wrap", offset).unwrap_err().kind(), invalid);
+        }
+        assert_eq!(file.size().unwrap(), 4);
+        assert_eq!(file.write_at(b"xy", limit - 2).unwrap(), 2);
+        assert_eq!(file.size().unwrap(), limit);
+        assert_eq!(
+            file.write_at(b"bad", limit - 2).unwrap_err().kind(),
+            invalid
+        );
+        assert_eq!(file.append(b"!").unwrap_err().kind(), invalid);
+        assert_eq!(file.read_at(&mut [], limit).unwrap(), 0);
+        assert_eq!(file.read_at(&mut buf, limit).unwrap_err().kind(), invalid);
+        assert_eq!(
+            file.read_at(&mut buf, limit - 2).unwrap_err().kind(),
+            invalid
+        );
+        assert_eq!(file.read_at(&mut buf[..2], limit - 2).unwrap(), 2);
+        assert_eq!(&buf, b"xy\0\0");
+        let mut rng = crate::sim::SimRng::new(55);
+        for _ in 0..32 {
+            let left = rng.next_usize(buf.len() + 1);
+            let len = rng.next_usize(buf.len() + 1);
+            let offset = limit - left as u64;
+            let expected = if len <= left { Ok(len) } else { Err(invalid) };
+            assert_eq!(
+                file.write_at(&buf[..len], offset).map_err(|e| e.kind()),
+                expected
+            );
+            assert_eq!(
+                file.read_at(&mut buf[..len], offset).map_err(|e| e.kind()),
+                expected
+            );
+            assert_eq!(file.size().unwrap(), limit);
+        }
+        file.set_size(4).unwrap();
+        assert_eq!(fs.read(path).unwrap(), b"head");
     }
 
     #[test]
