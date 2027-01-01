@@ -140,6 +140,7 @@ impl<'a> BlockRead<'a> {
         intent: Option<ReadIntent>,
         asked: bool,
     ) -> Self {
+        debug_assert!(read.start <= read.end && read.end <= file_size);
         Self {
             block,
             file_size,

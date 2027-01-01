@@ -92,6 +92,7 @@ type ResolvedRead<'p> = (CacheableFile<'p>, Option<Arc<ProvisionalRead>>);
 pub(in crate::cache) struct ObjectCache {
     clock: Clock,
     in_flight_wait_timeout: Option<Duration>,
+    zero_copy_min_bytes: usize,
     tiers: Arc<Tiers>,
     in_flight: Arc<InFlight>,
     writer: Option<DiskWriter>,
@@ -283,6 +284,7 @@ impl ObjectCache {
         let cache = Self {
             clock,
             in_flight_wait_timeout: None,
+            zero_copy_min_bytes: 0,
             tiers,
             in_flight: Arc::default(),
             writer,
@@ -491,8 +493,9 @@ impl ObjectCache {
         intent: Option<ReadIntent>,
         reads: &'c dyn ReadPolicy,
     ) -> (PartialRead, TierWork<'c>) {
-        let plan = ReadPlan::new(&self.tiers.blocks, file.version, range.clone());
-        let read = PartialRead::deferred(file.version, plan.bytes());
+        let plan = ReadPlan::new(&self.tiers.blocks, file.version, range);
+        let range = plan.bytes();
+        let read = PartialRead::deferred(file.version, range.clone(), self.zero_copy_min_bytes);
         let work = self.tier_work(reads, *file, range, intent, plan.into_blocks());
         (read, work)
     }
@@ -506,8 +509,9 @@ impl ObjectCache {
         reads: &'c dyn ReadPolicy,
         output: impl FnOnce(Range<u64>) -> Result<ReadOutput>,
     ) -> Result<(PartialRead, TierWork<'c>)> {
-        let plan = ReadPlan::new(&self.tiers.blocks, file.version, range.clone());
-        let read = PartialRead::into_output(file.version, output(plan.bytes())?);
+        let plan = ReadPlan::new(&self.tiers.blocks, file.version, range);
+        let range = plan.bytes();
+        let read = PartialRead::into_output(file.version, output(range.clone())?);
         let work = self.tier_work(reads, *file, range, intent, plan.into_blocks());
         Ok((read, work))
     }
@@ -525,6 +529,7 @@ impl ObjectCache {
             .iter()
             .map(|block| block.relocated(self.tiers.blocks.get(block.key())))
             .collect();
+        let range = file.version.clamp_range(range);
         self.tier_work(reads, *file, range, intent, relocated)
     }
 
@@ -973,6 +978,13 @@ impl Drop for ProvisionalRead {
                 .paths
                 .release_provisional(&self.path, &self.e_tag, self.version);
         }
+    }
+}
+
+impl FileVersion {
+    fn clamp_range(self, range: Range<u64>) -> Range<u64> {
+        let end = range.end.min(self.size());
+        range.start.min(end)..end
     }
 }
 

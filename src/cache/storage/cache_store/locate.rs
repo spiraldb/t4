@@ -27,7 +27,8 @@ use crate::cache::storage::memory::MemoryChunkReader;
 use crate::io::sync::Arc;
 
 impl ObjectCache {
-    pub(in crate::cache) fn with_zero_copy_min_bytes(self, min_bytes: usize) -> Self {
+    pub(in crate::cache) fn with_zero_copy_min_bytes(mut self, min_bytes: usize) -> Self {
+        self.zero_copy_min_bytes = min_bytes;
         self.tiers.memory.set_zero_copy_min_bytes(min_bytes);
         self
     }
@@ -75,16 +76,15 @@ impl Tiers {
         range: Range<u64>,
         intent: Option<ReadIntent>,
     ) -> Option<Bytes> {
-        let end = range.end.min(version.size());
-        let start = range.start.min(end);
-        if start == end {
+        let clamped = version.clamp_range(range);
+        if clamped.is_empty() {
             return Some(Bytes::new());
         }
-        let block_index = start / BLOCK_SIZE_U64;
-        if (end - 1) / BLOCK_SIZE_U64 != block_index {
-            return self.try_read_multi_memory_blocks(version, path, range, block_index, intent);
+        let block_index = clamped.start / BLOCK_SIZE_U64;
+        if (clamped.end - 1) / BLOCK_SIZE_U64 != block_index {
+            return self.try_read_multi_memory_blocks(version, path, clamped, block_index, intent);
         }
-        self.try_read_single_memory_block(version, path, range, start..end, block_index, intent)
+        self.try_read_single_memory_block(version, path, clamped, block_index, intent)
     }
 
     #[cold]
@@ -101,7 +101,7 @@ impl Tiers {
         if !matches!(self.blocks.get(first_key), Some(Location::Memory(_))) {
             return None;
         }
-        let plan = ReadPlan::new(&self.blocks, version, range.clone());
+        let plan = ReadPlan::new(&self.blocks, version, range);
         let bytes = plan.bytes();
         let blocks = plan.into_blocks();
         if !blocks
@@ -110,13 +110,13 @@ impl Tiers {
         {
             return None;
         }
-        let mut output = ReadOutput::new(bytes).ok()?;
+        let mut output = ReadOutput::new(bytes.clone()).ok()?;
         for block in &blocks {
             let reader = self.hold_memory(block.key(), block.location())?;
             let context = BlockRead::new(
                 block.key(),
                 version.size(),
-                range.clone(),
+                bytes.clone(),
                 path,
                 intent,
                 true,
@@ -141,7 +141,6 @@ impl Tiers {
         &self,
         version: FileVersion,
         path: &[u8],
-        range: Range<u64>,
         clamped: Range<u64>,
         block_index: u64,
         intent: Option<ReadIntent>,
@@ -149,7 +148,7 @@ impl Tiers {
         let block_index = u32::try_from(block_index).ok()?;
         let key = BlockKey::new(version.id(), block_index);
         let reader = self.hold_memory(key, self.blocks.get(key))?;
-        let context = BlockRead::new(key, version.size(), range, path, intent, true);
+        let context = BlockRead::new(key, version.size(), clamped.clone(), path, intent, true);
         self.placement.on_memory_hit(reader.chunk(), &context);
         let block_start = u64::from(block_index) * BLOCK_SIZE_U64;
         let offset = (clamped.start - block_start) as usize;

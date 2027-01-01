@@ -920,7 +920,7 @@ mod tests {
                     .into_blocks()
                 })
                 .collect();
-            let mut read = PartialRead::deferred(file.version, 0..size);
+            let mut read = PartialRead::deferred(file.version(), 0..size, 0);
             let mut work = cache.retry(&file, 0..size, None, BlocksToFetch(blocks), &reads);
             let claim = cache
                 .in_flight
@@ -1063,7 +1063,7 @@ mod tests {
                         .into_blocks()
                     })
                     .collect();
-                let mut read = PartialRead::deferred(file.version, 0..size);
+                let mut read = PartialRead::deferred(file.version(), 0..size, 0);
                 let mut work = cache.retry(&file, 0..size, None, BlocksToFetch(blocks), &reads);
                 let held = work.locate(&mut read).unwrap().unwrap();
                 assert_eq!(held.run().sources.len(), expected_span);
@@ -1137,6 +1137,7 @@ mod tests {
                     .arbitrary::<bool>()?
                     .then_some(Duration::from_millis(u.int_in_range(0..=25)?)),
             };
+            let past_eof = u.arbitrary::<bool>()?;
             TestSchedule::once(move || {
                 let policy = Arc::new(TestPolicy::new());
                 let cache =
@@ -1167,8 +1168,12 @@ mod tests {
                             .unwrap()
                     })
                     .collect();
-                let mut read = PartialRead::deferred(file.version, 0..size);
-                let mut work = cache.retry(&file, 0..size, None, BlocksToFetch(blocks), &reads);
+                let mut read = PartialRead::deferred(file.version(), 0..size, 0);
+                let requested_end = if past_eof { u64::MAX } else { size };
+                let mut work =
+                    cache.retry(&file, 0..requested_end, None, BlocksToFetch(blocks), &reads);
+                let first = BlockKey::new(file.version().id(), indices[0]);
+                assert_eq!(work.context(first, true).read(), 0..size);
                 let mut retry = Vec::new();
                 let mut consumed_end = 0usize;
                 let mut end = 0;

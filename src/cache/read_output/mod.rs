@@ -903,7 +903,12 @@ impl ReadOutput {
     /// Copies one contiguous slice covering `asked` into a page-aligned [`Bytes`] without
     /// intermediate [`Arc`] or range-tracking allocations.
     pub(super) fn copy_slice(asked: Range<u64>, bytes: &[u8]) -> Result<Bytes> {
-        let layout = OutputLayout::for_asked(asked.start, asked.end)?;
+        if asked.start > asked.end {
+            return Err(LayoutError::StartExceedsEnd.into());
+        }
+        // Keep the page offset without rounding the absolute file end past u64::MAX.
+        let base = PageAlign::down(asked.start);
+        let layout = OutputLayout::for_asked(asked.start - base, asked.end - base)?;
         let (at, len) = layout.asked_slice();
         assert_eq!(
             bytes.len(),

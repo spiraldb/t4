@@ -78,6 +78,7 @@ pub(in crate::cache) struct PartialRead {
     version: FileVersion,
     provisional: Option<Arc<ProvisionalRead>>,
     destination: ReadDestination,
+    zero_copy_min_bytes: usize,
     fetches: Vec<PlannedFetch>,
     /// Sorted block indices fetched via `Admit::Bypass` across all rounds of this read.
     bypassed: Vec<u32>,
@@ -86,7 +87,11 @@ pub(in crate::cache) struct PartialRead {
 impl PartialRead {
     const SMALL_COLD_COPY_MAX: usize = 64 * 1024;
 
-    pub(super) fn deferred(version: FileVersion, asked: Range<u64>) -> Self {
+    pub(super) fn deferred(
+        version: FileVersion,
+        asked: Range<u64>,
+        zero_copy_min_bytes: usize,
+    ) -> Self {
         let destination = if asked.is_empty() {
             ReadDestination::Ready {
                 asked,
@@ -99,6 +104,7 @@ impl PartialRead {
             version,
             provisional: None,
             destination,
+            zero_copy_min_bytes,
             fetches: Vec::new(),
             bypassed: Vec::new(),
         }
@@ -110,6 +116,7 @@ impl PartialRead {
             version,
             provisional: None,
             destination: ReadDestination::Output(output),
+            zero_copy_min_bytes: 0,
             fetches: Vec::new(),
             bypassed: Vec::new(),
         }
@@ -364,7 +371,8 @@ impl PartialRead {
         let slice = wanted.start as usize..wanted.end as usize;
         let small_slice =
             slice.len() <= Self::SMALL_COLD_COPY_MAX && chunk.len() > Self::SMALL_COLD_COPY_MAX;
-        if !small_slice && self.covers_deferred(at..end) {
+        let must_copy = slice.len() < self.zero_copy_min_bytes || small_slice;
+        if !must_copy && self.covers_deferred(at..end) {
             debug_assert!((chunk.as_ptr() as usize).is_multiple_of(crate::PAGE_SIZE));
             self.destination = ReadDestination::Ready {
                 asked: at..end,

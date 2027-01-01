@@ -2,6 +2,114 @@ use super::*;
 use crate::io::test_schedule::TestSchedule;
 
 #[test]
+fn arbtest_tail_reads_clamp_before_block_placement() {
+    if TestSchedule::concurrent_only() {
+        return;
+    }
+
+    struct TailPlacement {
+        clock: ClockPolicy,
+        expected: Range<u64>,
+    }
+
+    impl PlacementPolicy for TailPlacement {
+        fn on_remote_read(&self, read: &BlockRead<'_>) -> Admit {
+            assert_eq!(read.read(), self.expected);
+            self.clock.on_remote_read(read)
+        }
+
+        fn on_memory_hit(&self, chunk: ChunkId, read: &BlockRead<'_>) {
+            assert_eq!(read.read(), self.expected);
+            self.clock.on_memory_hit(chunk, read);
+        }
+
+        fn on_disk_hit(&self, _: ChunkId, _: &BlockRead<'_>) -> DiskHit {
+            unreachable!("memory-only cache")
+        }
+
+        fn on_admit(&self, tier: Tier, chunk: ChunkId, block: BlockKey) {
+            self.clock.on_admit(tier, chunk, block);
+        }
+
+        fn pick_memory_victims(&self, count: usize) -> Vec<MemoryVictim> {
+            self.clock.pick_memory_victims(count)
+        }
+
+        fn pick_disk_victims(&self, count: usize) -> Vec<ChunkId> {
+            self.clock.pick_disk_victims(count)
+        }
+    }
+
+    arbtest::arbtest(|u| {
+        let size = MIB + u.int_in_range(1..=MIB)?;
+        let start = u.int_in_range(0..=size - 1)?;
+        let end = *u.choose(&[size + 1, size + MIB, u64::MAX])?;
+        let len = size - start;
+        let threshold = *u.choose(&[len, len + 1])?;
+        TestSchedule::once(move || {
+            let chunks = NonZeroU32::new(2).unwrap();
+            let placement = TailPlacement {
+                clock: ClockPolicy::new(chunks, None).with_bypass_below(threshold),
+                expected: start..size,
+            };
+            let cache = ObjectCache::new(chunks, None, Arc::new(placement)).unwrap();
+            let file = cache.resolve(b"tail", Some("v1"), size).unwrap();
+            let reads = FetchRuns::default();
+            for invalid in [size..end, size + 1..u64::MAX, start + 1..start] {
+                let read = block_on(cache.read(&file, invalid.clone(), None, &reads)).unwrap();
+                assert!(read.fetches().is_empty());
+                assert!(read.into_bytes().unwrap().is_empty());
+                assert!(
+                    cache
+                        .try_read_memory(b"tail", "v1", size, invalid, None)
+                        .unwrap()
+                        .is_empty()
+                );
+            }
+
+            let data = vec![42; size as usize];
+            let (bytes, fetches) = read_through(&cache, &file, &data, start..end);
+            assert_eq!(bytes, data[start as usize..]);
+            let first_block = start / MIB * MIB;
+            if len < threshold {
+                assert_eq!(fetches, [start..size]);
+                assert!(
+                    cache
+                        .try_read_memory(b"tail", "v1", size, start..end, None)
+                        .is_none()
+                );
+                let mut warm =
+                    block_on(cache.read(&file, start..end, Some(ReadIntent::Warm), &reads))
+                        .unwrap();
+                assert_eq!(warm.fetches(), [first_block..size]);
+                block_on(cache.take_fetched(
+                    &mut warm,
+                    first_block..size,
+                    &data[first_block as usize..],
+                ))
+                .unwrap();
+            } else {
+                assert_eq!(fetches, [first_block..size]);
+            }
+            let hit = cache
+                .try_read_memory(b"tail", "v1", size, start..end, None)
+                .unwrap();
+            assert_eq!(hit, bytes);
+
+            #[cfg(unix)]
+            {
+                let (mut read, mut work) = cache
+                    .start_read_into(&file, start..end, None, &reads, ReadOutput::new)
+                    .unwrap();
+                assert!(work.locate(&mut read).unwrap().is_none());
+                assert_eq!(read.into_bytes().unwrap(), bytes);
+            }
+        });
+        Ok(())
+    });
+}
+
+#[test]
 fn a_block_admitted_to_disk_goes_straight_there() {
     TestSchedule::once(|| {
         let (cache, policy) = cache(1, 1);
