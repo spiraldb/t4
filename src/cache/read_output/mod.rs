@@ -1393,19 +1393,23 @@ mod tests;
 
 #[cfg(test)]
 mod prop_tests {
+    use super::tests;
+    use super::tests::ScheduledCase;
     use crate::io::test_schedule::TestSchedule;
 
     #[test]
     fn prop_padded_len_and_pages_over_never_overflow() {
-        TestSchedule::once(|| {
-            arbtest::arbtest(super::tests::check_padded_len_and_pages_over);
-        });
+        if TestSchedule::concurrent_only() {
+            return;
+        }
+        arbtest::arbtest(|u| ScheduledCase(tests::check_padded_len_and_pages_over).run(u));
     }
 
     #[test]
     fn prop_fragmented_copy_in_and_lend_fills() {
-        TestSchedule::once(|| {
-            arbtest::arbtest(super::tests::check_fragmented_copy_in_and_lend_fills);
-        });
+        if TestSchedule::concurrent_only() {
+            return;
+        }
+        arbtest::arbtest(|u| ScheduledCase(tests::check_fragmented_copy_in_and_lend_fills).run(u));
     }
 }

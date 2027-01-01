@@ -953,6 +953,8 @@ fn oversized_and_invalid_client_plans_use_default_gets_on_the_same_connection() 
 
 #[test]
 fn arbtest_arbitrary_client_plans_preserve_connection_and_serve_exact_bytes() {
+    use arbtest::arbitrary::Unstructured;
+
     use crate::cache::policy::Io;
     use crate::cache::policy::IoEvent;
     use crate::cache::policy::LocatedRead;
@@ -1142,8 +1144,7 @@ fn arbtest_arbitrary_client_plans_preserve_connection_and_serve_exact_bytes() {
             std::slice::from_ref(&(0..3 * MIB))
         );
 
-        // Pure randomized property with zero wall-clock iteration-count assertions.
-        arbtest::arbtest(|u| {
+        let check_plan = |u: &mut Unstructured<'_>| {
             let idx = u.int_in_range(0usize..=1)?;
             let blocks = (idx + 2) as u32;
             let (file_bytes, meta) = &files[idx];
@@ -1198,9 +1199,22 @@ fn arbtest_arbitrary_client_plans_preserve_connection_and_serve_exact_bytes() {
                 "client ReadPlan handling must never drop or replace the shared connection"
             );
             Ok(())
-        })
-        .budget_ms(100)
-        .run();
+        };
+        // Reuse one connection without a clock-dependent number of Shuttle steps.
+        #[cfg(feature = "shuttle")]
+        {
+            let env_mix = std::env::var("T4_SHUTTLE_SEED").ok().map_or(0_u32, |raw| {
+                let parsed = u64::from_str_radix(raw.trim().trim_start_matches("0x"), 16)
+                    .expect("T4_SHUTTLE_SEED must be hexadecimal");
+                (parsed as u32) ^ ((parsed >> 32) as u32)
+            });
+            for case in 1..=16u32 {
+                let seed = u64::from(case.wrapping_mul(0x517c_c1b7) ^ env_mix) << 32 | 128;
+                arbtest::arbtest(check_plan).seed(seed).run();
+            }
+        }
+        #[cfg(not(feature = "shuttle"))]
+        arbtest::arbtest(check_plan).budget_ms(100).run();
 
         block_on(connection.sync_barrier()).unwrap();
     });
