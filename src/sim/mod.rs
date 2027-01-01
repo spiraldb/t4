@@ -323,6 +323,7 @@ impl Simulation {
     }
 
     /// Truncates (or zero-extends) a file on the simulated disk.
+    /// Sizes above [`i64::MAX`] return [`io::ErrorKind::InvalidInput`].
     pub fn truncate_file(&self, path: impl AsRef<Path>, size: u64) -> io::Result<()> {
         self.core.disk().truncate_file(path.as_ref(), size)
     }
@@ -333,6 +334,7 @@ impl Simulation {
     }
 
     /// Reads the entire contents of a file on the simulated disk.
+    /// This returns [`io::ErrorKind::OutOfMemory`] if the file exceeds 1 GiB or the buffer allocation fails.
     pub fn read_file(&self, path: impl AsRef<Path>) -> io::Result<Vec<u8>> {
         self.core.disk().read_file(path.as_ref())
     }

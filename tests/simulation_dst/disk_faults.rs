@@ -44,6 +44,11 @@ fn fault_injection_chunk_read_eio_and_short_read_fall_back_to_remote() {
     check_read(1, 0, 1);
     refill();
 
+    sim.short_read_next_chunk(PAGE_SIZE);
+    sim.fail_next_chunk_read(io::ErrorKind::Other);
+    check_read(2, page, 1);
+    refill();
+
     // A positive short read resumes on disk. EOF on the retry forces one direct GET.
     sim.short_read_next_chunk(PAGE_SIZE);
     check_read(2, 2 * page, 0);
@@ -255,6 +260,25 @@ fn truncate_file_and_read_file_inspect_simulated_disk() {
     assert!(log_len > 16);
     let raw = sim.read_file("t4.log").unwrap();
     assert_eq!(raw.len() as u64, log_len);
+
+    let limit = i64::MAX as u64;
+    for size in [limit + 1, u64::MAX] {
+        assert_eq!(
+            sim.truncate_file("t4.log", size).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(sim.file_size("t4.log").unwrap(), log_len);
+    }
+    for size in [(1 << 30) + 1, 2 << 30, limit] {
+        sim.truncate_file("t4.log", size).unwrap();
+        assert_eq!(sim.file_size("t4.log").unwrap(), size);
+        assert_eq!(
+            sim.read_file("t4.log").unwrap_err().kind(),
+            io::ErrorKind::OutOfMemory
+        );
+    }
+    sim.truncate_file("t4.log", log_len).unwrap();
+    assert_eq!(sim.read_file("t4.log").unwrap(), raw);
 
     // Truncate log to 4 bytes (invalid header) -> next open starts cold without panicking.
     sim.truncate_file("t4.log", 4).unwrap();
