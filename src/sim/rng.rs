@@ -1,5 +1,6 @@
 //! Deterministic seeded PRNG (`SplitMix64`) with zero external dependencies.
 
+#[doc(hidden)]
 #[derive(Clone, Debug)]
 pub struct SimRng {
     state: u64,

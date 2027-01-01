@@ -4,6 +4,7 @@ use std::ops::Range;
 use crate::cache::policy::ReadIntent;
 use crate::cache::policy::ReadPlan;
 
+#[doc(hidden)]
 #[derive(Clone, Debug)]
 pub enum FuzzedHello {
     DescriptorMismatch {
@@ -35,6 +36,7 @@ pub enum FuzzedHello {
 ///
 /// A read's number is wider than a byte, so that a script can open one read more than the 256
 /// a session may have open.
+#[doc(hidden)]
 #[derive(Clone, Debug)]
 pub enum FuzzedStep {
     Batch(Vec<FuzzedStep>),
@@ -178,6 +180,7 @@ impl FuzzedStep {
     }
 }
 
+#[doc(hidden)]
 #[derive(Clone, Debug)]
 pub enum FuzzedPath {
     /// One of the store's files, or past them a path it doesn't hold.
@@ -185,6 +188,7 @@ pub enum FuzzedPath {
     Named(Vec<u8>),
 }
 
+#[doc(hidden)]
 #[derive(Clone, Debug)]
 pub enum FuzzedSpan {
     /// Free in the region, and as long as the bytes need.

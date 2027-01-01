@@ -16,8 +16,12 @@ use crate::io::sync::atomic::AtomicU64;
 use crate::io::sync::atomic::AtomicUsize;
 use crate::io::sync::atomic::Ordering;
 
-/// A CLOCK for each tier. A disk block moves to memory on its second hit since the hand last
-/// passed it, so one read of a cold block pushes nothing out of memory.
+/// Maintains a CLOCK eviction ring for each tier.
+/// On a disk block's second hit since the hand last passed it, this policy requests promotion to
+/// memory.
+/// If memory allocation fails, the cache serves the block from disk.
+/// A first hit on an unreferenced disk block returns [`DiskHit::Stay`] and leaves memory
+/// untouched.
 pub struct ClockPolicy {
     memory: Clock,
     disk: Option<Clock>,
@@ -34,11 +38,11 @@ impl ClockPolicy {
         }
     }
 
-    /// Cold misses for reads strictly smaller than `bytes` (other than [`ReadIntent::Warm`])
-    /// bypass the block cache with an exact-range GET instead of widening to 1 MiB.
+    /// Bypasses cold misses strictly smaller than `bytes`, except for [`ReadIntent::Warm`] reads.
     ///
-    /// Defaults to `0` (disabled: every cold miss returns [`Admit::Memory`], fetching whole 1 MiB
-    /// blocks and spilling to disk if available).
+    /// See [`PlacementPolicy::bypasses_cold_read`] for the cold-bypass contract, including warm
+    /// hits, persistence-log restoration, and alignment.
+    /// Defaults to `0`, which disables bypass so every cold miss returns [`Admit::Memory`].
     #[must_use]
     pub fn with_bypass_below(mut self, bytes: u64) -> Self {
         self.bypass_below = bytes;
@@ -70,6 +74,8 @@ impl PlacementPolicy for ClockPolicy {
         }
     }
 
+    /// Returns `true` for nonempty reads shorter than the configured bypass threshold, except
+    /// [`ReadIntent::Warm`].
     fn bypasses_cold_read(&self, read: Range<u64>, intent: Option<ReadIntent>) -> bool {
         read.start < read.end
             && intent != Some(ReadIntent::Warm)

@@ -56,6 +56,7 @@ use crate::cache::policy::ReadPolicy;
 use crate::io::sync::thread;
 
 /// A script of what each process does; a schedule's seed picks how their threads interleave.
+#[doc(hidden)]
 #[derive(Clone, Debug)]
 pub struct SharedScenario {
     settings: SharedSettings,
@@ -63,6 +64,7 @@ pub struct SharedScenario {
 }
 
 /// Every process's: the owner's rule, and a client's count once it takes over.
+#[doc(hidden)]
 #[derive(Clone, Debug)]
 pub struct SharedSettings {
     processes: usize,
@@ -88,6 +90,7 @@ pub struct SharedSettings {
 
 /// Each aimed at a process by its index, of a file by its index, both taken modulo their count; a
 /// process dropped does nothing till restarted.
+#[doc(hidden)]
 #[derive(Clone, Debug)]
 pub enum SharedOperation {
     /// Reads one file or range to completion on the script's thread.
@@ -285,6 +288,7 @@ pub enum Condition {
     NoneMismatch,
 }
 
+#[doc(hidden)]
 #[derive(Clone, Debug)]
 pub struct ScenarioRead {
     file: usize,

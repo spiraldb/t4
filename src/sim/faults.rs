@@ -1,4 +1,4 @@
-//! Fault injection policies, I/O completion ordering, and deterministic I/O counters.
+//! Defines fault injection policies, I/O completion ordering, and deterministic I/O counters.
 
 use std::collections::VecDeque;
 use std::io;
@@ -8,16 +8,16 @@ use super::LogAppendFault;
 /// Controls the order in which pending simulated async disk I/Os complete when stepped.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum IoCompletionOrder {
-    /// Complete in-flight I/Os in submission order.
+    /// Completes in-flight I/Os in submission order.
     #[default]
     Fifo,
-    /// Complete the most recently submitted in-flight I/O first.
+    /// Completes the most recently submitted in-flight I/O first.
     Lifo,
-    /// Complete a uniformly sampled in-flight I/O using the simulation's seeded PRNG.
+    /// Completes a uniformly sampled in-flight I/O with the simulation's seeded PRNG.
     SeededRandom,
 }
 
-/// Deterministic I/O counters accumulated by a [`super::Simulation`].
+/// Holds deterministic I/O counters accumulated by a [`super::Simulation`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SimIoStats {
     chunk_reads: u64,
@@ -29,10 +29,12 @@ pub struct SimIoStats {
 }
 
 impl SimIoStats {
+    /// Returns the number of simulated chunk reads completed or failed.
     pub fn chunk_reads(self) -> u64 {
         self.chunk_reads
     }
 
+    /// Returns the number of simulated chunk writes completed or failed.
     pub fn chunk_writes(self) -> u64 {
         self.chunk_writes
     }
@@ -42,14 +44,17 @@ impl SimIoStats {
         self.failed_chunk_writes
     }
 
+    /// Returns the number of simulated persistence log append attempts.
     pub fn log_appends(self) -> u64 {
         self.log_appends
     }
 
+    /// Returns the total bytes returned by simulated chunk reads.
     pub fn bytes_read(self) -> u64 {
         self.bytes_read
     }
 
+    /// Returns the total bytes written by simulated chunk writes.
     pub fn bytes_written(self) -> u64 {
         self.bytes_written
     }
