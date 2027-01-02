@@ -116,7 +116,7 @@ fn disk_only_remote_cache_evicts_and_replays_committed_bytes() {
             .with_memory_capacity(0)
             .with_disk_file(dir.path().join("cache"), BLOCK_SIZE)
             .with_log_file(dir.path().join("cache.log"))
-            .with_queue_depth(1)
+            .with_disk_queue_depth(1)
             .with_direct_io(false)
             .build()
             .unwrap()
@@ -413,7 +413,7 @@ fn a_stopped_writer_counts_only_live_queued_victims() {
                 .with_memory_capacity(u64::from(slots) * BLOCK_SIZE)
                 .with_disk_file(dir.path().join("cache"), 2 * BLOCK_SIZE)
                 .with_direct_io(false)
-                .with_queue_depth(slots);
+                .with_disk_queue_depth(slots);
             match mode {
                 Mode::Local => builder,
                 Mode::Shared | Mode::Takeover => builder.with_multiprocess_sharing(),

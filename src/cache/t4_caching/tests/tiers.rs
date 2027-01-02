@@ -20,7 +20,7 @@ fn a_builder_needs_at_least_one_tier_and_valid_settings() {
                 .with_memory_capacity(MIB)
                 .with_multiprocess_sharing(),
             store().with_memory_capacity(MIB).with_log_file(&path),
-            dir.builder(&inner).with_queue_depth(0),
+            dir.builder(&inner).with_disk_queue_depth(0),
             dir.builder(&inner).with_network_bytes_in_flight(0),
         ];
         for builder in incomplete {
@@ -197,7 +197,7 @@ fn disk_eviction_and_landing_succeed_for_small_queue_depths() {
                 ))
                 .with_memory_capacity(mem)
                 .with_disk_file(dir.path().join(name), 32 * MIB)
-                .with_queue_depth(queue_depth)
+                .with_disk_queue_depth(queue_depth)
                 .with_direct_io(false);
             if let Some(admit) = admit {
                 builder = builder.with_placement_policy(move |tiers| {

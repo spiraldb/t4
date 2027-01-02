@@ -318,7 +318,7 @@ impl CacheOptions {
                 .with_sleep(|after| Box::pin(tokio::time::sleep(after))),
         };
         let builder = match self.queue_depth {
-            Some(queue_depth) => builder.with_queue_depth(queue_depth),
+            Some(queue_depth) => builder.with_disk_queue_depth(queue_depth),
             None => builder,
         };
         let builder = match self.network_gbit {

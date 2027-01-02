@@ -137,7 +137,7 @@ fn hostile_executor_waker_lock_and_last_handle_drop_sweep() {
                     .with_memory_capacity(MIB)
                     .with_disk_file(dir.path().join("disk.cache"), 6 * MIB)
                     .with_log_file(dir.path().join("disk.log"))
-                    .with_queue_depth(1)
+                    .with_disk_queue_depth(1)
                     .with_direct_io(false)
                     .with_placement_policy(|sizes| FixedPlacementPolicy::new(sizes, Admit::Disk)),
             )
