@@ -173,6 +173,7 @@ def parse_cold_reads_csv(csv_path: Path, case: ColdReadCase) -> list[dict[str, A
     read_bytes = case.read_bytes or 1_048_576
     # Rust prints the Debug name FoyerTuned for the CLI value foyer-tuned.
     expected_cache = case.cache_kind.replace("-", "").casefold()
+    passes = []
     for index, row in enumerate(rows):
         label = f"cold_reads {suite_tag} pass {index}"
         expected = {"pass": index, "blocks": case.blocks, "in_flight": case.in_flight}
@@ -193,36 +194,49 @@ def parse_cold_reads_csv(csv_path: Path, case: ColdReadCase) -> list[dict[str, A
                 f"cold_reads {suite_tag} pass {row['pass']} issued {source_gets} unexpected T4 source GETs"
             )
 
-    last = rows[-1]
+        passes.append(_cold_read_pass(row, case, read_bytes))
+
+    # Pass zero also drops the page cache. Keep all metrics from one representative pass.
+    ranked = sorted(passes, key=lambda sample: sample[0])
+    _, records = ranked[len(ranked) // 2]
+    if case.latency_primary:
+        records[0]["details"]["pass_p50_ns"] = [p50 for p50, _ in passes]
+    return records
+
+
+def _cold_read_pass(row: dict[str, str], case: ColdReadCase, read_bytes: int) -> tuple[float, list[dict[str, Any]]]:
+    suite_tag = case.label
     is_latency = case.latency_primary
     blocks, in_flight = case.blocks, case.in_flight
-    p50_us = require_finite_float(float(last["p50_us"]), f"cold_reads {suite_tag} p50_us")
-    p99_us = require_positive_float(float(last["p99_us"]), f"cold_reads {suite_tag} p99_us")
-    max_us = require_finite_float(float(last["max_us"]), f"cold_reads {suite_tag} max_us")
-    seconds = require_finite_float(float(last["seconds"]), f"cold_reads {suite_tag} seconds")
-    cpu_seconds = _extract_cold_reads_cpu_seconds(last, suite_tag)
+    p50_us = require_finite_float(float(row["p50_us"]), f"cold_reads {suite_tag} p50_us")
+    p99_us = require_positive_float(float(row["p99_us"]), f"cold_reads {suite_tag} p99_us")
+    max_us = require_finite_float(float(row["max_us"]), f"cold_reads {suite_tag} max_us")
+    seconds = require_positive_float(float(row["seconds"]), f"cold_reads {suite_tag} seconds")
+    cpu_seconds = _extract_cold_reads_cpu_seconds(row, suite_tag)
     base_details: dict[str, Any] = {
+        "pass": int(row["pass"]),
         "blocks": blocks,
         "in_flight": in_flight,
         "seconds": seconds,
         "p50_us": p50_us,
         "p99_us": p99_us,
         "max_us": max_us,
-        "source_gets": int(last["source_gets"]),
+        "source_gets": int(row["source_gets"]),
     }
     if cpu_seconds is not None:
         base_details["cpu_seconds"] = round(cpu_seconds, 6)
 
     records: list[dict[str, Any]] = []
     if is_latency:
-        p50_ns_raw = (last.get("p50_ns") or "").strip()
+        p50_ns_raw = (row.get("p50_ns") or "").strip()
         p50_ns = require_positive_float(
             float(p50_ns_raw) if p50_ns_raw else p50_us * 1_000.0, f"cold_reads {suite_tag} p50_ns"
         )
+        rank = p50_ns
         details = {"read_bytes": read_bytes, **base_details}
         if case.sparse_gap:
             details.update(sparse_gap=case.sparse_gap, ranges_per_request=8)
-        if mean_ns_raw := (last.get("mean_ns") or "").strip():
+        if mean_ns_raw := (row.get("mean_ns") or "").strip():
             details["mean_ns"] = round(require_positive_float(float(mean_ns_raw), f"cold_reads {suite_tag} mean_ns"), 1)
         records.append(
             make_record(
@@ -235,7 +249,8 @@ def parse_cold_reads_csv(csv_path: Path, case: ColdReadCase) -> list[dict[str, A
             )
         )
     else:
-        gb_per_s = require_positive_float(float(last["gb_per_s"]), f"cold_reads {suite_tag} gb_per_s")
+        rank = seconds
+        gb_per_s = require_positive_float(float(row["gb_per_s"]), f"cold_reads {suite_tag} gb_per_s")
         records.append(
             make_record(
                 f"nvme/cold_reads/{suite_tag}/throughput",
@@ -271,7 +286,7 @@ def parse_cold_reads_csv(csv_path: Path, case: ColdReadCase) -> list[dict[str, A
             {"p50_us": p50_us, "max_us": max_us},
         )
     )
-    return records
+    return rank, records
 
 
 def parse_disk_restart_csv(

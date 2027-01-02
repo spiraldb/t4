@@ -40,6 +40,9 @@ def precondition_nvme_dirs(
         raise ValueError(f"total_mib must be positive, got {total_mib}")
     if min_free_after_gib < 0:
         raise ValueError(f"min_free_after_gib must be >= 0, got {min_free_after_gib}")
+    settle_seconds = int(os.environ.get("T4_BENCH_NVME_SETTLE_SECONDS", "15"))
+    if settle_seconds < 0:
+        raise ValueError("T4_BENCH_NVME_SETTLE_SECONDS must be nonnegative")
     for path in dirs:
         path.mkdir(parents=True, exist_ok=True)
 
@@ -129,6 +132,12 @@ def precondition_nvme_dirs(
         f" in {elapsed:.1f}s ({total_written_gib / elapsed:.2f} GiB/s)",
         flush=True,
     )
+    # The controller can drain its write cache after fsync returns.
+    if total_written_gib >= 1:
+        os.sync()
+        if settle_seconds:
+            print(f"Wait {settle_seconds}s for the NVMe controllers to settle.", flush=True)
+            time.sleep(settle_seconds)
     return created_files
 
 

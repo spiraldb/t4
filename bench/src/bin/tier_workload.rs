@@ -221,7 +221,7 @@ impl WorkloadConfig {
             compaction_max_tracked_paths: pick_usize(16, 64),
             compaction_max_log_bytes: pick_u64(4 << 10, 16 << 10),
             compaction_warmup_files: pick_u64(32, 192),
-            compaction_measured_files: pick_u64(128, 1_536),
+            compaction_measured_files: pick_u64(128, 4_608),
             compaction_in_flight: pick_usize(8, 32),
         }
     }

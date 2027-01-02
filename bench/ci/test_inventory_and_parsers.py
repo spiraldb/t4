@@ -238,13 +238,15 @@ print("╰─ {marker}")
                 parsed = set()
                 for case in sparse:
                     self.assertEqual(case.striped, case.label.startswith("t4-striped-"))
-                    self.assertEqual((case.blocks, case.in_flight, case.passes), (8 if smoke else 256, 1, 1))
+                    self.assertEqual((case.blocks, case.in_flight, case.passes), (8, 1, 1) if smoke else (2048, 1, 3))
                     csv = (
                         "cache,pass,blocks,in_flight,seconds,gb_per_s,p50_us,p99_us,max_us,"
                         "misses,wrong,source_gets,read_bytes,cpu_seconds,sparse_gap\n"
-                        f"{case.cache_kind},0,{case.blocks},1,0.5,0.1,65,250,400,0,0,0,4096,0.05,"
+                    ) + "".join(
+                        f"{case.cache_kind},{i},{case.blocks},1,0.5,0.1,65,250,400,0,0,0,4096,0.05,{case.sparse_gap}\n"
+                        for i in range(case.passes)
                     )
-                    path.write_text(csv + f"{case.sparse_gap}\n")
+                    path.write_text(csv)
                     rows = parsers.parse_cold_reads_csv(path, case)
                     parsed.update(r["id"] for r in rows)
                     by_metric = {r["metric"]: r for r in rows}
@@ -252,7 +254,7 @@ print("╰─ {marker}")
                     self.assertTrue(inventory.is_informational_record(by_metric["cpu_s_per_gb"]))
                     self.assertFalse(inventory.is_informational_record(by_metric["p50_ns"]))
                     self.assertAlmostEqual(by_metric["cpu_s_per_gb"]["value"], 0.05e9 / (case.blocks * 4096), places=5)
-                    path.write_text(csv + "\n")
+                    path.write_text(csv.replace(f",{case.sparse_gap}\n", ",\n", 1))
                     with self.assertRaisesRegex(RuntimeError, "sparse_gap"):
                         parsers.parse_cold_reads_csv(path, case)
                 self.assertEqual(parsed, {rid for rid in inventory.SCHEMA_V7_ADDED_IDS if rid.startswith("nvme/")})
