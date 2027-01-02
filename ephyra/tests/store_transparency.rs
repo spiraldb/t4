@@ -407,7 +407,7 @@ impl CacheShape {
                 .with_log_file(dir.join("t4.log"));
             if self.disk_write_through {
                 builder = builder
-                    .with_queue_depth(1)
+                    .with_disk_queue_depth(1)
                     .with_placement_policy(|sizes| FixedPlacementPolicy::new(sizes, Admit::Disk));
             }
         }

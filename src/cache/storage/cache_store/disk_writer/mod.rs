@@ -1060,7 +1060,7 @@ mod restart_tests {
             .with_memory_capacity(MIB)
             .with_disk_file(dir.path().join("data"), 4 * MIB)
             .with_log_file(dir.path().join("log"))
-            .with_queue_depth(1)
+            .with_disk_queue_depth(1)
             .with_direct_io(false)
             .with_placement_policy(move |sizes| DiskAdmission {
                 clock: ClockPolicy::new(sizes.memory_chunks(), sizes.disk_chunks()),

@@ -651,7 +651,7 @@ fn cancelling_put_opts_and_complete_mid_admit_written_invalidates_known_files() 
         let gate = Arc::new(Mutex::new(Some((parked_tx, release_rx))));
         let store = dir
             .builder(&inner)
-            .with_queue_depth(1)
+            .with_disk_queue_depth(1)
             .with_write_through(64 << 20)
             .with_placement_policy(move |tiers: TierSizes| {
                 let gate = Arc::clone(&gate);

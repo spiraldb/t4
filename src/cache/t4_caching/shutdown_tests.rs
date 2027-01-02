@@ -238,7 +238,7 @@ impl GatedDiskEvict {
             .with_memory_capacity(4 * mib)
             .with_disk_file(&cache_path, mib)
             .with_log_file(&log_path)
-            .with_queue_depth(1)
+            .with_disk_queue_depth(1)
             .with_direct_io(false)
             .with_placement_policy(move |sizes| {
                 HookedPlacement::new(FixedPlacementPolicy::new(sizes, Admit::Disk))
@@ -589,7 +589,7 @@ fn threaded_os_writer_panic_unblocks_waiting_read_shutdown_and_drop() {
             .with_memory_capacity(4 * mib)
             .with_disk_file(dir.path().join("panic-async.cache"), mib)
             .with_log_file(dir.path().join("panic-async.log"))
-            .with_queue_depth(1)
+            .with_disk_queue_depth(1)
             .with_direct_io(false)
             .with_placement_policy(move |sizes| {
                 let panic_flag = Arc::clone(&panic_for_policy);

@@ -344,7 +344,7 @@ impl T4Blocks {
             builder = builder.with_disk_file(dir.join("t4.cache"), per_file_capacity);
         }
         if let Some(depth) = io_depth {
-            builder = builder.with_queue_depth(depth);
+            builder = builder.with_disk_queue_depth(depth);
         }
         let store = builder.build()?;
         Ok(Self {
