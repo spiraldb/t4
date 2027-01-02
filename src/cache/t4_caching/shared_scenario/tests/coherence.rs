@@ -1,4 +1,5 @@
 use super::*;
+use crate::io::sync::mpsc;
 use crate::io::test_schedule::TestSchedule;
 
 #[test]
@@ -705,7 +706,11 @@ fn client_ranges_can_join_a_head_from_before_an_owner_write() {
             },
             Spawn {
                 process: 1,
-                action: SpawnAction::GetRanges { file: 0, gap: 64 },
+                action: SpawnAction::GetRanges {
+                    file: 0,
+                    gap: 64,
+                    handle: false,
+                },
             },
             Join,
         ],
@@ -733,6 +738,7 @@ fn short_coalesced_results_release_chunks_and_client_spans() {
                 Spawn {
                     process,
                     action: SpawnAction::GetRanges {
+                        handle: false,
                         file: 0,
                         gap: 64 << 10,
                     },
@@ -813,4 +819,109 @@ fn unvalidated_handles_use_the_current_bytes_with_the_original_extent() {
         )
         .check();
     }
+}
+
+#[test]
+fn sparse_batches_cross_region_exhaustion_and_takeover() {
+    for bytes in [0, 4096, 8192, 16 * 4096] {
+        let mut settings = roomy(2, 2);
+        settings.region_bytes = Some(bytes);
+        let batch = |handle, gap| Spawn {
+            process: 1,
+            action: SpawnAction::GetRanges {
+                file: 0,
+                gap,
+                handle,
+            },
+        };
+        SharedScenario::new(
+            settings,
+            vec![
+                WriteBehind {
+                    file: 0,
+                    size: Some(3 * MIB),
+                },
+                batch(true, 2 * MIB),
+                Join,
+                batch(false, 64 << 10),
+                Join,
+                Drop { process: 0 },
+                KnownSize {
+                    process: 1,
+                    file: 0,
+                },
+                batch(true, 64 << 10),
+                Join,
+                batch(false, 2 * MIB),
+                Join,
+            ],
+        )
+        .check();
+    }
+}
+
+#[test]
+fn spawned_ranges_can_bypass_a_write_after_spawn() {
+    for threshold in [8192, 65536] {
+        TestSchedule::check(move || {
+            let mut settings = roomy(2, 2);
+            settings.bypass_below = threshold;
+            settings.merged_up_to = 0;
+            let mut run = ScenarioRun::start(&settings);
+            let (release, wait) = mpsc::channel();
+            run.before_next_spawn(move |_| wait.recv().unwrap());
+            run.apply(
+                1,
+                &Spawn {
+                    process: 1,
+                    action: SpawnAction::GetRanges {
+                        file: 0,
+                        gap: 65536,
+                        handle: false,
+                    },
+                },
+            );
+            run.apply(
+                2,
+                &WriteBehind {
+                    file: 0,
+                    size: Some(MIB),
+                },
+            );
+            release.send(()).unwrap();
+            run.apply(3, &Join);
+            assert_eq!(run.fetch_counts(), [2]);
+            assert_eq!(run.extra_gets(), 2);
+            run.finish(4);
+        });
+    }
+}
+
+#[test]
+fn listed_batches_retain_slices_across_takeover_and_cancellation() {
+    let listed = |mode| ListedRanges {
+        process: 1,
+        file: 0,
+        mode,
+    };
+    SharedScenario::new(
+        roomy(2, 2),
+        vec![
+            WriteBehind {
+                file: 0,
+                size: Some(3 * MIB),
+            },
+            listed(BatchMode::GiveUp(2)),
+            listed(BatchMode::Hold),
+            Drop { process: 0 },
+            KnownSize {
+                process: 1,
+                file: 0,
+            },
+            listed(BatchMode::Hold),
+            CheckHeld,
+            listed(BatchMode::DropMidRead(1)),
+        ],
+    )
+    .check();
 }

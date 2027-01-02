@@ -47,6 +47,10 @@ impl ReadNumber {
         Ok(Some((read, calls)))
     }
 
+    pub(super) fn zero_copy_min_bytes(&self) -> usize {
+        self.owner.zero_copy_min_bytes()
+    }
+
     pub(super) fn clone_output(&self) -> Option<std::sync::Arc<RegionSpan>> {
         self.output.clone()
     }

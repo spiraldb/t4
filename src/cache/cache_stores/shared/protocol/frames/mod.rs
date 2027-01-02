@@ -7,13 +7,16 @@ use bytes::Bytes;
 use super::frame_socket::Header;
 use super::frame_socket::Outbound;
 use super::region::SpanName;
+use crate::PAGE_SIZE_U64;
 use crate::cache::BlockKey;
 use crate::cache::FileVersionId;
+use crate::cache::page_align::PageAlign;
 use crate::cache::policy::BlockSource;
 use crate::cache::policy::IoPhase;
 use crate::cache::policy::PlannedGet;
 use crate::cache::policy::ReadIntent;
 use crate::cache::policy::ReadPlan;
+use crate::cache::read_output::ReadOutput;
 use crate::cache::storage::FileVersion;
 use crate::cache::storage::LocatedRun;
 use crate::cache::storage::PathRetirementScope;
@@ -22,7 +25,7 @@ use crate::io::error::Result;
 
 /// `Hello` and `Welcome` stay the same in every version, so that peers of different versions
 /// learn each other's; a version that needs more handshake adds frames after the welcome.
-pub(in crate::cache::cache_stores::shared) const PROTOCOL_VERSION: u32 = 11;
+pub(in crate::cache::cache_stores::shared) const PROTOCOL_VERSION: u32 = 12;
 
 /// A read's bytes come back in one frame, which holds 2 GiB, or in a span of a 1 GiB region: a
 /// client asks for no more, and its owner serves no more.
@@ -46,7 +49,7 @@ pub(in crate::cache::cache_stores::shared) enum ClientFrame {
         path: Bytes,
         e_tag: String,
         size: u64,
-        range: Range<u64>,
+        spans: Vec<Range<u64>>,
         intent: Option<ReadIntent>,
         output: Option<SpanName>,
     },
@@ -145,7 +148,6 @@ pub(in crate::cache::cache_stores::shared) enum OwnerFrame {
     },
     ServedInSpan {
         call: u64,
-        asked: Range<u64>,
     },
     Ended {
         read: u64,
@@ -246,22 +248,56 @@ impl ClientFrame {
         }
     }
 
+    // The body includes the tag, five u64 fields, count, intent and optional output.
+    const START_FIXED: u64 = 1 + 5 * 8 + 4 + 1 + 1 + 16;
+
+    pub(in crate::cache::cache_stores::shared) fn start_fits(
+        path: &[u8],
+        tag: &str,
+        count: usize,
+    ) -> bool {
+        let fixed = Self::START_FIXED + path.len() as u64 + tag.len() as u64;
+        count as u64 <= Self::MAX_BODY_BYTES.saturating_sub(fixed) / 16
+    }
+
+    pub(in crate::cache::cache_stores::shared) fn output_len(
+        size: u64,
+        spans: &[Range<u64>],
+    ) -> Option<u64> {
+        let mut prev_aligned_end = None;
+        let mut total = 0u64;
+        for span in spans {
+            if prev_aligned_end.is_some_and(|end| end >= PageAlign::down(span.start))
+                || span.is_empty()
+                || span.end > size
+            {
+                return None;
+            }
+            prev_aligned_end = Some(PageAlign::up(span.end)?);
+            total = total.checked_add(ReadOutput::padded_len(span).ok()?)?;
+        }
+        (total > 0 && total <= MOST_READ_BYTES).then_some(total)
+    }
+
     pub(in crate::cache::cache_stores::shared) fn encode_start(
         call: u64,
         read: u64,
         (path, e_tag): (&[u8], &str),
         size: u64,
-        range: &Range<u64>,
+        spans: &[Range<u64>],
         intent: Option<ReadIntent>,
         output: Option<SpanName>,
     ) -> Vec<u8> {
-        let mut frame = FrameWriter::with_capacity(Self::START_READ, 83 + path.len() + e_tag.len());
+        let mut frame = FrameWriter::with_capacity(
+            Self::START_READ,
+            71 + path.len() + e_tag.len() + 16 * spans.len(),
+        );
         frame.u64(call);
         frame.u64(read);
         frame.bytes(path);
         frame.bytes(e_tag.as_bytes());
         frame.u64(size);
-        frame.range(range);
+        frame.spans(spans);
         frame.intent(intent);
         frame.span(output);
         frame.finish().into_vec()
@@ -299,7 +335,7 @@ impl ClientFrame {
                 path,
                 e_tag,
                 size,
-                range,
+                spans,
                 intent,
                 output,
             } => Header::Heap(Self::encode_start(
@@ -307,7 +343,7 @@ impl ClientFrame {
                 *read,
                 (path, e_tag),
                 *size,
-                range,
+                spans,
                 *intent,
                 *output,
             )),
@@ -401,7 +437,7 @@ impl ClientFrame {
                 path: body.slice_ref(frame.field()?),
                 e_tag: frame.e_tag()?.into_string(),
                 size: frame.u64()?,
-                range: frame.range()?,
+                spans: frame.spans()?,
                 intent: frame.intent()?,
                 output: frame.span()?,
             },
@@ -457,6 +493,23 @@ impl ClientFrame {
             _ => return Err(FrameReader::malformed("a client frame's tag")),
         };
         frame.finish()?;
+        if let Self::StartRead {
+            size,
+            spans,
+            output,
+            ..
+        } = &decoded
+        {
+            let len = Self::output_len(*size, spans)
+                .ok_or_else(|| FrameReader::malformed("read spans"))?;
+            if output.is_some_and(|span| {
+                !span.offset().is_multiple_of(PAGE_SIZE_U64)
+                    || span.len() != len
+                    || span.offset().checked_add(len).is_none()
+            }) {
+                return Err(FrameReader::malformed("read output"));
+            }
+        }
         Ok(decoded)
     }
 }
@@ -472,7 +525,7 @@ impl OwnerFrame {
             | Self::Retry { call, .. }
             | Self::Served { call, .. }
             | Self::Failed { call }
-            | Self::ServedInSpan { call, .. }
+            | Self::ServedInSpan { call }
             | Self::KnownSize { call, .. } => Some(call),
             Self::Welcome { .. } | Self::DiskRead { .. } | Self::Ended { .. } => None,
         }
@@ -561,12 +614,7 @@ impl OwnerFrame {
                 }
             }
             Self::Failed { call } => FrameWriter::numbered(Self::FAILED, *call),
-            Self::ServedInSpan { call, asked } => {
-                let mut frame = FrameWriter::new(Self::SERVED_IN_SPAN);
-                frame.u64(*call);
-                frame.range(asked);
-                frame.finish()
-            }
+            Self::ServedInSpan { call } => FrameWriter::numbered(Self::SERVED_IN_SPAN, *call),
             Self::Ended { read } => FrameWriter::numbered(Self::ENDED, *read),
             Self::DiskRead {
                 read,
@@ -625,10 +673,7 @@ impl OwnerFrame {
                 },
             },
             Self::FAILED => Self::Failed { call: frame.u64()? },
-            Self::SERVED_IN_SPAN => Self::ServedInSpan {
-                call: frame.u64()?,
-                asked: frame.range()?,
-            },
+            Self::SERVED_IN_SPAN => Self::ServedInSpan { call: frame.u64()? },
             Self::ENDED => Self::Ended { read: frame.u64()? },
             Self::DISK_READ => Self::DiskRead {
                 read: frame.u64()?,
@@ -748,6 +793,14 @@ impl FrameWriter {
     pub(in crate::cache::cache_stores::shared) fn range(&mut self, range: &Range<u64>) {
         self.u64(range.start);
         self.u64(range.end);
+    }
+
+    #[expect(clippy::expect_used, reason = "The frame limit bounds the span count.")]
+    fn spans(&mut self, spans: &[Range<u64>]) {
+        self.u32(u32::try_from(spans.len()).expect("the span count fits a u32"));
+        for span in spans {
+            self.range(span);
+        }
     }
 
     /// Saturates: a `u64` of nanoseconds is 584 years.
@@ -973,6 +1026,17 @@ impl<'a> FrameReader<'a> {
             return Err(Self::malformed("range: it ends before it starts"));
         }
         Ok(start..end)
+    }
+
+    fn spans(&mut self) -> Result<Vec<Range<u64>>> {
+        let count = self.u32()? as usize;
+        if count == 0
+            || count > (self.body.len() - self.at) / 16
+            || count as u64 > MOST_READ_BYTES / PAGE_SIZE_U64
+        {
+            return Err(Self::malformed("span count"));
+        }
+        (0..count).map(|_| self.range()).collect()
     }
 
     fn duration(&mut self) -> Result<Duration> {

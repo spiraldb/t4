@@ -260,7 +260,7 @@ impl SharedScenario {
                 stale: u.arbitrary()?,
                 range: Self::listed_range(u)?,
             },
-            29 | 59..=63 => ConditionalRead {
+            29 | 59..=60 => ConditionalRead {
                 process,
                 file: u.choose_index(Self::FILES)?,
                 kind: {
@@ -384,6 +384,7 @@ impl SharedScenario {
             56 => Spawn {
                 process,
                 action: SpawnAction::GetRanges {
+                    handle: operation_count > Self::PINNED_OPERATIONS && u.arbitrary()?,
                     file: u.choose_index(Self::FILES)?,
                     gap: *u.choose(&[16 << 10, 64 << 10, BLOCK, 2 * BLOCK])?,
                 },
@@ -391,6 +392,15 @@ impl SharedScenario {
             57 => WriteBehindWeak {
                 file: u.choose_index(Self::FILES)?,
                 size: Self::size(u)?,
+            },
+            61..=63 => ListedRanges {
+                process,
+                file: u.choose_index(Self::FILES)?,
+                mode: match u.choose_index(3)? {
+                    0 => BatchMode::GiveUp(u.int_in_range(1..=4)?),
+                    1 => BatchMode::DropMidRead(u.int_in_range(1..=4)?),
+                    _ => BatchMode::Hold,
+                },
             },
             _ => Settle,
         })

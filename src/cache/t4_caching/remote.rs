@@ -481,6 +481,43 @@ impl RemoteFile {
         self.read_miss(range, intent).await
     }
 
+    /// Reads the ranges in caller order and clamps each end to [`Self::size`].
+    /// An empty list returns an empty vector without I/O.
+    /// If any range is empty or starts at or past the file size, the method returns
+    /// [`crate::Error::RangeOutOfBounds`] in a [`RemoteError`] before any read.
+    /// Each first byte has an address that matches its file offset modulo 4 KiB.
+    pub async fn read_ranges(
+        &self,
+        ranges: &[Range<u64>],
+        intent: Option<ReadIntent>,
+    ) -> RemoteResult<Vec<Bytes>> {
+        if ranges.is_empty() {
+            return Ok(Vec::new());
+        }
+        for range in ranges {
+            self.bounded(range.clone())?;
+        }
+        let (path, tag) = self.key();
+        let tag = self.version.is_cached().then_some(tag);
+        if let Some(tag) = tag
+            && let Some(cache) = self.local_cache()
+            && let Some(bytes) = cache.try_read_resident_ranges(
+                path,
+                tag,
+                self.size,
+                ranges,
+                intent,
+                Some(&self.version_hint),
+            )
+        {
+            return Ok(bytes);
+        }
+        self.cache
+            .inner
+            .read_ranges_miss(self, path, tag, self.size, ranges, intent)
+            .await
+    }
+
     #[cold]
     fn read_miss(
         &self,

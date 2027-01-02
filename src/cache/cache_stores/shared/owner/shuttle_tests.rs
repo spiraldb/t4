@@ -67,7 +67,7 @@ impl SessionPeer {
             path: Bytes::from_static(b"a"),
             e_tag: "v1".into(),
             size: 64,
-            range: 0..64,
+            spans: std::iter::once(0..64).collect(),
             intent: None,
             output: None,
         });

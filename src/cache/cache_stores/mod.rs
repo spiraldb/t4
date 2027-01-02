@@ -13,6 +13,7 @@ use super::storage::ObjectCache;
 use super::storage::PartialRead;
 #[cfg(any(unix, feature = "object-store"))]
 use crate::cache::storage::PathRetirement;
+use crate::cache::storage::ReadSpans;
 use crate::io::error::Result;
 use crate::io::sync::Arc;
 
@@ -89,12 +90,42 @@ impl CacheStore {
         intent: Option<ReadIntent>,
         reads: &'s dyn ReadPolicy,
     ) -> Result<ReadStart<StoreRound<'s>>> {
+        Ok(
+            match self
+                .start_read_ranges(
+                    path,
+                    e_tag,
+                    size,
+                    std::slice::from_ref(&range),
+                    intent,
+                    reads,
+                )
+                .await?
+            {
+                Ok(round) => Ok(round),
+                Err(ReadFallback::Bypass(_)) => Err(ReadFallback::Bypass(range)),
+                Err(ReadFallback::Uncacheable) => Err(ReadFallback::Uncacheable),
+            },
+        )
+    }
+
+    pub(super) async fn start_read_ranges<'s>(
+        &'s self,
+        path: &'s [u8],
+        e_tag: &'s str,
+        size: u64,
+        ranges: &[Range<u64>],
+        intent: Option<ReadIntent>,
+        reads: &'s dyn ReadPolicy,
+    ) -> Result<ReadStart<StoreRound<'s>, ReadSpans>> {
         match self {
-            Self::InProcess(store) => store.start_read(path, e_tag, size, range, intent, reads),
+            Self::InProcess(store) => Ok(store
+                .start_read_ranges(path, e_tag, size, ranges, intent, reads)
+                .map(StoreRound::InProcess)),
             #[cfg(unix)]
             Self::Shared(store) => {
                 store
-                    .start_read(path, e_tag, size, range, intent, reads)
+                    .start_read_ranges(path, e_tag, size, ranges, intent, reads)
                     .await
             }
         }
@@ -256,6 +287,14 @@ pub(super) enum StoreOutput {
 }
 
 impl StoreOutput {
+    pub(super) fn into_ranges(self) -> Option<Vec<Bytes>> {
+        match self {
+            Self::InProcess(output) => output.into_ranges(),
+            #[cfg(unix)]
+            Self::Client(output) => output.into_ranges(),
+        }
+    }
+
     pub(super) fn into_bytes(self) -> Option<Bytes> {
         match self {
             Self::InProcess(output) => output.into_bytes(),

@@ -728,48 +728,64 @@ fn an_unpolled_read_cannot_overflow_a_client_outbox() {
 fn invalid_listed_read_confirms_canceled_open_before_owner_kill() {
     use SharedOperation::*;
 
-    TestSchedule::once(|| {
-        let settings = SharedSettings::new(2)
-            .with_tiers(4, 4)
-            .on_disk()
-            .congested_ipc();
-        let mut run = ScenarioRun::start(&settings);
-        let path = Remote::path(0);
-        let write = |size| WriteBehind {
-            file: 0,
-            size: Some(size),
-        };
-        run.apply(1, &write(64));
-        run.apply(
-            2,
-            &Read {
-                process: 0,
-                read: ScenarioRead::new(0, None),
-            },
-        );
-        let old = block_on(run.process_store(1).head(&path)).unwrap();
-        assert_eq!(run.known_size(0, 0), Some(64));
-        run.apply(3, &write(128));
-        let new = block_on(run.process_store(1).head(&path)).unwrap();
+    for batch in [None, Some(vec![]), Some(vec![0..1, 128..129])] {
+        TestSchedule::once(move || {
+            let settings = SharedSettings::new(2)
+                .with_tiers(4, 4)
+                .on_disk()
+                .congested_ipc();
+            let mut run = ScenarioRun::start(&settings);
+            let path = Remote::path(0);
+            let write = |size| WriteBehind {
+                file: 0,
+                size: Some(size),
+            };
+            run.apply(1, &write(64));
+            run.apply(
+                2,
+                &Read {
+                    process: 0,
+                    read: ScenarioRead::new(0, None),
+                },
+            );
+            let old = block_on(run.process_store(1).head(&path)).unwrap();
+            assert_eq!(run.known_size(0, 0), Some(64));
+            run.apply(3, &write(128));
+            let new = block_on(run.process_store(1).head(&path)).unwrap();
 
-        let client = run.process_cache(1);
-        assert!(run.cancel(1, client.open(&path), 1).is_none());
-        assert_eq!(client.verified_file(&path).unwrap().meta(), &new);
-        assert_eq!(client.unconfirmed_client_retirements(), 1);
-        let error = block_on(client.open_listed(new).read(128..129, None)).unwrap_err();
-        assert_eq!(Answer::classify_error(&error), Answer::InvalidRange);
-        assert_eq!(client.unconfirmed_client_retirements(), 0);
+            let client = run.process_cache(1);
+            assert!(run.cancel(1, client.open(&path), 1).is_none());
+            assert_eq!(client.verified_file(&path).unwrap().meta(), &new);
+            assert_eq!(client.unconfirmed_client_retirements(), 1);
+            let handle = client.open_listed(new);
+            match &batch {
+                Some(spans) if spans.is_empty() => assert!(
+                    block_on(handle.read_ranges(spans, None))
+                        .unwrap()
+                        .is_empty()
+                ),
+                _ => {
+                    let error = match &batch {
+                        Some(spans) => block_on(handle.read_ranges(spans, None)).unwrap_err(),
+                        None => block_on(handle.read(128..129, None)).unwrap_err(),
+                    };
+                    assert_eq!(Answer::classify_error(&error), Answer::InvalidRange);
+                }
+            }
+            drop(handle);
+            assert_eq!(client.unconfirmed_client_retirements(), 0);
 
-        run.apply(4, &Kill { process: 0 });
-        assert_eq!(run.known_size(1, 0), None);
-        assert!(client.cache_store().local_cache().is_some());
-        assert!(matches!(
-            block_on(client.open_listed(old).read(0..64, None)),
-            Err(object_store::Error::Precondition { .. })
-        ));
-        drop(client);
-        run.finish(5);
-    });
+            run.apply(4, &Kill { process: 0 });
+            assert_eq!(run.known_size(1, 0), None);
+            assert!(client.cache_store().local_cache().is_some());
+            assert!(matches!(
+                block_on(client.open_listed(old).read(0..64, None)),
+                Err(object_store::Error::Precondition { .. })
+            ));
+            drop(client);
+            run.finish(5);
+        });
+    }
 }
 
 #[test]

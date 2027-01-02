@@ -53,6 +53,21 @@ impl SpanName {
         self.len
     }
 
+    /// Each output starts on the next page after its predecessor.
+    pub(in crate::cache::cache_stores::shared) fn take_output(
+        &mut self,
+        asked: &Range<u64>,
+    ) -> Result<Self> {
+        let len = ReadOutput::padded_len(asked)?;
+        let part = Self::new(self.offset, len);
+        self.offset = self
+            .offset
+            .checked_add(len)
+            .ok_or(Error::RangeOutOfBounds)?;
+        self.len = self.len.checked_sub(len).ok_or(Error::RangeOutOfBounds)?;
+        Ok(part)
+    }
+
     pub(in crate::cache::cache_stores::shared) fn overlaps(self, other: Self) -> bool {
         let end = |span: Self| span.offset.saturating_add(span.len);
         self.len > 0 && other.len > 0 && self.offset < end(other) && other.offset < end(self)
@@ -247,6 +262,10 @@ impl ClientRegion {
 }
 
 impl ClientRegion {
+    pub(in crate::cache::cache_stores::shared) fn zero_copy_min_bytes(&self) -> usize {
+        self.zero_copy_min_bytes
+    }
+
     /// Pages take memory only once touched.
     pub(in crate::cache::cache_stores::shared) const BYTES: u64 = 1 << 30;
 
@@ -540,32 +559,50 @@ impl RegionSpan {
         Arc::new(self).into_shared_bytes(within)
     }
 
+    pub(in crate::cache::cache_stores::shared) fn copy_below(&self) -> usize {
+        if self.region.free_pages.load(Ordering::Relaxed) >= self.region.reserve_pages {
+            self.region.zero_copy_min_bytes
+        } else {
+            usize::MAX
+        }
+    }
+
+    #[cfg(all(test, not(feature = "shuttle")))]
+    fn into_output_bytes(self: Arc<Self>, asked: Range<u64>) -> Option<Bytes> {
+        let min = self.copy_below();
+        let name = self.name();
+        self.output_bytes(name, asked, min)
+    }
+
     #[expect(
         clippy::cast_possible_truncation,
         reason = "The mapping bounds each span and its offsets."
     )]
-    pub(in crate::cache::cache_stores::shared) fn into_output_bytes(
+    pub(in crate::cache::cache_stores::shared) fn output_bytes(
         self: Arc<Self>,
+        part: SpanName,
         asked: Range<u64>,
+        copy_below: usize,
     ) -> Option<Bytes> {
         let at = (asked.start % PAGE_SIZE_U64) as usize;
         let len = usize::try_from(asked.end.checked_sub(asked.start)?).ok()?;
         let within = at..at.checked_add(len)?;
-        if within.end > self.name().len() as usize {
+        let base = usize::try_from(part.offset.checked_sub(self.name().offset)?).ok()?;
+        if within.end > part.len() as usize
+            || base.checked_add(part.len() as usize)? > self.name().len() as usize
+        {
             return None;
         }
         if len == 0 {
             return Some(Bytes::new());
         }
-        if len >= self.region.zero_copy_min_bytes
-            && self.region.free_pages.load(Ordering::Relaxed) >= self.region.reserve_pages
-        {
-            return Some(self.into_shared_bytes(within));
+        if len >= copy_below {
+            return Some(self.into_shared_bytes(base + at..base + within.end));
         }
         let Ok(mut out) = ReadOutput::new(asked.clone()) else {
-            return Some(self.into_shared_bytes(within));
+            return Some(self.into_shared_bytes(base + at..base + within.end));
         };
-        let start = self.region.mapping.at(self.name())?;
+        let start = self.region.mapping.at(part)?;
         let page = asked.start - at as u64;
         let (mut buf, fill) = out
             .lend(page..page + ReadOutput::padded_len(&asked).ok()?)

@@ -21,6 +21,48 @@ impl FuzzedFrame {
         }
     }
 
+    /// Raw bytes rarely contain a valid path, tag and span count together.
+    /// Check the packed request and the fixed-size reply.
+    fn check_spans(&self) {
+        let spans: Vec<_> = self
+            .body
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .take(16)
+            .enumerate()
+            .map(|(index, pair)| {
+                let start = index as u64 * 8192 + u64::from(pair[0]);
+                start..start + 1 + u64::from(pair[1])
+            })
+            .collect();
+        if spans.is_empty() {
+            return;
+        }
+        let size = 16 * 8192;
+        let len = spans.len() as u64 * crate::PAGE_SIZE_U64;
+        let start = ClientFrame::StartRead {
+            call: 1,
+            read: 2,
+            path: Bytes::from_static(b"p"),
+            e_tag: "v".into(),
+            size,
+            spans,
+            intent: None,
+            output: Some(super::SpanName::new(4096, len)),
+        };
+        let served = OwnerFrame::ServedInSpan { call: 3 };
+        assert_eq!(served.encode().len(), 17);
+        assert_eq!(
+            ClientFrame::decode(Bytes::from(start.encode()).slice(8..)).ok(),
+            Some(start)
+        );
+        assert_eq!(
+            OwnerFrame::decode(Bytes::from(served.encode()).slice(8..)).ok(),
+            Some(served)
+        );
+    }
+
     fn check_stream(bytes: &[u8]) {
         // A raw prefix tests truncated or oversize frames. A framed input also
         // exercises the successful path when the body is arbitrary.
@@ -57,6 +99,7 @@ impl FuzzedFrame {
     }
 
     pub fn check_as_client_frame(&self) {
+        self.check_spans();
         if let Ok(frame) = ClientFrame::decode(self.body.clone()) {
             self.assert_encoded(&frame.encode(), &frame);
         }

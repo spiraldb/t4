@@ -33,6 +33,7 @@ pub use scenarios::ByteScript;
 pub use scenarios::CacheFileNames;
 pub use scenarios::Op;
 pub use scenarios::PolicyChoice;
+pub use scenarios::ReadSurface;
 pub use scenarios::ReadsChoice;
 pub use scenarios::Scenario;
 pub use scenarios::TierConfig;

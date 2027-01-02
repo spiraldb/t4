@@ -1250,7 +1250,7 @@ fn receipt_binding_rejects_stale_connections_disconnects_and_confirms_every_star
                         read,
                         (b"obj", "v1"),
                         64,
-                        &(0..64),
+                        std::slice::from_ref(&(0..64)),
                         None,
                         output,
                     )

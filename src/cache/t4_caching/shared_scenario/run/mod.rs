@@ -1173,8 +1173,17 @@ impl ScenarioRun<'_> {
             // need not flush a different path's outstanding requests.
             let size = expected.size;
             let handle = cache.open_listed(expected.clone());
-            let error = block_on(handle.read(size..size + 1, None)).unwrap_err();
-            assert_eq!(Answer::classify_error(&error), Answer::InvalidRange);
+            match step % 3 {
+                0 => assert!(block_on(handle.read_ranges(&[], None)).unwrap().is_empty()),
+                kind => {
+                    let error = if kind == 1 {
+                        block_on(handle.read_ranges(&[0..1, size..u64::MAX], None)).unwrap_err()
+                    } else {
+                        block_on(handle.read(size..size + 1, None)).unwrap_err()
+                    };
+                    assert_eq!(Answer::classify_error(&error), Answer::InvalidRange);
+                }
+            }
             let proc = self.process(slot).unwrap();
             if proc.connected() {
                 assert_eq!(proc.unconfirmed(), 0);

@@ -208,7 +208,7 @@ fn tiny_staged_pieces_preserve_sibling_reads_while_disk_landing_stalls() {
                     path,
                     "v1",
                     size,
-                    0..size,
+                    std::slice::from_ref(&(0..size)),
                     None,
                     &policy,
                 ))
@@ -296,7 +296,7 @@ fn a_shared_claim_outlives_the_waiting_clients_call_timeout() {
         b"a",
         "v1",
         1,
-        0..1,
+        std::slice::from_ref(&(0..1)),
         None,
         &policy,
     ))

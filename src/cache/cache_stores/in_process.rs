@@ -10,7 +10,6 @@ use std::time::Duration;
 use super::ReadFallback;
 use super::ReadStart;
 use super::RoundEnd;
-use super::StoreRound;
 use crate::cache::Sleep;
 use crate::cache::policy::ClockPolicy;
 use crate::cache::policy::PlacementPolicy;
@@ -338,31 +337,6 @@ impl InProcessCacheStore {
             intent,
         ))
     }
-
-    pub(super) fn start_read<'s>(
-        &'s self,
-        path: &'s [u8],
-        e_tag: &'s str,
-        size: u64,
-        range: Range<u64>,
-        intent: Option<ReadIntent>,
-        reads: &'s dyn ReadPolicy,
-    ) -> Result<ReadStart<StoreRound<'s>>> {
-        Ok(
-            match self.start_read_ranges(
-                path,
-                e_tag,
-                size,
-                std::slice::from_ref(&range),
-                intent,
-                reads,
-            ) {
-                Ok(round) => Ok(StoreRound::InProcess(round)),
-                Err(ReadFallback::Bypass(_)) => Err(ReadFallback::Bypass(range)),
-                Err(ReadFallback::Uncacheable) => Err(ReadFallback::Uncacheable),
-            },
-        )
-    }
 }
 
 /// The owner serves a client's read through it as well, with the client's plan.
@@ -407,11 +381,12 @@ impl<'s> InProcessRound<'s> {
         reads: &'s dyn ReadPolicy,
         file: CacheableFile<'s>,
         provisional: Option<Arc<ProvisionalRead>>,
-        range: Range<u64>,
+        ranges: ReadSpans,
         intent: Option<ReadIntent>,
-        output: impl FnOnce(Range<u64>) -> Result<ReadOutput>,
+        output: impl FnMut(Range<u64>) -> Result<ReadOutput>,
     ) -> Result<Self> {
-        let (read, work) = cache.start_read_into(&file, range.clone(), intent, reads, output)?;
+        let range = ranges.summary();
+        let (read, work) = cache.start_read_ranges_into(&file, ranges, intent, reads, output)?;
         Ok(Self {
             cache,
             sleep: None,
@@ -661,7 +636,7 @@ mod tests {
             let RoundEnd::Retry(next) = block_on(FetchingRound(round).ended()).unwrap() else {
                 panic!("both abandoned blocks need a retry");
             };
-            let planned = block_on(super::StoreRound::InProcess(next).plan_gets()).unwrap();
+            let planned = block_on(super::super::StoreRound::InProcess(next).plan_gets()).unwrap();
             let ranges: Vec<_> = planned.fetches.iter().map(|fetch| fetch.range()).collect();
             assert_eq!(ranges, [0..MIB, size - MIB..size]);
             for mut fetch in planned.fetches {

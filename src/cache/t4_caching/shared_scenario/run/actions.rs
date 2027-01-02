@@ -70,7 +70,10 @@ impl ScenarioRun<'_> {
         let connected = proc_snapshot.connected();
         let closed_client = proc_snapshot.is_closed_client();
         let through = if spawn { usize::MAX } else { step };
-        if let SpawnAction::GetRanges { file, gap } = &action {
+        if let SpawnAction::GetRanges { file, gap, .. } = &action {
+            // A spawned read can see its first strong write before Join.
+            // The fetch oracle counts only unique, single-write content.
+            let tagged = spawn || self.model.tagged_step(file % Model::FILES).is_some();
             let mut span = |range| {
                 self.note_fetch(
                     slot,
@@ -80,7 +83,9 @@ impl ScenarioRun<'_> {
                     through,
                 );
             };
-            if gap.saturating_sub(1) > object_store::OBJECT_STORE_COALESCE_DEFAULT {
+            if (tagged && *gap >= 2 * crate::PAGE_SIZE_U64)
+                || gap.saturating_sub(1) > object_store::OBJECT_STORE_COALESCE_DEFAULT
+            {
                 span(0..1);
                 span(*gap..gap + 1);
             } else {

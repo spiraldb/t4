@@ -422,7 +422,7 @@ fn shared_owner_and_client_match_the_reference_model() {
             put(),
             script::Op::Store(Op::PutMultipart {
                 file,
-                size: FileSize::new(PAGE_SIZE + 1),
+                size: FileSize::new(2 * t4_models::BLOCK_SIZE + 1),
             }),
             script::Op::Invalidate { file },
             put(),
@@ -1011,4 +1011,60 @@ fn shared_open_accepts_cached_time_after_an_identical_overwrite() {
             memory_blocks,
         ));
     }
+}
+
+#[test]
+fn sparse_handle_batches_match_the_reference_version() {
+    use t4_models::BLOCK_SIZE;
+    use t4_models::FileName;
+    use t4_models::FileSize;
+
+    arbtest(|u| {
+        let scenario = Scenario::arbitrary_bounded(u, 1, 0, true)?;
+        let file = FileName::new(0);
+        let size = 2 * BLOCK_SIZE + u.int_in_range(1..=8192)?;
+        let short = u.int_in_range(8192..=BLOCK_SIZE - 1)?;
+        let long = u.int_in_range(BLOCK_SIZE + 4096..=size - 1)?;
+        let memory = if cfg!(unix) && !scenario.config().is_memory_only() && u.arbitrary()? {
+            0
+        } else {
+            scenario.config().memory_blocks()
+        };
+        let identity = *u.choose(&WriteIdentity::ALL)?;
+        let mut harness = EquivalenceHarness::<ActiveInspector>::with_memory(
+            &scenario,
+            vec![identity],
+            memory,
+            None,
+        );
+        block_on(async {
+            harness
+                .apply(
+                    0,
+                    &Op::Put {
+                        file,
+                        size: FileSize::new(size),
+                    },
+                )
+                .await;
+            for (step, spans) in [
+                vec![],
+                vec![long..u64::MAX, 0..19, short..short + 1, 8..20, 0..19],
+                vec![0..1, 4..4],
+                vec![0..1, size..1],
+                vec![0..1, size..u64::MAX],
+                vec![u64::MAX..u64::MAX, 0..7],
+            ]
+            .iter()
+            .enumerate()
+            {
+                harness.check_range_surfaces(file, spans, step).await;
+            }
+        });
+        Ok(())
+    })
+    .budget_ms(PropertyBudget::ms(250))
+    .size_min(128)
+    .size_max(512)
+    .run();
 }

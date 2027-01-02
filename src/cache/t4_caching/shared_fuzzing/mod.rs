@@ -96,8 +96,12 @@ impl FuzzedSession {
             transport = transport.coalescing_frames();
         }
         let file_system = FileSystem::default();
-        let owner = Self::cache(&file_system, &files, &transport).expect("the owner");
-        let reader = Self::cache(&file_system, &files, &transport).expect("a client of the owner");
+        let owner = self
+            .cache(&file_system, &files, &transport)
+            .expect("the owner");
+        let reader = self
+            .cache(&file_system, &files, &transport)
+            .expect("a client of the owner");
         let reading = {
             let (files, reads) = (Arc::clone(&files), self.reads.clone());
             thread::spawn(move || {
@@ -134,11 +138,13 @@ impl FuzzedSession {
     }
 
     fn cache(
+        &self,
         file_system: &FileSystem,
         files: &SharedFiles,
         transport: &TestTransport,
     ) -> crate::Result<T4Caching> {
         T4Caching::builder(files.store())
+            .with_bypass_below(if self.seed & 1 == 0 { 0 } else { 65536 })
             .with_memory_capacity(2 * BLOCK_SIZE_U64)
             .with_disk_file(MisbehavingClient::CACHE_FILE, 3 * BLOCK_SIZE_U64)
             .with_log_file(Self::LOG_FILE)
@@ -149,7 +155,14 @@ impl FuzzedSession {
     }
 
     fn assert_reads(files: &SharedFiles, cache: &T4Caching, meta: &ObjectMeta, range: Range<u64>) {
-        let read = block_on(cache.open_listed(meta.clone()).read(range.clone(), None));
+        let handle = cache.open_listed(meta.clone());
+        let ranges = [meta.size - 1..meta.size, range.clone(), 0..1];
+        let parts = block_on(handle.read_ranges(&ranges, None)).expect("valid ranges");
+        assert_eq!(parts.len(), ranges.len());
+        for (part, span) in parts.iter().zip(ranges) {
+            assert!(files.hold(meta, span, part));
+        }
+        let read = block_on(handle.read(range.clone(), None));
         match read {
             Ok(bytes) => assert!(
                 files.hold(meta, range.clone(), &bytes),

@@ -22,6 +22,7 @@ pub(super) use frames::FrameReader;
 #[cfg(feature = "__fuzz")]
 pub use frames::FuzzedFrame;
 pub(super) use frames::MAX_OPEN_READS;
+#[cfg(all(test, feature = "object-store"))]
 pub(super) use frames::MOST_READ_BYTES;
 pub(super) use frames::NextStep;
 pub(super) use frames::OwnedPathRetirement;

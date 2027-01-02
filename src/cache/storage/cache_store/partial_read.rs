@@ -141,15 +141,6 @@ impl PartialRead {
     }
 
     #[cfg(unix)]
-    pub(super) fn into_output(version: FileVersion, output: ReadOutput) -> Self {
-        Self::new(
-            version,
-            ReadSpans::Single(ReadDestination::Output(output)),
-            0,
-        )
-    }
-
-    #[cfg(unix)]
     pub(super) fn supply_outputs(
         &mut self,
         mut output: impl FnMut(Range<u64>) -> Result<ReadOutput>,
@@ -322,7 +313,7 @@ impl PartialRead {
             .collect()
     }
 
-    #[cfg(any(unix, all(test, feature = "shuttle")))]
+    #[cfg(all(test, feature = "shuttle"))]
     pub(in crate::cache) fn bytes(&self) -> Range<u64> {
         let spans = self.destinations.spans();
         match (spans.first(), spans.last()) {
@@ -373,7 +364,6 @@ impl PartialRead {
         destination.into_bytes()
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(in crate::cache) fn into_ranges(self) -> Option<Vec<Bytes>> {
         self.destinations
             .try_map(|destination| {
@@ -389,6 +379,28 @@ impl PartialRead {
             })
             .ok()
             .map(ReadSpans::into_ranges)
+    }
+
+    /// The owner sends only the canonical bytes, without page margins or gap bytes.
+    #[cfg(unix)]
+    pub(in crate::cache) fn into_packed(self) -> Option<Vec<u8>> {
+        let len = self
+            .destinations
+            .spans()
+            .iter()
+            .try_fold(0u64, |total, span| {
+                let asked = span.asked();
+                total.checked_add(asked.end - asked.start)
+            })?;
+        let ReadSpans::Batch { spans, .. } = self.destinations else {
+            return None;
+        };
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(usize::try_from(len).ok()?).ok()?;
+        for span in spans {
+            bytes.extend_from_slice(&span.into_bytes()?);
+        }
+        Some(bytes)
     }
 
     #[cfg(unix)]

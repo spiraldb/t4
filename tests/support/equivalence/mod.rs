@@ -57,6 +57,7 @@ use t4_models::PageAlignment;
 use t4_models::PolicyChoice;
 use t4_models::ReadOutcome;
 use t4_models::ReadRequest;
+use t4_models::ReadSurface;
 use t4_models::ReadsChoice;
 use t4_models::ReferenceStore;
 use t4_models::Scenario;
@@ -480,6 +481,9 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
                         assert_eq!(cache.known_size(&path).await, Some(size));
                     }
                 }
+                harness
+                    .check_shared_batches(file, version.size(), step)
+                    .await;
                 // A full If-Match GET can warm the block before the small read.
                 harness
                     .conditional(file, &ByteRange::Full, false, true, false)
@@ -488,8 +492,25 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
             harness.check_short_reads(&roles[0], op);
         }
         check_counters();
-        roles[1].shutdown().await.unwrap();
-        roles[0].shutdown().await.unwrap();
+        let [owner, survivor] = roles;
+        harness.cache = Some(survivor.clone());
+        owner.shutdown().await.unwrap();
+        drop(owner);
+        let path = StoreAdapter::path(FileName::new(0));
+        for _ in 0..2 {
+            survivor.known_size(&path).await;
+        }
+        assert_eq!(survivor.stats().mode(), t4::CacheMode::SharedOwner);
+        let live = harness
+            .model
+            .files()
+            .find_map(|(file, state)| state.current().map(|v| (file, v)));
+        if let Some((file, version)) = live {
+            harness
+                .check_shared_batches(file, version.size(), operations.len())
+                .await;
+        }
+        survivor.shutdown().await.unwrap();
     }
 
     /// Each block a build after a kill now would serve from disk is the block's own.
@@ -567,11 +588,76 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
         self.short_reads.clear();
     }
 
+    #[cfg(all(test, unix))]
+    async fn check_shared_batches(&mut self, file: FileName, size: u64, step: usize) {
+        let tail = size.saturating_sub(13)..u64::MAX;
+        let middle = (BLOCK_SIZE / 2).min(size.saturating_sub(1));
+        for spans in [
+            vec![],
+            vec![tail.clone(), 0..9, 1..7, middle..middle + 1, tail],
+            vec![0..9, size..u64::MAX],
+            vec![0..9, 4..4],
+            vec![0..9, u64::MAX..size],
+        ] {
+            self.check_range_surfaces(file, &spans, step).await;
+        }
+    }
+
+    /// These probes use a stationary version after a local write.
+    #[cfg(test)]
+    pub(super) async fn check_range_surfaces(
+        &mut self,
+        file: FileName,
+        spans: &[Range<u64>],
+        step: usize,
+    ) {
+        let path = StoreAdapter::path(file);
+        let version = self.model.file(file).current().unwrap();
+        let expected: Option<Vec<_>> = spans
+            .iter()
+            .map(|r| ByteRange::Bounded(r.clone()).resolve(version.size()))
+            .collect();
+        let opened = self.cache().open(&path).await.unwrap();
+        let listed = self
+            .cache()
+            .open_listed(self.store.head(&path).await.unwrap());
+        let intent = PathReadResult::intent(step);
+        for result in [
+            opened.read_ranges(spans, intent).await,
+            listed.read_ranges(spans, intent).await,
+            self.cache().get_ranges(&path, spans).await,
+        ] {
+            if let Some(expected) = &expected {
+                let parts = result.unwrap();
+                assert_eq!(parts.len(), expected.len());
+                for (part, range) in parts.iter().zip(expected) {
+                    PageAlignment::assert_offset(part, range.start, "range batch");
+                    assert_same_bytes(part, &version.bytes(range.clone()));
+                    self.retain_short(part);
+                }
+            } else {
+                assert_eq!(
+                    store_error_kind!(&result.unwrap_err()),
+                    StoreErrorKind::InvalidRange
+                );
+            }
+        }
+    }
+
     async fn check_ranges(&mut self, file: FileName, spans: &[Range<u64>]) {
         let answer = self
             .cache()
             .get_ranges(&StoreAdapter::path(file), spans)
             .await;
+        self.check_range_answer(file, spans, answer);
+    }
+
+    fn check_range_answer(
+        &mut self,
+        file: FileName,
+        spans: &[Range<u64>],
+        answer: object_store::Result<Vec<Bytes>>,
+    ) {
         if spans.is_empty() {
             assert!(answer.unwrap().is_empty());
             return;
@@ -1116,6 +1202,8 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
                     // Keep every planned block inside the real file. Otherwise a widened
                     // GET can start past EOF and fail before the store returns metadata.
                     meta.size = if meta.size == 1 { 2 } else { meta.size - 1 };
+                } else if kind.weak() {
+                    meta.e_tag = Some("W/\"listed\"".into());
                 } else if kind.untagged() {
                     meta.e_tag = None;
                 }
@@ -1126,22 +1214,12 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
                 assert_eq!(handle.meta().size, meta.size);
                 let span = 0..PAGE_SIZE;
                 let hit = handle.try_read_memory(span.clone());
-                let outcome = match handle.read(span.clone(), None).await {
-                    Ok(bytes) => {
-                        self.retain_short(&bytes);
-                        PageAlignment::assert_offset(&bytes, span.start, "listed handle");
-                        ReadOutcome::Bytes {
-                            range: 0..bytes.len() as u64,
-                            bytes,
-                        }
-                    }
-                    Err(err) => store_error_kind!(&err).into(),
-                };
-                if meta
-                    .e_tag
-                    .as_deref()
-                    .is_none_or(|tag| tag.starts_with("W/"))
-                {
+                let result = self.handle_batch(file, &handle, span.clone(), step).await;
+                let outcome = Self::handle_outcome(result, span.start);
+                if let ReadOutcome::Bytes { bytes, .. } = &outcome {
+                    self.retain_short(bytes);
+                }
+                if Self::strong_tag(&handle).is_none() {
                     assert!(hit.is_none());
                     assert!(
                         self.model
@@ -1202,7 +1280,61 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
                 self.check_answer(read, &result);
                 self.retire_after_read(read, &result);
             }
-            Op::GiveUp { read, polls } => {
+            Op::GiveUp {
+                read,
+                polls,
+                surface,
+            } if *surface != ReadSurface::Single => {
+                let file = read.file();
+                let path = StoreAdapter::path(file);
+                let span = match read.range() {
+                    ByteRange::Bounded(range) => range.clone(),
+                    _ => 2 * PAGE_SIZE..2 * PAGE_SIZE + 1,
+                };
+                if *surface == ReadSurface::Ranges {
+                    let spans = [span, 0..1];
+                    let future = self.cache().get_ranges(&path, &spans);
+                    if let Some(answer) = Self::poll_budget(future, *polls) {
+                        self.check_range_answer(file, &spans, answer);
+                    } else {
+                        self.model.mark_observed(file);
+                    }
+                } else {
+                    let handle = match self.cache().open(&path).await {
+                        Ok(handle) => handle,
+                        Err(error) => {
+                            assert!(matches!(error, object_store::Error::NotFound { .. }));
+                            assert!(self.model.allows_head_size(file, None));
+                            self.model.observe_not_found(file);
+                            return;
+                        }
+                    };
+                    self.observe_open(file, handle.meta());
+                    let future = self.handle_batch(file, &handle, span.clone(), step);
+                    if let Some(answer) = Self::poll_budget(future, *polls) {
+                        let outcome = Self::handle_outcome(answer, span.start);
+                        if let Some(tag) = Self::strong_tag(&handle) {
+                            assert!(self.model.allows_pinned_read(
+                                file,
+                                tag,
+                                &ByteRange::Bounded(span),
+                                &outcome
+                            ));
+                            self.model.observe_pinned_error(file, tag, &outcome);
+                        } else {
+                            assert!(self.model.allows_unpinned_read(
+                                file,
+                                handle.meta().size,
+                                span,
+                                &outcome
+                            ));
+                        }
+                    } else {
+                        self.model.mark_observed(file);
+                    }
+                }
+            }
+            Op::GiveUp { read, polls, .. } => {
                 let completed =
                     Self::poll_budget(PathReadResult::read(read, self.cache(), step), *polls);
                 if let Some(result) = completed {
@@ -1305,9 +1437,73 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
         }
     }
 
-    /// Opens handles via `T4Caching::open` and `T4Caching::open_listed` and exercises
-    /// `FileHandle::read` and `FileHandle::try_read_memory` on both newly opened and
-    /// previously retained handles.
+    fn strong_tag(handle: &FileHandle) -> Option<&str> {
+        handle
+            .meta()
+            .e_tag
+            .as_deref()
+            .filter(|tag| !tag.starts_with("W/"))
+    }
+
+    fn handle_outcome(result: object_store::Result<Bytes>, start: u64) -> ReadOutcome<Bytes> {
+        match result {
+            Ok(bytes) => {
+                PageAlignment::assert_offset(&bytes, start, "handle read");
+                ReadOutcome::Bytes {
+                    range: start..start + bytes.len() as u64,
+                    bytes,
+                }
+            }
+            Err(error) => store_error_kind!(&error).into(),
+        }
+    }
+
+    async fn handle_batch(
+        &self,
+        file: FileName,
+        handle: &FileHandle,
+        probe: Range<u64>,
+        step: usize,
+    ) -> object_store::Result<Bytes> {
+        // A weak handle can outlive a truncate. Keep its error attributable to the probe.
+        let tag = Self::strong_tag(handle);
+        let last = handle.meta().size.saturating_sub(1);
+        let other = if tag.is_some()
+            || self
+                .model
+                .file(file)
+                .current()
+                .is_some_and(|current| current.size() > last)
+        {
+            last..last + 1
+        } else {
+            probe.clone()
+        };
+        let spans = [probe.clone(), other.clone(), probe];
+        let parts = handle
+            .read_ranges(&spans, PathReadResult::intent(step))
+            .await?;
+        assert_eq!(parts.len(), 3);
+        assert_eq!(parts[0], parts[2]);
+        for (part, span) in parts.iter().zip(&spans) {
+            PageAlignment::assert_offset(part, span.start, "handle batch");
+        }
+        let answer = Self::handle_outcome(Ok(parts[1].clone()), other.start);
+        if let Some(tag) = tag {
+            assert!(
+                self.model
+                    .allows_pinned_read(file, tag, &ByteRange::Bounded(other), &answer)
+            );
+        } else {
+            assert!(
+                self.model
+                    .allows_unpinned_read(file, handle.meta().size, other, &answer)
+            );
+        }
+        Ok(parts[0].clone())
+    }
+
+    /// Check fresh and retained handles against each pinned version.
     #[expect(
         clippy::cognitive_complexity,
         reason = "The assertions follow one scenario in execution order."
@@ -1377,12 +1573,7 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
 
         for pinned in &self.pinned {
             let mem_hit = pinned.handle.try_read_memory(probe_range.clone());
-            let tag = pinned
-                .handle
-                .meta()
-                .e_tag
-                .as_deref()
-                .filter(|tag| !tag.starts_with("W/"));
+            let tag = Self::strong_tag(&pinned.handle);
             if let Some(tag) = tag {
                 assert!(
                     self.model.allows_pinned_memory_hit(
@@ -1405,21 +1596,16 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
             } else {
                 assert!(mem_hit.is_none());
             }
-            let outcome = match pinned
-                .handle
-                .read(probe_range.clone(), PathReadResult::intent(step))
-                .await
-            {
-                Ok(bytes) => {
-                    PageAlignment::assert_offset(&bytes, probe_range.start, "FileHandle::read");
-                    let resolved = probe_range.start..probe_range.start + bytes.len() as u64;
-                    ReadOutcome::Bytes {
-                        range: resolved,
-                        bytes,
-                    }
-                }
-                Err(error) => store_error_kind!(&error).into(),
+            let result = if step.is_multiple_of(2) {
+                self.handle_batch(pinned.file, &pinned.handle, probe_range.clone(), step)
+                    .await
+            } else {
+                pinned
+                    .handle
+                    .read(probe_range.clone(), PathReadResult::intent(step))
+                    .await
             };
+            let outcome = Self::handle_outcome(result, probe_range.start);
             if let ReadOutcome::Bytes { bytes, .. } = &outcome
                 && bytes.len() < self.config.zero_copy_min_bytes()
             {

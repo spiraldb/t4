@@ -6,6 +6,17 @@ use super::*;
 use crate::cache::policy::IoPhase;
 
 #[test]
+fn read_ranges_future_stays_small() {
+    let cache = TestStorage::versioned_table().builder().build().unwrap();
+    let file = cache.open("file", "v1", 4);
+    let size = size_of_val(&file.read_ranges(&[0..1, 2..3], None));
+    assert!(
+        size <= 128,
+        "RemoteFile::read_ranges future occupies {size} bytes"
+    );
+}
+
+#[test]
 fn immutable_and_versioned_reads_use_distinct_keys() {
     let source = TestStorage::versioned_table();
     let builder = source.builder();

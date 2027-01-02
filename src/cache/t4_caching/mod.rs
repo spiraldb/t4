@@ -24,10 +24,13 @@ use super::Sleep;
 use super::cache_stores::CacheStore;
 use super::cache_stores::InProcessCacheStore;
 use super::cache_stores::PlacementMaker;
+use super::cache_stores::ReadFallback;
 use super::cache_stores::RoundEnd;
 use super::cache_stores::RoundFetches;
 #[cfg(unix)]
 use super::cache_stores::SharedCacheStore;
+use super::cache_stores::StoreOutput;
+use super::cache_stores::StoreRound;
 use super::cache_stores::TierSettings;
 use super::network::Network;
 use super::network::RangeReader;
@@ -44,6 +47,7 @@ use super::policy::TierSizes;
 use super::storage::CacheFiles;
 use super::storage::DiskFile;
 use super::storage::ObjectCache;
+use super::storage::ReadSpans;
 #[cfg(all(unix, feature = "shuttle", any(test, t4_simulated)))]
 use crate::cache::cache_stores::TestTransport;
 use crate::io::file_system::FileSystem;
@@ -58,14 +62,13 @@ struct Cache {
     cache_store: Arc<CacheStore>,
     network: Network,
     reads: Arc<dyn ReadPolicy>,
+    zero_copy_min_bytes: usize,
 }
 
 struct CacheResources {
     cache: Cache,
     #[cfg(feature = "object-store")]
     known_files_capacity: NonZeroUsize,
-    #[cfg(feature = "object-store")]
-    zero_copy_min_bytes: usize,
     #[cfg(feature = "object-store")]
     write_through_limit: u64,
 }
@@ -195,15 +198,14 @@ impl<T> CacheBuilder<T> {
     /// Copies results shorter than `min_bytes` into a tight page-aligned buffer.
     /// Larger results can return a zero-copy slice of a 1 MiB memory chunk or shared client span.
     ///
-    /// This threshold applies to shared client spans and single-block memory hits from these
-    /// methods:
+    /// The threshold applies to shared client spans and memory hits, including batches that span multiple blocks.
+    /// These methods apply the threshold.
     ///
-    /// - [`RemoteFile::try_read_memory`] and [`RemoteFile::read`]
-    /// - `FileHandle::try_read_memory` and `FileHandle::read`
+    /// - [`RemoteFile::try_read_memory`], [`RemoteFile::read`], and [`RemoteFile::read_ranges`]
+    /// - `FileHandle::try_read_memory`, `FileHandle::read`, and `FileHandle::read_ranges`
     /// - `T4Caching::get_range`, `ObjectStore::get_opts`, and `ObjectStore::get_ranges`
     ///
-    /// For coalesced ranges, `T4Caching::get_ranges` applies the threshold to each split
-    /// sub-slice shorter than `min_bytes` after it merges reads.
+    /// After a batch read merges ranges, the threshold applies to each result slice.
     /// If copy allocation fails, the result retains the original buffer.
     ///
     /// The copy uses only the 4 KiB pages that cover the result.
@@ -624,11 +626,10 @@ impl<T> CacheBuilder<T> {
                 cache_store: Arc::new(cache_store),
                 network,
                 reads,
+                zero_copy_min_bytes: self.zero_copy_min_bytes,
             },
             #[cfg(feature = "object-store")]
             known_files_capacity: tracked_paths_capacity,
-            #[cfg(feature = "object-store")]
-            zero_copy_min_bytes: self.zero_copy_min_bytes,
             #[cfg(feature = "object-store")]
             write_through_limit: self.write_through_limit.unwrap_or(0),
         }))
@@ -770,10 +771,6 @@ impl Cache {
         clippy::manual_async_fn,
         reason = "explicit + Send bound avoids rustc higher-ranked Send inference failure across ObjectRead<'a>"
     )]
-    #[expect(
-        clippy::expect_used,
-        reason = "The branch checks for exactly one fetch."
-    )]
     fn read_through_slow<'a, R: RangeReader>(
         &'a self,
         reader: &'a R,
@@ -784,66 +781,132 @@ impl Cache {
         intent: Option<ReadIntent>,
     ) -> impl Future<Output = Result<Option<Bytes>, R::Error>> + Send + 'a {
         async move {
-            use super::cache_stores::ReadFallback;
-
             let started = self
                 .cache_store
                 .start_read(path, e_tag, size, range, intent, &*self.reads)
                 .await;
-            let mut round = match started {
+            let round = match started {
                 Ok(Err(ReadFallback::Bypass(range))) => {
                     return self.fetch_direct(reader, range).await.map(Some);
                 }
                 Ok(Ok(round)) => round,
                 Ok(Err(ReadFallback::Uncacheable)) | Err(_) => return Ok(None),
             };
-            loop {
-                let Ok(RoundFetches { fetches, ended }) = round.plan_gets().await else {
-                    return Ok(None);
-                };
-                // The GETs are polled first, so they are sent before the tier work is waited on; each
-                // poll pass polls every remaining active fetch once so sibling invalidations in the
-                // same turn run before any fetch error short-circuits remaining stalled GETs.
-                let ended = match fetches.len() {
-                    0 => ended.await,
-                    1 => {
-                        let blocks = fetches.into_iter().next().expect("checked single fetch");
-                        let mut fetch = std::pin::pin!(self.network.fetch(reader, blocks));
-                        let mut done = false;
-                        Self::drive_round_fetches(ended, |cx| {
-                            if !done && let Poll::Ready(res) = fetch.as_mut().poll(cx) {
-                                res?;
-                                done = true;
-                            }
-                            Ok(done)
-                        })
-                        .await?
+            Ok(self
+                .drive_read(reader, round)
+                .await?
+                .and_then(StoreOutput::into_bytes))
+        }
+    }
+
+    /// A cold read uses the same rounds for a single span and a sparse batch.
+    #[cold]
+    fn read_ranges_miss<'a, R: RangeReader>(
+        &'a self,
+        reader: &'a R,
+        path: &'a [u8],
+        tag: Option<&'a str>,
+        size: u64,
+        ranges: &'a [Range<u64>],
+        intent: Option<ReadIntent>,
+    ) -> BoxFuture<'a, Result<Vec<Bytes>, R::Error>> {
+        Box::pin(async move {
+            let direct = if let Some(tag) = tag {
+                match self
+                    .cache_store
+                    .start_read_ranges(path, tag, size, ranges, intent, &*self.reads)
+                    .await
+                {
+                    Ok(Ok(round)) => {
+                        if let Some(bytes) = self
+                            .drive_read(reader, round)
+                            .await?
+                            .and_then(StoreOutput::into_ranges)
+                        {
+                            return Ok(bytes);
+                        }
+                        ReadSpans::new(size, ranges)
                     }
-                    _ => {
-                        let mut fetches: Vec<_> = fetches
-                            .into_iter()
-                            .map(|blocks| Box::pin(self.network.fetch(reader, blocks)))
-                            .collect();
-                        Self::drive_round_fetches(ended, |cx| {
-                            let mut first_err = None;
-                            fetches.retain_mut(|fetch| match fetch.as_mut().poll(cx) {
-                                Poll::Ready(Ok(())) => false,
-                                Poll::Ready(Err(err)) => {
-                                    first_err.get_or_insert(err);
-                                    false
-                                }
-                                Poll::Pending => true,
-                            });
-                            first_err.map_or(Ok(fetches.is_empty()), Err)
-                        })
-                        .await?
-                    }
-                };
-                match ended {
-                    Ok(RoundEnd::Retry(next)) => round = next,
-                    Ok(RoundEnd::Served(output)) => return Ok(output.into_bytes()),
-                    Err(_) => return Ok(None),
+                    Ok(Err(ReadFallback::Bypass(spans))) => spans,
+                    Ok(Err(ReadFallback::Uncacheable)) | Err(_) => ReadSpans::new(size, ranges),
                 }
+            } else {
+                ReadSpans::new(size, ranges)
+            };
+            let mut bytes = futures_util::future::try_join_all(
+                direct
+                    .spans()
+                    .iter()
+                    .cloned()
+                    .map(|span| self.fetch_direct(reader, span)),
+            )
+            .await?
+            .into_iter();
+            direct
+                .try_map(|span| {
+                    let part = bytes.next().ok_or(crate::Error::RangeOutOfBounds)?;
+                    Ok((span, part, self.zero_copy_min_bytes))
+                })
+                .map(ReadSpans::into_ranges)
+                .map_err(R::cache_error)
+        })
+    }
+
+    #[expect(
+        clippy::expect_used,
+        reason = "The branch checks for exactly one fetch."
+    )]
+    async fn drive_read<R: RangeReader>(
+        &self,
+        reader: &R,
+        mut round: StoreRound<'_>,
+    ) -> Result<Option<StoreOutput>, R::Error> {
+        loop {
+            let Ok(RoundFetches { fetches, ended }) = round.plan_gets().await else {
+                return Ok(None);
+            };
+            // The GETs are polled first, so they are sent before the tier work is waited on; each
+            // poll pass polls every remaining active fetch once so sibling invalidations in the
+            // same turn run before any fetch error short-circuits remaining stalled GETs.
+            let ended = match fetches.len() {
+                0 => ended.await,
+                1 => {
+                    let blocks = fetches.into_iter().next().expect("checked single fetch");
+                    let mut fetch = std::pin::pin!(self.network.fetch(reader, blocks));
+                    let mut done = false;
+                    Self::drive_round_fetches(ended, |cx| {
+                        if !done && let Poll::Ready(res) = fetch.as_mut().poll(cx) {
+                            res?;
+                            done = true;
+                        }
+                        Ok(done)
+                    })
+                    .await?
+                }
+                _ => {
+                    let mut fetches: Vec<_> = fetches
+                        .into_iter()
+                        .map(|blocks| Box::pin(self.network.fetch(reader, blocks)))
+                        .collect();
+                    Self::drive_round_fetches(ended, |cx| {
+                        let mut first_err = None;
+                        fetches.retain_mut(|fetch| match fetch.as_mut().poll(cx) {
+                            Poll::Ready(Ok(())) => false,
+                            Poll::Ready(Err(err)) => {
+                                first_err.get_or_insert(err);
+                                false
+                            }
+                            Poll::Pending => true,
+                        });
+                        first_err.map_or(Ok(fetches.is_empty()), Err)
+                    })
+                    .await?
+                }
+            };
+            match ended {
+                Ok(RoundEnd::Retry(next)) => round = next,
+                Ok(RoundEnd::Served(output)) => return Ok(Some(output)),
+                Err(_) => return Ok(None),
             }
         }
     }

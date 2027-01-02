@@ -147,6 +147,58 @@ impl FileHandle {
         self.read_miss(range, intent).await
     }
 
+    /// Reads the ranges in caller order and clamps each end to the file size.
+    /// An empty list returns an empty vector.
+    /// If any range is empty or starts at or past the file size, the method returns [`object_store::Error::Generic`].
+    /// In shared mode, the client attempts to deliver pending retirements before a miss, an empty result, or a range error.
+    /// Each first byte has an address that matches its file offset modulo 4 KiB.
+    pub async fn read_ranges(
+        &self,
+        ranges: &[Range<u64>],
+        intent: Option<ReadIntent>,
+    ) -> object_store::Result<Vec<Bytes>> {
+        let meta = self.file.meta();
+        if !ranges.is_empty()
+            && ranges
+                .iter()
+                .all(|range| !range.is_empty() && range.start < meta.size)
+            && let Some(cache) = self.local_cache()
+            && let Some((tag, hint)) = self.file.cache_identity()
+            && let Some(bytes) = cache.try_read_resident_ranges(
+                meta.location.as_ref().as_bytes(),
+                tag,
+                meta.size,
+                ranges,
+                intent,
+                Some(hint),
+            )
+        {
+            return Ok(bytes);
+        }
+        self.read_ranges_miss(ranges, intent).await
+    }
+
+    #[cold]
+    fn read_ranges_miss<'a>(
+        &'a self,
+        ranges: &'a [Range<u64>],
+        intent: Option<ReadIntent>,
+    ) -> BoxFuture<'a, object_store::Result<Vec<Bytes>>> {
+        Box::pin(async move {
+            self.store.sync_retirement(&self.file).await;
+            if ranges.is_empty() {
+                return Ok(Vec::new());
+            }
+            for range in ranges {
+                ObjectRead::bounded_bytes_of(range.clone(), self.file.meta().size)?;
+            }
+            let extensions = Extensions::new();
+            ObjectRead::new(&self.store, &self.file, &extensions, intent)
+                .read_ranges(ranges, self.can_read_cache_on_miss())
+                .await
+        })
+    }
+
     #[cold]
     fn read_miss(
         &self,

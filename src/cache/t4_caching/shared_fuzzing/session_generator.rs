@@ -115,7 +115,21 @@ impl FuzzedSession {
                 }
                 FuzzedStep::Batch(batch)
             }
-            0 | 1 => FuzzedStep::StartRead {
+            1 => {
+                let count = u.int_in_range(3..=8u64)?;
+                let stride = *u.choose(&[1, 2, 4096, 8192, 16384])?;
+                FuzzedStep::StartRead {
+                    call: Self::call(u)?,
+                    read: Self::read(u)?,
+                    path: FuzzedPath::Picked(u.int_in_range(0..=1)?),
+                    e_tag: None,
+                    size: None,
+                    spans: (0..count).map(|i| i * stride..i * stride + 1).collect(),
+                    intent: None,
+                    output: None,
+                }
+            }
+            0 => FuzzedStep::StartRead {
                 call: Self::call(u)?,
                 read: Self::read(u)?,
                 path: Self::path(u)?,
@@ -128,7 +142,12 @@ impl FuzzedSession {
                     1 => Some(Self::any_size(u)?),
                     _ => None,
                 },
-                range: Self::range(u)?,
+                spans: match u.choose_index(5)? {
+                    0 => vec![0..1, 8192..8193],
+                    1 => vec![Self::range(u)?, Self::range(u)?],
+                    2 => vec![],
+                    _ => vec![Self::range(u)?],
+                },
                 intent: match u.int_in_range(0..=5)? {
                     0 => Some(ReadIntent::Latency),
                     1 => Some(ReadIntent::Throughput),

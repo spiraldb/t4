@@ -62,3 +62,47 @@ fn oversized_cold_bypass_revokes_the_fill_across_commit() {
         assert_eq!(file.try_read_memory(2 * MIB..size), None);
     });
 }
+
+#[cfg(all(unix, feature = "shuttle"))]
+#[test]
+fn regionless_client_reads_sparse_ranges_without_ipc() {
+    use crate::cache::cache_stores::TestTransport;
+    use crate::io::file_system::FileSystem;
+
+    TestSchedule::check(|| {
+        let transport = TestTransport::default().with_region_bytes(0);
+        let files = FileSystem::default();
+        let data = Bytes::from((0u32..8211).map(|i| (i % 251) as u8).collect::<Vec<_>>());
+        let source = TestStorage::split_bytes(data.clone());
+        let build = || {
+            source
+                .builder()
+                .with_disk_file("cache", 4 << 20)
+                .with_multiprocess_sharing()
+                .with_test_transport(transport.clone())
+                .with_test_file_system(files.clone())
+                .build()
+                .unwrap()
+        };
+        let _owner = build();
+        let client = build();
+        let connection = client.inner.cache_store.owner_connection().unwrap();
+        assert!(!connection.has_region());
+        let file = client.open("file", "v1", data.len() as u64);
+        let ranges = [8205..8211, 3..9];
+        let before = connection.socket_bytes();
+        let parts = block_on(file.read_ranges(&ranges, None)).unwrap();
+        assert_eq!(connection.socket_bytes(), before);
+        assert!(!connection.owner_gone());
+        assert_eq!(source.get_count(), 2);
+        assert_eq!(parts.len(), ranges.len());
+        for (part, range) in parts.iter().zip(ranges) {
+            let start = range.start as usize;
+            assert_eq!(part, &data.slice(start..range.end as usize));
+            assert_eq!(
+                part.as_ptr() as usize % crate::PAGE_SIZE,
+                start % crate::PAGE_SIZE
+            );
+        }
+    });
+}

@@ -12,7 +12,6 @@ use crate::cache::cache_stores::ReadStart;
 use crate::cache::cache_stores::RoundEnd;
 use crate::cache::cache_stores::shared::protocol::ClientFrame;
 use crate::cache::cache_stores::shared::protocol::FetchSpec;
-use crate::cache::cache_stores::shared::protocol::MOST_READ_BYTES;
 use crate::cache::cache_stores::shared::protocol::NextStep;
 use crate::cache::cache_stores::shared::protocol::OwnerFrame;
 use crate::cache::policy::FetchRuns;
@@ -26,6 +25,7 @@ use crate::cache::storage::CacheableFile;
 use crate::cache::storage::FileVersion;
 use crate::cache::storage::LocatedRun;
 use crate::cache::storage::PathTable;
+use crate::cache::storage::ReadSpans;
 use crate::io::error::Error;
 use crate::io::error::Result;
 
@@ -34,7 +34,7 @@ pub(in crate::cache::cache_stores::shared) struct ClientRead<'c> {
     number: std::sync::Arc<ReadNumber>,
     path: &'c [u8],
     version: FileVersion,
-    asked: Range<u64>,
+    asked: ReadSpans,
     intent: Option<ReadIntent>,
     reads: &'c dyn ReadPolicy,
 }
@@ -53,39 +53,40 @@ impl<'c> ClientRead<'c> {
         path: &'c [u8],
         e_tag: &str,
         size: u64,
-        range: Range<u64>,
+        ranges: &[Range<u64>],
         intent: Option<ReadIntent>,
         reads: &'c dyn ReadPolicy,
-    ) -> Result<ReadStart<ClientRound<'c>>> {
-        if !owner.has_region()
-            || range.end - range.start > MOST_READ_BYTES
-            || PathTable::cacheable(path, Some(e_tag), size).is_err()
-        {
+    ) -> Result<ReadStart<ClientRound<'c>, ReadSpans>> {
+        if !owner.has_region() || PathTable::cacheable(path, Some(e_tag), size).is_err() {
             return Ok(Err(ReadFallback::Uncacheable));
         }
-        let output_len = ReadOutput::padded_len(&range).ok();
+        let asked = ReadSpans::new(size, ranges);
+        let spans = asked.spans();
+        let Some(output_len) = ClientFrame::output_len(size, spans)
+            .filter(|_| ClientFrame::start_fits(path, e_tag, spans.len()))
+        else {
+            return Ok(Err(ReadFallback::Uncacheable));
+        };
         let Some((number, [started, finish])) =
-            ReadNumber::send_start_read(owner, output_len, |call, read, output| {
-                ClientFrame::encode_start(call, read, (path, e_tag), size, &range, intent, output)
+            ReadNumber::send_start_read(owner, Some(output_len), |call, read, output| {
+                ClientFrame::encode_start(call, read, (path, e_tag), size, spans, intent, output)
             })?
         else {
             return Ok(Err(ReadFallback::Uncacheable));
         };
         match started.for_read(number.number(), reads).await? {
             OwnerFrame::Started { version, next, .. } if version.size() == size => {
-                // The owner serves the part of the range that the file holds.
-                let end = range.end.min(size);
                 let read = Self {
                     number: std::sync::Arc::new(number),
                     path,
                     version,
-                    asked: range.start.min(end)..end,
+                    asked,
                     intent,
                     reads,
                 };
                 Ok(Ok(ClientRound { read, next, finish }))
             }
-            OwnerFrame::Bypass { .. } => Ok(Err(ReadFallback::Bypass(range))),
+            OwnerFrame::Bypass { .. } => Ok(Err(ReadFallback::Bypass(asked))),
             OwnerFrame::Uncacheable { .. } => Ok(Err(ReadFallback::Uncacheable)),
             answer => Err(Self::failed(&answer)),
         }
@@ -129,7 +130,7 @@ impl<'c> ClientRead<'c> {
                 Ok(RoundEnd::Retry(next))
             }
             OwnerFrame::Served { bytes, .. } => Ok(self.served(Served::InFrame(bytes))),
-            OwnerFrame::ServedInSpan { asked, .. } => Ok(self.served(Served::InSpan(asked))),
+            OwnerFrame::ServedInSpan { .. } => Ok(self.served(Served::InSpan)),
             answer => Err(Self::failed(&answer)),
         }
     }
@@ -163,37 +164,61 @@ impl ReadPolicy for ClientPolicy<'_> {
 
 pub(in crate::cache) struct ClientOutput {
     number: std::sync::Arc<ReadNumber>,
-    asked: Range<u64>,
+    asked: ReadSpans,
     served: Served,
 }
 
 enum Served {
     InFrame(Option<Bytes>),
-    InSpan(Range<u64>),
+    InSpan,
 }
 
 impl ClientOutput {
-    /// Their address agrees with their file offset mod 4 KiB, as an owner's read's does.
-    pub(in crate::cache::cache_stores) fn into_bytes(self) -> Option<Bytes> {
+    fn extract(self) -> Option<ReadSpans<(Range<u64>, Bytes, usize)>> {
         match self.served {
-            Served::InFrame(served) => {
-                let served = served?;
-                let start = self.asked.start;
-                let end = start
-                    .checked_add(served.len() as u64)
-                    .filter(|&end| end == self.asked.end)?;
-                let mut output = ReadOutput::new(start..end).ok()?;
-                output.copy_in(start, &served);
-                output.into_bytes()
+            Served::InFrame(bytes) => {
+                let mut bytes = bytes?;
+                let min = self.number.zero_copy_min_bytes();
+                let output = self
+                    .asked
+                    .try_map(|span| {
+                        let len = usize::try_from(span.end - span.start)
+                            .map_err(|_| Error::RangeOutOfBounds)?;
+                        let part = bytes.get(..len).ok_or(Error::RangeOutOfBounds)?;
+                        let aligned = ReadOutput::copy_slice(span.clone(), part)?;
+                        bytes = bytes.slice(len..);
+                        Ok::<_, Error>((span, aligned, min))
+                    })
+                    .ok()?;
+                bytes.is_empty().then_some(output)
             }
-            Served::InSpan(asked) => {
-                // The span holds the bytes from the start the client asked at.
-                if asked != self.asked {
-                    return None;
-                }
-                self.number.clone_output()?.into_output_bytes(asked)
+            Served::InSpan => {
+                let output = self.number.clone_output()?;
+                let copy_below = output.copy_below();
+                let min = self.number.zero_copy_min_bytes();
+                let mut remaining = output.name();
+                self.asked
+                    .try_map(|span| {
+                        let part = remaining.take_output(&span)?;
+                        let bytes = std::sync::Arc::clone(&output)
+                            .output_bytes(part, span.clone(), copy_below)
+                            .ok_or(Error::RangeOutOfBounds)?;
+                        Ok::<_, Error>((span, bytes, min))
+                    })
+                    .ok()
             }
         }
+    }
+
+    pub(in crate::cache::cache_stores) fn into_bytes(self) -> Option<Bytes> {
+        let ReadSpans::Single((_, bytes, _)) = self.extract()? else {
+            return None;
+        };
+        Some(bytes)
+    }
+
+    pub(in crate::cache::cache_stores) fn into_ranges(self) -> Option<Vec<Bytes>> {
+        Some(self.extract()?.into_ranges())
     }
 }
 

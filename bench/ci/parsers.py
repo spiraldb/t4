@@ -359,7 +359,9 @@ def _require_non_negative_int(val: object, label: str) -> int:
     return int_val
 
 
-def parse_tier_workload_json(json_path: Path, *, smoke: bool = False) -> list[dict[str, Any]]:
+def parse_tier_workload_json(
+    json_path: Path, *, smoke: bool = False, allow_missing: bool = False
+) -> list[dict[str, Any]]:
     data = json.loads(json_path.read_text(encoding="utf-8"))
     if not data:
         raise RuntimeError(f"tier_workload produced no rows in {json_path}")
@@ -400,15 +402,14 @@ def parse_tier_workload_json(json_path: Path, *, smoke: bool = False) -> list[di
                 ops = 2 if smoke else 32
                 if item.get("ops") != ops or counters["asked_bytes"] != ops * 8 * 4096:
                     raise ValueError(f"{case} expected {ops} requests of eight 4 KiB pages")
-                # Wave 18.4 will change the bridge totals when get_ranges stops bridging gaps.
-                if case == "net_get_ranges_bridge":
-                    gets, fetched = ops * 2, ops * (8 << 20)
-                elif case == "net_get_ranges_split":
-                    gets, fetched = ops * 8, counters["asked_bytes"]
-                else:
+                if case not in ("net_get_ranges_bridge", "net_get_ranges_split"):
                     raise ValueError(f"Unknown sparse workload {case}")
-                if counters["source_gets"] != gets or counters["fetched_bytes"] != fetched:
-                    raise ValueError(f"{case} expected {gets} GETs and {fetched} fetched bytes, got {counters}")
+                expected = {(ops * 8, counters["asked_bytes"])}
+                # Older base binaries fetched the entire bridge span in two 4 MiB GETs.
+                if allow_missing and case == "net_get_ranges_bridge":
+                    expected.add((ops * 2, ops * (8 << 20)))
+                if (counters["source_gets"], counters["fetched_bytes"]) not in expected:
+                    raise ValueError(f"{case} expected (GETs, fetched bytes) in {expected}, got {counters}")
             p50_val = require_positive_float(item.get("p50_ns"), f"tier_workload {case} p50_ns")
             opt_float(item, "gb_per_s", case)
             details: dict[str, Any] = {

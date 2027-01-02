@@ -38,8 +38,7 @@ fn the_owner_serves_a_read_into_its_clients_span() {
             fetch: 0,
         });
         assert_eq!(client.answer(), OwnerFrame::Committed { call: 3 });
-        let asked = range.clone();
-        assert_eq!(client.answer(), OwnerFrame::ServedInSpan { call: 4, asked });
+        assert_eq!(client.answer(), OwnerFrame::ServedInSpan { call: 4 });
         let within = 100..100 + (range.end - range.start) as usize;
         assert_eq!(span.into_bytes(within), data.slice(100..MIB as usize + 50));
 
@@ -634,7 +633,7 @@ fn served_in_span_retains_output_span_until_both_bytes_drop_and_owner_sends_ende
                     call: start_call,
                     read,
                     size,
-                    range,
+                    spans,
                     output: Some(span),
                     ..
                 } = next_frame()
@@ -648,7 +647,7 @@ fn served_in_span_retains_output_span_until_both_bytes_drop_and_owner_sends_ende
                     panic!("expected pipelined Finish");
                 };
 
-                let mut out = owner_region.output(span, range.clone(), ()).unwrap();
+                let mut out = owner_region.output(span, spans[0].clone(), ()).unwrap();
                 out.copy_in(0, &served_data);
                 drop(out);
 
@@ -664,13 +663,7 @@ fn served_in_span_retains_output_span_until_both_bytes_drop_and_owner_sends_ende
                     )
                     .unwrap();
                 socket
-                    .send(
-                        &OwnerFrame::ServedInSpan {
-                            call: finish_call,
-                            asked: range,
-                        }
-                        .encode(),
-                    )
+                    .send(&OwnerFrame::ServedInSpan { call: finish_call }.encode())
                     .unwrap();
 
                 let ClientFrame::EndRead { read: ended_read } = next_frame() else {
@@ -722,4 +715,63 @@ fn served_in_span_retains_output_span_until_both_bytes_drop_and_owner_sends_ende
             }
         }
     });
+}
+
+#[cfg(feature = "shuttle")]
+#[test]
+fn sparse_hits_pack_consecutive_pages_or_one_heap_reply() {
+    use crate::PAGE_SIZE_U64 as PAGE;
+    for pages in [1, 2, 16] {
+        TestSchedule::check(move || {
+            let mut dir = TestDirectory::new();
+            dir.transport = dir.transport.with_region_bytes(pages * PAGE);
+            let inner = Arc::new(InMemory::new());
+            let (data, meta) = put_file(&inner, &Path::from("packed"), 3 * MIB);
+            let owner = shared(&inner, &dir).build().unwrap();
+            let ranges = [
+                2 * MIB + 23..2 * MIB + 3061,
+                7..3000,
+                7..3000,
+                11..27,
+                17..145,
+            ];
+            let warm = owner.open_listed(meta.clone());
+            drop(block_on(warm.read_ranges(&ranges, None)).unwrap());
+            let client = shared(&inner, &dir)
+                .with_zero_copy_min_bytes(128)
+                .build()
+                .unwrap();
+            let file = client.open_listed(meta);
+            let connection = client.cache_store().owner_connection().unwrap();
+            let region = connection.region().unwrap();
+            let before = connection.socket_bytes().1;
+            let parts = block_on(file.read_ranges(&ranges, None)).unwrap();
+            let payload = connection.socket_bytes().1 - before;
+            assert_eq!(payload > 6000, pages == 1, "only a heap reply carries data");
+            assert_eq!(client.stats().remote_gets(), 0);
+            for (range, bytes) in ranges.iter().zip(&parts) {
+                assert_eq!(bytes, &data[range.start as usize..range.end as usize]);
+                assert_eq!(bytes.as_ptr() as u64 % PAGE, range.start % PAGE);
+                assert_eq!(region.holds(bytes), pages == 16 && bytes.len() >= 128);
+            }
+            assert_eq!(parts[1].as_ptr(), parts[2].as_ptr());
+            // Two pages exhaust the reserve. The split still shares the private copy.
+            assert_eq!(parts[4].as_ptr(), parts[1].as_ptr().wrapping_add(10));
+            assert_eq!(
+                block_on(client.known_size(&Path::from("packed"))),
+                Some(3 * MIB)
+            );
+            if pages == 16 {
+                assert_eq!(
+                    parts[0].as_ptr() as u64 - parts[1].as_ptr() as u64,
+                    PAGE + 16
+                );
+                assert_eq!(region.free_pages(), pages - 2);
+            } else {
+                assert_eq!(region.free_pages(), pages);
+            }
+            drop(parts);
+            assert_eq!(region.free_pages(), pages);
+        });
+    }
 }

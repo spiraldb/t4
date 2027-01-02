@@ -209,7 +209,7 @@ fn start_read(read: u64, meta: &ObjectMeta, range: Range<u64>) -> ClientFrame {
         path: Bytes::copy_from_slice(meta.location.as_ref().as_bytes()),
         e_tag: meta.e_tag.clone().unwrap(),
         size: meta.size,
-        range,
+        spans: vec![range],
         intent: None,
         output: None,
     }
@@ -227,7 +227,7 @@ fn start_read_into(
         path,
         e_tag,
         size,
-        range,
+        spans,
         intent,
         ..
     } = start_read(read, meta, range)
@@ -240,7 +240,7 @@ fn start_read_into(
         path,
         e_tag,
         size,
-        range,
+        spans,
         intent,
         output: Some(output),
     }

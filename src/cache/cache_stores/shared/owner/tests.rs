@@ -461,7 +461,7 @@ mod acceptor_and_session_tests {
                         path: bytes::Bytes::from_static(b"slow-read"),
                         e_tag: "v1".into(),
                         size: payload.len() as u64,
-                        range: 0..payload.len() as u64,
+                        spans: std::iter::once(0..payload.len() as u64).collect(),
                         intent: None,
                         output: None,
                     }
@@ -675,7 +675,7 @@ mod acceptor_and_session_tests {
             path: bytes::Bytes::from_static(path),
             e_tag: "v1".into(),
             size,
-            range: 0..size,
+            spans: std::iter::once(0..size).collect(),
             intent: None,
             output: None,
         };
@@ -899,7 +899,7 @@ fn a_session_can_drop_the_owner_while_a_sibling_needs_its_policy_lock() {
                         path: bytes::Bytes::from_static(name),
                         e_tag: "v1".into(),
                         size: 4096,
-                        range: 0..4096,
+                        spans: std::iter::once(0..4096).collect(),
                         intent: None,
                         output: None,
                     }
@@ -988,7 +988,7 @@ fn close_skips_read_work_between_retirements() {
             path: b"new".as_slice().into(),
             e_tag: "v".into(),
             size: 4096,
-            range: 0..4096,
+            spans: std::iter::once(0..4096).collect(),
             intent: None,
             output: None,
         };
