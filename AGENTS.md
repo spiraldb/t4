@@ -10,7 +10,7 @@
 
 - Scope each PR to minimize human review load across the stack. Use the single-sentence test before work starts so each PR holds one cohesive mental model. Never combine two independent subsystem mechanisms into one PR just because both are small. Split them if you can reason about and revert each mechanism on its own.
 
-- Never bundle mechanical file splits, test splits, or unrelated micro-optimizations with behavioral fixes. Separate production logic from large test or verification harnesses. Do not split tightly coupled parts of one mechanism into micro-PRs that force reviewers to reload context.
+- Never bundle mechanical file splits, test splits, API-visibility or feature-gate cuts, or unrelated micro-optimizations with new runtime behavior. Separate both production logic and API-boundary cuts from large standalone test or verification harnesses. Do not split tightly coupled parts of one mechanism into micro-PRs that force reviewers to reload context.
 
 - Never pollute production code to serve test timing or test-only assertions. Do not add public APIs, production enum variants, synchronization/waker hooks, or extra runtime fields/memory to production types solely to deflake tests or check invariants; fix synchronization in the test harness and `#[cfg]`-gate verification-only metadata to zero-sized types (`()`) in production builds.
 
@@ -21,6 +21,20 @@
 - After multiple review rounds or follow-up PRs, run a holistic review across the cumulative diff before you ship. Check for `[MUST-SIMPLIFY]` over-engineering: test-driven production hooks, defensive accretion, edge-case scaffolding, or disproportionate complexity. Also check for `[MISSING-SEAM]` gaps across caller composition, shared client, owner, and failover-takeover parity. Audit drop-at-every-`.await` cleanup and downstream storage or eviction effects. If a simpler design removes whole classes of edge cases and keeps the core requirement, simplify before you ship.
 
 - Do not merge a pull request or enable auto-merge without explicit user approval.
+
+- When a PR or sub-wave settles after reviews and CI, never hand back a bare CI-green checklist. Present a four-part decision briefing when you request merge or enqueue approval:
+  1. **What each PR does:** Summarize the change and scope of each PR.
+  2. **Pros and cons:** State the main benefits and trade-offs.
+  3. **For and against merging:** Give the case to merge and the candid devil's-advocate case not to merge. Call out behavioral shifts, operational footguns, or caller surprises.
+  4. **What we learned along the way:** Note architectural smells uncovered, model gaps closed, or process takeaways.
+
+## API & Configuration Design
+
+- Do not hide every advanced option as an internal knob. Separate configuration and extensibility into four distinct tiers:
+  1. **Smart hardware and environment defaults:** Derive defaults from host hardware and environment when callers leave options unset. For example, scale I/O concurrency by distinct physical storage devices rather than file count.
+  2. **Public operational resource bounds and declarative intents:** Keep pod, container, and hardware resource overrides in the stable public API. Examples include I/O queue depths, in-flight network bytes, and path limits. Also keep common per-operation declarative intents public, such as scan or cold-bypass versus warm, latency, and throughput. When an optional feature reserves memory or staging capacity, require an explicit budget in bytes. Do not hide a multi-megabyte reservation behind a zero-argument toggle.
+  3. **SemVer-exempt `unstable-*` compile-time feature gates:** Expose advanced custom policy traits behind opt-in `unstable-*` Cargo features. Use the same pattern for external deterministic-simulation and fault-injection controls. These gates serve power users and external test harnesses. Do not lock internal mechanics into stable SemVer. Keep these features off by default, document them as SemVer-exempt, and ensure they add zero struct overhead when disabled. Omit speculative extension traits until a concrete caller needs them.
+  4. **Private workspace hooks (`__internal` and `__verify` with `#[doc(hidden)]`):** Keep white-box invariant verifiers and internal planner hooks strictly private. Restrict these implementation-coupled hooks to workspace test and benchmark targets.
 
 ## Cross-Vendor Review & Verification
 
@@ -60,6 +74,7 @@
 
 - Never run Miri (`cargo miri test`, any mode) in a coding session or a subagent. Miri runs in CI only. Local checks are `cargo fmt --all -- --check`, `cargo clippy --all-targets --all-features -- -D warnings`, and `cargo test --locked`. For concurrent or deterministic-simulation changes, also run `--features shuttle` and `--features simulation,__fuzz --test simulation_dst`.
 - Miri runs only the tests `.github/miri-nextest.toml` names. Don't mark tests `#[cfg_attr(miri, ignore)]`; to run a test under Miri, name it there.
+- When you add, slim, or feature-gate public or `unstable-*` APIs, verify external-caller compilation and documentation. Run an external integration test (`tests/public_api.rs`) and `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps` without `cfg(test)`, `__verify`, or `__internal`. Both checks must run locally and in CI across minimal stable features and each public or `unstable-*` feature combination. Otherwise, test-only gates can hide missing `#[cfg]` attributes, unnameable signature types, or private intra-doc links.
 
 ## Benchmark rule
 
