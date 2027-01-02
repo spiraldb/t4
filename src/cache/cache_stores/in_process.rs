@@ -10,7 +10,6 @@ use std::time::Duration;
 use super::ReadFallback;
 use super::ReadStart;
 use super::RoundEnd;
-use super::StoreRound;
 use crate::cache::Sleep;
 use crate::cache::policy::ClockPolicy;
 use crate::cache::policy::PlacementPolicy;
@@ -311,7 +310,7 @@ impl InProcessCacheStore {
     }
 
     /// A cold bypass returns the canonical spans for direct GETs.
-    pub(in crate::cache) fn start_read_ranges<'s>(
+    pub(super) fn start_read_ranges<'s>(
         &'s self,
         path: &'s [u8],
         e_tag: &str,
@@ -337,31 +336,6 @@ impl InProcessCacheStore {
             ranges,
             intent,
         ))
-    }
-
-    pub(super) fn start_read<'s>(
-        &'s self,
-        path: &'s [u8],
-        e_tag: &'s str,
-        size: u64,
-        range: Range<u64>,
-        intent: Option<ReadIntent>,
-        reads: &'s dyn ReadPolicy,
-    ) -> Result<ReadStart<StoreRound<'s>>> {
-        Ok(
-            match self.start_read_ranges(
-                path,
-                e_tag,
-                size,
-                std::slice::from_ref(&range),
-                intent,
-                reads,
-            ) {
-                Ok(round) => Ok(StoreRound::InProcess(round)),
-                Err(ReadFallback::Bypass(_)) => Err(ReadFallback::Bypass(range)),
-                Err(ReadFallback::Uncacheable) => Err(ReadFallback::Uncacheable),
-            },
-        )
     }
 }
 
@@ -407,11 +381,12 @@ impl<'s> InProcessRound<'s> {
         reads: &'s dyn ReadPolicy,
         file: CacheableFile<'s>,
         provisional: Option<Arc<ProvisionalRead>>,
-        range: Range<u64>,
+        ranges: ReadSpans,
         intent: Option<ReadIntent>,
-        output: impl FnOnce(Range<u64>) -> Result<ReadOutput>,
+        output: impl FnMut(Range<u64>) -> Result<ReadOutput>,
     ) -> Result<Self> {
-        let (read, work) = cache.start_read_into(&file, range.clone(), intent, reads, output)?;
+        let range = ranges.summary();
+        let (read, work) = cache.start_read_ranges_into(&file, ranges, intent, reads, output)?;
         Ok(Self {
             cache,
             sleep: None,
@@ -440,7 +415,7 @@ impl<'s> InProcessRound<'s> {
         Ok((fetches, FetchingRound(self)))
     }
 
-    pub(in crate::cache) fn plan_gets_by_policy(
+    pub(super) fn plan_gets_by_policy(
         mut self,
     ) -> Result<(Vec<FetchedBlocks<'s>>, FetchingRound<'s>)> {
         while let Some(held) = self.locate()? {
@@ -452,11 +427,11 @@ impl<'s> InProcessRound<'s> {
 }
 
 /// A round whose fetches are out.
-pub(in crate::cache) struct FetchingRound<'s>(InProcessRound<'s>);
+pub(super) struct FetchingRound<'s>(InProcessRound<'s>);
 
 impl<'s> FetchingRound<'s> {
     /// Done once the round's fetches and its reads from the tiers are.
-    pub(in crate::cache) async fn ended(self) -> Result<RoundEnd<InProcessRound<'s>, PartialRead>> {
+    pub(super) async fn ended(self) -> Result<RoundEnd<InProcessRound<'s>, PartialRead>> {
         let timer = self.0.sleep.map(WaitTimer::sleep);
         self.ended_with(timer).await
     }
@@ -661,7 +636,7 @@ mod tests {
             let RoundEnd::Retry(next) = block_on(FetchingRound(round).ended()).unwrap() else {
                 panic!("both abandoned blocks need a retry");
             };
-            let planned = block_on(super::StoreRound::InProcess(next).plan_gets()).unwrap();
+            let planned = block_on(super::super::StoreRound::InProcess(next).plan_gets()).unwrap();
             let ranges: Vec<_> = planned.fetches.iter().map(|fetch| fetch.range()).collect();
             assert_eq!(ranges, [0..MIB, size - MIB..size]);
             for mut fetch in planned.fetches {

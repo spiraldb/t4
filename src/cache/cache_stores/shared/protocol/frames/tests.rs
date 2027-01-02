@@ -18,7 +18,7 @@ fn client_frames() -> Vec<ClientFrame> {
             path: Bytes::from_static(b"data/a.vortex"),
             e_tag: "\"9b2cf535f27731c974343645a3985328\"".to_owned(),
             size: 5 << 20,
-            range: 100..3 << 20,
+            spans: std::iter::once(100..3 << 20).collect(),
             intent: Some(ReadIntent::Throughput),
             output: Some(SpanName::new(4096, 3 << 20)),
         },
@@ -27,8 +27,8 @@ fn client_frames() -> Vec<ClientFrame> {
             read: 4,
             path: Bytes::new(),
             e_tag: String::new(),
-            size: 0,
-            range: 0..0,
+            size: 9000,
+            spans: vec![0..1, 8192..9000],
             intent: None,
             output: None,
         },
@@ -38,7 +38,7 @@ fn client_frames() -> Vec<ClientFrame> {
             path: Bytes::from_static(b"b"),
             e_tag: "v2".to_owned(),
             size: 1,
-            range: 0..1,
+            spans: std::iter::once(0..1).collect(),
             intent: Some(ReadIntent::Latency),
             output: None,
         },
@@ -48,7 +48,7 @@ fn client_frames() -> Vec<ClientFrame> {
             path: Bytes::from_static(b"c"),
             e_tag: "v3".to_owned(),
             size: 1,
-            range: 0..1,
+            spans: std::iter::once(0..1).collect(),
             intent: Some(ReadIntent::Warm),
             output: None,
         },
@@ -198,10 +198,7 @@ fn owner_frames() -> Vec<OwnerFrame> {
             bytes: None,
         },
         OwnerFrame::Failed { call: 9 },
-        OwnerFrame::ServedInSpan {
-            call: 10,
-            asked: 4096 + 7..3 << 20,
-        },
+        OwnerFrame::ServedInSpan { call: 10 },
         OwnerFrame::Ended { read: 11 },
         OwnerFrame::KnownSize {
             call: 12,
@@ -342,7 +339,7 @@ fn a_value_no_field_takes_is_malformed() {
         path: Bytes::from_static(b"p"),
         e_tag: "e".to_owned(),
         size: 9,
-        range: 1..5,
+        spans: std::iter::once(1..5).collect(),
         intent: None,
         output: None,
     }
@@ -351,7 +348,7 @@ fn a_value_no_field_takes_is_malformed() {
     let e_tag = 1 + 8 + 8 + 8 + 1 + 8;
     let invalid = patched(&start, e_tag, &[0xff]);
     assert!(ClientFrame::decode(invalid).is_err(), "UTF-8");
-    let range = e_tag + 1 + 8;
+    let range = e_tag + 1 + 8 + 4;
     let backwards = [5u64.to_le_bytes(), 1u64.to_le_bytes()].concat();
     let backwards = patched(&start, range, &backwards);
     assert!(ClientFrame::decode(backwards).is_err(), "range");
@@ -481,12 +478,45 @@ fn outbound_parts_keep_the_payload_and_match_the_wire_format() {
             (land.encode(), land.into_parts()),
             (served.encode(), served.into_parts()),
         ] {
-            assert_eq!(parts.payload.as_ptr(), payload.as_ptr());
             assert_eq!(parts.len(), expected.len());
             assert_eq!(parts.header.as_slice(), &expected[..expected.len() - len]);
-            assert_eq!(parts.payload, expected[expected.len() - len..]);
+            let bytes = parts.parts().nth(1);
+            if len == 0 {
+                assert!(bytes.is_none());
+            } else {
+                let bytes = bytes.unwrap();
+                assert_eq!(bytes.as_ptr(), payload.as_ptr());
+                assert_eq!(bytes, &expected[expected.len() - len..]);
+            }
         }
     }
+}
+
+#[test]
+fn served_spans_keep_the_original_slices_and_guard_on_the_wire() {
+    use std::sync::Arc;
+
+    let guard: Arc<dyn Send + Sync> = Arc::new(());
+    let first = Bytes::from_static(b"first");
+    let last = Bytes::from_static(b"last");
+    let wire = OwnerFrame::Served {
+        call: 42,
+        bytes: Some(Bytes::from_static(b"firstlast")),
+    }
+    .encode();
+    let frame = OwnerFrame::served_spans(
+        42,
+        9,
+        vec![first.clone(), Bytes::new(), last.clone()],
+        Arc::clone(&guard),
+    );
+    assert_eq!(Arc::strong_count(&guard), 2);
+    assert_eq!(frame.len(), wire.len());
+    assert!(frame.parts().flatten().eq(&wire));
+    assert_eq!(frame.parts().nth(1).unwrap().as_ptr(), first.as_ptr());
+    assert_eq!(frame.parts().nth(2).unwrap().as_ptr(), last.as_ptr());
+    drop(frame);
+    assert_eq!(Arc::strong_count(&guard), 1);
 }
 
 #[test]
@@ -504,4 +534,39 @@ fn small_control_headers_stay_inline() {
             assert!(matches!(header, Header::Inline { .. }));
         }
     }
+}
+
+#[test]
+fn start_read_requires_a_bounded_packed_layout() {
+    let size = MOST_READ_BYTES + 4096;
+    let decode = |spans: Vec<Range<u64>>, output| {
+        let wire = ClientFrame::encode_start(1, 2, (b"a", "v"), size, &spans, None, output);
+        ClientFrame::decode(body(&wire))
+    };
+    for spans in [
+        vec![],
+        vec![0..1, 1..1],
+        vec![0..1, 1..2],
+        vec![0..1, 2..3],
+        vec![0..1, 4096..4097],
+        vec![3..4, 1..2],
+        vec![0..2, 1..3],
+        vec![0..1, size..size + 1],
+        vec![0..MOST_READ_BYTES, MOST_READ_BYTES..size],
+        vec![0..MOST_READ_BYTES - 1, MOST_READ_BYTES + 1..size],
+    ] {
+        assert!(decode(spans, None).is_err());
+    }
+    let spans = vec![7..10, 8192..8193];
+    for output in [
+        SpanName::new(0, 4096),
+        SpanName::new(1, 8192),
+        SpanName::new(u64::MAX - 4095, 8192),
+    ] {
+        assert!(decode(spans.clone(), Some(output)).is_err());
+    }
+    assert!(decode(spans, Some(SpanName::new(4096, 8192))).is_ok());
+    let limit = ((ClientFrame::MAX_BODY_BYTES - ClientFrame::START_FIXED - 2) / 16) as usize;
+    assert!(ClientFrame::start_fits(b"a", "v", limit));
+    assert!(!ClientFrame::start_fits(b"a", "v", limit + 1));
 }

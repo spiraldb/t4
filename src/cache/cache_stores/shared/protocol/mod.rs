@@ -12,6 +12,7 @@ pub(super) use address::OwnerAddress;
 pub(super) use frame_socket::FrameReceiver;
 pub(super) use frame_socket::FrameSender;
 pub(super) use frame_socket::FrameSocket;
+pub(super) use frame_socket::Outbound;
 #[cfg(all(feature = "shuttle", any(test, t4_simulated)))]
 pub(in crate::cache) use frame_socket::Transport;
 #[cfg(all(feature = "shuttle", any(test, t4_simulated)))]
@@ -22,6 +23,7 @@ pub(super) use frames::FrameReader;
 #[cfg(feature = "__fuzz")]
 pub use frames::FuzzedFrame;
 pub(super) use frames::MAX_OPEN_READS;
+#[cfg(all(test, feature = "object-store"))]
 pub(super) use frames::MOST_READ_BYTES;
 pub(super) use frames::NextStep;
 pub(super) use frames::OwnedPathRetirement;

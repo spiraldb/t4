@@ -22,6 +22,99 @@ use crate::io::sync::thread;
 use crate::io::test_schedule::TestSchedule;
 use crate::io::time::Clock;
 
+impl super::ClientReads<'_> {
+    pub(in super::super) fn take_outgoing(&self) -> crate::Result<Vec<super::OwnerFrame>> {
+        self.take_outbound()?
+            .into_iter()
+            .map(|frame| {
+                let wire: Vec<_> = frame.parts().flatten().copied().collect();
+                super::OwnerFrame::decode(bytes::Bytes::from(wire).slice(8..))
+            })
+            .collect()
+    }
+}
+
+#[test]
+fn multi_span_heap_reply_holds_one_padded_reservation_until_drop() {
+    use std::task::Context;
+    use std::task::Waker;
+
+    use bytes::Bytes;
+    #[cfg(not(feature = "shuttle"))]
+    use pollster::block_on;
+    #[cfg(feature = "shuttle")]
+    use shuttle::future::block_on;
+
+    use super::ClientReads;
+    use crate::cache::policy::ClockPolicy;
+    use crate::cache::storage::ObjectCache;
+
+    TestSchedule::once(|| {
+        const MIB: u64 = 1 << 20;
+        let cache = ObjectCache::open(
+            21,
+            None,
+            Arc::new(ClockPolicy::new(21, None)),
+            None,
+            Clock::default(),
+            #[cfg(feature = "simulation")]
+            None,
+        )
+        .unwrap();
+        let blocks: Vec<_> = (0..21)
+            .map(|i| Bytes::from(vec![i; MIB as usize]))
+            .collect();
+        let size = 21 * MIB;
+        block_on(cache.admit_written(b"large", "v1", size, &blocks)).unwrap();
+        let mut reads = ClientReads::new(
+            &cache,
+            Some(OwnerRegion::test_page()),
+            Arc::new(SessionWaker::new().unwrap()),
+        );
+        // The first span starts one byte into a page and ends one byte into the gap.
+        let reserved = 20 * MIB + crate::PAGE_SIZE_U64;
+        assert!(reserved > ClientReads::MAX_HEAP_OUTPUT_BYTES / 2);
+        reads
+            .take(ClientFrame::StartRead {
+                call: 1,
+                read: 1,
+                path: Bytes::from_static(b"large"),
+                e_tag: "v1".into(),
+                size,
+                spans: vec![1..19 * MIB + 1, 20 * MIB..21 * MIB],
+                intent: None,
+                output: None,
+            })
+            .unwrap();
+        assert_eq!(reads.heap_output_bytes(), reserved);
+        reads
+            .take(ClientFrame::Finish { call: 2, read: 1 })
+            .unwrap();
+        reads.run(&mut Context::from_waker(Waker::noop()));
+        assert_eq!(reads.heap_output_bytes(), reserved);
+        let mut frames = reads.take_outbound().unwrap();
+        let reply = frames.pop().unwrap();
+        drop(frames);
+        reads.take(ClientFrame::EndRead { read: 1 }).unwrap();
+        assert_eq!(reads.heap_output_bytes(), reserved);
+        let parts: Vec<_> = reply.parts().collect();
+        let [header, first, last] = parts.as_slice() else {
+            panic!("the owner must send two separate spans");
+        };
+        assert_eq!(reply.len(), 26 + 20 * MIB as usize);
+        assert_eq!(&header[..8], &(18 + 20 * MIB).to_le_bytes());
+        assert_eq!(header[8], 7);
+        assert_eq!(&header[9..17], &2u64.to_le_bytes());
+        assert_eq!(header[17], 1);
+        assert_eq!(&header[18..], &(20 * MIB).to_le_bytes());
+        let expected = blocks.iter().flatten().skip(1).take(19 * MIB as usize);
+        assert!(first.iter().eq(expected));
+        assert_eq!(*last, blocks[20].as_ref());
+        drop(reply);
+        assert_eq!(reads.heap_output_bytes(), 0);
+    });
+}
+
 #[cfg(feature = "object-store")]
 #[test]
 fn batched_starts_resolve_after_retirement_without_republishing_the_old_version() {
@@ -57,7 +150,7 @@ fn batched_starts_resolve_after_retirement_without_republishing_the_old_version(
             path: bytes::Bytes::from_static(path),
             e_tag: "v1".into(),
             size: 4096,
-            range: 0..4096,
+            spans: std::iter::once(0..4096).collect(),
             intent: None,
             output: None,
         };
@@ -136,10 +229,42 @@ fn client_reads_caps_open_reads_and_heap_output_bytes() {
             path: bytes::Bytes::from_static(b"a"),
             e_tag: "v1".into(),
             size: bytes,
-            range: 0..bytes,
+            spans: std::iter::once(0..bytes).collect(),
             intent: None,
             output: None,
         };
+
+        let mut sparse = start(90, 90, 1 << 20);
+        let ClientFrame::StartRead { spans, .. } = &mut sparse else {
+            unreachable!()
+        };
+        *spans = vec![0..1, 8192..8193];
+        reads.take(sparse).unwrap();
+        assert_eq!(reads.heap_output_bytes(), 8192);
+        // One byte per page consumes the entire budget before the last page.
+        let pages = ClientReads::MAX_HEAP_OUTPUT_BYTES / crate::PAGE_SIZE_U64;
+        let mut batch = start(91, 91, pages * 8192);
+        let ClientFrame::StartRead { spans, .. } = &mut batch else {
+            unreachable!()
+        };
+        *spans = (0..pages - 1).map(|i| i * 8192..i * 8192 + 1).collect();
+        reads.take(batch).unwrap();
+        assert_eq!(
+            reads.take_outgoing().unwrap(),
+            [OwnerFrame::Failed { call: 91 }]
+        );
+        assert_eq!(reads.heap_output_bytes(), 8192);
+        reads.take(ClientFrame::EndRead { read: 91 }).unwrap();
+        assert_eq!(
+            reads.take_outgoing().unwrap(),
+            [OwnerFrame::Ended { read: 91 }]
+        );
+        reads.take(ClientFrame::EndRead { read: 90 }).unwrap();
+        assert_eq!(reads.heap_output_bytes(), 0);
+        assert_eq!(
+            reads.take_outgoing().unwrap(),
+            [OwnerFrame::Ended { read: 90 }]
+        );
 
         // Single 1 GiB `output: None` read is refused immediately without reserving heap budget.
         reads.take(start(1, 1, 1 << 30)).unwrap();
@@ -161,7 +286,7 @@ fn client_reads_caps_open_reads_and_heap_output_bytes() {
                 path: bytes::Bytes::from_static(b"a"),
                 e_tag: "v1".into(),
                 size: u64::MAX,
-                range: 0..(16 << 20),
+                spans: std::iter::once(0..(16 << 20)).collect(),
                 intent: None,
                 output: None,
             })
@@ -284,7 +409,7 @@ fn cancelled_heap_read_keeps_budget_reserved_until_in_flight_disk_read_drops_mem
                 path: bytes::Bytes::from_static(b"disk-file"),
                 e_tag: "v1".into(),
                 size: BLOCK_SIZE_U64,
-                range: 0..BLOCK_SIZE_U64,
+                spans: std::iter::once(0..BLOCK_SIZE_U64).collect(),
                 intent: None,
                 output: None,
             })
@@ -318,7 +443,7 @@ fn cancelled_heap_read_keeps_budget_reserved_until_in_flight_disk_read_drops_mem
                 path: bytes::Bytes::from_static(b"other"),
                 e_tag: "v1".into(),
                 size: ClientReads::MAX_HEAP_OUTPUT_BYTES,
-                range: 0..ClientReads::MAX_HEAP_OUTPUT_BYTES,
+                spans: std::iter::once(0..ClientReads::MAX_HEAP_OUTPUT_BYTES).collect(),
                 intent: None,
                 output: None,
             })
@@ -353,7 +478,7 @@ fn cancelled_heap_read_keeps_budget_reserved_until_in_flight_disk_read_drops_mem
                 path: bytes::Bytes::from_static(b"other"),
                 e_tag: "v1".into(),
                 size: ClientReads::MAX_HEAP_OUTPUT_BYTES,
-                range: 0..ClientReads::MAX_HEAP_OUTPUT_BYTES,
+                spans: std::iter::once(0..ClientReads::MAX_HEAP_OUTPUT_BYTES).collect(),
                 intent: None,
                 output: None,
             })
@@ -379,7 +504,7 @@ fn cancelled_heap_read_keeps_budget_reserved_until_in_flight_disk_read_drops_mem
                 path: bytes::Bytes::from_static(b"disk-file"),
                 e_tag: "v1".into(),
                 size: BLOCK_SIZE_U64,
-                range: 0..4096,
+                spans: std::iter::once(0..4096).collect(),
                 intent: None,
                 output: None,
             })
@@ -454,7 +579,7 @@ fn client_reads_caps_queued_inbox_bytes_and_frames_and_releases_on_drain_or_end(
             path: bytes::Bytes::from_static(b"flood"),
             e_tag: "v1".into(),
             size: 1 << 20,
-            range: 0..4096,
+            spans: std::iter::once(0..4096).collect(),
             intent: None,
             output: None,
         };
@@ -653,7 +778,7 @@ fn oversized_abort_discards_queued_spans_before_the_reply_and_preserves_replacem
                     path: bytes::Bytes::from_static(b"p1"),
                     e_tag: "v1".into(),
                     size: 4096,
-                    range: 0..4096,
+                    spans: std::iter::once(0..4096).collect(),
                     intent: None,
                     output: None,
                 })
@@ -737,7 +862,7 @@ mod joined_read {
                     path: bytes::Bytes::from_static(b"p1"),
                     e_tag: "v1".into(),
                     size: 4096,
-                    range: 0..4096,
+                    spans: std::iter::once(0..4096).collect(),
                     intent: None,
                     output: None,
                 };

@@ -141,15 +141,6 @@ impl PartialRead {
     }
 
     #[cfg(unix)]
-    pub(super) fn into_output(version: FileVersion, output: ReadOutput) -> Self {
-        Self::new(
-            version,
-            ReadSpans::Single(ReadDestination::Output(output)),
-            0,
-        )
-    }
-
-    #[cfg(unix)]
     pub(super) fn supply_outputs(
         &mut self,
         mut output: impl FnMut(Range<u64>) -> Result<ReadOutput>,
@@ -331,7 +322,7 @@ impl PartialRead {
             .collect()
     }
 
-    #[cfg(any(unix, all(test, feature = "shuttle")))]
+    #[cfg(all(test, feature = "shuttle"))]
     pub(in crate::cache) fn bytes(&self) -> Range<u64> {
         let spans = self.destinations.spans();
         match (spans.first(), spans.last()) {
@@ -382,7 +373,6 @@ impl PartialRead {
         destination.into_bytes()
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(in crate::cache) fn into_ranges(self) -> Option<Vec<Bytes>> {
         self.destinations
             .try_map(|destination| {
@@ -398,6 +388,22 @@ impl PartialRead {
             })
             .ok()
             .map(ReadSpans::into_ranges)
+    }
+
+    /// The owner sends only the canonical bytes, without page margins or gap bytes.
+    #[cfg(unix)]
+    pub(in crate::cache) fn into_span_bytes(self) -> Option<(usize, Vec<Bytes>)> {
+        let ReadSpans::Batch { spans, .. } = self.destinations else {
+            return None;
+        };
+        let mut total = 0usize;
+        let mut bytes = Vec::with_capacity(spans.len());
+        for span in spans {
+            let span = span.into_bytes()?;
+            total = total.checked_add(span.len())?;
+            bytes.push(span);
+        }
+        Some((total, bytes))
     }
 
     #[cfg(unix)]

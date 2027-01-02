@@ -443,6 +443,12 @@ impl OwnerConnection {
         self.calls.owner_gone()
     }
 
+    pub(super) fn zero_copy_min_bytes(&self) -> usize {
+        self.region
+            .as_ref()
+            .map_or(0, |region| region.zero_copy_min_bytes())
+    }
+
     pub(in crate::cache) fn has_region(&self) -> bool {
         self.region.is_some()
     }
@@ -469,10 +475,7 @@ impl OwnerConnection {
         self.region.as_ref()
     }
 
-    #[cfg(any(
-        all(test, not(feature = "shuttle")),
-        all(test, feature = "object-store")
-    ))]
+    #[cfg(test)]
     pub(in crate::cache) fn socket_bytes(&self) -> (u64, u64) {
         let traffic = &self.traffic;
         (

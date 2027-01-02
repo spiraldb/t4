@@ -1004,7 +1004,7 @@ impl CachedStore {
                         meta.size += 1;
                         let handle = self.cache().open_listed(meta.clone());
                         assert!(handle.try_read_memory(0..1).is_none());
-                        let result = handle.read(0..1, self.shape.intent).await;
+                        let result = self.handle_batch(&handle, name, 0..1).await;
                         if meta.e_tag.as_deref().unwrap().starts_with("W/") {
                             assert_eq!(
                                 result.unwrap(),
@@ -1029,7 +1029,7 @@ impl CachedStore {
                         assert!(handle.meta().e_tag.is_none());
                         assert!(handle.try_read_memory(0..PAGE_SIZE).is_none());
                         let expected = self.reference.get_range(&name.path(), 0..PAGE_SIZE).await;
-                        let actual = handle.read(0..PAGE_SIZE, None).await;
+                        let actual = self.handle_batch(&handle, name, 0..PAGE_SIZE).await;
                         if let Some((expected, actual)) = Self::both_succeed(expected, actual) {
                             assert_same_bytes(&actual, &expected);
                             assert!(self.store.gets.lock().unwrap().iter().any(|event| {
@@ -1407,12 +1407,48 @@ impl CachedStore {
         assert_same_bytes(&bytes, &expected[span.start as usize..span.end as usize]);
     }
 
+    async fn handle_batch(
+        &self,
+        handle: &FileHandle,
+        name: ObjectName,
+        range: Range<u64>,
+    ) -> object_store::Result<Bytes> {
+        let tag = handle
+            .meta()
+            .e_tag
+            .as_deref()
+            .filter(|tag| !tag.starts_with("W/"));
+        let other = if tag.is_some() { 0..1 } else { range.clone() };
+        let spans = [range.clone(), other.clone(), range];
+        let parts = handle.read_ranges(&spans, self.shape.intent).await?;
+        assert_eq!(parts.len(), spans.len());
+        for (part, span) in parts.iter().zip(spans) {
+            PageAlignment::assert_offset(part, span.start, "listed handle batch");
+        }
+        assert_eq!(parts[0], parts[2]);
+        if let Some(tag) = tag {
+            self.check_slice(name, tag, other, parts[1].clone());
+        } else {
+            assert_eq!(parts[0], parts[1]);
+        }
+        Ok(parts[0].clone())
+    }
+
     async fn exercise_handle(&mut self, index: usize, range: Range<u64>) {
+        self.check_handle_read(index, range.clone(), true).await;
+        self.check_handle_read(index, range, false).await;
+    }
+
+    async fn check_handle_read(&mut self, index: usize, range: Range<u64>, batch: bool) {
         let pinned = &self.retained_handles[index];
         let (name, tag) = (pinned.name, pinned.e_tag.clone());
         self.check_handle_memory_probe(&pinned.handle, name, &tag, range.clone());
         self.store.gets.lock().unwrap().clear();
-        let result = pinned.handle.read(range.clone(), self.shape.intent).await;
+        let result = if batch {
+            self.handle_batch(&pinned.handle, name, range.clone()).await
+        } else {
+            pinned.handle.read(range.clone(), self.shape.intent).await
+        };
         if tag.starts_with("W/") && matches!(result, Err(Error::Precondition { .. })) {
             // ObjectRead rejects a clamped extent before it can publish the GET.
             // A detached hint or an older slot cannot evict the current entry.
@@ -1638,19 +1674,38 @@ impl CachedStore {
         polls: Option<u8>,
     ) {
         let path = name.path();
-        let ranges: Vec<Range<u64>> = spans.iter().map(|&span| span.into()).collect();
+        let selector = spans.first().map_or(0, |span| span.selector);
+        let ranges: Vec<Range<u64>> = match selector {
+            8..=11 => {
+                let gap = if selector < 10 {
+                    BLOCK_SIZE - 128
+                } else {
+                    BLOCK_SIZE + 128
+                };
+                vec![gap..gap + 257, 0..19, 7..23, gap..gap + 257]
+            }
+            _ => spans.iter().map(|&span| span.into()).collect(),
+        };
         let expected = if ranges.is_empty() {
             Ok(Vec::new())
         } else {
             self.store.memory.get_ranges(&path, &ranges).await
         };
         self.poll_read(polls, async {
-            let answered = self.cache().get_ranges(&path, &ranges).await;
+            let answered = if selector % 2 == 1 && !ranges.is_empty() {
+                match self.cache().open(&path).await {
+                    Ok(file) => file.read_ranges(&ranges, self.shape.intent).await,
+                    Err(error) => Err(error),
+                }
+            } else {
+                self.cache().get_ranges(&path, &ranges).await
+            };
             let Some((expected, answered)) = Self::both_succeed(expected, answered) else {
                 return;
             };
             assert_eq!(answered.len(), expected.len(), "ranges answered");
-            for (answered, expected) in answered.iter().zip(&expected) {
+            for ((answered, expected), range) in answered.iter().zip(&expected).zip(&ranges) {
+                PageAlignment::assert_offset(answered, range.start, "sparse batch");
                 assert_same_bytes(answered, expected);
             }
         })

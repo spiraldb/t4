@@ -70,6 +70,13 @@ fn remote_reads_and_retirement() {
         assert_eq!(file.object_version(), &tag);
         assert_eq!(tag.as_tag(), Some("v1"));
         assert_eq!(file.size(), 4);
+        assert!(file.read_ranges(&[], None).await.unwrap().is_empty());
+        assert_eq!(
+            file.read_ranges(&[2..u64::MAX, 0..2, 2..4], Some(ReadIntent::Latency))
+                .await
+                .unwrap(),
+            ["ta", "da", "ta"]
+        );
         assert_eq!(
             file.read(0..4, Some(ReadIntent::Latency)).await.unwrap(),
             "data"
@@ -176,6 +183,13 @@ fn object_handles_share_the_cached_range() {
         cache.put(&path, "data".into()).await.unwrap();
         let file: FileHandle = cache.open(&path).await.unwrap();
         assert_eq!(file.meta().location, path);
+        assert!(file.read_ranges(&[], None).await.unwrap().is_empty());
+        assert_eq!(
+            file.read_ranges(&[2..u64::MAX, 0..2, 2..4], Some(ReadIntent::Latency))
+                .await
+                .unwrap(),
+            ["ta", "da", "ta"]
+        );
         assert_eq!(cache.known_size(&path).await, Some(4));
         assert_eq!(file.try_read_memory(1..3).unwrap(), "at");
         let listed = cache.open_listed(file.meta().clone());

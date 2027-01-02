@@ -19,6 +19,7 @@ use crate::cache::policy::ReadPolicy;
 use crate::cache::storage::ObjectCache;
 use crate::cache::storage::PathRetirement;
 use crate::cache::storage::PathTable;
+use crate::cache::storage::ReadSpans;
 use crate::io::WakerSlots;
 use crate::io::error::Error;
 use crate::io::error::Result;
@@ -888,20 +889,22 @@ impl SharedCacheStore {
             .map(InProcessCacheStore::local_cache)
     }
 
-    pub(super) async fn start_read<'s>(
+    pub(super) async fn start_read_ranges<'s>(
         &'s self,
         path: &'s [u8],
         e_tag: &'s str,
         size: u64,
-        range: Range<u64>,
+        ranges: &[Range<u64>],
         intent: Option<ReadIntent>,
         reads: &'s dyn ReadPolicy,
-    ) -> Result<ReadStart<StoreRound<'s>>> {
+    ) -> Result<ReadStart<StoreRound<'s>, ReadSpans>> {
         match self.role.server(Probe::Read).await {
-            Server::Owned(store) => store.start_read(path, e_tag, size, range, intent, reads),
+            Server::Owned(store) => Ok(store
+                .start_read_ranges(path, e_tag, size, ranges, intent, reads)
+                .map(StoreRound::InProcess)),
             Server::Owner(owner) => {
                 let round =
-                    ClientRead::start(owner, path, e_tag, size, range, intent, reads).await?;
+                    ClientRead::start(owner, path, e_tag, size, ranges, intent, reads).await?;
                 Ok(round.map(StoreRound::Client))
             }
             Server::NoOwner => Ok(Err(ReadFallback::Uncacheable)),

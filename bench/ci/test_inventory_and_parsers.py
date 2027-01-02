@@ -188,13 +188,19 @@ print("╰─ {marker}")
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "tier.json"
             for smoke, ops in ((True, 2), (False, 32)):
-                for gap, gets, fetched in (("bridge", 2, 8_388_608), ("split", 8, 32_768)):
+                for gap, base, gets, fetched in (
+                    ("bridge", False, 8, 32_768),
+                    ("split", False, 8, 32_768),
+                    ("bridge", True, 8, 32_768),
+                    ("split", True, 8, 32_768),
+                    ("bridge", True, 2, 8 << 20),
+                ):
                     case = f"net_get_ranges_{gap}"
                     row = wl_row(
                         case, ops=ops, asked_bytes=ops * 32_768, source_gets=ops * gets, fetched_bytes=ops * fetched
                     )
                     path.write_text(json.dumps([row]))
-                    records = parsers.parse_tier_workload_json(path, smoke=smoke)
+                    records = parsers.parse_tier_workload_json(path, smoke=smoke, allow_missing=base)
                     self.assertEqual(
                         {r["id"] for r in records}, {f"workloads/{case}/{m}" for m in ("p50_ns", "p99_ns")}
                     )
@@ -206,7 +212,21 @@ print("╰─ {marker}")
                         for delta in (-1, 1):
                             path.write_text(json.dumps([row | {key: row[key] + delta}]))
                             with self.assertRaisesRegex(ValueError, case):
-                                parsers.parse_tier_workload_json(path, smoke=smoke)
+                                parsers.parse_tier_workload_json(path, smoke=smoke, allow_missing=base)
+
+                for gap, base, gets, fetched in (
+                    ("bridge", False, 2, 8 << 20),
+                    ("split", True, 2, 8 << 20),
+                    ("bridge", True, 8, 8 << 20),
+                    ("bridge", True, 2, 32_768),
+                ):
+                    case = f"net_get_ranges_{gap}"
+                    row = wl_row(
+                        case, ops=ops, asked_bytes=ops * 32_768, source_gets=ops * gets, fetched_bytes=ops * fetched
+                    )
+                    path.write_text(json.dumps([row]))
+                    with self.assertRaisesRegex(ValueError, case):
+                        parsers.parse_tier_workload_json(path, smoke=smoke, allow_missing=base)
 
     def test_sparse_nvme_cases_use_request_latency_and_logical_bytes(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

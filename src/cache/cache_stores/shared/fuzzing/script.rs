@@ -58,7 +58,7 @@ pub(in crate::cache) enum FuzzedStep {
         /// The file's own unless set.
         e_tag: Option<String>,
         size: Option<u64>,
-        range: Range<u64>,
+        spans: Vec<Range<u64>>,
         intent: Option<ReadIntent>,
         output: Option<FuzzedSpan>,
     },
@@ -147,7 +147,7 @@ impl FuzzedStep {
             path: FuzzedPath::Picked(0),
             e_tag: None,
             size: None,
-            range: 0..1,
+            spans: std::iter::once(0..1).collect(),
             intent: None,
             output: None,
         }

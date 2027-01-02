@@ -23,9 +23,9 @@ fn a_read_longer_than_a_client_asks_fails_at_once() {
         let (mut client, region) = RawClient::admitted_with_region(&dir);
         meta.size = MOST_READ_BYTES + 1;
 
-        client.send(&start_read(1, &meta, 0..meta.size));
-        assert_eq!(client.answer(), OwnerFrame::Failed { call: 100 });
-        assert!(client.quiet(), "the client is still served");
+        let mut heap = RawClient::admitted(&dir);
+        heap.send(&start_read(1, &meta, 0..meta.size));
+        assert!(heap.closed());
 
         let span = region.span(crate::PAGE_SIZE_U64).unwrap();
         client.send(&start_read_into(2, &meta, 0..16, span.name()));
@@ -69,7 +69,7 @@ fn an_oversized_e_tag_bypasses_client_ipc_and_is_refused_by_owner() {
             path: Bytes::from_static(b"a"),
             e_tag: long_e_tag,
             size: MIB,
-            range: 0..64,
+            spans: std::iter::once(0..64).collect(),
             intent: None,
             output: None,
         });
@@ -251,8 +251,7 @@ fn the_owner_answers_a_hot_read_started_and_finished_at_once() {
         client.send(&start_read_into(2, &meta, 5..MIB, span.name()));
         client.send(&ClientFrame::Finish { call: 3, read: 2 });
         assert!(started_with_nothing_to_fetch(client.answer(), 200));
-        let asked = 5..MIB;
-        assert_eq!(client.answer(), OwnerFrame::ServedInSpan { call: 3, asked });
+        assert_eq!(client.answer(), OwnerFrame::ServedInSpan { call: 3 });
         assert_eq!(
             span.into_bytes(5..MIB as usize),
             data.slice(5..MIB as usize)
@@ -507,13 +506,11 @@ fn short_replies_and_wrong_version_sizes_fetch_the_full_range_directly() {
             ReadPeer::connect(&dir, crate::RemoteCache::builder(Arc::new(Source)), true);
         let file = client.open("file", "v1", 8);
         let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
-        for (size, span) in [(8, false), (8, true), (9, false)] {
+        for size in [8, 9] {
             let mut read = std::pin::pin!(file.read(2..6, None));
             assert!(read.as_mut().poll(&mut cx).is_pending());
             let call = peer.start(size, vec![]);
-            peer.send(if span {
-                OwnerFrame::ServedInSpan { call, asked: 2..5 }
-            } else {
+            peer.send({
                 let len = if size == 8 { 3 } else { 4 };
                 OwnerFrame::Served {
                     call,
@@ -1331,7 +1328,7 @@ fn arbtest_sparse_plans_collect_every_run_before_fetch() {
                 b"sparse",
                 "v1",
                 size,
-                0..size,
+                std::slice::from_ref(&(0..size)),
                 None,
                 &policy,
             ))

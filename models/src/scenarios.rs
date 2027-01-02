@@ -252,11 +252,19 @@ impl<'a> Arbitrary<'a> for TierConfig {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReadSurface {
+    Single,
+    Ranges,
+    HandleRanges,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ListedHintKind {
     Current,
     Stale,
     WrongSize,
     NoETag,
+    WeakETag,
 }
 
 impl ListedHintKind {
@@ -266,6 +274,10 @@ impl ListedHintKind {
 
     pub fn wrong_size(self) -> bool {
         self == Self::WrongSize
+    }
+
+    pub fn weak(self) -> bool {
+        self == Self::WeakETag
     }
 
     pub fn untagged(self) -> bool {
@@ -382,6 +394,7 @@ pub enum Op {
     GetAtOnce([ReadRequest; 3]),
     GiveUp {
         read: ReadRequest,
+        surface: ReadSurface,
         polls: u8,
     },
     GiveUpWrite {
@@ -467,6 +480,7 @@ impl Op {
                     ListedHintKind::Stale,
                     ListedHintKind::WrongSize,
                     ListedHintKind::NoETag,
+                    ListedHintKind::WeakETag,
                 ])?,
             },
             21 => Self::GetRanges {
@@ -528,6 +542,11 @@ impl Op {
                 on: Self::moved_to(u)?,
             },
             _ => Self::GiveUp {
+                surface: *u.choose(&[
+                    ReadSurface::Single,
+                    ReadSurface::Ranges,
+                    ReadSurface::HandleRanges,
+                ])?,
                 read: ReadRequest::arbitrary_within_files(u, offset_max, active_files)?,
                 polls: u.int_in_range(1..=4)?,
             },

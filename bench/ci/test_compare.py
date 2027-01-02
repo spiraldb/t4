@@ -228,7 +228,8 @@ class TestCmdCompareAndMergeQueueTransitions(unittest.TestCase):
         self.assertIn("🔴", md_cpu)
 
     def test_sparse_timer_floors_and_informational_cpu(self) -> None:
-        for gap, p50, floor in (("split", 5_540_000, 600_000), ("bridge", 7_990_000, 1_600_000)):
+        p50, floor = 5_540_000, 600_000
+        for gap in ("split", "bridge"):
             latency = f"workloads/net_get_ranges_{gap}/p50_ns"
             cpu = f"nvme/cold_reads/t4-ranges-{gap}/cpu_s_per_gb"
             self.assertEqual(inventory.TOKIO_TIMER_MIN_ABS_DELTA_NS[latency], floor)

@@ -64,6 +64,7 @@ use crate::cache::storage::ObjectCache;
 use crate::cache::storage::PathTable;
 #[cfg(feature = "__fuzz")]
 use crate::cache::storage::VersionBytes;
+use crate::cache::storage::VersionHint;
 use crate::io::WakerSlots;
 use crate::io::error as io_error;
 use crate::io::sync::Arc;
@@ -77,7 +78,6 @@ pub(super) struct ObjectBackend {
     known: Arc<KnownFiles>,
     heads: Box<[HeadStripe]>,
     staging: WriteStagingBudget,
-    zero_copy_min_bytes: usize,
     cache: Cache,
 }
 
@@ -323,9 +323,8 @@ impl Drop for HeadWaiter<'_> {
 /// new probe.
 /// Probes with non-empty [`Extensions`] run independently.
 ///
-/// [`ObjectStore::get_ranges`] coalesces adjacent byte ranges when each gap is at most
-/// [`OBJECT_STORE_COALESCE_DEFAULT`] (1 MiB), for both tagged and untagged objects.
-/// This threshold bounds each gap between adjacent ranges, not the total merged span.
+/// With a strong ETag, [`ObjectStore::get_ranges`] merges ranges that overlap or occupy adjacent pages.
+/// Otherwise it merges gaps up to [`OBJECT_STORE_COALESCE_DEFAULT`] (1 MiB).
 /// When [`CacheBuilder::with_zero_copy_min_bytes`] is nonzero, `get_ranges` copies split
 /// sub-slices shorter than that threshold into tight page-aligned buffers.
 #[derive(Clone)]
@@ -431,7 +430,6 @@ impl T4Caching {
                     known,
                     heads: (0..64).map(|_| HeadStripe::default()).collect(),
                     staging: WriteStagingBudget::new(resources.write_through_limit),
-                    zero_copy_min_bytes: resources.zero_copy_min_bytes,
                     cache: resources.cache,
                 }),
             }
@@ -625,6 +623,63 @@ impl T4Caching {
     pub(super) fn remember_without_sync(&self, path: &Path, answer: &GetResult) {
         let known = &self.backend.known;
         known.remember_answer(path, answer, &known.before(path));
+    }
+
+    #[cold]
+    async fn get_ranges_miss(
+        &self,
+        location: &Path,
+        ranges: &[Range<u64>],
+        probe: KnownProbe,
+    ) -> object_store::Result<Vec<Bytes>> {
+        const MAX_ATTEMPTS: usize = 3;
+        let (mut file, mut cached) = self
+            .resolve_known_file(location, probe, &Extensions::default())
+            .await?;
+        for attempt in 0..MAX_ATTEMPTS {
+            if cached
+                && ranges
+                    .iter()
+                    .any(|range| Self::bounded_crosses_eof(range, file.meta().size))
+            {
+                file = self
+                    .refresh_metadata(location, &Extensions::default())
+                    .await?;
+            }
+            cached = false;
+            let clamped: Vec<Range<u64>> = ranges
+                .iter()
+                .map(|range| {
+                    ObjectRead::bytes_of(&GetRange::Bounded(range.clone()), file.meta().size)
+                })
+                .collect::<object_store::Result<_>>()?;
+            let tagged = file.strong_etag().is_some();
+            let result = if tagged {
+                let extensions = Extensions::new();
+                let reader = ObjectRead::new(&self.backend, &file, &extensions, None);
+                let cacheable = file.is_live_verified() || self.backend.can_read_cache(file.meta());
+                reader.read_ranges(&clamped, cacheable).await
+            } else {
+                let reader = UntaggedSpans {
+                    store: &self.backend,
+                    file: &file,
+                    observed_version: OnceLock::new(),
+                };
+                reader.read_ranges(&clamped).await
+            };
+            match result {
+                Ok(results) => return Ok(results),
+                Err(error) if attempt + 1 == MAX_ATTEMPTS => return Err(error),
+                Err(object_store::Error::Precondition { .. }) => {}
+                Err(object_store::Error::NotFound { .. })
+                    if !tagged && file.meta().version.is_some() => {}
+                Err(error) => return Err(error),
+            }
+            file = self
+                .refresh_metadata(location, &Extensions::default())
+                .await?;
+        }
+        unreachable!("final attempt returns directly")
     }
 
     fn bounded_crosses_eof(range: &Range<u64>, size: u64) -> bool {
@@ -1094,86 +1149,33 @@ impl ObjectStore for T4Caching {
         if ranges.is_empty() {
             return Ok(Vec::new());
         }
-        const MAX_ATTEMPTS: usize = 3;
-        let (mut file, mut cached) = self.known_file(location, &Extensions::default()).await?;
-        for attempt in 0..MAX_ATTEMPTS {
-            if cached
-                && ranges
-                    .iter()
-                    .any(|range| Self::bounded_crosses_eof(range, file.meta().size))
-            {
-                file = self
-                    .refresh_metadata(location, &Extensions::default())
-                    .await?;
-            }
-            cached = false;
-            let clamped: Vec<Range<u64>> = ranges
+        let mut probe = self.probe_known_file(location);
+        for _ in 0..2 {
+            let KnownProbe::Ready(file) = &probe else {
+                break;
+            };
+            if ranges
                 .iter()
-                .map(|range| {
-                    ObjectRead::bytes_of(&GetRange::Bounded(range.clone()), file.meta().size)
-                })
-                .collect::<object_store::Result<_>>()?;
-            let min_bytes = self.backend.zero_copy_min_bytes;
-            let mut spans = (min_bytes > 0 && clamped.len() > 1).then(Vec::new);
-            // coalesce_ranges calls the fetch closure in file order, regardless of completion order.
-            let mut record_span = |merged: Range<u64>| {
-                if let Some(spans) = &mut spans {
-                    spans.push(merged.clone());
-                }
-                merged
-            };
-            let tagged = file.strong_etag().is_some();
-            let result = if tagged {
-                let extensions = Extensions::new();
-                let reader = ObjectRead::new(&self.backend, &file, &extensions, None);
-                coalesce_ranges(
-                    &clamped,
-                    |merged| reader.read_pinned(record_span(merged)),
-                    OBJECT_STORE_COALESCE_DEFAULT,
-                )
-                .await
-            } else {
-                let reader = UntaggedSpans {
-                    store: &self.backend,
-                    file: &file,
-                    observed_version: OnceLock::new(),
-                };
-                coalesce_ranges(
-                    &clamped,
-                    |merged| reader.fetch(record_span(merged)),
-                    OBJECT_STORE_COALESCE_DEFAULT,
-                )
-                .await
-            };
-            match result {
-                Ok(mut results) => {
-                    if let Some(spans) = spans {
-                        for (asked, bytes) in clamped.into_iter().zip(&mut results) {
-                            if bytes.is_empty() || bytes.len() >= min_bytes {
-                                continue;
-                            }
-                            // Only a split can leave a short result with a larger span.
-                            let index = spans.partition_point(|span| span.end <= asked.start);
-                            if spans[index] != asked
-                                && let Ok(copy) = ReadOutput::copy_slice(asked, bytes)
-                            {
-                                *bytes = copy;
-                            }
-                        }
-                    }
-                    return Ok(results);
-                }
-                Err(error) if attempt + 1 == MAX_ATTEMPTS => return Err(error),
-                Err(object_store::Error::Precondition { .. }) => {}
-                Err(object_store::Error::NotFound { .. })
-                    if !tagged && file.meta().version.is_some() => {}
-                Err(error) => return Err(error),
+                .any(|range| range.is_empty() || Self::bounded_crosses_eof(range, file.meta().size))
+            {
+                break;
             }
-            file = self
-                .refresh_metadata(location, &Extensions::default())
-                .await?;
+            match self.backend.cached_read(file, |cache, tag, hint| {
+                cache.try_read_resident_ranges(
+                    location.as_ref().as_bytes(),
+                    tag,
+                    file.meta().size,
+                    ranges,
+                    None,
+                    Some(hint),
+                )
+            }) {
+                CachedBlock::Hit(bytes) => return Ok(bytes),
+                CachedBlock::Superseded => probe = self.probe_known_file(location),
+                CachedBlock::Miss | CachedBlock::Uncacheable => break,
+            }
         }
-        unreachable!("final attempt returns directly")
+        Box::pin(self.get_ranges_miss(location, ranges, probe)).await
     }
 
     fn delete_stream(
@@ -1305,8 +1307,8 @@ impl MultipartUpload for ForgettingUpload {
     }
 }
 
-enum CachedBlock {
-    Hit(Bytes),
+enum CachedBlock<T = Bytes> {
+    Hit(T),
     Miss,
     Uncacheable,
     Superseded,
@@ -1325,6 +1327,25 @@ impl ObjectBackend {
         range: Range<u64>,
         intent: Option<ReadIntent>,
     ) -> CachedBlock {
+        self.cached_read(file, |cache, e_tag, hint| {
+            let meta = file.meta();
+            cache.try_read_resident_block(
+                meta.location.as_ref().as_bytes(),
+                e_tag,
+                meta.size,
+                range,
+                intent,
+                Some(hint),
+            )
+        })
+    }
+
+    #[inline]
+    fn cached_read<T>(
+        &self,
+        file: &KnownFile,
+        read: impl FnOnce(&ObjectCache, &str, &VersionHint) -> Option<T>,
+    ) -> CachedBlock<T> {
         let meta = file.meta();
         let Some((e_tag, hint)) = file.cache_identity() else {
             return CachedBlock::Uncacheable;
@@ -1335,16 +1356,7 @@ impl ObjectBackend {
         let Some(cache) = self.local_cache() else {
             return CachedBlock::Miss;
         };
-        cache
-            .try_read_resident_block(
-                meta.location.as_ref().as_bytes(),
-                e_tag,
-                meta.size,
-                range,
-                intent,
-                Some(hint),
-            )
-            .map_or(CachedBlock::Miss, CachedBlock::Hit)
+        read(cache, e_tag, hint).map_or(CachedBlock::Miss, CachedBlock::Hit)
     }
 
     #[inline]
@@ -1375,6 +1387,34 @@ struct UntaggedSpans<'a> {
 }
 
 impl UntaggedSpans<'_> {
+    async fn read_ranges(&self, ranges: &[Range<u64>]) -> object_store::Result<Vec<Bytes>> {
+        let min = self.store.cache.zero_copy_min_bytes;
+        let mut spans = Vec::new();
+        let mut results = coalesce_ranges(
+            ranges,
+            |merged| {
+                if min > 0 {
+                    spans.push(merged.clone());
+                }
+                self.fetch(merged)
+            },
+            OBJECT_STORE_COALESCE_DEFAULT,
+        )
+        .await?;
+        for (asked, bytes) in ranges.iter().zip(&mut results) {
+            if bytes.is_empty() || bytes.len() >= min {
+                continue;
+            }
+            let index = spans.partition_point(|span| span.end <= asked.start);
+            if spans[index] != *asked
+                && let Ok(copy) = ReadOutput::copy_slice(asked.clone(), bytes)
+            {
+                *bytes = copy;
+            }
+        }
+        Ok(results)
+    }
+
     async fn fetch(&self, range: Range<u64>) -> object_store::Result<Bytes> {
         let result = self.store.cache.fetch_direct(self, range).await;
         if let Err(error) = &result {
@@ -1542,6 +1582,26 @@ impl<'a> ObjectRead<'a> {
     fn with_capture(mut self, capture: &'a ReadCapture) -> Self {
         self.capture = Some(capture);
         self
+    }
+
+    pub(super) async fn read_ranges(
+        &self,
+        ranges: &[Range<u64>],
+        cacheable: bool,
+    ) -> object_store::Result<Vec<Bytes>> {
+        let meta = self.file.meta();
+        let tag = self.file.strong_etag().filter(|_| cacheable);
+        self.store
+            .cache
+            .read_ranges_miss(
+                self,
+                meta.location.as_ref().as_bytes(),
+                tag,
+                meta.size,
+                ranges,
+                self.intent,
+            )
+            .await
     }
 
     async fn read_pinned(&self, range: Range<u64>) -> object_store::Result<Bytes> {
@@ -1723,7 +1783,12 @@ mod tests {
             let extensions = Extensions::new();
             let reader = ObjectRead::new(&store.backend, &file, &extensions, None);
 
-            // Each coalesced span and stream window carries this future, even on a cache hit.
+            let handle = store.open_listed(file.meta().clone());
+            let size = size_of_val(&handle.read_ranges(&[0..1, 0..1], None));
+            assert!(
+                size <= 128,
+                "FileHandle::read_ranges future occupies {size} bytes"
+            );
             let size = size_of_val(&reader.read_pinned(0..1));
             assert!(size <= 128, "read_pinned future occupies {size} bytes");
         });

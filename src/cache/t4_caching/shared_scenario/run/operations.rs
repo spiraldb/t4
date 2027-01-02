@@ -5,6 +5,7 @@ use object_store::ObjectStore;
 use object_store::ObjectStoreExt;
 use shuttle::future::block_on;
 
+use super::super::BatchMode;
 use super::super::Condition;
 use super::super::SharedDiskFault;
 use super::super::fetches::ReadRequest;
@@ -32,6 +33,13 @@ impl ScenarioRun<'_> {
         self.script_step.store(step, super::Ordering::Relaxed);
         let concurrent = !self.spawned.is_empty();
         match operation {
+            &SharedOperation::ListedRanges {
+                process,
+                file,
+                mode,
+            } => {
+                self.listed_ranges(step, self.slot(process), file % Model::FILES, mode);
+            }
             &SharedOperation::CheckHeld => self.check_held(),
             &SharedOperation::CancelMetadata { process, file } => {
                 self.cancel_metadata(self.slot(process), file % Model::FILES, step);
@@ -85,30 +93,7 @@ impl ScenarioRun<'_> {
                     && let Answer::Bytes { bytes, .. } = &answer
                     && !bytes.is_empty()
                 {
-                    // An oversized answer or an already free region proves a detached copy,
-                    // even in the fuzz build without access to the region address range.
-                    let fits = self
-                        .settings
-                        .region_bytes()
-                        .is_none_or(|limit| bytes.len() as u64 <= limit);
-                    let region = self
-                        .process(slot)
-                        .unwrap()
-                        .cache
-                        .cache_store()
-                        .owner_connection()
-                        .filter(|owner| {
-                            bytes.len() >= self.settings.zero_copy_min_bytes
-                                && fits
-                                && !owner.region_all_free()
-                        })
-                        .map(|_| (slot, flush.built));
-                    let bytes = bytes.slice(bytes.len() / 3..);
-                    self.slices.push(HeldSlice {
-                        region,
-                        expected: Bytes::copy_from_slice(&bytes),
-                        bytes,
-                    });
+                    self.hold_slice(slot, flush.built, bytes);
                 }
                 // A GET or HEAD can publish another retirement after StartRead.
                 if concurrent || !matches!(&answer, Answer::Bytes {bytes, ..} if !bytes.is_empty())
@@ -404,19 +389,7 @@ impl ScenarioRun<'_> {
                 let result = if matches!(operation, SharedOperation::DropMidRead { .. }) {
                     let process = self.take_process(slot, step).unwrap();
                     let cache = process.cache.clone();
-                    let mut process = Some(process);
-                    let mut answer = Box::pin(async move { read.answer(&cache).await });
-                    let mut remaining = polls;
-                    let poll = std::future::poll_fn(move |cx| {
-                        let result = answer.as_mut().poll(cx);
-                        remaining -= 1;
-                        if remaining == 0 || result.is_ready() {
-                            // Drop the process before the executor drops the registered future.
-                            drop(process.take());
-                        }
-                        result
-                    });
-                    self.cancel(slot, poll, polls)
+                    self.drop_mid_read(slot, process, read.answer(&cache), polls)
                 } else {
                     let proc = self.process(slot).unwrap();
                     let result = self.cancel(slot, read.answer(&proc.cache), polls);
@@ -712,5 +685,131 @@ impl ScenarioRun<'_> {
             self.other_chunks += size.div_ceil(BLOCK_SIZE_U64);
         }
         self.record_mutation_outcome(flush, step, &[(file, step)]);
+    }
+
+    fn drop_mid_read<F: Future>(
+        &self,
+        slot: usize,
+        process: super::Process,
+        future: F,
+        polls: u8,
+    ) -> Option<F::Output> {
+        let mut process = Some(process);
+        let mut answer = Box::pin(future);
+        let mut remaining = polls;
+        let poll = std::future::poll_fn(move |cx| {
+            let result = answer.as_mut().poll(cx);
+            remaining -= 1;
+            if remaining == 0 || result.is_ready() {
+                // Drop the process before the executor drops the registered future.
+                drop(process.take());
+            }
+            result
+        });
+        self.cancel(slot, poll, polls)
+    }
+
+    fn hold_slice(&mut self, slot: usize, built: usize, bytes: &Bytes) {
+        // An oversized answer or an already free region proves a detached copy,
+        // even in the fuzz build without access to the region address range.
+        let fits = self
+            .settings
+            .region_bytes()
+            .is_none_or(|limit| bytes.len() as u64 <= limit);
+        let region = self
+            .process(slot)
+            .unwrap()
+            .cache
+            .cache_store()
+            .owner_connection()
+            .filter(|owner| {
+                bytes.len() >= self.settings.zero_copy_min_bytes && fits && !owner.region_all_free()
+            })
+            .map(|_| (slot, built));
+        let bytes = bytes.slice(bytes.len() / 3..);
+        self.slices.push(HeldSlice {
+            region,
+            expected: Bytes::copy_from_slice(&bytes),
+            bytes,
+        });
+    }
+
+    fn listed_ranges(&mut self, step: usize, slot: usize, file: usize, mode: BatchMode) {
+        // This oracle compares a listed snapshot directly. Spawned reads use the version window.
+        if !self.spawned.is_empty() {
+            return;
+        }
+        let Some((version, meta)) = self.remote.listed(
+            file,
+            self.model.current_steps()[file],
+            self.model.floor(file),
+            false,
+        ) else {
+            return;
+        };
+        let size = meta.size;
+        if size <= 2 * crate::PAGE_SIZE_U64 {
+            return;
+        }
+        let spans = [size - 1..size, 0..1, 0..1];
+        self.release_gets();
+        let Some(flush) = self.begin_read(slot) else {
+            return;
+        };
+        let handle = self.process(slot).unwrap().cache.open_listed(meta);
+        let cancel = matches!(mode, BatchMode::GiveUp(_) | BatchMode::DropMidRead(_));
+        for span in &spans[..2] {
+            self.note_fetch(
+                slot,
+                file,
+                ReadRequest::Ranges(object_store::GetRange::Bounded(span.clone())),
+                step,
+                if cancel { usize::MAX } else { step },
+            );
+        }
+        let future = handle.read_ranges(&spans, None);
+        let result = match mode {
+            BatchMode::GiveUp(polls) => {
+                self.disrupt_file(step, file);
+                self.cancel(slot, future, polls)
+            }
+            BatchMode::DropMidRead(polls) => {
+                let process = self.take_process(slot, step).unwrap();
+                self.drop_mid_read(slot, process, future, polls)
+            }
+            _ => Some(self.drive(slot, future)),
+        };
+        self.finish_flush(&flush);
+        self.note_client_paths(
+            &flush,
+            step,
+            step,
+            false,
+            [file],
+            self.model.tagged_step(file).is_none(),
+        );
+        if let Some(proc) = &mut self.slots[slot].process {
+            proc.unsynced = true;
+        }
+        let Some(result) = result else { return };
+        let parts = result.unwrap();
+        assert_eq!(parts.len(), spans.len());
+        for (part, span) in parts.iter().zip(spans) {
+            assert_eq!(
+                part,
+                &version.bytes()[span.start as usize..span.end as usize]
+            );
+            if matches!(mode, BatchMode::Hold)
+                && self
+                    .process(slot)
+                    .unwrap()
+                    .cache
+                    .cache_store()
+                    .owner_connection()
+                    .is_some()
+            {
+                self.hold_slice(slot, flush.built, part);
+            }
+        }
     }
 }

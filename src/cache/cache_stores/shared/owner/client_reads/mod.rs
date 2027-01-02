@@ -29,8 +29,8 @@ use crate::cache::cache_stores::shared::protocol::ClientFrame;
 use crate::cache::cache_stores::shared::protocol::FetchSpec;
 use crate::cache::cache_stores::shared::protocol::FrameReader;
 use crate::cache::cache_stores::shared::protocol::MAX_OPEN_READS;
-use crate::cache::cache_stores::shared::protocol::MOST_READ_BYTES;
 use crate::cache::cache_stores::shared::protocol::NextStep;
+use crate::cache::cache_stores::shared::protocol::Outbound;
 use crate::cache::cache_stores::shared::protocol::OwnerFrame;
 use crate::cache::cache_stores::shared::protocol::OwnerRegion;
 use crate::cache::cache_stores::shared::protocol::SpanName;
@@ -47,6 +47,7 @@ use crate::cache::storage::FileVersion;
 use crate::cache::storage::ObjectCache;
 use crate::cache::storage::PathRetirement;
 use crate::cache::storage::PathTable;
+use crate::cache::storage::ReadSpans;
 use crate::cache::storage::WaitDeadline;
 use crate::io::error as io_error;
 use crate::io::error::Result;
@@ -97,7 +98,7 @@ impl<'c> ClientReads<'c> {
                 path,
                 e_tag,
                 size,
-                range,
+                spans,
                 intent,
                 output,
             } => {
@@ -118,22 +119,20 @@ impl<'c> ClientReads<'c> {
                     self.refuse(read, OwnerFrame::Uncacheable { call });
                     return Ok(());
                 }
-                let (output, heap_lease) = match output {
-                    Some(span) => (Some((std::sync::Arc::clone(region), span)), None),
+                let heap_lease = match output {
+                    Some(_) => None,
                     None => {
-                        let Some(guard) =
-                            Self::heap_output_bytes_for(&range, size).and_then(|bytes| {
-                                HeapOutputGuard::reserve(
-                                    &self.heap_output_bytes,
-                                    bytes,
-                                    Self::MAX_HEAP_OUTPUT_BYTES,
-                                )
-                            })
-                        else {
+                        let Some(guard) = ClientFrame::output_len(size, &spans).and_then(|bytes| {
+                            HeapOutputGuard::reserve(
+                                &self.heap_output_bytes,
+                                bytes,
+                                Self::MAX_HEAP_OUTPUT_BYTES,
+                            )
+                        }) else {
                             self.refuse(read, OwnerFrame::Failed { call });
                             return Ok(());
                         };
-                        (None, Some(guard))
+                        Some(std::sync::Arc::new(guard))
                     }
                 };
                 let frames = Rc::new(RefCell::new(ReadFrames {
@@ -142,7 +141,7 @@ impl<'c> ClientReads<'c> {
                         path,
                         e_tag,
                         size,
-                        range,
+                        spans,
                         intent,
                         output,
                         retired: false,
@@ -282,7 +281,7 @@ impl<'c> ClientReads<'c> {
         self.cache.next_wait_timeout(self.wait_deadlines())
     }
 
-    pub(super) fn take_outgoing(&self) -> Result<Vec<OwnerFrame>> {
+    pub(super) fn take_outbound(&self) -> Result<Vec<Outbound>> {
         self.outbox.take()
     }
 
@@ -296,20 +295,13 @@ impl<'c> ClientReads<'c> {
         self.queued_inbox.get().1
     }
 
-    fn heap_output_bytes_for(range: &Range<u64>, size: u64) -> Option<u64> {
-        let end = range.end.min(size);
-        let start = range.start.min(end);
-        ReadOutput::padded_len(&(start..end)).ok()
-    }
-
     fn no_read() -> io_error::Error {
         FrameReader::malformed("read number: of no read started")
     }
 }
 
-/// RAII guard that keeps reserved `output: None` heap budget accounted until the task aborts
-/// before allocation or the final `Arc<OutputMemory>` holding the allocation drops (including
-/// across threads when a disk read finishes on `t4-io-worker`).
+/// The heap outputs and the outbound frame share one reservation for the padded outputs.
+/// A disk read can retain the reservation after the owner cancels the task.
 struct HeapOutputGuard {
     used: std::sync::Arc<AtomicU64>,
     bytes: u64,
@@ -525,7 +517,7 @@ struct Outbox {
 
 #[derive(Default)]
 struct OutboxFrames {
-    frames: Vec<OwnerFrame>,
+    frames: Vec<Outbound>,
     broken: Option<&'static str>,
 }
 
@@ -538,6 +530,10 @@ impl Outbox {
     }
 
     fn send(&self, frame: OwnerFrame) {
+        self.send_parts(frame.into_parts());
+    }
+
+    fn send_parts(&self, frame: Outbound) {
         self.frames().frames.push(frame);
     }
 
@@ -550,7 +546,7 @@ impl Outbox {
         self.frames().broken.get_or_insert(frame);
     }
 
-    fn take(&self) -> Result<Vec<OwnerFrame>> {
+    fn take(&self) -> Result<Vec<Outbound>> {
         let mut frames = self.frames();
         match frames.broken {
             Some(frame) => Err(FrameReader::malformed(frame)),
@@ -592,9 +588,9 @@ struct ReadStart {
     e_tag: String,
     size: u64,
     retired: bool,
-    range: Range<u64>,
+    spans: Vec<Range<u64>>,
     intent: Option<ReadIntent>,
-    output: Option<(std::sync::Arc<OwnerRegion>, SpanName)>,
+    output: Option<SpanName>,
 }
 
 #[derive(Clone, Copy)]
@@ -630,7 +626,7 @@ struct ServedRead<'c> {
     outbox: Outbox,
     frames: Rc<RefCell<ReadFrames>>,
     wait_deadline: Option<Rc<WaitDeadline>>,
-    heap_guard: Option<HeapOutputGuard>,
+    heap_guard: Option<std::sync::Arc<HeapOutputGuard>>,
     end: std::sync::Arc<ReadEnd>,
 }
 
@@ -646,7 +642,7 @@ impl<'c> ServedRead<'c> {
             e_tag,
             size,
             retired,
-            range,
+            spans,
             intent,
             output,
         } = self
@@ -659,23 +655,21 @@ impl<'c> ServedRead<'c> {
             self.outbox.send(OwnerFrame::Uncacheable { call });
             return;
         }
-        // Of a version of any size the client names: planned, its blocks alone would take the
-        // owner's memory, then its output more.
+        // The decoder checked the complete packed layout. Only the client needs the
+        // original range order. Heap replies concatenate the canonical spans in wire order.
         let in_span = output.is_some();
-        let end = range.end.min(size);
-        if end - range.start.min(end) > MOST_READ_BYTES {
-            match in_span {
-                true => self
-                    .outbox
-                    .break_protocol("output: a span that can't hold it"),
-                false => self.outbox.send(OwnerFrame::Failed { call }),
-            }
-            return;
-        }
+        let single = spans.len() == 1;
+        let ranges = match spans.as_slice() {
+            [span] => ReadSpans::Single(span.clone()),
+            _ => ReadSpans::Batch {
+                spans,
+                ranges: Vec::new(),
+            },
+        };
         let (file, provisional) =
             match self
                 .cache
-                .resolve_for_read(&path, Some(&e_tag), size, &range, intent)
+                .resolve_for_ranges(&path, Some(&e_tag), size, &ranges, intent)
             {
                 Ok(Some(resolved)) => resolved,
                 Ok(None) => {
@@ -692,33 +686,28 @@ impl<'c> ServedRead<'c> {
             read: self.end.read,
             outbox: self.outbox.clone(),
         };
-        let output_span = output.as_ref().map(|&(_, span)| span);
-        let started = match output {
-            Some((region, span)) => InProcessRound::start_into(
-                self.cache,
-                &reads,
-                file,
-                provisional,
-                range,
-                intent,
-                |asked| region.output(span, asked, std::sync::Arc::clone(&self.end)),
-            ),
-            None => InProcessRound::start_into(
-                self.cache,
-                &reads,
-                file,
-                provisional,
-                range,
-                intent,
-                |asked| {
-                    let guard = self
-                        .heap_guard
-                        .take()
-                        .expect("output: None StartRead reserves a HeapOutputGuard");
-                    ReadOutput::new_with_guard(asked, Box::new(guard))
-                },
-            ),
-        };
+        let mut remaining = output;
+        let started = InProcessRound::start_into(
+            self.cache,
+            &reads,
+            file,
+            provisional,
+            ranges,
+            intent,
+            |asked| {
+                if let Some(span) = &mut remaining {
+                    let part = span.take_output(&asked)?;
+                    return self
+                        .region
+                        .output(part, asked, std::sync::Arc::clone(&self.end));
+                }
+                let guard = self
+                    .heap_guard
+                    .as_ref()
+                    .expect("a heap read holds a reservation");
+                ReadOutput::new_with_guard(asked, Box::new(std::sync::Arc::clone(guard)))
+            },
+        );
         let mut round = match started {
             Ok(round) => round,
             // A span that can't hold the read is the client's mistake: it breaks the protocol.
@@ -756,7 +745,7 @@ impl<'c> ServedRead<'c> {
             // A tier error cancels landing and drops its claims before we wait for Finish.
             // A successful round still needs every fetch to commit.
             let ended = fetching.ended_for_session(self.wait_deadline.as_deref());
-            let landed = self.land(fetches, &mut finish, output_span);
+            let landed = self.land(fetches, &mut finish, output);
             let end = match try_join(ended, landed.map(Ok)).await {
                 Ok((end, Some(true))) => end,
                 Ok((_, None)) => return, // Protocol error.
@@ -768,15 +757,22 @@ impl<'c> ServedRead<'c> {
             let call = finish.expect("a landed round includes Finish");
             match end {
                 RoundEnd::Served(read) => {
-                    let served = if !in_span {
-                        let bytes = read.into_bytes();
-                        OwnerFrame::Served { call, bytes }
-                    } else {
-                        let asked = read.bytes();
-                        match read.filled_in_place() {
-                            true => OwnerFrame::ServedInSpan { call, asked },
-                            false => OwnerFrame::Served { call, bytes: None },
+                    let served = match self.heap_guard.take() {
+                        Some(_) if single => OwnerFrame::Served {
+                            call,
+                            bytes: read.into_bytes(),
+                        },
+                        Some(guard) => {
+                            if let Some((total, spans)) = read.into_span_bytes() {
+                                self.outbox.send_parts(OwnerFrame::served_spans(
+                                    call, total, spans, guard,
+                                ));
+                                return;
+                            }
+                            OwnerFrame::Served { call, bytes: None }
                         }
+                        None if read.filled_in_place() => OwnerFrame::ServedInSpan { call },
+                        None => OwnerFrame::Served { call, bytes: None },
                     };
                     self.outbox.send(served);
                     return;

@@ -46,6 +46,8 @@ use t4_models::PageAlignment;
 use t4_models::TierConfig;
 
 use super::PropertyBudget;
+#[path = "remote_cache_properties/ranges.rs"]
+mod ranges;
 #[cfg(feature = "object-store")]
 use super::equivalence::scripted_policies;
 #[cfg(not(feature = "object-store"))]
@@ -183,6 +185,7 @@ struct RemoteRequest {
 
 #[derive(Clone, Debug)]
 enum RemoteOp {
+    ReadRanges(ranges::BatchRead),
     Read {
         request: RemoteRequest,
         intent: Option<ReadIntent>,
@@ -577,6 +580,7 @@ impl<'a> Arbitrary<'a> for RemoteScenario {
                 );
             }
         }
+        scenario.add_batches(u)?;
         Ok(scenario)
     }
 }
@@ -1211,6 +1215,13 @@ impl RemoteHarness {
         block_on(async {
             for (step, op) in scenario.ops.iter().enumerate() {
                 match op {
+                    RemoteOp::ReadRanges(batch) => {
+                        let actor = &actors[batch.actor];
+                        let spec = &active_specs[batch.handle];
+                        batch
+                            .run(actor, scenario, spec, &mut held, &mut logged)
+                            .await;
+                    }
                     RemoteOp::Read {
                         request,
                         intent,
@@ -1560,7 +1571,9 @@ impl RemoteHarness {
                     }
                     #[cfg(unix)]
                     RemoteOp::ShutdownAndReopen | RemoteOp::ShutdownOwnerAndTakeover => {
-                        held.release_pins();
+                        if matches!(op, RemoteOp::ShutdownAndReopen) {
+                            held.release_pins();
+                        }
                         held.check_actors(&actors);
                         if matches!(op, RemoteOp::ShutdownOwnerAndTakeover) {
                             actors[0].cache.shutdown().await.unwrap();
@@ -1584,6 +1597,7 @@ impl RemoteHarness {
                             actors.clear();
                             actors.push(build(&active_specs));
                         }
+                        held.release_pins();
                         for spec in source.retired() {
                             logged.add(&spec);
                         }
@@ -1594,6 +1608,14 @@ impl RemoteHarness {
                         scenario.check_path_limits(&actors);
                     }
                     RemoteOp::ReleasePins => held.release_pins(),
+                }
+                let (slot, probe, intent) = Self::batch_probe(op, step);
+                for actor in &actors {
+                    let (file, content) = &actor.files[slot];
+                    Self::verify_batch(file, *content, probe.clone(), intent).await;
+                }
+                if active_specs[slot].content.size() > 0 {
+                    logged.add(&active_specs[slot]);
                 }
                 Self::verify_known_sizes(&actors, &source).await;
                 held.check_actors(&actors);
@@ -1607,8 +1629,16 @@ impl RemoteHarness {
                     actor.check_counters(scripted);
                 }
             }
+            if scenario.shared {
+                let direct = build(&active_specs);
+                direct.cache.shutdown().await.unwrap();
+                for (file, content) in &direct.files[..4] {
+                    Self::verify_batch(file, *content, 0..1, None).await;
+                }
+            }
             for actor in &actors {
                 for (old, content) in &actor.superseded {
+                    Self::verify_batch(old, *content, 0..1, None).await;
                     if old.size() > 0 {
                         let bytes = old.read(0..1, None).await.unwrap();
                         assert_eq!(bytes.as_ref(), content.bytes(0..1));

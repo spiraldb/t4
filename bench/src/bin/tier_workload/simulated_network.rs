@@ -105,7 +105,6 @@ impl WorkloadRunner<'_> {
                 4_000_000_000,
             ),
         );
-        // A single page bypasses the cache. A bridge can turn eight pages into a bulk GET.
         let cache = T4Caching::builder(Arc::new(store))
             .with_memory_capacity(2 * SparseGap::SPAN_BYTES)
             .with_bypass_below(64 << 10)
@@ -132,17 +131,15 @@ impl WorkloadRunner<'_> {
         }
         let (elapsed, counts, cpu) = window.finish();
         let asked = ops * SparseGap::ASKED_BYTES;
-        // Wave 18.4 will change Bridge when get_ranges stops bridging gaps.
-        // Today two 4 MiB GETs cover the span. Split bypasses the cache for each page.
-        let (gets, fetched) = match gap {
-            SparseGap::Bridge => (ops * 2, ops * SparseGap::SPAN_BYTES),
-            SparseGap::Split => (ops * SparseGap::PAGES as u64, asked),
-        };
-        if counts.gets() != gets || counts.get_bytes() != fetched {
+        // For both gaps, each 4 KiB page bypasses the cold cache in a separate GET.
+        let gets = ops * SparseGap::PAGES as u64;
+        if counts.gets() != gets || counts.get_bytes() != asked {
             return Err(format!(
-                "{name} expected {gets} GETs and {fetched} bytes for {asked} requested bytes. Got {} GETs and {} bytes.",
-                counts.gets(), counts.get_bytes()
-            ).into());
+                "{name} expected {gets} GETs and {asked} bytes. Got {} GETs and {} bytes.",
+                counts.gets(),
+                counts.get_bytes()
+            )
+            .into());
         }
         Ok(CaseResult::from_latencies(
             name,

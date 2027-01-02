@@ -801,19 +801,22 @@ fn coalesced_ranges_apply_the_minimum_to_each_clamped_length() {
                     .build()
                     .unwrap();
                 for len in [4095, 4096, 4097] {
-                    let first = 100_000..104_096;
-                    let last = size - len..size + 1;
-                    // Equal ranges share an address in the merged buffer until the copy.
-                    let ranges = [last.clone(), first.clone(), first, last];
-                    let read = block_on(store.get_ranges(&path, &ranges)).unwrap();
-                    assert_range_bytes(&data, &ranges, &read, min);
-                    for (a, b) in [(0, 3), (1, 2)] {
-                        let shared = read[a].as_ptr() == read[b].as_ptr();
-                        assert_eq!(
-                            shared,
-                            read[a].len() >= min,
-                            "tagged={tagged} min={min} len={len}"
-                        );
+                    // Strong tags bridge only adjacent pages. Untagged reads bridge both gaps.
+                    for first in [100_000..104_096, size - len - 4096..size - len] {
+                        let separate = tagged && first.start == 100_000;
+                        let last = size - len..size + 1;
+                        // Equal ranges share an address in the merged buffer until the copy.
+                        let ranges = [last.clone(), first.clone(), first, last];
+                        let read = block_on(store.get_ranges(&path, &ranges)).unwrap();
+                        assert_range_bytes(&data, &ranges, &read, min);
+                        for (a, b) in [(0, 3), (1, 2)] {
+                            let shared = read[a].as_ptr() == read[b].as_ptr();
+                            assert_eq!(
+                                shared,
+                                separate || read[a].len() >= min,
+                                "tagged={tagged} min={min} len={len} separate={separate}"
+                            );
+                        }
                     }
                 }
             }
@@ -851,7 +854,13 @@ fn coalesced_ranges_copy_short_slices_on_the_last_page() {
                 .build()
                 .unwrap();
             let tail = u64::MAX - 7..u64::MAX;
-            let ranges = [tail.clone(), tail, BASE..BASE + 1];
+            // Extend the final span so both tail results are split slices.
+            let ranges = [
+                tail.clone(),
+                tail,
+                BASE..BASE + 1,
+                u64::MAX - 9..u64::MAX - 6,
+            ];
             let read = block_on(store.get_ranges(&path, &ranges)).unwrap();
             assert_ne!(read[0].as_ptr(), read[1].as_ptr(), "tagged={tagged}");
             for (asked, bytes) in ranges.iter().zip(read) {

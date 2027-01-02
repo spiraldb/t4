@@ -99,7 +99,13 @@ fn arbtest_tail_reads_clamp_before_block_placement() {
             #[cfg(unix)]
             {
                 let (mut read, mut work) = cache
-                    .start_read_into(&file, start..end, None, &reads, ReadOutput::new)
+                    .start_read_ranges_into(
+                        &file,
+                        ReadSpans::Single(start..end),
+                        None,
+                        &reads,
+                        ReadOutput::new,
+                    )
                     .unwrap();
                 assert!(work.locate(&mut read).unwrap().is_none());
                 assert_eq!(read.into_bytes().unwrap(), bytes);

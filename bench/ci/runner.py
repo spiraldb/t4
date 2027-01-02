@@ -194,7 +194,9 @@ def cmd_run(args: argparse.Namespace) -> int:
                             "TOKIO_WORKER_THREADS": str(workload_tokio_workers(args.bench_cpus)),
                         },
                     )
-                    records.extend(parse_tier_workload_json(wl_json, smoke=args.smoke))
+                    records.extend(
+                        parse_tier_workload_json(wl_json, smoke=args.smoke, allow_missing=bool(args.allow_missing))
+                    )
 
         if "nvme" in suites:
             if not args.keep_page_cache:

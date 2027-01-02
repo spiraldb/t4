@@ -34,7 +34,6 @@ use crate::cache::cache_stores::shared::protocol::RegionSpan;
 use crate::cache::cache_stores::shared::protocol::SpanName;
 use crate::cache::cache_stores::shared::protocol::Transport;
 use crate::cache::policy::FetchRuns;
-use crate::cache::read_output::ReadOutput;
 use crate::cache::storage::CacheableFile;
 use crate::cache::storage::FileVersion;
 use crate::cache::storage::LocatedRun;
@@ -202,7 +201,7 @@ impl MisbehavingClient {
                 path,
                 e_tag,
                 size,
-                range,
+                spans,
                 intent,
                 output,
             } => {
@@ -211,7 +210,7 @@ impl MisbehavingClient {
                 let size = size.unwrap_or(true_size);
                 let output = match output {
                     None => None,
-                    Some(FuzzedSpan::Fresh) => self.fresh_output(range, size),
+                    Some(FuzzedSpan::Fresh) => self.fresh_output(spans, size),
                     Some(FuzzedSpan::Named { offset, len }) => Some(self.named(*offset, *len)),
                 };
                 let (call, read) = (u64::from(*call), (*read).into());
@@ -226,7 +225,7 @@ impl MisbehavingClient {
                     path,
                     e_tag: e_tag.clone().unwrap_or(true_e_tag),
                     size,
-                    range: range.clone(),
+                    spans: spans.clone(),
                     intent: *intent,
                     output,
                 });
@@ -337,7 +336,7 @@ impl MisbehavingClient {
         let Some(of_file) = self.reads.get_mut(&read) else {
             let path = SharedFiles::path(file);
             let (e_tag, size) = files.version_of(&path);
-            let output = self.fresh_output(&(0..size), size);
+            let output = self.fresh_output(std::slice::from_ref(&(0..size)), size);
             self.note_call(call, read);
             let shared = files.is_read_by_both(&path);
             self.reads
@@ -348,7 +347,7 @@ impl MisbehavingClient {
                 path,
                 e_tag,
                 size,
-                range: 0..size,
+                spans: std::iter::once(0..size).collect(),
                 intent: None,
                 output,
             });
@@ -529,7 +528,7 @@ impl MisbehavingClient {
             }
             // A failed commit's read goes on, but ending it is always allowed.
             OwnerFrame::Served { call, .. }
-            | OwnerFrame::ServedInSpan { call, .. }
+            | OwnerFrame::ServedInSpan { call }
             | OwnerFrame::Failed { call }
             | OwnerFrame::Bypass { call }
             | OwnerFrame::Uncacheable { call } => {
@@ -657,10 +656,8 @@ impl MisbehavingClient {
         });
     }
 
-    fn fresh_output(&mut self, range: &std::ops::Range<u64>, size: u64) -> Option<SpanName> {
-        let start = range.start.min(size);
-        let asked = start..range.end.clamp(start, size);
-        let span = self.fresh_span(ReadOutput::padded_len(&asked).ok()?)?;
+    fn fresh_output(&mut self, spans: &[std::ops::Range<u64>], size: u64) -> Option<SpanName> {
+        let span = self.fresh_span(ClientFrame::output_len(size, spans)?)?;
         let name = span.name();
         self.spans.push(span);
         Some(name)

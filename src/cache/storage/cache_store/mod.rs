@@ -571,7 +571,6 @@ impl ObjectCache {
     }
 
     #[cfg(unix)]
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(in crate::cache) fn start_read_ranges_into<'c>(
         &'c self,
         file: &CacheableFile<'c>,
@@ -582,22 +581,6 @@ impl ObjectCache {
     ) -> Result<(PartialRead, TierWork<'c>)> {
         let (mut read, work) = self.start_read_ranges(file, ranges, intent, reads);
         read.supply_outputs(output)?;
-        Ok((read, work))
-    }
-
-    #[cfg(unix)]
-    pub(in crate::cache) fn start_read_into<'c>(
-        &'c self,
-        file: &CacheableFile<'c>,
-        range: Range<u64>,
-        intent: Option<ReadIntent>,
-        reads: &'c dyn ReadPolicy,
-        output: impl FnOnce(Range<u64>) -> Result<ReadOutput>,
-    ) -> Result<(PartialRead, TierWork<'c>)> {
-        let plan = ReadPlan::new(&self.tiers.blocks, file.version, range);
-        let range = plan.bytes();
-        let read = PartialRead::into_output(file.version, output(range.clone())?);
-        let work = self.tier_work(reads, *file, range, intent, plan.into_blocks());
         Ok((read, work))
     }
 

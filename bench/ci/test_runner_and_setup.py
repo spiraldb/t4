@@ -417,7 +417,7 @@ print("╰─ lookup  100 ns │ 100 ns │ 100 ns │ 100 ns │ 2 │ 4")
                 mock.patch.object(runner, "run_cmd") as run,
                 mock.patch.object(
                     runner, "parse_tier_workload_json", return_value=make_full_v2_records(suite="workloads")
-                ),
+                ) as parse,
             ):
                 flags = "--keep-files" if advertised else ""
                 write_executable(
@@ -429,6 +429,7 @@ print("╰─ lookup  100 ns │ 100 ns │ 100 ns │ 100 ns │ 2 │ 4")
                 args.keep_temp_dirs = keep
                 self.assertEqual(runner.cmd_run(args), 0)
                 self.assertEqual("--keep-files" in run.call_args.args[0], expected)
+                self.assertIs(parse.call_args.kwargs["allow_missing"], allow_missing)
 
     def test_keep_temp_dirs_retention_rollback_and_three_way_anchor_headroom(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

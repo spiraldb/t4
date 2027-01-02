@@ -95,9 +95,9 @@ TOKIO_TIMER_MIN_ABS_DELTA_NS: dict[str, float] = {
     "workloads/net_straggler_raced/p50_ns": 500_000.0,
     "workloads/net_straggler_raced/p99_ns": 1_200_000.0,
     # Tokio rounds the simulated 4 ms RTT plus transfer time to timer-wheel ticks.
-    # The observed p50 spread was 0.45 ms for split pages and 1.43 ms for two 4 MiB bridge GETs.
+    # Both gap sizes use eight 4 KiB GETs. The observed p50 spread for split pages was 0.45 ms.
     "workloads/net_get_ranges_split/p50_ns": 600_000.0,
-    "workloads/net_get_ranges_bridge/p50_ns": 1_600_000.0,
+    "workloads/net_get_ranges_bridge/p50_ns": 600_000.0,
 }
 
 SINGLE_MOUNT_STRIPE_COUNT = 3

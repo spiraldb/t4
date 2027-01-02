@@ -1,5 +1,7 @@
 use std::num::NonZeroU8;
 use std::ops::Range;
+use std::task::Context;
+use std::task::Poll;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -13,6 +15,7 @@ use super::storage::ObjectCache;
 use super::storage::PartialRead;
 #[cfg(any(unix, feature = "object-store"))]
 use crate::cache::storage::PathRetirement;
+use crate::cache::storage::ReadSpans;
 use crate::io::error::Result;
 use crate::io::sync::Arc;
 
@@ -80,6 +83,7 @@ impl CacheStore {
         }
     }
 
+    #[cfg(all(test, unix, any(not(feature = "shuttle"), feature = "object-store")))]
     pub(super) async fn start_read<'s>(
         &'s self,
         path: &'s [u8],
@@ -89,12 +93,42 @@ impl CacheStore {
         intent: Option<ReadIntent>,
         reads: &'s dyn ReadPolicy,
     ) -> Result<ReadStart<StoreRound<'s>>> {
+        Ok(
+            match self
+                .start_read_ranges(
+                    path,
+                    e_tag,
+                    size,
+                    std::slice::from_ref(&range),
+                    intent,
+                    reads,
+                )
+                .await?
+            {
+                Ok(round) => Ok(round),
+                Err(ReadFallback::Bypass(_)) => Err(ReadFallback::Bypass(range)),
+                Err(ReadFallback::Uncacheable) => Err(ReadFallback::Uncacheable),
+            },
+        )
+    }
+
+    pub(super) async fn start_read_ranges<'s>(
+        &'s self,
+        path: &'s [u8],
+        e_tag: &'s str,
+        size: u64,
+        ranges: &[Range<u64>],
+        intent: Option<ReadIntent>,
+        reads: &'s dyn ReadPolicy,
+    ) -> Result<ReadStart<StoreRound<'s>, ReadSpans>> {
         match self {
-            Self::InProcess(store) => store.start_read(path, e_tag, size, range, intent, reads),
+            Self::InProcess(store) => Ok(store
+                .start_read_ranges(path, e_tag, size, ranges, intent, reads)
+                .map(StoreRound::InProcess)),
             #[cfg(unix)]
             Self::Shared(store) => {
                 store
-                    .start_read(path, e_tag, size, range, intent, reads)
+                    .start_read_ranges(path, e_tag, size, ranges, intent, reads)
                     .await
             }
         }
@@ -214,6 +248,90 @@ pub(super) enum StoreRound<'s> {
 }
 
 impl<'s> StoreRound<'s> {
+    /// Cache errors return `None` for fallback. Fetch errors reach the caller.
+    #[expect(
+        clippy::expect_used,
+        reason = "The branch checks for exactly one fetch."
+    )]
+    pub(super) async fn drive<E, F>(
+        mut self,
+        fetch: impl Fn(StoreFetch<'s>) -> F,
+    ) -> std::result::Result<Option<StoreOutput>, E>
+    where
+        F: Future<Output = std::result::Result<(), E>>,
+    {
+        loop {
+            let Ok(RoundFetches { fetches, ended }) = self.plan_gets().await else {
+                return Ok(None);
+            };
+            // Poll all active GETs before the tier work. Each sibling must run its
+            // invalidations before the first error cancels stalled GETs.
+            let ended = match fetches.len() {
+                0 => ended.await,
+                1 => {
+                    let blocks = fetches.into_iter().next().expect("checked single fetch");
+                    let mut get = std::pin::pin!(fetch(blocks));
+                    let mut done = false;
+                    Self::wait_for_fetches(ended, |cx| {
+                        if !done && let Poll::Ready(res) = get.as_mut().poll(cx) {
+                            res?;
+                            done = true;
+                        }
+                        Ok(done)
+                    })
+                    .await?
+                }
+                _ => {
+                    let mut fetches: Vec<_> = fetches
+                        .into_iter()
+                        .map(|blocks| Box::pin(fetch(blocks)))
+                        .collect();
+                    Self::wait_for_fetches(ended, |cx| {
+                        let mut first_err = None;
+                        fetches.retain_mut(|fetch| match fetch.as_mut().poll(cx) {
+                            Poll::Ready(Ok(())) => false,
+                            Poll::Ready(Err(err)) => {
+                                first_err.get_or_insert(err);
+                                false
+                            }
+                            Poll::Pending => true,
+                        });
+                        first_err.map_or(Ok(fetches.is_empty()), Err)
+                    })
+                    .await?
+                }
+            };
+            match ended {
+                Ok(RoundEnd::Retry(next)) => self = next,
+                Ok(RoundEnd::Served(output)) => return Ok(Some(output)),
+                Err(_) => return Ok(None),
+            }
+        }
+    }
+
+    async fn wait_for_fetches<End, E>(
+        mut ended: BoxFuture<'_, Result<End>>,
+        mut poll_fetches: impl FnMut(&mut Context<'_>) -> std::result::Result<bool, E>,
+    ) -> std::result::Result<Result<End>, E> {
+        let mut ended_ok = None;
+        std::future::poll_fn(|cx| {
+            let fetches_done = poll_fetches(cx)?;
+            if ended_ok.is_none() {
+                match ended.as_mut().poll(cx) {
+                    Poll::Ready(Ok(end)) => ended_ok = Some(end),
+                    // A cache error cancels outstanding GETs immediately.
+                    Poll::Ready(Err(err)) => return Poll::Ready(Ok(Err(err))),
+                    Poll::Pending => {}
+                }
+            }
+            match ended_ok.take_if(|_| fetches_done) {
+                Some(end) => Poll::Ready(Ok(Ok(end))),
+                None => Poll::Pending,
+            }
+        })
+        .await
+    }
+
     pub(super) async fn plan_gets(self) -> Result<RoundFetches<'s>> {
         match self {
             Self::InProcess(round) => {
@@ -256,6 +374,14 @@ pub(super) enum StoreOutput {
 }
 
 impl StoreOutput {
+    pub(super) fn into_ranges(self) -> Option<Vec<Bytes>> {
+        match self {
+            Self::InProcess(output) => output.into_ranges(),
+            #[cfg(unix)]
+            Self::Client(output) => output.into_ranges(),
+        }
+    }
+
     pub(super) fn into_bytes(self) -> Option<Bytes> {
         match self {
             Self::InProcess(output) => output.into_bytes(),

@@ -68,7 +68,6 @@ impl ObjectCache {
             .into_bytes()
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(in crate::cache) fn try_read_resident_ranges(
         &self,
         path: &[u8],

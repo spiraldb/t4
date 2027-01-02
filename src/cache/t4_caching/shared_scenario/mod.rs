@@ -44,6 +44,7 @@ use remote::ListFormat;
 use remote::Remote;
 use run::ScenarioRun;
 
+use super::known_files::KnownFiles;
 use crate::cache::FileHandle;
 use crate::cache::T4Caching;
 use crate::cache::policy::BlockSource;
@@ -100,6 +101,11 @@ enum SharedOperation {
     Read { process: usize, read: ScenarioRead },
     /// Retains a slice of a client read until the next `CheckHeld`.
     Hold { process: usize, read: ScenarioRead },
+    ListedRanges {
+        process: usize,
+        file: usize,
+        mode: BatchMode,
+    },
     /// Checks and releases the retained slices.
     CheckHeld,
     /// Cancels a metadata probe at its barrier and issues a warm HEAD.
@@ -235,6 +241,13 @@ enum SharedOperation {
 }
 
 #[derive(Clone, Copy, Debug)]
+enum BatchMode {
+    Hold,
+    GiveUp(u8),
+    DropMidRead(u8),
+}
+
+#[derive(Clone, Copy, Debug)]
 enum SharedDiskFault {
     Read,
     Write,
@@ -250,6 +263,7 @@ enum SpawnAction {
         file: usize,
     },
     GetRanges {
+        handle: bool,
         file: usize,
         gap: u64,
     },
@@ -708,6 +722,34 @@ impl PinnedFile {
 }
 
 impl SpawnAction {
+    async fn ranges(cache: &T4Caching, file: usize, gap: u64, handle: bool) -> Outcome {
+        let file = file % Model::FILES;
+        let spans = [gap..gap + 1, 0..1, 0..1];
+        let path = Remote::path(file);
+        let result = if handle {
+            match cache.open(&path).await {
+                Ok(file) if KnownFiles::single_etag(file.meta().e_tag.as_deref()).is_some() => {
+                    file.read_ranges(&spans, None).await
+                }
+                // Unpinned handles can observe a different version per span.
+                // The path oracle checks one version for the complete batch.
+                Ok(_) => cache.get_ranges(&path, &spans).await,
+                Err(error) => Err(error),
+            }
+        } else {
+            cache.get_ranges(&path, &spans).await
+        };
+        if let Ok(parts) = &result {
+            for (part, span) in parts.iter().zip(spans) {
+                assert_eq!(
+                    part.as_ptr() as u64 % crate::PAGE_SIZE_U64,
+                    span.start % crate::PAGE_SIZE_U64
+                );
+            }
+        }
+        Outcome::Ranges(file, gap, result)
+    }
+
     async fn execute(
         self,
         cache: &T4Caching,
@@ -720,15 +762,7 @@ impl SpawnAction {
                 let file = file % Model::FILES;
                 Outcome::Head(file, cache.head(&Remote::path(file)).await)
             }
-            Self::GetRanges { file, gap } => {
-                let file = file % Model::FILES;
-                let spans = [gap..gap + 1, 0..1, 0..1];
-                Outcome::Ranges(
-                    file,
-                    gap,
-                    cache.get_ranges(&Remote::path(file), &spans).await,
-                )
-            }
+            Self::GetRanges { file, gap, handle } => Self::ranges(cache, file, gap, handle).await,
             Self::Read(read) => {
                 let answer = read.answer(cache).await;
                 if matches!(answer, Answer::StreamPrecondition { .. }) {
