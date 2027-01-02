@@ -9,9 +9,13 @@ use std::ops::Range;
 use std::path::Component;
 use std::path::Path;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::ptr::NonNull;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
+use std::task::Context;
+use std::task::Poll;
+use std::task::ready;
 
 #[cfg(all(
     feature = "object-store",
@@ -45,6 +49,7 @@ use crate::io::error::Result;
 use crate::io::file_system::FileIdentity;
 use crate::io::file_system::FileSystem;
 use crate::io::file_system::OpenFile;
+use crate::io::io_task::FileReadTask;
 use crate::io::io_task::PageWrite;
 use crate::io::io_worker::IoWorker;
 use crate::io::sync::Arc;
@@ -128,6 +133,24 @@ pub(in crate::cache) struct CacheFiles {
     any(all(unix, test, feature = "shuttle"), feature = "__fuzz")
 ))]
 pub type VersionBytes<'a> = dyn Fn(&[u8], &str, u64, Range<u64>) -> Option<Bytes> + 'a;
+
+/// A successful read covers the entire loan, even for a partial block.
+pub(in crate::cache::storage) struct DiskRead(FileReadTask);
+
+impl Future for DiskRead {
+    type Output = Result<()>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let (buf, read_len) = ready!(Pin::new(&mut self.0).poll(cx))?;
+        if read_len != buf.len() {
+            return Poll::Ready(Err(Error::Io(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                format!("short read of a disk chunk: {read_len} of {}", buf.len()),
+            ))));
+        }
+        Poll::Ready(Ok(()))
+    }
+}
 
 impl CacheFiles {
     /// Default appended record bytes before online log compaction (64 MiB).
@@ -649,20 +672,10 @@ impl CacheFiles {
         reader: &DiskChunkReader<'_>,
         from: u32,
         into: AlignedBuf,
-    ) -> Result<impl Future<Output = Result<()>> + use<>> {
+    ) -> Result<DiskRead> {
         let at = reader.position().advanced(u64::from(from));
         let (loan, _) = self.lend_for_read(reader, into);
-        let read = self.io.read_at(loan, at)?;
-        Ok(async move {
-            let (buf, read_len) = read.await?;
-            if read_len != buf.len() {
-                return Err(Error::Io(std::io::Error::new(
-                    std::io::ErrorKind::UnexpectedEof,
-                    format!("short read of a disk chunk: {read_len} of {}", buf.len()),
-                )));
-            }
-            Ok(())
-        })
+        self.io.read_at(loan, at).map(DiskRead)
     }
 
     /// Locked, so that whoever holds the lock owns the files. Verifies after locking that `path`
