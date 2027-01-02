@@ -204,7 +204,7 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
             .with_direct_io(false);
 
         if !config.use_default_queue_depth() {
-            builder = builder.with_queue_depth(config.queue_depth());
+            builder = builder.with_disk_queue_depth(config.queue_depth());
         }
         if let Some(limit) = config.merged_up_to() {
             builder = builder.with_waiting_gets_merged(limit);

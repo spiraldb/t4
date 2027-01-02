@@ -413,7 +413,7 @@ impl DiskTrial {
         let log = Arc::default();
         let builder = RemoteCache::builder(Arc::<GateableSource>::clone(&source))
             .with_memory_capacity(BLOCK_SIZE)
-            .with_queue_depth(depth)
+            .with_disk_queue_depth(depth)
             .with_direct_io(false)
             .with_read_policy(LifecyclePolicy::new(&log, racers, false))
             .with_placement_policy({

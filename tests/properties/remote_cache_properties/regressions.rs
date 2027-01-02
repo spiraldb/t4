@@ -57,7 +57,7 @@ fn scripted_reads(
         builder
             .with_disk_file(dir.path().join("cache"), disk_blocks * BLOCK_SIZE)
             .with_direct_io(false)
-            .with_queue_depth(1)
+            .with_disk_queue_depth(1)
     } else {
         builder
     };

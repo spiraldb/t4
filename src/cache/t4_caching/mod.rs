@@ -310,11 +310,14 @@ impl<T> CacheBuilder<T> {
         self
     }
 
-    /// This limit sets the maximum number of concurrent I/O operations across all cache files.
-    /// The default is `(drives * 32).clamp(64, 256)`, with one cache file per drive.
-    #[cfg(any(test, feature = "__internal"))]
-    #[doc(hidden)]
-    pub fn with_queue_depth(mut self, queue_depth: u32) -> Self {
+    /// Sets the maximum number of concurrent disk I/O operations across all cache files.
+    ///
+    /// This limit overrides the automatic default of `(drives * 32).clamp(64, 256)`.
+    /// The cache counts each disk file as one drive.
+    ///
+    /// The queue depth must exceed zero.
+    /// If it is zero, [`Self::build`] returns [`crate::Error::InvalidArgument`].
+    pub fn with_disk_queue_depth(mut self, queue_depth: u32) -> Self {
         self.queue_depth = Some(queue_depth);
         self
     }
@@ -1042,7 +1045,7 @@ mod queue_depth_tests {
                 }
                 assert_eq!(builder.resolved_queue_depth(), expected);
                 assert!(format!("{builder:?}").contains(&format!("queue_depth: {expected},")));
-                assert_eq!(builder.with_queue_depth(17).resolved_queue_depth(), 17);
+                assert_eq!(builder.with_disk_queue_depth(17).resolved_queue_depth(), 17);
             }
         });
     }
@@ -1052,7 +1055,7 @@ mod queue_depth_tests {
         TestSchedule::once(|| {
             let builder = CacheBuilder::new(|resources| resources.cache)
                 .with_memory_capacity(BLOCK_SIZE_U64)
-                .with_queue_depth(0);
+                .with_disk_queue_depth(0);
             assert!(matches!(
                 builder.build(),
                 Err(crate::Error::InvalidArgument("queue depth must be > 0"))
