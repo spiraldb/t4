@@ -739,18 +739,13 @@ impl Tiers {
         size: u64,
     ) -> std::result::Result<(FileVersion, VersionHint), UncacheableObject> {
         let e_tag = PathTable::cacheable(path, Some(e_tag), size)?;
-        // One lock covers both keys. Otherwise two writers can each retire the
-        // opposite key before either writer publishes its own version.
-        let other = CachePath::opposite_key(path);
+        let prepared = self.paths.opposite_key_if_seen(path);
         let mut changes = self.changes_lock();
-        let tagged = !path.starts_with(CachePath::IMMUTABLE_PREFIX);
-        if tagged {
+        if !CachePath::is_immutable(path) {
             // The log lock excludes other writes and cold reads through publication.
             self.adopt_matching(&mut changes, path, e_tag, size);
         }
-        let (outcome, retired) =
-            self.paths
-                .admit_committed(path, e_tag, size, other.as_deref(), tagged);
+        let (outcome, retired, other) = self.paths.admit_committed(path, e_tag, size, prepared);
         let resolved = outcome.map(|version| (version, self.paths.write_hint(version)));
         self.retire_committed_locked(
             path,
