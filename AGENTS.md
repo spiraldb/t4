@@ -1,5 +1,7 @@
 ## Write code that requires minimal human attention
 
+- Do the hard, right thing. Reject workarounds, embrace the pain, and fix root causes. Caching, timeouts, limits, and caps are crutches until the code is fast.
+
 - Fact: every line of code requires human review, so write readable code not just working code.
 
 - Build reusable, trustworthy components that has deep logic but thin interface, so that human only need to review the complexity once (reuse the attention).
@@ -43,7 +45,7 @@
   - **Implement:** Use the latest Astra High (`Astra 6.3 High`) for surgical implementation, cross-target compilation, and executable probes. Frame Astra prompts as direct engineering specifications and avoid buzzwords like "adversarial", "hostile", or "attack" that trip provider classifiers. If Astra hits a CoT safety cutoff, hand implementation to `Mythos High` to stay cross-vendor with Google verifiers.
   - **Per-PR / Shard Verify (Spec-Skeptical and Cold-Eyes):** Use `Neon XHigh` when Astra or Mythos implements. Use `Astra 6.3 High` or `Mythos High` when a Google model implements. Brief verifiers on the problem, public contract, and diff. Never pass the implementer's step-by-step recipe as assumed truth. Launch a fresh cold-eyes reviewer thread after structural fixups rather than an anchored delta thread. Verify concurrency, N-way error behavior, role transitions, and drop-at-every-`.await` cancellation safety.
   - **Holistic Anti-Accretion and Cross-Seam Check:** Run `Carbon High` across cumulative multi-round or multi-PR diffs before you ship. Flag both `[MUST-SIMPLIFY]` production bloat and `[MISSING-SEAM]` wiring gaps or ungenerated model cross-products.
-  - **Documentation and Rustdoc Tracks:** Audit doc-vs-source gaps and author prose with `Neon XHigh` in Simplified Technical English. Match the codebase's plain declarative register with sentences of at most 25 words and zero semicolons. Verify technical precision cross-vendor with `Astra 6.3 High`.
+  - **Documentation and Rustdoc Tracks:** Audit doc-vs-source gaps and author prose with `Neon XHigh` in Simplified Technical English. Match the codebase's plain declarative register with sentences of at most 25 words and zero semicolons. Omit fragile test counts, method counts, and crate or toolchain version numbers from prose docs. Verify technical precision cross-vendor with `Astra 6.3 High`.
 - On a Google-model swarm, use `Neon XHigh` for intermediate reviews and queue a different-vendor final review before you ship.
 
 ## Engineering
@@ -65,6 +67,8 @@
 - No static variables, except a binary's `#[global_allocator]` and immutable `RawWakerVTable` items required for `Waker::will_wake` pointer identity.
 
 ## Performance reasoning
+
+- Push to the limits of physics. On hot paths and scale, never accept the first result that works. Compute hardware limits in bandwidth, cycles, cores, or frame time. Iterate hard until near those limits, and keep only measured gains. Leave cold bugfixes simple.
 
 - Reason then measure. Don't start with blind sweeping, or brainless micro/premature optimizations. Always first think about what is the bottleneck by profiling and measurements, reason the cost model. Benchmark is the last step, to verify that your reasoning is correct, if not, correct your model and repeat; benchmark is NOT a tool to guide the optimization.
 
