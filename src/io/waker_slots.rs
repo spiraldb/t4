@@ -149,21 +149,17 @@ mod tests {
         wakes: AtomicUsize,
     }
 
-    impl Counter {
-        // `will_wake` compares vtable addresses. Keep one address for the waker and its clones.
-        #[inline(never)]
-        fn vtable() -> &'static RawWakerVTable {
-            const VTABLE: RawWakerVTable = RawWakerVTable::new(
-                Counter::clone_raw,
-                Counter::wake_raw,
-                Counter::wake_by_ref_raw,
-                Counter::drop_raw,
-            );
-            &VTABLE
-        }
+    // `will_wake` compares vtable addresses. Keep one address for the waker and its clones.
+    static COUNTER_VTABLE: RawWakerVTable = RawWakerVTable::new(
+        Counter::clone_raw,
+        Counter::wake_raw,
+        Counter::wake_by_ref_raw,
+        Counter::drop_raw,
+    );
 
+    impl Counter {
         fn waker(this: &Arc<Self>) -> Waker {
-            let raw = RawWaker::new(Arc::into_raw(Arc::clone(this)).cast(), Self::vtable());
+            let raw = RawWaker::new(Arc::into_raw(Arc::clone(this)).cast(), &COUNTER_VTABLE);
             // SAFETY: `raw` owns one `Arc<Self>` reference balanced by `wake_raw` or `drop_raw`.
             unsafe { Waker::from_raw(raw) }
         }
@@ -175,7 +171,7 @@ mod tests {
                 (*ptr).clones.fetch_add(1, Ordering::Relaxed);
                 Arc::increment_strong_count(ptr);
             }
-            RawWaker::new(data, Self::vtable())
+            RawWaker::new(data, &COUNTER_VTABLE)
         }
 
         unsafe fn wake_raw(data: *const ()) {

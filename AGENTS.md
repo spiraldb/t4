@@ -22,11 +22,11 @@
 
 - Do not merge a pull request or enable auto-merge without explicit user approval.
 
-- When a PR or sub-wave settles after reviews and CI, never hand back a bare CI-green checklist. Present a four-part decision briefing when you request merge or enqueue approval:
-  1. **What each PR does:** Summarize the change and scope of each PR.
-  2. **Pros and cons:** State the main benefits and trade-offs.
-  3. **For and against merging:** Give the case to merge and the candid devil's-advocate case not to merge. Call out behavioral shifts, operational footguns, or caller surprises.
-  4. **What we learned along the way:** Note architectural smells uncovered, model gaps closed, or process takeaways.
+- After review and CI, do not report only the CI results. When you request merge or enqueue approval, give a four-part decision briefing. Present items 1–3 together for each PR. Reserve item 4 for lessons from the full batch.
+  1. **Scope** — Describe what this PR changes.
+  2. **Pros and cons** — Explain the benefits and trade-offs of this PR.
+  3. **Merge decision** — Give the strongest argument for this PR and the strongest argument against it. Identify changes in behavior, operational risks, and surprises for callers.
+  4. **Lessons** — Describe the design problems that the team found. Explain which gaps the team closed in the models. Note lessons for future reviews.
 
 ## API & Configuration Design
 
@@ -62,7 +62,7 @@
 
 - organize the code by features, not by technical buckets, e.g., don't have `api.rs`, `views.rs`, `data.rs`, etc. Instead, do `settings.rs`, `data_panel.rs`, `code_map.rs`, etc.
 
-- No static variables, except a binary's `#[global_allocator]`, which Rust takes only as a static.
+- No static variables, except a binary's `#[global_allocator]` and immutable `RawWakerVTable` items required for `Waker::will_wake` pointer identity.
 
 ## Performance reasoning
 

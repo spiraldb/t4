@@ -37,19 +37,14 @@ pub(in crate::cache) struct ReentrantWaker {
     dropped: AtomicBool,
 }
 
+static REENTRANT_VTABLE: RawWakerVTable = RawWakerVTable::new(
+    ReentrantWaker::clone_raw,
+    ReentrantWaker::wake_raw,
+    ReentrantWaker::wake_by_ref_raw,
+    ReentrantWaker::drop_raw,
+);
+
 impl ReentrantWaker {
-    const VTABLE: RawWakerVTable = RawWakerVTable::new(
-        Self::clone_raw,
-        Self::wake_raw,
-        Self::wake_by_ref_raw,
-        Self::drop_raw,
-    );
-
-    #[inline(never)]
-    fn vtable() -> &'static RawWakerVTable {
-        &Self::VTABLE
-    }
-
     pub(in crate::cache) fn new(
         on_clone: Option<Box<dyn FnOnce() + Send>>,
         on_drop: Option<Box<dyn FnOnce() + Send>>,
@@ -60,7 +55,7 @@ impl ReentrantWaker {
             clones: AtomicUsize::new(0),
             dropped: AtomicBool::new(false),
         });
-        let raw = RawWaker::new(Arc::into_raw(Arc::clone(&state)).cast(), Self::vtable());
+        let raw = RawWaker::new(Arc::into_raw(Arc::clone(&state)).cast(), &REENTRANT_VTABLE);
         // SAFETY: `raw` owns one `Arc<Self>` refcount balanced by `wake_raw`/`drop_raw`.
         let waker = unsafe { Waker::from_raw(raw) };
         (state, waker)
@@ -92,7 +87,7 @@ impl ReentrantWaker {
         if let Some(callback) = state.on_clone.lock().unwrap().take() {
             callback();
         }
-        RawWaker::new(Arc::into_raw(state).cast(), Self::vtable())
+        RawWaker::new(Arc::into_raw(state).cast(), &REENTRANT_VTABLE)
     }
 
     unsafe fn wake_raw(data: *const ()) {
@@ -318,19 +313,14 @@ impl HostileExecutor {
     }
 }
 
+static HOSTILE_VTABLE: RawWakerVTable = RawWakerVTable::new(
+    HostileCore::clone_raw,
+    HostileCore::wake_raw,
+    HostileCore::wake_by_ref_raw,
+    HostileCore::drop_raw,
+);
+
 impl HostileCore {
-    const VTABLE: RawWakerVTable = RawWakerVTable::new(
-        Self::clone_raw,
-        Self::wake_raw,
-        Self::wake_by_ref_raw,
-        Self::drop_raw,
-    );
-
-    #[inline(never)]
-    fn vtable() -> &'static RawWakerVTable {
-        &Self::VTABLE
-    }
-
     fn lock_state(&self) -> MutexGuard<'_, HostileTaskState> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -445,7 +435,7 @@ impl HostileCore {
     }
 
     fn new_waker(self: &Arc<Self>) -> Waker {
-        let raw = RawWaker::new(Arc::into_raw(Arc::clone(self)).cast(), Self::vtable());
+        let raw = RawWaker::new(Arc::into_raw(Arc::clone(self)).cast(), &HOSTILE_VTABLE);
         // SAFETY: `raw` owns one `Arc<Self>` refcount balanced by `wake_raw`/`drop_raw`.
         unsafe { Waker::from_raw(raw) }
     }
@@ -486,7 +476,7 @@ impl HostileCore {
         // SAFETY: `ptr` has at least one active strong count while `clone_raw` runs.
         unsafe { Arc::increment_strong_count(ptr) };
         drop(task_guard);
-        RawWaker::new(data, Self::vtable())
+        RawWaker::new(data, &HOSTILE_VTABLE)
     }
 
     unsafe fn wake_raw(data: *const ()) {
