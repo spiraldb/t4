@@ -18,11 +18,7 @@ use futures_util::future::join_all;
 use super::BLOCK_SIZE_U64;
 use super::CacheMode;
 use super::CacheStats;
-#[cfg(any(
-    all(test, feature = "shuttle"),
-    feature = "__fuzz",
-    feature = "simulation"
-))]
+#[cfg(any(test, feature = "__verify"))]
 use super::ChunkId;
 use super::Sleep;
 use super::cache_stores::CacheStore;
@@ -41,11 +37,7 @@ use super::policy::PlacementPolicy;
 use super::policy::RaceStragglers;
 use super::policy::ReadIntent;
 use super::policy::ReadPolicy;
-#[cfg(any(
-    all(test, feature = "shuttle"),
-    feature = "__fuzz",
-    feature = "simulation"
-))]
+#[cfg(any(test, feature = "__verify"))]
 use super::policy::Tier;
 #[cfg(any(test, feature = "__internal"))]
 use super::policy::TierSizes;
@@ -159,7 +151,7 @@ impl<T> CacheBuilder<T> {
     #[cfg(all(
         unix,
         feature = "shuttle",
-        any(test, all(feature = "object-store", t4_simulated))
+        any(test, all(feature = "__fuzz", t4_simulated))
     ))]
     pub(in crate::cache) fn with_test_transport(mut self, transport: TestTransport) -> Self {
         self.clock = Some(transport.clock().clone());
@@ -172,7 +164,7 @@ impl<T> CacheBuilder<T> {
     #[cfg(all(
         unix,
         feature = "shuttle",
-        any(test, all(feature = "object-store", t4_simulated))
+        any(test, all(feature = "__fuzz", t4_simulated))
     ))]
     pub(in crate::cache) fn with_test_file_system(mut self, file_system: FileSystem) -> Self {
         self.file_system = file_system;
@@ -474,7 +466,7 @@ impl<T> CacheBuilder<T> {
     }
 
     /// Runs this cache on a deterministic [`crate::sim::Simulation`] without background OS threads.
-    /// The simulation supplies a virtual clock and in-memory disk I/O with fault injection.
+    /// The simulation supplies a virtual clock and in-memory disk I/O.
     /// File identities and boot IDs are deterministic.
     ///
     /// The virtual timer supports timeouts and explicit [`Self::with_straggler_quantile`] values.
@@ -881,20 +873,12 @@ impl Cache {
         .await
     }
 
-    #[cfg(any(
-        all(test, feature = "shuttle"),
-        feature = "__fuzz",
-        feature = "simulation"
-    ))]
+    #[cfg(any(test, feature = "__verify"))]
     fn check_at_rest(&self) -> Result<Vec<(Tier, ChunkId)>, String> {
         self.wait_until_at_rest(Duration::ZERO)
     }
 
-    #[cfg(any(
-        all(test, feature = "shuttle"),
-        feature = "__fuzz",
-        feature = "simulation"
-    ))]
+    #[cfg(any(test, feature = "__verify"))]
     fn wait_until_at_rest(&self, timeout: Duration) -> Result<Vec<(Tier, ChunkId)>, String> {
         match self.cache_store.local_cache() {
             Some(cache) => cache
@@ -915,7 +899,7 @@ impl Cache {
         }
     }
 
-    #[cfg(all(feature = "__fuzz", feature = "object-store"))]
+    #[cfg(all(feature = "__verify", feature = "object-store"))]
     fn abandon_persistence(&self) {
         if let Some(cache) = self.cache_store.local_cache() {
             cache.abandon_persistence();
@@ -937,6 +921,53 @@ impl Cache {
     ))]
     fn cache_store(&self) -> Arc<CacheStore> {
         Arc::clone(&self.cache_store)
+    }
+}
+
+#[cfg(feature = "__verify")]
+type AtRest = Result<Vec<(Tier, ChunkId)>, String>;
+
+#[cfg(feature = "__verify")]
+#[doc(hidden)]
+pub struct CacheVerifier;
+
+#[cfg(feature = "__verify")]
+#[doc(hidden)]
+impl CacheVerifier {
+    pub fn remote_tracked_paths_capacity(cache: &RemoteCache) -> usize {
+        cache.tracked_paths_capacity()
+    }
+
+    pub fn check_remote_at_rest(cache: &RemoteCache) -> AtRest {
+        cache.check_at_rest()
+    }
+
+    pub fn wait_remote_until_at_rest(cache: &RemoteCache, timeout: Duration) -> AtRest {
+        cache.wait_until_at_rest(timeout)
+    }
+}
+
+#[cfg(all(feature = "__verify", feature = "object-store"))]
+#[doc(hidden)]
+impl CacheVerifier {
+    pub fn check_at_rest(cache: &T4Caching) -> AtRest {
+        cache.check_at_rest()
+    }
+
+    pub fn wait_until_at_rest(cache: &T4Caching, timeout: Duration) -> AtRest {
+        cache.wait_until_at_rest(timeout)
+    }
+
+    pub fn abandon_persistence(cache: &T4Caching) {
+        cache.abandon_persistence();
+    }
+
+    #[cfg(feature = "__fuzz")]
+    pub async fn check_what_a_kill_keeps(
+        cache: &T4Caching,
+        expected: &super::storage::VersionBytes<'_>,
+    ) -> Result<(), String> {
+        cache.check_what_a_kill_keeps(expected).await
     }
 }
 
@@ -978,30 +1009,6 @@ pub use remote::RemoteStorage;
     feature = "object-store",
     t4_simulated
 ))]
-pub use shared_fuzzing::FuzzedHello;
-#[cfg(all(
-    unix,
-    feature = "__fuzz",
-    feature = "shuttle",
-    feature = "object-store",
-    t4_simulated
-))]
-pub use shared_fuzzing::FuzzedPath;
-#[cfg(all(
-    unix,
-    feature = "__fuzz",
-    feature = "shuttle",
-    feature = "object-store",
-    t4_simulated
-))]
-pub use shared_fuzzing::FuzzedRead;
-#[cfg(all(
-    unix,
-    feature = "__fuzz",
-    feature = "shuttle",
-    feature = "object-store",
-    t4_simulated
-))]
 pub use shared_fuzzing::FuzzedSession;
 #[cfg(all(
     unix,
@@ -1010,47 +1017,7 @@ pub use shared_fuzzing::FuzzedSession;
     feature = "object-store",
     t4_simulated
 ))]
-pub use shared_fuzzing::FuzzedSpan;
-#[cfg(all(
-    unix,
-    feature = "__fuzz",
-    feature = "shuttle",
-    feature = "object-store",
-    t4_simulated
-))]
-pub use shared_fuzzing::FuzzedStep;
-#[cfg(all(
-    unix,
-    feature = "__fuzz",
-    feature = "shuttle",
-    feature = "object-store",
-    t4_simulated
-))]
-pub use shared_scenario::ScenarioRead;
-#[cfg(all(
-    unix,
-    feature = "__fuzz",
-    feature = "shuttle",
-    feature = "object-store",
-    t4_simulated
-))]
-pub use shared_scenario::SharedOperation;
-#[cfg(all(
-    unix,
-    feature = "__fuzz",
-    feature = "shuttle",
-    feature = "object-store",
-    t4_simulated
-))]
 pub use shared_scenario::SharedScenario;
-#[cfg(all(
-    unix,
-    feature = "__fuzz",
-    feature = "shuttle",
-    feature = "object-store",
-    t4_simulated
-))]
-pub use shared_scenario::SharedSettings;
 
 #[cfg(test)]
 mod queue_depth_tests {

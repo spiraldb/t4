@@ -42,6 +42,8 @@ pub mod __internal {
     pub const PAGE_SIZE: usize = crate::PAGE_SIZE;
     pub const PAGE_SIZE_U64: u64 = crate::PAGE_SIZE_U64;
 
+    #[cfg(feature = "__verify")]
+    pub use crate::cache::CacheVerifier;
     #[doc(hidden)]
     pub use crate::cache::policy;
 }
@@ -50,36 +52,12 @@ pub mod __internal {
 #[doc(hidden)]
 pub mod __fuzz {
     pub use crate::cache::FuzzedFrame;
-    /// Built with `--cfg t4_simulated` alone: the owner and its clients run on shuttle.
-    #[cfg(all(feature = "shuttle", feature = "object-store", t4_simulated))]
-    pub use crate::cache::FuzzedHello;
     pub use crate::cache::FuzzedLogBase;
-    pub use crate::cache::FuzzedLogEntry;
     pub use crate::cache::FuzzedLogRecords;
-    /// Built with `--cfg t4_simulated` alone: the owner and its clients run on shuttle.
-    #[cfg(all(feature = "shuttle", feature = "object-store", t4_simulated))]
-    pub use crate::cache::FuzzedPath;
-    /// Built with `--cfg t4_simulated` alone: the owner and its clients run on shuttle.
-    #[cfg(all(feature = "shuttle", feature = "object-store", t4_simulated))]
-    pub use crate::cache::FuzzedRead;
-    /// Built with `--cfg t4_simulated` alone: the owner and its clients run on shuttle.
     #[cfg(all(feature = "shuttle", feature = "object-store", t4_simulated))]
     pub use crate::cache::FuzzedSession;
-    /// Built with `--cfg t4_simulated` alone: the owner and its clients run on shuttle.
-    #[cfg(all(feature = "shuttle", feature = "object-store", t4_simulated))]
-    pub use crate::cache::FuzzedSpan;
-    /// Built with `--cfg t4_simulated` alone: the owner and its clients run on shuttle.
-    #[cfg(all(feature = "shuttle", feature = "object-store", t4_simulated))]
-    pub use crate::cache::FuzzedStep;
-    pub use crate::cache::FuzzedVersion;
-    #[cfg(all(feature = "shuttle", feature = "object-store", t4_simulated))]
-    pub use crate::cache::ScenarioRead;
-    #[cfg(all(feature = "shuttle", feature = "object-store", t4_simulated))]
-    pub use crate::cache::SharedOperation;
     #[cfg(all(feature = "shuttle", feature = "object-store", t4_simulated))]
     pub use crate::cache::SharedScenario;
-    #[cfg(all(feature = "shuttle", feature = "object-store", t4_simulated))]
-    pub use crate::cache::SharedSettings;
 }
 
 /// Defines the 4 KiB size of a cache page in bytes.

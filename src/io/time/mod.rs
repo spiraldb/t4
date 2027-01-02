@@ -125,7 +125,7 @@ impl Clock {
         unix,
         feature = "shuttle",
         feature = "object-store",
-        any(test, t4_simulated)
+        any(test, all(feature = "__fuzz", t4_simulated))
     ))]
     #[expect(
         clippy::unwrap_used,

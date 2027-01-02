@@ -48,8 +48,7 @@ pub struct FuzzedLogBase {
     body: Vec<u8>,
 }
 
-#[doc(hidden)]
-pub struct FuzzedVersion {
+struct FuzzedVersion {
     id: u64,
     size: u64,
     path: Vec<u8>,
@@ -59,7 +58,7 @@ pub struct FuzzedVersion {
 
 impl FuzzedVersion {
     /// `blocks` are (block number, chunk number) pairs.
-    pub fn new(id: u64, size: u64, path: Vec<u8>, e_tag: String, blocks: Vec<(u32, u32)>) -> Self {
+    fn new(id: u64, size: u64, path: Vec<u8>, e_tag: String, blocks: Vec<(u32, u32)>) -> Self {
         Self {
             id,
             size,
@@ -85,13 +84,13 @@ impl FuzzedLogBase {
     const DISK_CHUNKS: NonZeroU32 = NonZeroU32::new(8).unwrap();
 
     /// `body` follows a valid header.
-    pub fn new(body: &[u8]) -> Self {
+    fn new(body: &[u8]) -> Self {
         Self {
             body: body.to_vec(),
         }
     }
 
-    pub fn of_versions(next_id: u64, versions: Vec<FuzzedVersion>) -> Self {
+    fn of_versions(next_id: u64, versions: Vec<FuzzedVersion>) -> Self {
         let versions = versions.into_iter().map(FuzzedVersion::on_disk).collect();
         Self {
             body: LogBase::new(next_id, versions).fuzzed_body(Self::DISK_CHUNKS.get()),
@@ -149,9 +148,8 @@ impl FuzzedLogBase {
     }
 }
 
-#[doc(hidden)]
 #[derive(Debug)]
-pub enum FuzzedLogEntry {
+enum FuzzedLogEntry {
     Path {
         id: u64,
         size: u64,
@@ -201,7 +199,7 @@ impl FuzzedLogRecords {
     /// `MAGIC` (8) + `FORMAT` (4) + `BootId` (16).
     const LOG_HEADER_LEN: usize = 28;
 
-    pub fn raw(bytes: Vec<u8>) -> Self {
+    fn raw(bytes: Vec<u8>) -> Self {
         Self {
             chunks: FuzzedLogBase::DISK_CHUNKS,
             source: LogRecordSource::Raw(bytes),
@@ -209,7 +207,7 @@ impl FuzzedLogRecords {
         }
     }
 
-    pub fn after_header(tail: Vec<u8>) -> Self {
+    fn after_header(tail: Vec<u8>) -> Self {
         Self {
             chunks: FuzzedLogBase::DISK_CHUNKS,
             source: LogRecordSource::AfterHeader(tail),
@@ -217,7 +215,7 @@ impl FuzzedLogRecords {
         }
     }
 
-    pub fn after_base(tail: Vec<u8>) -> Self {
+    fn after_base(tail: Vec<u8>) -> Self {
         Self {
             chunks: FuzzedLogBase::DISK_CHUNKS,
             source: LogRecordSource::AfterBase(tail),
@@ -225,7 +223,7 @@ impl FuzzedLogRecords {
         }
     }
 
-    pub fn of_batches(batches: Vec<Vec<FuzzedLogEntry>>) -> Self {
+    fn of_batches(batches: Vec<Vec<FuzzedLogEntry>>) -> Self {
         Self {
             chunks: FuzzedLogBase::DISK_CHUNKS,
             source: LogRecordSource::Batches {
@@ -236,7 +234,7 @@ impl FuzzedLogRecords {
         }
     }
 
-    pub fn of_base_and_batches(
+    fn of_base_and_batches(
         next_id: u64,
         versions: Vec<FuzzedVersion>,
         batches: Vec<Vec<FuzzedLogEntry>>,
@@ -252,22 +250,22 @@ impl FuzzedLogRecords {
         }
     }
 
-    pub fn with_bit_flip(mut self, offset: usize, bit: u8) -> Self {
+    fn with_bit_flip(mut self, offset: usize, bit: u8) -> Self {
         self.mutations.push(LogMutation::BitFlip { offset, bit });
         self
     }
 
-    pub fn with_zero_run(mut self, offset: usize, len: usize) -> Self {
+    fn with_zero_run(mut self, offset: usize, len: usize) -> Self {
         self.mutations.push(LogMutation::ZeroRun { offset, len });
         self
     }
 
-    pub fn with_truncate(mut self, len: usize) -> Self {
+    fn with_truncate(mut self, len: usize) -> Self {
         self.mutations.push(LogMutation::Truncate { len });
         self
     }
 
-    pub fn with_trailing_bytes(mut self, bytes: Vec<u8>) -> Self {
+    fn with_trailing_bytes(mut self, bytes: Vec<u8>) -> Self {
         self.mutations.push(LogMutation::AppendRaw(bytes));
         self
     }

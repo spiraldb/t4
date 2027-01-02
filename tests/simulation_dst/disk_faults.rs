@@ -57,7 +57,7 @@ fn fault_injection_chunk_read_eio_and_short_read_fall_back_to_remote() {
     check_read(2, page, 1);
     refill();
 
-    cache.check_at_rest().unwrap();
+    CacheVerifier::check_remote_at_rest(&cache).unwrap();
     pollster::block_on(cache.shutdown()).unwrap();
 }
 
@@ -168,7 +168,7 @@ fn fault_injection_chunk_write_eio_and_enospc_preserve_correctness() {
             "v1's PageWrite must still be in flight after v2 retires v1"
         );
         sim_race.run_until_idle();
-        cache.check_at_rest().unwrap();
+        CacheVerifier::check_remote_at_rest(&cache).unwrap();
         exec.drive(cache.shutdown()).unwrap();
         drop((fr_v1, fr_v2, cache));
         sim_race.run_until_idle();
@@ -196,7 +196,7 @@ fn fault_injection_chunk_write_eio_and_enospc_preserve_correctness() {
             "retired in-flight first disk write of v1 must not survive <log> replay"
         );
         sim_race.run_until_idle();
-        reopened.check_at_rest().unwrap();
+        CacheVerifier::check_remote_at_rest(&reopened).unwrap();
         exec_reopened.drive(reopened.shutdown()).unwrap();
     }
 

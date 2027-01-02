@@ -53,11 +53,7 @@ use crate::io::sync::atomic::Ordering;
 use crate::io::sync::cooperative_yield;
 use crate::io::time::Clock;
 
-#[cfg(any(
-    all(test, feature = "shuttle"),
-    feature = "__fuzz",
-    feature = "simulation"
-))]
+#[cfg(any(test, feature = "__verify"))]
 mod at_rest;
 #[cfg(all(test, feature = "shuttle"))]
 pub(in crate::cache) use at_rest::AtRestError;
@@ -77,11 +73,7 @@ pub(in crate::cache) use fill::FetchedBlocks;
 #[cfg(all(unix, feature = "__fuzz"))]
 pub use fuzzing::FuzzedLogBase;
 #[cfg(all(unix, feature = "__fuzz"))]
-pub use fuzzing::FuzzedLogEntry;
-#[cfg(all(unix, feature = "__fuzz"))]
 pub use fuzzing::FuzzedLogRecords;
-#[cfg(all(unix, feature = "__fuzz"))]
-pub use fuzzing::FuzzedVersion;
 #[cfg(unix)]
 pub(in crate::cache) use located_run::LocatedRun;
 pub(in crate::cache) use partial_read::PartialRead;
@@ -114,12 +106,7 @@ struct Tiers {
 }
 
 impl ObjectCache {
-    #[cfg(any(
-        all(unix, test),
-        all(test, feature = "shuttle"),
-        feature = "__fuzz",
-        feature = "simulation"
-    ))]
+    #[cfg(any(test, feature = "__verify"))]
     pub(in crate::cache) fn wait_for_disk_writes(&self) {
         if let Some(disk) = &self.tiers.disk {
             disk.wait_for_idle();
@@ -196,10 +183,7 @@ impl ObjectCache {
         self.tiers.paths.len()
     }
 
-    #[cfg(all(
-        test,
-        any(not(feature = "shuttle"), all(unix, feature = "object-store"))
-    ))]
+    #[cfg(any(test, feature = "__verify"))]
     pub(in crate::cache) fn tracked_paths_capacity(&self) -> usize {
         self.tiers.paths.capacity().get()
     }
@@ -347,7 +331,7 @@ impl ObjectCache {
         }
     }
 
-    #[cfg(all(feature = "object-store", any(all(unix, test), feature = "__fuzz")))]
+    #[cfg(all(feature = "object-store", any(all(unix, test), feature = "__verify")))]
     pub(in crate::cache) fn abandon_persistence(&self) {
         if let Some(disk) = &self.tiers.disk {
             disk.files.abandon_log();

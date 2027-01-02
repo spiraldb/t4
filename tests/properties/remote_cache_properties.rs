@@ -13,7 +13,6 @@ use std::sync::atomic::Ordering;
 use std::task::Context;
 use std::task::Poll;
 use std::task::Waker;
-#[cfg(feature = "__fuzz")]
 use std::time::Duration;
 
 use arbtest::arbitrary::Arbitrary;
@@ -26,6 +25,7 @@ use futures_util::TryStreamExt;
 use futures_util::future::join_all;
 use futures_util::stream;
 use pollster::block_on;
+use t4::__internal::CacheVerifier;
 #[cfg(unix)]
 use t4::__internal::policy::Admit;
 #[cfg(unix)]
@@ -255,12 +255,18 @@ impl RemoteScenario {
             let client = actors[1].cache.stats();
             assert_eq!(client.mode(), t4::CacheMode::SharedClient);
             // Only the owner has a path index. The client opens its own on takeover.
-            assert_eq!(client.tracked_paths(), 0);
+            assert_eq!(
+                CacheVerifier::remote_tracked_paths_capacity(&actors[1].cache),
+                0
+            );
         } else {
             assert_eq!(local.mode(), t4::CacheMode::InProcess);
         }
         // The generated tiers hold at most six blocks in total.
-        assert!(local.tracked_paths() <= self.max_paths.unwrap_or(65_536));
+        assert_eq!(
+            CacheVerifier::remote_tracked_paths_capacity(&actors[0].cache),
+            self.max_paths.unwrap_or(65_536)
+        );
     }
 
     fn arbitrary_range(u: &mut Unstructured<'_>) -> arbitrary::Result<Range<u64>> {
@@ -914,11 +920,10 @@ impl HeldSlices {
 
     /// The owner comes to rest only after its worker threads wind down and each retained
     /// slice is released: a slice can pin a chunk.
-    #[cfg(feature = "__fuzz")]
     fn check_actors(&self, actors: &[RemoteActor]) {
         if let Some(client) = actors.get(1) {
             assert_eq!(
-                client.cache.check_at_rest().unwrap_err(),
+                CacheVerifier::check_remote_at_rest(&client.cache).unwrap_err(),
                 "a client holds no cache: its owner does"
             );
         }
@@ -993,10 +998,8 @@ impl RemoteHarness {
         out
     }
 
-    #[cfg(feature = "__fuzz")]
     pub(super) fn assert_at_rest(cache: &RemoteCache) {
-        cache
-            .wait_until_at_rest(Duration::from_secs(5))
+        CacheVerifier::wait_remote_until_at_rest(cache, Duration::from_secs(5))
             .unwrap_or_else(|error| panic!("RemoteCache failed check_at_rest: {error}"));
     }
 
@@ -1514,8 +1517,7 @@ impl RemoteHarness {
                                 assert_eq!(actors[0].known(file).await, Some(file.size()));
                             }
                         }
-                        let settled =
-                            step == 0 || (cfg!(feature = "__fuzz") && held.retained.is_empty());
+                        let settled = step == 0 || held.retained.is_empty();
                         Self::invalidate(
                             &actors[0],
                             &source,
@@ -1559,7 +1561,6 @@ impl RemoteHarness {
                     #[cfg(unix)]
                     RemoteOp::ShutdownAndReopen | RemoteOp::ShutdownOwnerAndTakeover => {
                         held.release_pins();
-                        #[cfg(feature = "__fuzz")]
                         held.check_actors(&actors);
                         if matches!(op, RemoteOp::ShutdownOwnerAndTakeover) {
                             actors[0].cache.shutdown().await.unwrap();
@@ -1595,7 +1596,6 @@ impl RemoteHarness {
                     RemoteOp::ReleasePins => held.release_pins(),
                 }
                 Self::verify_known_sizes(&actors, &source).await;
-                #[cfg(feature = "__fuzz")]
                 held.check_actors(&actors);
                 if scenario.memory_blocks == 0 {
                     let stats = actors[0].cache.stats();
@@ -1617,7 +1617,6 @@ impl RemoteHarness {
                 }
             }
             held.release_pins();
-            #[cfg(feature = "__fuzz")]
             {
                 held.check_actors(&actors);
                 // The result lists resident chunks. A caller pin instead causes an error.
@@ -1627,7 +1626,10 @@ impl RemoteHarness {
                         .admit_committed(&spec.path, ObjectVersion::Uncached, [])
                         .await;
                 }
-                assert_eq!(owner.wait_until_at_rest(Duration::from_secs(5)), Ok(vec![]));
+                assert_eq!(
+                    CacheVerifier::wait_remote_until_at_rest(owner, Duration::from_secs(5)),
+                    Ok(vec![])
+                );
             }
             for slice in &held.copied_below_threshold {
                 slice.verify_intact();

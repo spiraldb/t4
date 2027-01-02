@@ -432,7 +432,7 @@ struct ProvisionalVersions {
     entries: HashMap<Box<[u8]>, Vec<ProvisionalEntry>>,
     max_paths: usize,
     // AdmissionTickets hides its keys. Remember every ticket kind, even after it closes.
-    #[cfg(any(test, feature = "__fuzz", feature = "simulation"))]
+    #[cfg(any(test, feature = "__verify"))]
     ticket_kinds: [bool; 2],
     #[cfg(feature = "object-store")]
     admissions: AdmissionTickets,
@@ -446,7 +446,7 @@ impl ProvisionalVersions {
         Self {
             entries: HashMap::new(),
             max_paths: max_tracked_paths.saturating_mul(2).max(Self::MIN_CAP),
-            #[cfg(any(test, feature = "__fuzz", feature = "simulation"))]
+            #[cfg(any(test, feature = "__verify"))]
             ticket_kinds: [false; 2],
             #[cfg(feature = "object-store")]
             admissions: AdmissionTickets::default(),
@@ -457,11 +457,7 @@ impl ProvisionalVersions {
         self.entries.len()
     }
 
-    #[cfg(any(
-        all(test, feature = "shuttle"),
-        feature = "__fuzz",
-        feature = "simulation"
-    ))]
+    #[cfg(any(test, feature = "__verify"))]
     fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
@@ -473,7 +469,7 @@ impl ProvisionalVersions {
 
     #[cfg(feature = "object-store")]
     fn begin_write(&mut self, path: &[u8]) -> u64 {
-        #[cfg(any(test, feature = "__fuzz", feature = "simulation"))]
+        #[cfg(any(test, feature = "__verify"))]
         {
             self.ticket_kinds[usize::from(CachePath::is_immutable(path))] = true;
         }
@@ -820,16 +816,12 @@ impl PathTable {
     }
 
     /// A read that its caller dropped can still hold its staged version in a fetch or a session.
-    #[cfg(any(
-        all(test, feature = "shuttle"),
-        feature = "__fuzz",
-        feature = "simulation"
-    ))]
+    #[cfg(any(test, feature = "__verify"))]
     pub(in crate::cache::storage) fn has_provisional_reads(&self) -> bool {
         !self.lock_provisional().is_empty()
     }
 
-    #[cfg(any(test, feature = "__fuzz", feature = "simulation"))]
+    #[cfg(any(test, feature = "__verify"))]
     pub(in crate::cache::storage) fn check_at_rest(&self) -> Result<usize, String> {
         let provisional = self.lock_provisional();
         if provisional.path_count() != self.provisional_paths.load(Ordering::Acquire) {

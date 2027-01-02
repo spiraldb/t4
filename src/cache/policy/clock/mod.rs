@@ -130,7 +130,7 @@ impl PlacementPolicy for ClockPolicy {
         self.disk.is_some()
     }
 
-    #[cfg(any(test, feature = "__fuzz", feature = "simulation"))]
+    #[cfg(any(test, feature = "__verify"))]
     fn occupied_chunks_at_rest(&self, tier: Tier) -> Option<Vec<ChunkId>> {
         match tier {
             Tier::Memory => Some(self.memory.occupied_chunks_at_rest()),
@@ -351,7 +351,7 @@ impl Clock {
         (word, 1 << (index % Self::WORD_BITS))
     }
 
-    #[cfg(any(test, feature = "__fuzz", feature = "simulation"))]
+    #[cfg(any(test, feature = "__verify"))]
     #[expect(
         clippy::cast_possible_truncation,
         reason = "The tier limits chunk indices and counts to u32."

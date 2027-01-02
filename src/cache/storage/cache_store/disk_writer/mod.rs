@@ -73,12 +73,7 @@ impl DiskTier {
         self.pending.auto_step_if_enabled();
     }
 
-    #[cfg(any(
-        all(unix, test),
-        all(test, feature = "shuttle"),
-        feature = "__fuzz",
-        feature = "simulation"
-    ))]
+    #[cfg(any(test, feature = "__verify"))]
     pub(super) fn wait_for_idle(&self) {
         self.pending.wait_for_idle();
     }
@@ -608,12 +603,7 @@ impl PendingDisk {
 
     /// Flushes any parked partial victim batch and blocks until no batch is active or queued (or
     /// the writer has terminated).
-    #[cfg(any(
-        all(unix, test),
-        all(test, feature = "shuttle"),
-        feature = "__fuzz",
-        feature = "simulation"
-    ))]
+    #[cfg(any(test, feature = "__verify"))]
     fn wait_for_idle(&self) {
         self.request_partial_flush();
         let mut queue = self.queue.lock().unwrap();

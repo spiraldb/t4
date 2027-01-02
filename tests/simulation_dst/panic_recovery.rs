@@ -376,7 +376,7 @@ impl PanicDstWorkload {
 
     fn drain(&self, cache: &RemoteCache) {
         self.sim.run_until_idle();
-        cache.check_at_rest().unwrap();
+        CacheVerifier::check_remote_at_rest(cache).unwrap();
     }
 
     fn verify_front_end_hook_panics(seed: u64) {

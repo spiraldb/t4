@@ -1,8 +1,11 @@
 //! Defines fault injection policies, I/O completion ordering, and deterministic I/O counters.
 
+#[cfg(any(test, feature = "__verify"))]
 use std::collections::VecDeque;
+#[cfg(any(test, feature = "__verify"))]
 use std::io;
 
+#[cfg(any(test, feature = "__verify"))]
 use super::LogAppendFault;
 
 /// Controls the order in which pending simulated async disk I/Os complete when stepped.
@@ -17,6 +20,7 @@ pub enum IoCompletionOrder {
     SeededRandom,
 }
 
+#[cfg(any(test, feature = "__verify"))]
 /// Holds deterministic I/O counters accumulated by a [`super::Simulation`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SimIoStats {
@@ -28,6 +32,7 @@ pub struct SimIoStats {
     bytes_written: u64,
 }
 
+#[cfg(any(test, feature = "__verify"))]
 impl SimIoStats {
     /// Returns the number of simulated chunk reads completed or failed.
     pub fn chunk_reads(self) -> u64 {
@@ -60,18 +65,21 @@ impl SimIoStats {
     }
 }
 
+#[cfg(any(test, feature = "__verify"))]
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum ChunkReadFault {
     Error(io::ErrorKind),
     ShortRead(usize),
 }
 
+#[cfg(any(test, feature = "__verify"))]
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum ChunkWriteFault {
     Error(io::ErrorKind),
     ShortWrite(usize),
 }
 
+#[cfg(any(test, feature = "__verify"))]
 #[derive(Debug, Default)]
 pub(crate) struct FaultQueue {
     chunk_reads: VecDeque<ChunkReadFault>,
@@ -80,6 +88,7 @@ pub(crate) struct FaultQueue {
     stats: SimIoStats,
 }
 
+#[cfg(any(test, feature = "__verify"))]
 impl FaultQueue {
     pub(crate) fn push_chunk_read(&mut self, fault: ChunkReadFault) {
         self.chunk_reads.push_back(fault);

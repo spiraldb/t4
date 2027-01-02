@@ -467,12 +467,16 @@ impl ClientRegion {
         Arc::strong_count(&self.mapping) > 1
     }
 
-    #[cfg(all(feature = "shuttle", feature = "object-store", any(test, t4_simulated)))]
+    #[cfg(all(
+        feature = "shuttle",
+        feature = "object-store",
+        any(test, all(feature = "__fuzz", t4_simulated))
+    ))]
     pub(in crate::cache::cache_stores::shared) fn total_pages(&self) -> u64 {
         self.mapping.len as u64 / PAGE_SIZE_U64
     }
 
-    #[cfg(any(test, all(feature = "shuttle", t4_simulated)))]
+    #[cfg(any(test, all(feature = "shuttle", feature = "__fuzz", t4_simulated)))]
     pub(in crate::cache::cache_stores::shared) fn free_pages(&self) -> u64 {
         self.free().runs.values().sum()
     }

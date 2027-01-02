@@ -218,7 +218,6 @@ fn same_size_commits_replace_memory_for_immutable_paths_and_changed_tags() {
             }
             assert_eq!(pinned, "old");
             drop(pinned);
-            #[cfg(any(feature = "shuttle", feature = "simulation", feature = "__fuzz"))]
             assert_eq!(cache.check_at_rest().unwrap().len(), 1);
         }
     });
@@ -299,7 +298,6 @@ fn same_size_commits_replace_disk_blocks_and_replay_only_the_new_bytes() {
             } else {
                 assert!(old.try_read_memory(0..3).is_none());
             }
-            #[cfg(any(feature = "simulation", feature = "__fuzz"))]
             assert_eq!(cache.check_at_rest().unwrap().len(), 1);
             block_on(cache.shutdown()).unwrap();
         }
@@ -329,6 +327,7 @@ fn warm_remote_hint_tracks_rollback_and_fifo_eviction() {
             .with_max_tracked_paths(1)
             .build()
             .unwrap();
+        assert_eq!(cache.tracked_paths_capacity(), 1);
         let admit = |path: &str, tag: &str, byte| {
             block_on(cache.admit_committed(path, tag, [Bytes::from(vec![byte])]))
         };
@@ -1202,6 +1201,7 @@ fn shared_immutable_commit_replaces_old_disk_bytes_across_takeover() {
     while !connection.owner_gone() {
         std::thread::yield_now();
     }
+    assert_eq!(client.tracked_paths_capacity(), 0);
     assert_eq!(block_on(client.known_size("file", &version)), Some(4));
     assert!(client.inner.local_cache().is_some());
     assert_eq!(block_on(file.read(0..4, None)).unwrap(), "NEW!");

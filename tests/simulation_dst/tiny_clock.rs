@@ -132,8 +132,7 @@ impl TinyClockDstWorkload {
     }
 
     fn assert_cache_at_rest(cache: &RemoteCache) {
-        cache
-            .check_at_rest()
+        CacheVerifier::check_remote_at_rest(cache)
             .unwrap_or_else(|err| panic!("ClockPolicy DST check_at_rest failed: {err}"));
     }
 
@@ -694,7 +693,7 @@ fn manual_simulation_check_at_rest_flushes_parked_partial_batch_without_blocking
     }
     // With 16 RAM chunks (`batch_size = 16`), evicting 1 victim parks a 1-block partial batch;
     // `check_at_rest()` must advance the manual simulation instead of waiting on a condvar.
-    cache.check_at_rest().unwrap();
+    CacheVerifier::check_remote_at_rest(&cache).unwrap();
 }
 
 /// Places chosen objects on disk alone, then reopens them under the production CLOCK policy, so

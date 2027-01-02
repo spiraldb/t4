@@ -22,8 +22,7 @@ use t4::__fuzz::FuzzedLogRecords;
 use t4::__fuzz::FuzzedSession;
 #[cfg(t4_simulated)]
 use t4::__fuzz::SharedScenario;
-use t4::__internal::policy::ChunkId;
-use t4::__internal::policy::Tier;
+use t4::__internal::CacheVerifier;
 use t4::T4Caching;
 use t4_models::Scenario;
 
@@ -36,22 +35,11 @@ impl CacheInspector for FuzzInspector {
         std::thread::sleep(std::time::Duration::from_millis(1 << attempt));
     }
 
-    fn abandon_persistence(cache: &T4Caching) {
-        cache.abandon_persistence();
-    }
-
-    fn wait_until_at_rest(
-        cache: &T4Caching,
-        timeout: std::time::Duration,
-    ) -> Option<Result<Vec<(Tier, ChunkId)>, String>> {
-        Some(cache.wait_until_at_rest(timeout))
-    }
-
     async fn check_what_a_kill_keeps(
         cache: &T4Caching,
         expected: &ExpectedVersionBytes<'_>,
     ) -> Result<(), String> {
-        cache.check_what_a_kill_keeps(expected).await
+        CacheVerifier::check_what_a_kill_keeps(cache, expected).await
     }
 }
 

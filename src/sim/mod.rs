@@ -1,21 +1,14 @@
-//! Provides a deterministic simulation engine and fault-injecting disk and I/O simulator.
+//! A deterministic clock and in-memory disk for cache tests.
 //!
-//! Construct a [`Simulation`] with a fixed seed and pass it to
-//! [`crate::CacheBuilder::with_simulation`].
+//! Construct a [`Simulation`] with a fixed seed.
+//! Pass it to [`crate::CacheBuilder::with_simulation`].
 //!
-//! Both [`crate::RemoteCache`] and (with `object-store`) `T4Caching` then run with zero
-//! background OS threads.
-//! The simulation provides a virtual clock and timer queue, deterministic file identities and
-//! boot IDs, and injectable disk or log faults.
+//! [`crate::RemoteCache`] and `T4Caching` (with `object-store`) then run without background OS threads.
+//! The seed determines file identities and boot IDs.
 //!
-//! By default, [`Simulation::new`] advances simulated disk I/O and disk-writer batches
-//! automatically so disk I/O does not deadlock single-task `block_on` callers.
-//! Virtual timers do not advance automatically, so callers still advance virtual time with
-//! [`Simulation::advance_time`].
-//!
-//! For host-controlled scheduling, completion reordering, and crash testing on one thread, use
-//! [`Simulation::manual`] or [`Simulation::set_manual_stepping`].
-//! Drive disk progress explicitly with [`Simulation::step`] and [`Simulation::run_until_idle`].
+//! With [`Simulation::new`], cache operations advance disk I/O automatically.
+//! With [`Simulation::manual`], the host controls disk progress through [`Simulation::step`] and [`Simulation::run_until_idle`].
+//! Both modes require explicit calls to [`Simulation::advance_time`] for virtual timers.
 //!
 //! Simulation leaves late GET races off by default.
 //! With `.with_straggler_quantile(Some(0.9))`, the cache uses virtual time for late GET races
@@ -28,6 +21,7 @@ mod rng;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::io;
+#[cfg(any(test, feature = "__verify"))]
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -40,20 +34,29 @@ use std::time::Duration;
 
 use driver::SimDriver;
 use driver::SimIoState;
+#[cfg(any(test, feature = "__verify"))]
 use faults::ChunkReadFault;
+#[cfg(any(test, feature = "__verify"))]
 use faults::ChunkWriteFault;
+#[cfg(any(test, feature = "__verify"))]
 use faults::FaultQueue;
 pub use faults::IoCompletionOrder;
+#[cfg(any(test, feature = "__verify"))]
+#[doc(hidden)]
 pub use faults::SimIoStats;
 use futures_util::future::BoxFuture;
+#[cfg(any(test, feature = "__verify"))]
 #[doc(hidden)]
 pub use rng::SimRng;
 
+#[cfg(not(any(test, feature = "__verify")))]
+use self::rng::SimRng;
 use crate::io::backend_loop::BackendLoop;
 use crate::io::backend_loop::DeferredCompletion;
 use crate::io::error::Error;
 use crate::io::file_system::FileSystem;
 use crate::io::file_system::InMemoryDisk;
+#[cfg(any(test, feature = "__verify"))]
 use crate::io::file_system::LogAppendFault;
 use crate::io::file_system::SimHost;
 use crate::io::file_system::SimOpenFile;
@@ -72,8 +75,7 @@ pub(crate) trait SimWriterTask: Send {
     fn on_panic(&mut self);
 }
 
-/// Drives deterministic virtual time, in-memory disk storage, zero-thread async I/O, fault
-/// injection, and crash or reboot lifecycles.
+/// Controls virtual time and disk I/O across process crashes and host reboots.
 #[derive(Clone)]
 pub struct Simulation {
     core: Arc<SimCore>,
@@ -84,8 +86,8 @@ impl fmt::Debug for Simulation {
         f.debug_struct("Simulation")
             .field("seed", &self.core.seed)
             .field("now", &self.now())
-            .field("manual_stepping", &self.is_manual_stepping())
-            .field("pending_io_count", &self.pending_io_count())
+            .field("manual_stepping", &self.core.is_manual_stepping())
+            .field("pending_io_count", &self.core.pending_io_count())
             .finish_non_exhaustive()
     }
 }
@@ -127,16 +129,6 @@ impl Simulation {
         self.core.seed
     }
 
-    /// Switches between manual-stepping mode (`true`) and cooperative auto-stepping mode (`false`).
-    pub fn set_manual_stepping(&self, manual: bool) {
-        self.core.manual_stepping.store(manual, Ordering::Release);
-    }
-
-    /// Returns `true` if simulated I/O and disk-writer batches wait for explicit [`Self::step`] calls.
-    pub fn is_manual_stepping(&self) -> bool {
-        self.core.is_manual_stepping()
-    }
-
     /// Returns the current virtual clock timestamp.
     pub fn now(&self) -> Duration {
         self.core.clock.now()
@@ -156,11 +148,6 @@ impl Simulation {
     /// Returns a deterministic sleep future driven by [`Self::advance_time`].
     pub fn sleep(&self, duration: Duration) -> BoxFuture<'static, ()> {
         self.core.clock.sleep(duration)
-    }
-
-    /// Counts queued and in-flight disk operations without any change to the schedule.
-    pub fn pending_io_count(&self) -> usize {
-        self.core.pending_io_count()
     }
 
     /// Returns `true` if the simulation has any pending disk I/O or runnable disk-writer batch.
@@ -190,6 +177,57 @@ impl Simulation {
     /// Returns the current [`IoCompletionOrder`] used by [`Self::step`].
     pub fn completion_order(&self) -> IoCompletionOrder {
         self.core.scheduler().completion_order
+    }
+
+    /// Simulates an abrupt `SIGKILL` process crash.
+    /// This aborts live simulated I/O workers and disk writers in the current process epoch and
+    /// discards unlanded I/Os and unflushed log records.
+    /// It releases all `flock` file locks and preserves `boot_id` and already-landed disk and
+    /// log bytes.
+    pub fn crash_process(&self) {
+        self.core.crash_process(false);
+    }
+
+    /// Simulates a host reboot.
+    /// This crashes the simulated process, releases all `flock` file locks, and discards pending
+    /// disk writes.
+    /// It also rotates the virtual `boot_id` UUID so the next cache starts cold.
+    pub fn reboot_host(&self) {
+        self.core.crash_process(true);
+    }
+
+    pub(crate) fn core(&self) -> &Arc<SimCore> {
+        &self.core
+    }
+
+    pub(crate) fn clock(&self) -> Clock {
+        Clock::from_sim(self.core.clock.clone())
+    }
+
+    pub(crate) fn file_system(&self) -> FileSystem {
+        FileSystem::with_host(
+            Arc::clone(&self.core.disk),
+            Arc::clone(&self.core) as Arc<dyn SimHost>,
+        )
+    }
+}
+
+#[cfg(any(test, feature = "__verify"))]
+#[doc(hidden)]
+impl Simulation {
+    /// Switches between manual-stepping mode (`true`) and cooperative auto-stepping mode (`false`).
+    pub fn set_manual_stepping(&self, manual: bool) {
+        self.core.manual_stepping.store(manual, Ordering::Release);
+    }
+
+    /// Returns `true` if simulated I/O and disk-writer batches wait for explicit [`Self::step`] calls.
+    pub fn is_manual_stepping(&self) -> bool {
+        self.core.is_manual_stepping()
+    }
+
+    /// Counts queued and in-flight disk operations without any change to the schedule.
+    pub fn pending_io_count(&self) -> usize {
+        self.core.pending_io_count()
     }
 
     /// Overrides the simulated free disk space on the default device `0`.
@@ -346,38 +384,6 @@ impl Simulation {
     /// Returns cumulative deterministic I/O counters observed in this simulation.
     pub fn io_stats(&self) -> SimIoStats {
         self.core.faults().stats()
-    }
-
-    /// Simulates an abrupt `SIGKILL` process crash.
-    /// This aborts live simulated I/O workers and disk writers in the current process epoch and
-    /// discards unlanded I/Os and unflushed log records.
-    /// It releases all `flock` file locks and preserves `boot_id` and already-landed disk and
-    /// log bytes.
-    pub fn crash_process(&self) {
-        self.core.crash_process(false);
-    }
-
-    /// Simulates a host reboot.
-    /// This crashes the simulated process, releases all `flock` file locks, and discards pending
-    /// disk writes.
-    /// It also rotates the virtual `boot_id` UUID so the next cache starts cold.
-    pub fn reboot_host(&self) {
-        self.core.crash_process(true);
-    }
-
-    pub(crate) fn core(&self) -> &Arc<SimCore> {
-        &self.core
-    }
-
-    pub(crate) fn clock(&self) -> Clock {
-        Clock::from_sim(self.core.clock.clone())
-    }
-
-    pub(crate) fn file_system(&self) -> FileSystem {
-        FileSystem::with_host(
-            Arc::clone(&self.core.disk),
-            Arc::clone(&self.core) as Arc<dyn SimHost>,
-        )
     }
 }
 
@@ -700,6 +706,7 @@ impl SimHost for SimCore {
         self.clock.now()
     }
 
+    #[cfg(any(test, feature = "__verify"))]
     fn take_log_append_fault(&self) -> Option<LogAppendFault> {
         self.faults().take_log_append()
     }
@@ -952,6 +959,7 @@ impl SimCore {
         self.disk.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    #[cfg(any(test, feature = "__verify"))]
     fn faults(&self) -> MutexGuard<'_, FaultQueue> {
         self.io.faults()
     }

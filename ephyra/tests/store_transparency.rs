@@ -58,6 +58,7 @@ use object_store::UploadPart;
 use object_store::memory::InMemory;
 use object_store::path::Path;
 use pollster::block_on;
+use t4::__internal::CacheVerifier;
 use t4::__internal::policy::Admit;
 use t4::__internal::policy::FixedPlacementPolicy;
 use t4::FileHandle;
@@ -882,8 +883,7 @@ impl CachedStore {
     }
 
     fn assert_at_rest(&self) {
-        self.cache()
-            .wait_until_at_rest(Duration::from_secs(5))
+        CacheVerifier::wait_until_at_rest(self.cache(), Duration::from_secs(5))
             .unwrap_or_else(|error| panic!("cache failed check_at_rest: {error}"));
     }
 

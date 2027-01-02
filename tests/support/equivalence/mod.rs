@@ -40,6 +40,7 @@ use scripted_policies::PickableChunks;
 use scripted_policies::ScriptedPolicy;
 use scripted_policies::ScriptedReads;
 use scripted_policies::SpillMode;
+use t4::__internal::CacheVerifier;
 use t4::__internal::policy::ChunkId;
 use t4::__internal::policy::FetchRuns;
 use t4::__internal::policy::Tier;
@@ -67,38 +68,10 @@ use t4_models::store_error_kind;
 pub(super) type ExpectedVersionBytes<'a> =
     dyn Fn(&[u8], &str, u64, Range<u64>) -> Option<Bytes> + 'a;
 
-/// Hook into `T4Caching`'s `__fuzz`-gated internal consistency and kill-simulation checks.
-///
-/// The fuzz target and `--features __fuzz` test builds implement this with the real `T4Caching`
-/// hooks; non-`__fuzz` test builds pass [`NoopCacheInspector`].
+/// The fuzz target and the properties with `__fuzz` also check disk bytes after a kill.
 pub(super) trait CacheInspector {
     #[cfg(unix)]
     fn pause_after_transient_build_error(_attempt: u32) {}
-
-    fn abandon_persistence(cache: &T4Caching);
-    fn wait_until_at_rest(
-        cache: &T4Caching,
-        timeout: Duration,
-    ) -> Option<Result<Vec<(Tier, ChunkId)>, String>>;
-    async fn check_what_a_kill_keeps(
-        cache: &T4Caching,
-        expected: &ExpectedVersionBytes<'_>,
-    ) -> Result<(), String>;
-}
-
-/// Fallback inspector for test builds compiled without `t4`'s `__fuzz` feature.
-#[allow(dead_code)]
-pub(super) struct NoopCacheInspector;
-
-impl CacheInspector for NoopCacheInspector {
-    fn abandon_persistence(_cache: &T4Caching) {}
-
-    fn wait_until_at_rest(
-        _cache: &T4Caching,
-        _timeout: Duration,
-    ) -> Option<Result<Vec<(Tier, ChunkId)>, String>> {
-        None
-    }
 
     async fn check_what_a_kill_keeps(
         _cache: &T4Caching,
@@ -303,9 +276,11 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
         self.check_model().await;
         self.exercise_pinned_handles(step, operation).await;
         self.check_what_a_kill_keeps(operation).await;
-        if let Some(in_use) = self.at_rest(operation) {
-            self.check_policy_can_pick(&in_use, operation);
-        }
+        let in_use = CacheVerifier::wait_until_at_rest(self.cache(), Duration::from_secs(5))
+            .unwrap_or_else(|error| {
+                panic!("after {operation:?}, the cache is out of step: {error}")
+            });
+        self.check_policy_can_pick(&in_use, operation);
         self.check_counters();
         self.short_reads.clear();
     }
@@ -511,14 +486,6 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
         }
     }
 
-    fn at_rest(&self, after: &Op) -> Option<Vec<(Tier, ChunkId)>> {
-        I::wait_until_at_rest(self.cache(), Duration::from_secs(5)).map(|result| {
-            result.unwrap_or_else(|error| {
-                panic!("after {after:?}, the cache is out of step: {error}")
-            })
-        })
-    }
-
     /// The cache gives each victim it doesn't free back to the policy.
     fn check_policy_can_pick(&self, in_use: &[(Tier, ChunkId)], after: &Op) {
         let Some(pickable) = &self.pickable else {
@@ -575,10 +542,8 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
 
     #[cfg(all(test, unix))]
     fn check_short_reads(&mut self, owner: &T4Caching, op: &Op) {
-        if !self.short_reads.is_empty()
-            && let Some(result) = I::wait_until_at_rest(owner, Duration::from_secs(5))
-        {
-            result
+        if !self.short_reads.is_empty() {
+            CacheVerifier::wait_until_at_rest(owner, Duration::from_secs(5))
                 .unwrap_or_else(|error| panic!("short read pinned a chunk after {op:?}: {error}"));
         }
         self.short_reads.clear();
@@ -856,7 +821,7 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
         let kill = matches!(operation, Op::Kill { .. });
         let pins = self.retain_slices().await;
         if kill {
-            I::abandon_persistence(self.cache());
+            CacheVerifier::abandon_persistence(self.cache());
         } else {
             self.cache().shutdown().await.unwrap();
             // A forwarded conditional read retires a superseded path even after the disk closes.

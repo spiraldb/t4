@@ -558,7 +558,7 @@ impl ReplayTranscript {
                     faults.retain(|&at| at >= sim.io_stats().log_appends());
                     cache = build();
                     base_size = sim.file_size("t4.log").unwrap();
-                    cache.check_at_rest().unwrap();
+                    CacheVerifier::check_remote_at_rest(&cache).unwrap();
                     handles = handles_for(&cache);
                     let path_idx = (op as usize / 14) % PATH_COUNT;
                     verify_read(
@@ -858,7 +858,7 @@ fn seeded_replay_compaction_and_headroom_faults_preserve_exact_bytes_and_reserve
                 let gets = store.gets();
                 read(&cache, 0, versions[0], BLOCK - 13..SIZE);
                 assert_eq!(store.gets(), gets, "cross-block admission missed");
-                cache.check_at_rest().unwrap();
+                CacheVerifier::check_remote_at_rest(&cache).unwrap();
                 match epoch {
                     0 => exec.drive(cache.shutdown()).unwrap(),
                     1 => sim.crash_process(),
@@ -1101,7 +1101,7 @@ impl CompactionOutage {
             assert_eq!(&log[full as usize..][..4], &5u32.to_le_bytes());
             assert_eq!(log[full as usize + 12], 2, "only Free can exceed the cap");
             assert!(self.read(&cache, 6, epoch));
-            cache.check_at_rest().unwrap();
+            CacheVerifier::check_remote_at_rest(&cache).unwrap();
             if epoch == 0 {
                 sim.crash_process();
                 drop(cache);
@@ -1129,7 +1129,7 @@ impl CompactionOutage {
         drop(cache);
         let warm = self.build();
         assert!(self.read(&warm, 9, 1), "persistence did not resume");
-        warm.check_at_rest().unwrap();
+        CacheVerifier::check_remote_at_rest(&warm).unwrap();
         self.exec.drive(warm.shutdown()).unwrap();
     }
 }
@@ -1236,7 +1236,7 @@ impl<'a> RewriteReplay<'a> {
             .with_simulation(self.exec.simulation())
             .build()
             .unwrap();
-        cache.check_at_rest().unwrap();
+        CacheVerifier::check_remote_at_rest(&cache).unwrap();
         cache
     }
 
@@ -1392,7 +1392,7 @@ impl<'a> RewriteReplay<'a> {
                 _ => {
                     if replay.rng.next_usize(2) == 0 {
                         sim.run_until_idle();
-                        cache.check_at_rest().unwrap();
+                        CacheVerifier::check_remote_at_rest(&cache).unwrap();
                     }
                     let restart = replay.rng.next_usize(3);
                     replay.coverage.restarts[restart] += 1;

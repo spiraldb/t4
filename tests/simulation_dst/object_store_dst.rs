@@ -210,7 +210,7 @@ impl ObjectScenario {
             assert!(actual.iter().map(|m| &m.location).eq(self.expected.keys()));
         });
         self.exec.simulation().run_until_idle();
-        cache.check_at_rest().unwrap();
+        CacheVerifier::check_at_rest(cache).unwrap();
     }
 
     #[expect(
@@ -471,7 +471,7 @@ fn busy_writer_defers_retirement_compaction_until_batch_end() {
     drop(cache);
 
     let reopened = build();
-    assert_eq!(reopened.check_at_rest().unwrap().len(), 2);
+    assert_eq!(CacheVerifier::check_at_rest(&reopened).unwrap().len(), 2);
     assert_eq!(exec.drive(reopened.known_size(&queued)), None);
     assert_eq!(exec.drive(reopened.known_size(&active)), None);
     assert_eq!(exec.drive(reopened.known_size(&spill)), Some(3));
@@ -557,7 +557,7 @@ fn parked_partial_victim_batch_flushes_and_compacts_on_retirement() {
         let reopened = build();
         // 15 surviving initial disk blocks + 8 flushed partial-batch victims = 23 disk blocks.
         assert_eq!(
-            reopened.check_at_rest().unwrap().len(),
+            CacheVerifier::check_at_rest(&reopened).unwrap().len(),
             23,
             "manual={manual}"
         );
@@ -620,7 +620,7 @@ fn idle_retirement_replaces_a_provisional_version_before_crash() {
             let before_compaction = sim.file_size("objects.log").unwrap();
             sim.run_until_idle();
             assert!(sim.file_size("objects.log").unwrap() < before_compaction);
-            cache.check_at_rest().unwrap();
+            CacheVerifier::check_remote_at_rest(&cache).unwrap();
         } else {
             assert_eq!(sim.file_size("objects.log").unwrap(), 0);
         }
@@ -628,7 +628,9 @@ fn idle_retirement_replaces_a_provisional_version_before_crash() {
         drop(cache);
         let reopened = build();
         assert_eq!(
-            reopened.check_at_rest().unwrap().len(),
+            CacheVerifier::check_remote_at_rest(&reopened)
+                .unwrap()
+                .len(),
             if fault.is_none() { 2 } else { 0 }
         );
         if fault.is_none() {
@@ -685,7 +687,10 @@ fn idle_forget_wakes_writer_for_compaction_before_crash() {
         sim.crash_process();
         drop(cache);
         let reopened = build();
-        assert_eq!(reopened.check_at_rest().unwrap().len(), usize::from(!tear));
+        assert_eq!(
+            CacheVerifier::check_at_rest(&reopened).unwrap().len(),
+            usize::from(!tear)
+        );
         assert_eq!(exec.drive(reopened.known_size(&target)), None);
         assert_eq!(
             exec.drive(reopened.known_size(&survivor)),
