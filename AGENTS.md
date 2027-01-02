@@ -72,6 +72,8 @@
 
 - Reason then measure. Don't start with blind sweeping, or brainless micro/premature optimizations. Always first think about what is the bottleneck by profiling and measurements, reason the cost model. Benchmark is the last step, to verify that your reasoning is correct, if not, correct your model and repeat; benchmark is NOT a tool to guide the optimization.
 
+- Keep hot in-process paths unboxed and allocation-free. Never add `BoxFuture` or `Vec` adapters onto an in-process arm just to unify it with an IPC or network arm. Isolate large cold `async` miss branches behind `#[cold]` boxed helpers so they do not inflate outer futures. When you optimize one entry point, audit every sibling entry point in the same pass.
+
 - Never do explicit prefetching: no software prefetch instructions or intrinsics (`_mm_prefetch`, `core::intrinsics::prefetch_*`, inline `prefetcht0`, ...), not in the library, benchmarks, prototypes or A/B variants, and not behind a feature flag. Fix memory latency with layout instead: put what an operation needs in the cache lines it already loads (D46).
 
 ## Verification
@@ -86,6 +88,9 @@
 - Never run full benchmark sweep without explicit approval.
 - Do not repeat a benchmark to hide variance. If run-to-run variance is high, wait for an unstable machine to stabilize, or fix the broken benchmark or implementation. Repeated averages and medians hide benchmark flaws.
 - Only run a carefully selected subset of relevant benchmarks.
+- Treat sub-threshold 2–5% shifts on tight microbenchmarks during correctness or refactor PRs as real allocation or lookup signals, not noise.
+- Never close a cumulative benchmark regression from single-PR deltas alone. Verify absolute bare-metal numbers against both the last green `main` baseline and the release anchor.
+- Pool new gated microbenchmarks across independent fixtures and isolate large allocator-churn benchmarks in separate processes. Prove low same-commit spread before you gate CI.
 
 
 ## Verus
