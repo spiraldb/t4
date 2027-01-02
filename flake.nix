@@ -540,6 +540,19 @@
                     "$bin_dir/tier_workload" --dir "$tmp/wl0" --dir "$tmp/wl1" --smoke --keep-page-cache --out-json "$tmp/wl.json"
                     "$bin_dir/cold_reads" --cache t4 --dir "$tmp/cold0" --dir "$tmp/cold1" --blocks 8 --in-flight 4 --passes 1 --keep-page-cache --out "$tmp/cold.csv"
                     awk -F, 'END { if (NR < 2) { print "cold_reads smoke produced no data rows" > "/dev/stderr"; exit 1 } } NR > 1 && ($9 != 0 || $10 != 0 || $11 != 0) { print "cold_reads smoke integrity failure:", $0 > "/dev/stderr"; exit 1 }' "$tmp/cold.csv"
+                    for gap in bridge split; do
+                      "$bin_dir/cold_reads" --cache t4 --dir "$tmp/$gap" --smoke --sparse-gap "$gap" --out "$tmp/$gap.csv"
+                    done
+                    PYTHONPATH=bench/ci python3 -B - "$tmp" <<'PY'
+                    import sys
+                    from pathlib import Path
+                    from inventory import build_cold_read_cases
+                    from parsers import parse_cold_reads_csv
+
+                    for case in build_cold_read_cases(smoke=True, include_competitors=False):
+                        if case.sparse_gap and not case.striped:
+                            parse_cold_reads_csv(Path(sys.argv[1]) / f"{case.sparse_gap}.csv", case)
+                    PY
                     mkdir -p "$tmp/restart0" "$tmp/restart1"
                     "$bin_dir/disk_restart" --dir "$tmp/restart0" --dir "$tmp/restart1" --blocks 8 --file-blocks 4 --restarts 2 --in-flight 4 --memory-mib 4 --churn --out "$tmp/restart.csv"
                     awk -F, 'END { if (restarts < 2) { print "disk_restart smoke produced insufficient restart rows" > "/dev/stderr"; exit 1 } } NR > 1 && $2 ~ /^[0-9]+$/ { restarts++; if ($9 != 0) { print "disk_restart smoke refetch failure:", $0 > "/dev/stderr"; exit 1 } }' "$tmp/restart.csv"

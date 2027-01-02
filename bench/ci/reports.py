@@ -76,6 +76,8 @@ def render_summary_markdown(system: dict[str, Any], records: list[dict[str, Any]
                 notes.append(f"cpu {float(details['cpu_seconds']):.2f}s")
             if "source_gets" in details:
                 notes.append(f"GETs {details['source_gets']}")
+            if rec["id"].startswith("workloads/net_get_ranges_") and details.get("asked_bytes"):
+                notes.append(f"fetched/asked {details['fetched_bytes'] / details['asked_bytes']:.0f}×")
             if "drop_ms" in details:
                 notes.append(f"drop {details['drop_ms']:.1f} ms")
             if details.get("shutdown_ms") is not None and rec["metric"] != "shutdown_ms":

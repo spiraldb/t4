@@ -78,6 +78,9 @@ def parse_divan_output(suite_name: str, text: str) -> list[dict[str, Any]]:
         if not leaf_name:
             raise ValueError(f"malformed divan leaf name in {suite_name} line {line_no}: {raw_line!r}")
         del group_stack[depth:]
+        # Divan prints Rust variants. The shared client IDs use the CLI gap names.
+        if group_stack == ["client_get_ranges_hot"]:
+            leaf_name = leaf_name.lower()
         full_name = "/".join([*group_stack, leaf_name])
 
         for idx, count_label in ((4, "samples"), (5, "iters")):
@@ -176,6 +179,8 @@ def parse_cold_reads_csv(csv_path: Path, case: ColdReadCase) -> list[dict[str, A
         if "read_bytes" in row or case.read_bytes is not None:
             expected["read_bytes"] = read_bytes
         _check_csv_fields(row, label, expected)
+        if (row.get("sparse_gap") or None) != case.sparse_gap:
+            raise RuntimeError(f"{label} expected sparse_gap={case.sparse_gap}, got {row.get('sparse_gap')!r}")
         if row["cache"].casefold() not in (expected_cache, case.cache_kind.casefold()):
             raise RuntimeError(f"{label} expected cache={case.cache_kind}, got {row['cache']!r}")
         misses, wrong, source_gets = int(row["misses"]), int(row["wrong"]), int(row["source_gets"])
@@ -215,6 +220,8 @@ def parse_cold_reads_csv(csv_path: Path, case: ColdReadCase) -> list[dict[str, A
             float(p50_ns_raw) if p50_ns_raw else p50_us * 1_000.0, f"cold_reads {suite_tag} p50_ns"
         )
         details = {"read_bytes": read_bytes, **base_details}
+        if case.sparse_gap:
+            details.update(sparse_gap=case.sparse_gap, ranges_per_request=8)
         if mean_ns_raw := (last.get("mean_ns") or "").strip():
             details["mean_ns"] = round(require_positive_float(float(mean_ns_raw), f"cold_reads {suite_tag} mean_ns"), 1)
         records.append(
@@ -388,7 +395,20 @@ def parse_tier_workload_json(json_path: Path, *, smoke: bool = False) -> list[di
         if p99_checked is not None and p99_checked < 0.0:
             raise ValueError(f"tier_workload {case} p99_ns must be >= 0, got {item.get('p99_ns')!r}")
 
-        if case.startswith(("warm_", "cold_point_", "cold_tail_", "net_straggler_")):
+        if case.startswith(("warm_", "cold_point_", "cold_tail_", "net_straggler_", "net_get_ranges_")):
+            if case.startswith("net_get_ranges_"):
+                ops = 2 if smoke else 32
+                if item.get("ops") != ops or counters["asked_bytes"] != ops * 8 * 4096:
+                    raise ValueError(f"{case} expected {ops} requests of eight 4 KiB pages")
+                # Wave 18.4 will change the bridge totals when get_ranges stops bridging gaps.
+                if case == "net_get_ranges_bridge":
+                    gets, fetched = ops * 2, ops * (8 << 20)
+                elif case == "net_get_ranges_split":
+                    gets, fetched = ops * 8, counters["asked_bytes"]
+                else:
+                    raise ValueError(f"Unknown sparse workload {case}")
+                if counters["source_gets"] != gets or counters["fetched_bytes"] != fetched:
+                    raise ValueError(f"{case} expected {gets} GETs and {fetched} fetched bytes, got {counters}")
             p50_val = require_positive_float(item.get("p50_ns"), f"tier_workload {case} p50_ns")
             opt_float(item, "gb_per_s", case)
             details: dict[str, Any] = {

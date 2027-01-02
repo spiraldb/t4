@@ -15,6 +15,7 @@
 //!   1 MiB widening, verifying exact byte transfer and zero cache pollution (issue #78).
 //! - `cold-tail`: cold footer reads on `.parquet` and `.vortex` files with default `FetchRuns`,
 //!   verifying strictly 1 GET per file (issue #83).
+//! - `sparse-ranges`: cold multi-range reads on each side of the 1 MiB gap threshold.
 //! - `simulated-network`: `SimulatedStore` with 64 KiB piece streaming exercising `InFlight`
 //!   coalescing + `GetQueue` merging (`net_coalesce_and_merge`) and deterministic straggler
 //!   racing with `RaceStragglers` + `with_sleep` (`net_straggler_raced`).
@@ -57,6 +58,7 @@ use t4_bench::host_counters::ProcessCpuClock;
 use t4_bench::request_cost::CountedStore;
 use t4_bench::request_cost::RequestCounter;
 use t4_bench::request_cost::RequestCounts;
+use t4_bench::sparse_ranges::SparseGap;
 use t4_bench::synthetic_objects::SyntheticObjects;
 
 #[path = "tier_workload/cold_point.rs"]
@@ -89,6 +91,7 @@ enum ScenarioFilter {
     ClockHotScan,
     ColdBypass,
     ColdTail,
+    SparseRanges,
     SimulatedNetwork,
     CompactionChurn,
 }
@@ -614,6 +617,9 @@ impl<'a> WorkloadRunner<'a> {
                     .map(|p| (p, Self::TAIL_FILE_SIZE)),
             );
         }
+        if scenario.includes(ScenarioFilter::SparseRanges) {
+            entries.extend(Self::sparse_paths(config).map(|path| (path, SparseGap::SPAN_BYTES)));
+        }
         if scenario.includes(ScenarioFilter::SimulatedNetwork) {
             entries.extend(Self::straggler_warmup_objects());
             entries.push((
@@ -948,6 +954,11 @@ async fn main() -> Result<(), Error> {
     }
     if args.scenario.includes(ScenarioFilter::ColdTail) {
         results.extend(runner.run_cold_tail_reads().await?);
+    }
+    if args.scenario.includes(ScenarioFilter::SparseRanges) {
+        for gap in SparseGap::BOTH {
+            results.push(runner.run_sparse_ranges(gap).await?);
+        }
     }
     if args.scenario.includes(ScenarioFilter::SimulatedNetwork) {
         results.extend(runner.run_simulated_network().await?);

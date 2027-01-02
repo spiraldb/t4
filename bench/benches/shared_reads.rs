@@ -31,6 +31,7 @@ use t4::policy::Admit;
 use t4::policy::FixedPlacementPolicy;
 use t4_bench::fixture_pool::FixturePool;
 use t4_bench::fixture_pool::RoundLifecycle;
+use t4_bench::sparse_ranges::SparseGap;
 use t4_bench::synthetic_objects::SyntheticObjects;
 
 #[cfg(feature = "mimalloc")]
@@ -291,6 +292,60 @@ fn client_reads_hot(bencher: Bencher, len: u64) {
     bencher
         .with_inputs(|| pool.acquire())
         .bench_local_refs(|lease| HotFile::read(&lease.fixture().through_client, len));
+}
+
+struct SparseClientFixture {
+    client: T4Caching,
+    path: Path,
+    _owner: T4Caching,
+    _dir: tempfile::TempDir,
+}
+
+impl SparseClientFixture {
+    fn new(payload: &Bytes, gap: SparseGap) -> Self {
+        let dir = BenchCache::create();
+        let store = Arc::new(InMemory::new());
+        let path = Path::from("sparse");
+        block_on(store.put(&path, payload.clone().into())).unwrap();
+        let file = dir.path().join("sparse.cache");
+        let owner = HotFile::build_cache(&store, file.clone(), true);
+        let client = HotFile::build_cache(&store, file, true);
+        block_on(owner.get_range(&path, 0..SparseGap::SPAN_BYTES)).unwrap();
+        block_on(client.head(&path)).unwrap();
+        block_on(store.delete(&path)).unwrap();
+        let ranges = gap.ranges(0);
+        let pages = block_on(client.get_ranges(&path, &ranges)).unwrap();
+        gap.check_pages(payload, &pages);
+        Self {
+            client,
+            path,
+            _owner: owner,
+            _dir: dir,
+        }
+    }
+
+    fn read(&self, ranges: &[std::ops::Range<u64>]) {
+        divan::black_box(block_on(self.client.get_ranges(&self.path, ranges)).unwrap());
+    }
+}
+
+impl RoundLifecycle for SparseClientFixture {}
+
+/// The client requests eight pages from a hot owner on either side of the gap threshold.
+#[divan::bench(
+    args = SparseGap::BOTH,
+    sample_count = CLIENT_HOT_SAMPLE_COUNT,
+    sample_size = CLIENT_HOT_SAMPLE_SIZE,
+)]
+fn client_get_ranges_hot(bencher: Bencher, gap: SparseGap) {
+    let payload = HotFile::pattern_bytes(SparseGap::SPAN_BYTES);
+    let ranges = gap.ranges(0);
+    let pool = FixturePool::pooled(CLIENT_HOT_FIXTURES, || {
+        SparseClientFixture::new(&payload, gap)
+    });
+    bencher
+        .with_inputs(|| pool.acquire())
+        .bench_local_refs(|lease| lease.fixture().read(&ranges));
 }
 
 #[divan::bench(
