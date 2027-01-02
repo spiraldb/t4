@@ -14,7 +14,7 @@ use super::publication::Victim;
 use crate::cache::BlockKey;
 use crate::cache::ChunkId;
 use crate::cache::storage::disk::CacheFiles;
-use crate::cache::storage::in_flight::WakerSlots;
+use crate::io::WakerSlots;
 use crate::io::error::Result;
 use crate::io::sync::Arc;
 use crate::io::sync::Condvar;

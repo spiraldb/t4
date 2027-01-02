@@ -291,22 +291,113 @@ fn concurrent_forget_during_takeover_applies_to_local_owner() {
 }
 
 #[test]
-fn canceled_handoff_waits_reuse_their_slots() {
+fn handoff_wakes_each_live_waiter_once_after_cancellations() {
+    use std::sync::atomic::AtomicUsize;
+    use std::task::Context;
+    use std::task::Waker;
+
+    #[derive(Default)]
+    struct Counter(AtomicUsize);
+
+    impl std::task::Wake for Counter {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, StdOrdering::Relaxed);
+        }
+    }
+
     TestSchedule::once(|| {
         let (signal, wait) = super::super::HandoffSignal::pair();
+        let counters: [Arc<Counter>; 3] = std::array::from_fn(|_| Arc::default());
+        let wakers = counters
+            .each_ref()
+            .map(|count| Waker::from(Arc::clone(count)));
+        let [mut old, mut first, mut second] = wakers.each_ref().map(Context::from_waker);
         let mut live = std::pin::pin!(wait.wait());
-        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
-        assert!(live.as_mut().poll(&mut cx).is_pending());
+        assert!(live.as_mut().poll(&mut old).is_pending());
+        assert!(live.as_mut().poll(&mut first).is_pending());
         for _ in 0..512 {
-            assert!(std::pin::pin!(wait.wait()).poll(&mut cx).is_pending());
+            assert!(std::pin::pin!(wait.wait()).poll(&mut old).is_pending());
         }
-        {
-            let state = wait.0.lock().unwrap();
-            assert_eq!(state.waiters.len(), 2);
-            assert!(state.waiters[1].is_none());
-        }
+        assert_eq!(wait.lock().waiters.len(), 1);
+        let mut peer = std::pin::pin!(wait.wait());
+        assert!(peer.as_mut().poll(&mut second).is_pending());
         drop(signal);
+        assert_eq!(
+            counters.map(|count| count.0.load(StdOrdering::Relaxed)),
+            [0, 1, 1]
+        );
+        assert!(live.poll(&mut first).is_ready());
+        assert!(peer.poll(&mut second).is_ready());
+    });
+}
+
+#[cfg(feature = "shuttle")]
+#[test]
+fn handoff_signal_races_registration_and_cancellation() {
+    use std::sync::atomic::AtomicUsize;
+    use std::task::Context;
+    use std::task::Waker;
+
+    use super::super::HandoffSignal;
+    use super::super::HandoffWait;
+    use crate::cache::test_waker::ReentrantWaker;
+
+    struct Observer {
+        wait: HandoffWait,
+        wakes: AtomicUsize,
+    }
+
+    impl std::task::Wake for Observer {
+        fn wake(self: Arc<Self>) {
+            // A concurrent cancellation can hold the lock. A recursive lock deadlocks in Shuttle.
+            assert!(self.wait.lock().done);
+            self.wakes.fetch_add(1, StdOrdering::Relaxed);
+        }
+    }
+
+    TestSchedule::check(|| {
+        let (signal, wait) = HandoffSignal::pair();
+        let on_clone = wait.clone();
+        let on_drop = wait.clone();
+        let (probe, first) = ReentrantWaker::new(
+            Some(Box::new(move || assert!(!on_clone.lock().done))),
+            Some(Box::new(move || assert!(!on_drop.lock().done))),
+        );
+        let mut live = std::pin::pin!(wait.wait());
+        let mut cx = Context::from_waker(&first);
+        assert!(live.as_mut().poll(&mut cx).is_pending());
+        assert!(live.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(probe.clone_count(), 1);
+
+        let observer = Arc::new(Observer {
+            wait: wait.clone(),
+            wakes: AtomicUsize::new(0),
+        });
+        let waker = Waker::from(Arc::clone(&observer));
+        let mut cx = Context::from_waker(&waker);
+        assert!(live.as_mut().poll(&mut cx).is_pending());
+        assert!(probe.was_dropped());
+        drop(first);
+        assert_eq!(Arc::strong_count(&probe), 1);
+
+        let mut cancelled = Box::pin(wait.wait());
+        assert!(
+            cancelled
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
+        let peer = wait.clone();
+        let joiner = thread::spawn(move || block_on(peer.wait()));
+        let finish = thread::spawn(move || drop(signal));
+        drop(cancelled);
+        finish.join().unwrap();
+        joiner.join().unwrap();
+        assert_eq!(observer.wakes.load(StdOrdering::Relaxed), 1);
         assert!(live.poll(&mut cx).is_ready());
+        assert!(wait.lock().waiters.is_empty());
+        drop(waker);
+        assert_eq!(Arc::strong_count(&observer), 1);
     });
 }
 

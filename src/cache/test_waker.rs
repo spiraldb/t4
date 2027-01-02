@@ -4,18 +4,15 @@
     clippy::unwrap_in_result,
     reason = "An unexpected result fails the scenario."
 )]
-#![cfg_attr(
-    feature = "shuttle",
-    expect(
-        clippy::unwrap_used,
-        reason = "A poisoned callback lock fails the test."
-    )
+#![expect(
+    clippy::unwrap_used,
+    reason = "A poisoned callback lock fails the test."
 )]
 use std::future::Future;
+use std::sync::Mutex as StdMutex;
 use std::sync::PoisonError;
-#[cfg(feature = "shuttle")]
 use std::sync::atomic::AtomicBool;
-#[cfg(feature = "shuttle")]
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::task::Context;
 use std::task::Poll;
@@ -33,15 +30,13 @@ use crate::io::sync::Mutex;
 use crate::io::sync::MutexGuard;
 use crate::io::sync::thread;
 
-#[cfg(feature = "shuttle")]
 pub(in crate::cache) struct ReentrantWaker {
-    on_clone: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
-    on_drop: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
-    cloned: AtomicBool,
+    on_clone: StdMutex<Option<Box<dyn FnOnce() + Send>>>,
+    on_drop: StdMutex<Option<Box<dyn FnOnce() + Send>>>,
+    clones: AtomicUsize,
     dropped: AtomicBool,
 }
 
-#[cfg(feature = "shuttle")]
 impl ReentrantWaker {
     const VTABLE: RawWakerVTable = RawWakerVTable::new(
         Self::clone_raw,
@@ -55,9 +50,9 @@ impl ReentrantWaker {
         on_drop: Option<Box<dyn FnOnce() + Send>>,
     ) -> (Arc<Self>, Waker) {
         let state = Arc::new(Self {
-            on_clone: std::sync::Mutex::new(on_clone),
-            on_drop: std::sync::Mutex::new(on_drop),
-            cloned: AtomicBool::new(false),
+            on_clone: StdMutex::new(on_clone),
+            on_drop: StdMutex::new(on_drop),
+            clones: AtomicUsize::new(0),
             dropped: AtomicBool::new(false),
         });
         let raw = RawWaker::new(Arc::into_raw(Arc::clone(&state)).cast(), &Self::VTABLE);
@@ -70,8 +65,13 @@ impl ReentrantWaker {
         *self.on_drop.lock().unwrap() = Some(Box::new(callback));
     }
 
+    #[cfg(feature = "shuttle")]
     pub(in crate::cache) fn was_cloned(&self) -> bool {
-        self.cloned.load(Ordering::Acquire)
+        self.clone_count() != 0
+    }
+
+    pub(in crate::cache) fn clone_count(&self) -> usize {
+        self.clones.load(Ordering::Acquire)
     }
 
     pub(in crate::cache) fn was_dropped(&self) -> bool {
@@ -83,7 +83,7 @@ impl ReentrantWaker {
         // SAFETY: `data` came from `Arc::into_raw` with a live refcount.
         unsafe { Arc::increment_strong_count(ptr) };
         let state = unsafe { Arc::from_raw(ptr) };
-        state.cloned.store(true, Ordering::Release);
+        state.clones.fetch_add(1, Ordering::Release);
         if let Some(callback) = state.on_clone.lock().unwrap().take() {
             callback();
         }

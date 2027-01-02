@@ -15,7 +15,6 @@ package(t4) & (
   | test(/^cache::storage::chunks::chunk_table::tests::/)
   | test(/^cache::storage::chunks::free_chunks::tests::masked_allocation_resumes_at_the_selected_word_after_restore$/)
   | test(/^cache::storage::chunks::free_chunks::tests::allocate_masked_gates_skip_mask_reads$/)
-  | test(/^cache::storage::in_flight::tests::waker_slots_/)
   | test(/^cache::storage::in_flight::tests::panicking_waker_/)
   | test(/^cache::storage::in_flight::tests::dropped_fetch_wait_/)
   | test(/^cache::storage::memory::caller_pins::stripe_word_tests::/)
@@ -33,6 +32,7 @@ package(t4) & (
   | test(/^io::backend_loop::teardown_tests::/)
   | test(/^io::io_task::tests::/)
   | test(/^io::waker_relay::tests::/)
+  | test(/^io::waker_slots::tests::/)
 )
 """
 

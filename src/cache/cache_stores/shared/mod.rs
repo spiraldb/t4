@@ -19,6 +19,7 @@ use crate::cache::policy::ReadPolicy;
 use crate::cache::storage::ObjectCache;
 use crate::cache::storage::PathRetirement;
 use crate::cache::storage::PathTable;
+use crate::io::WakerSlots;
 use crate::io::error::Error;
 use crate::io::error::Result;
 use crate::io::sync::Arc;
@@ -79,15 +80,14 @@ enum ProbeWait {
     Joined { done: HandoffWait, barriers: u64 },
 }
 
-/// Broadcasts handoff/disconnect completion to Shuttle-aware waiters without ever cloning,
-/// dropping, or waking caller `Waker`s under an internal mutex.
+/// All waiters receive the same handoff or disconnect signal.
 #[derive(Clone, Default)]
 struct HandoffWait(Arc<Mutex<HandoffWaiters>>);
 
 #[derive(Default)]
 struct HandoffWaiters {
     done: bool,
-    waiters: Vec<Option<Waker>>,
+    waiters: WakerSlots,
 }
 
 struct HandoffSignal(HandoffWait);
@@ -102,33 +102,32 @@ impl HandoffSignal {
 impl Drop for HandoffSignal {
     fn drop(&mut self) {
         let waiters = {
-            let mut state = self.0.0.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut state = self.0.lock();
             state.done = true;
-            std::mem::take(&mut state.waiters)
+            state.waiters.take_all()
         };
-        for waiter in waiters.into_iter().flatten() {
-            catch_foreign_unwind(|| waiter.wake());
-        }
+        WakerSlots::wake_all(waiters);
     }
 }
 
 impl HandoffWait {
+    fn lock(&self) -> MutexGuard<'_, HandoffWaiters> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     async fn wait(&self) {
         struct Registration<'a> {
             wait: &'a HandoffWait,
-            slot: Option<usize>,
+            slot: Option<u64>,
         }
 
         impl Drop for Registration<'_> {
             fn drop(&mut self) {
-                if let Some(index) = self.slot {
-                    let mut state = self.wait.0.lock().unwrap_or_else(PoisonError::into_inner);
-                    if !state.done {
-                        let old = state.waiters[index].take();
-                        drop(state);
-                        drop(old);
-                    }
-                }
+                WakerSlots::clear_locked(
+                    &mut self.slot,
+                    || self.wait.lock(),
+                    |state| &mut state.waiters,
+                );
             }
         }
 
@@ -137,35 +136,12 @@ impl HandoffWait {
             slot: None,
         };
         std::future::poll_fn(|cx| {
-            if let Some(index) = registration.slot {
-                let state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-                if state.done {
-                    return Poll::Ready(());
-                }
-                if state.waiters[index]
-                    .as_ref()
-                    .is_some_and(|old| old.will_wake(cx.waker()))
-                {
-                    return Poll::Pending;
-                }
-            }
-            // A foreign clone can reenter the gate. Check completion again after it returns.
-            let waker = cx.waker().clone();
-            let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-            if state.done {
-                return Poll::Ready(());
-            }
-            let slots = &mut state.waiters;
-            let index = *registration.slot.get_or_insert_with(|| {
-                slots.iter().position(Option::is_none).unwrap_or_else(|| {
-                    slots.push(None);
-                    slots.len() - 1
-                })
-            });
-            let old = slots[index].replace(waker);
-            drop(state);
-            drop(old);
-            Poll::Pending
+            WakerSlots::poll_locked(
+                &mut registration.slot,
+                cx,
+                || self.lock(),
+                |state| (state.done.then_some(()), &mut state.waiters),
+            )
         })
         .await;
     }

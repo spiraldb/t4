@@ -64,13 +64,13 @@ use crate::cache::storage::ObjectCache;
 use crate::cache::storage::PathTable;
 #[cfg(feature = "__fuzz")]
 use crate::cache::storage::VersionBytes;
+use crate::io::WakerSlots;
 use crate::io::error as io_error;
 use crate::io::sync::Arc;
 use crate::io::sync::Mutex;
 use crate::io::sync::MutexGuard;
 use crate::io::sync::atomic::AtomicBool;
 use crate::io::sync::atomic::Ordering;
-use crate::io::waker_relay::WakerRelay;
 
 pub(super) struct ObjectBackend {
     inner: Arc<dyn ObjectStore>,
@@ -110,21 +110,15 @@ struct FlightState {
     request: Option<HeadRequest>,
     notified: bool,
     active: usize,
-    next_id: u64,
-    parked: Vec<(u64, Waker)>,
+    parked: WakerSlots,
     answer: Option<FlightAnswer>,
 }
 
 impl FlightState {
-    fn unpark(&mut self, id: u64) -> Option<Waker> {
-        let index = self.parked.iter().position(|(key, _)| *key == id)?;
-        Some(self.parked.swap_remove(index).1)
-    }
-
     // A wake during poll stays pending until the driver puts the request back.
-    fn ready_waiters(&mut self) -> Vec<(u64, Waker)> {
+    fn ready_waiters(&mut self) -> Vec<Waker> {
         if self.notified && self.request.is_some() {
-            std::mem::take(&mut self.parked)
+            self.parked.take_all()
         } else {
             Vec::new()
         }
@@ -135,10 +129,6 @@ impl HeadFlight {
     fn lock(&self) -> MutexGuard<'_, FlightState> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
-
-    fn wake_all(waiters: Vec<(u64, Waker)>) {
-        WakerRelay::wake_inline(waiters.into_iter().map(|(_, waker)| waker));
-    }
 }
 
 impl ArcWake for HeadFlight {
@@ -148,14 +138,14 @@ impl ArcWake for HeadFlight {
             state.notified = true;
             state.ready_waiters()
         };
-        Self::wake_all(waiters);
+        WakerSlots::wake_all(waiters);
     }
 }
 
 struct HeadWaiter<'a> {
     stripe: &'a HeadStripe,
     flight: Arc<HeadFlight>,
-    id: u64,
+    slot: Option<u64>,
     driving: bool,
     answer: FlightAnswer,
 }
@@ -169,14 +159,11 @@ impl ObjectBackend {
             .iter()
             .find(|flight| flight.location == *location && flight.generation == generation)
         {
-            let mut state = flight.lock();
-            let id = state.next_id;
-            state.next_id += 1;
-            state.active += 1;
+            flight.lock().active += 1;
             return HeadWaiter {
                 stripe,
                 flight: Arc::clone(flight),
-                id,
+                slot: None,
                 driving: false,
                 answer: FlightAnswer::Panicked,
             };
@@ -187,7 +174,6 @@ impl ObjectBackend {
             before,
             state: Mutex::new(FlightState {
                 active: 1,
-                next_id: 1,
                 ..FlightState::default()
             }),
         });
@@ -195,7 +181,7 @@ impl ObjectBackend {
         HeadWaiter {
             stripe,
             flight,
-            id: 0,
+            slot: None,
             driving: true,
             answer: FlightAnswer::Panicked,
         }
@@ -242,6 +228,9 @@ impl HeadWaiter<'_> {
             }
             let notified = state.notified;
             let Some(request) = state.request.take_if(|_| notified) else {
+                if state.parked.is_current(self.slot, cx.waker()) {
+                    return Poll::Pending;
+                }
                 drop(state);
                 return self.park(cx, None);
             };
@@ -281,12 +270,11 @@ impl HeadWaiter<'_> {
             state.request = Some(request);
             self.driving = false;
         }
-        let old = state.unpark(self.id);
-        state.parked.push((self.id, waker));
+        let old = state.parked.register(&mut self.slot, waker);
         let waiters = state.ready_waiters();
         drop(state);
         drop(old);
-        HeadFlight::wake_all(waiters);
+        WakerSlots::wake_all(waiters);
         Poll::Pending
     }
 }
@@ -310,11 +298,11 @@ impl Drop for HeadWaiter<'_> {
         } else if self.driving {
             // A panic leaves the default answer in place.
             state.answer = Some(std::mem::replace(&mut self.answer, FlightAnswer::Panicked));
-            let waiters = std::mem::take(&mut state.parked);
+            let waiters = state.parked.take_all();
             drop(state);
-            HeadFlight::wake_all(waiters);
+            WakerSlots::wake_all(waiters);
         } else {
-            let old = state.unpark(self.id);
+            let old = state.parked.clear_slot(&mut self.slot);
             drop(state);
             drop(old);
         }
@@ -1668,5 +1656,68 @@ impl RangeReader for ObjectRead<'_> {
             store: "t4",
             source: message.into(),
         }
+    }
+}
+
+#[cfg(test)]
+#[cfg(all(unix, not(loom)))]
+mod tests {
+    use object_store::memory::InMemory;
+
+    use super::*;
+    use crate::cache::test_waker::ReentrantWaker;
+    use crate::io::test_schedule::TestSchedule;
+
+    #[test]
+    fn head_waiter_reuses_its_waker_until_a_broadcast_drains_the_slot() {
+        TestSchedule::once(|| {
+            let store = T4Caching::builder(Arc::new(InMemory::new()))
+                .with_memory_capacity(BLOCK_SIZE_U64)
+                .build()
+                .unwrap();
+            let backend = &store.backend;
+            let path = Path::from("pending");
+            let mut driver = backend.join_head(&path);
+            let request: HeadRequest = Box::pin(std::future::pending());
+            assert!(
+                driver
+                    .park(&Context::from_waker(Waker::noop()), Some(request))
+                    .is_pending()
+            );
+
+            let mut peer = backend.join_head(&path);
+            let flight = Arc::clone(&peer.flight);
+            let on_clone = Arc::clone(&flight);
+            let (probe, waker) = ReentrantWaker::new(
+                Some(Box::new(move || assert!(on_clone.state.try_lock().is_ok()))),
+                None,
+            );
+            let mut cx = Context::from_waker(&waker);
+            assert!(peer.poll(backend, &mut cx).is_pending());
+            let stale = peer.slot.unwrap();
+            assert!(peer.poll(backend, &mut cx).is_pending());
+            assert_eq!(probe.clone_count(), 1);
+            assert!(!probe.was_dropped());
+
+            HeadFlight::wake_by_ref(&flight);
+            assert!(flight.lock().parked.is_empty());
+            assert_eq!(Arc::strong_count(&probe), 2);
+            assert!(peer.poll(backend, &mut cx).is_pending());
+            assert_ne!(peer.slot.unwrap(), stale);
+            assert_eq!(probe.clone_count(), 2);
+            drop(driver);
+            assert!(flight.lock().parked.is_current(peer.slot, &waker));
+
+            // Cancel the registered peer while another waiter keeps the flight alive.
+            let survivor = backend.join_head(&path);
+            let on_drop = Arc::clone(&flight);
+            probe.arm_drop(move || assert!(on_drop.state.try_lock().is_ok()));
+            drop(peer);
+            assert!(probe.was_dropped());
+            assert!(flight.lock().parked.is_empty());
+            drop(survivor);
+            drop(waker);
+            assert_eq!(Arc::strong_count(&probe), 1);
+        });
     }
 }
