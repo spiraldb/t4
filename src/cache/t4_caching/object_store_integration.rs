@@ -489,18 +489,31 @@ impl T4Caching {
         location: &Path,
         range: Range<u64>,
     ) -> object_store::Result<Bytes> {
-        let probe = self.probe_known_file(location);
-        if let KnownProbe::Ready(file) = &probe
-            && range.start < range.end
-            && !Self::bounded_crosses_eof(&range, file.meta().size)
-        {
-            match self.backend.cached_block(file, range.clone(), None) {
+        match self.probe_known_file(location) {
+            KnownProbe::Ready(file) => self.read_ready_range(location, range, file).await,
+            probe => self.read_bytes_miss(location, range, probe).await,
+        }
+    }
+
+    #[inline]
+    pub(super) async fn read_ready_range(
+        &self,
+        location: &Path,
+        range: Range<u64>,
+        file: Arc<KnownFile>,
+    ) -> object_store::Result<Bytes> {
+        if range.start < range.end && !Self::bounded_crosses_eof(&range, file.meta().size) {
+            match self.backend.cached_block(&file, range.clone(), None) {
                 CachedBlock::Hit(bytes) => return Ok(bytes),
-                CachedBlock::Miss => {}
-                CachedBlock::Bypass => return Box::pin(self.forward_bytes(location, range)).await,
+                // A newer version superseded this strong ETag. Do not send the old If-Match.
+                CachedBlock::Bypass if file.strong_etag().is_some() => {
+                    return Box::pin(self.forward_bytes(location, range)).await;
+                }
+                CachedBlock::Miss | CachedBlock::Bypass => {}
             }
         }
-        self.read_bytes_miss(location, range, probe).await
+        self.read_bytes_miss(location, range, KnownProbe::Ready(file))
+            .await
     }
 
     /// Returns the size of `location` from the block-cache path index and sends no request to the
@@ -783,12 +796,16 @@ impl T4Caching {
             if refresh {
                 file = self.ask_store(location, &Extensions::default()).await?;
             }
-            if file.strong_etag().is_some()
-                && let Ok(known) = ObjectRead::bounded_bytes_of(range.clone(), file.meta().size)
-            {
+            if let Ok(known) = ObjectRead::bounded_bytes_of(range.clone(), file.meta().size) {
                 let extensions = Extensions::new();
                 let reader = ObjectRead::new(&self.backend, &file, &extensions, None);
-                let result = if checked && !refresh {
+                let result = if file.strong_etag().is_none() {
+                    reader
+                        .with_clamped_eof(known.end < range.end)
+                        .fetch_direct(known)
+                        .await
+                        .map(Some)
+                } else if checked && !refresh {
                     reader.read_through_checked(known).await
                 } else {
                     reader.read_cached(known).await
@@ -1465,6 +1482,8 @@ impl ReadCapture {
 
 pub(super) struct ObjectRead<'a> {
     capture: Option<&'a ReadCapture>,
+    // Only get_range must recover the original range if the object grows.
+    clamped_eof: bool,
     store: &'a ObjectBackend,
     file: &'a Arc<KnownFile>,
     extensions: &'a Extensions,
@@ -1518,11 +1537,17 @@ impl<'a> ObjectRead<'a> {
     ) -> Self {
         Self {
             capture: None,
+            clamped_eof: false,
             store,
             file,
             extensions,
             intent: intent.or_else(|| extensions.get::<ReadIntent>().copied()),
         }
+    }
+
+    fn with_clamped_eof(mut self, clamped_eof: bool) -> Self {
+        self.clamped_eof = clamped_eof;
+        self
     }
 
     fn with_capture(mut self, capture: &'a ReadCapture) -> Self {
@@ -1627,6 +1652,12 @@ impl RangeReader for ObjectRead<'_> {
         self.file.clear_detached_hint();
         let mismatch = match Self::validate_extent(&answer, &range) {
             Err(reason) => Some(reason),
+            Ok(()) if tag.is_none() && self.clamped_eof && answer.meta.size > range.end => {
+                Some(format!(
+                    "object grew from {} to {} during clamped range read",
+                    range.end, answer.meta.size
+                ))
+            }
             Ok(()) if tag.is_some() && !self.file.has_bytes_of(&answer.meta) => Some(format!(
                 "expected ETag {:?} and size {}, got ETag {:?} and size {}",
                 tag, meta.size, answer.meta.e_tag, answer.meta.size,
