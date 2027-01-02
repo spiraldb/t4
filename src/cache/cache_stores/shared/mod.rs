@@ -165,7 +165,7 @@ pub(in crate::cache) struct CacheRole {
     client: RwLock<Option<Arc<OwnerConnection>>>,
     connected: Arc<StdAtomicBool>,
     hand_off: Mutex<HandOff>,
-    state: Mutex<HandoffState>,
+    state: Arc<Mutex<HandoffState>>,
     #[cfg(test)]
     fail_next_spawn: AtomicBool,
     /// Lock order: `state -> client`, `hand_off -> retirements -> state`,
@@ -218,7 +218,7 @@ impl SharedCacheStore {
             connected: Arc::default(),
             retirements,
             confirmed_generation,
-            state: Mutex::default(),
+            state: Arc::default(),
             #[cfg(test)]
             fail_next_spawn: Default::default(),
             hand_off: Mutex::new(HandOff {
@@ -337,7 +337,8 @@ impl CacheRole {
     // hold the state lock across replay, a socket handshake, or a thread join.
     fn probe(self: &Arc<Self>, probe: Probe, joined_at: Option<u64>) -> Option<ProbeWait> {
         struct FinishHandoff {
-            role: Arc<CacheRole>,
+            clock: Clock,
+            state: Arc<Mutex<HandoffState>>,
             started: Duration,
             outcome: Option<Result<bool>>,
             _signal: HandoffSignal,
@@ -345,12 +346,8 @@ impl CacheRole {
 
         impl Drop for FinishHandoff {
             fn drop(&mut self) {
-                let after = catch_foreign_unwind(|| self.role.clock.now()).unwrap_or(self.started);
-                let mut state = self
-                    .role
-                    .state
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner);
+                let after = catch_foreign_unwind(|| self.clock.now()).unwrap_or(self.started);
+                let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
                 state.active = None;
                 state.next_try = match &self.outcome {
                     Some(Ok(true)) => after,
@@ -398,6 +395,7 @@ impl CacheRole {
             return None;
         }
         let role = Arc::clone(self);
+        let handoff_state = Arc::clone(&self.state);
         let (signal, done) = HandoffSignal::pair();
         // The first read can populate a new local cache. Release it before a remote
         // handshake. Other reads bypass this attempt and barriers await the full result.
@@ -408,20 +406,25 @@ impl CacheRole {
             (None, done.clone())
         };
         let spawned = self.spawn_handoff(move || {
+            // On takeover or unwind, signal the first read after FinishHandoff drops.
+            let mut local = local;
             let mut finish = FinishHandoff {
-                role: Arc::clone(&role),
+                clock: role.clock.clone(),
+                state: handoff_state,
                 started: now,
                 outcome: None,
                 _signal: signal,
             };
-            let stale = role
-                .client
-                .write()
-                .unwrap_or_else(PoisonError::into_inner)
-                .take();
-            drop(stale);
-            // A user placement policy can panic. Its waiters still need a completion.
-            finish.outcome = catch_foreign_unwind(|| {
+            // Move only the role into the closure. It must drop before we clear
+            // active. A wake callback can block until the last store drops.
+            let local = &mut local;
+            finish.outcome = catch_foreign_unwind(move || {
+                let stale = role
+                    .client
+                    .write()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .take();
+                drop(stale);
                 let mut hand_off = role.hand_off();
                 if role.is_closed() {
                     if let Some(target) = generation
@@ -435,7 +438,7 @@ impl CacheRole {
                     return Ok(true);
                 }
                 drop(hand_off);
-                drop(local);
+                drop(local.take());
                 role.try_connect_owner(&mut role.hand_off())
             });
         });
