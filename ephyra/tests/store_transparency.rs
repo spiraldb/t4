@@ -370,7 +370,7 @@ struct CacheShape {
     #[ephyra(gen = gens::pick_from(vec![0, BLOCK_SIZE, 4 * BLOCK_SIZE]))]
     merged_up_to: u64,
     footer_racing: bool,
-    #[ephyra(gen = gens::pick_from(vec![None, Some(ReadIntent::Warm), Some(ReadIntent::Latency), Some(ReadIntent::Throughput)]))]
+    #[ephyra(gen = gens::pick_from(vec![None, Some(ReadIntent::Warm), Some(ReadIntent::Latency), Some(ReadIntent::Throughput), Some(ReadIntent::Bypass)]))]
     intent: Option<ReadIntent>,
     #[ephyra(gen = gens::pick_from(TierConfig::ZERO_COPY_THRESHOLDS.to_vec()))]
     zero_copy_min_bytes: usize,

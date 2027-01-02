@@ -312,6 +312,13 @@ fn cold_bypass_skips_the_log_and_joins_only_a_matching_fill() {
             // A cold bypass must finish even while another operation owns the log.
             let _changes = cache.tiers.changes_guard();
             assert!(small("v1").is_none());
+            assert!(
+                cache
+                    .resolve_for_read(b"a", Some("v1"), 8, &(0..8), Some(ReadIntent::Bypass))
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(!cache.tiers.paths.has_provisional());
             assert_eq!(cache.tiers.paths.next_id(), 0);
         }
         let (file, lease) = cache.resolve_provisional(b"a", Some("v1"), 8).unwrap();

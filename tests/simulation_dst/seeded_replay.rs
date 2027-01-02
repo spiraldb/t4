@@ -1313,7 +1313,11 @@ impl<'a> RewriteReplay<'a> {
         let offset = self.rng.next_u64() % size.max(1);
         let len = Self::READ_LENS[self.rng.next_usize(Self::READ_LENS.len())].min(size);
         let range = ReplayTranscript::read_range(offset, len, size, self.rng.next_usize(10));
-        let intent = (self.rng.next_usize(4) == 0).then_some(ReadIntent::Warm);
+        let intent = match self.rng.next_usize(4) {
+            0 => Some(ReadIntent::Warm),
+            1 => Some(ReadIntent::Bypass),
+            _ => None,
+        };
         let resolved = range.start..range.end.min(size);
 
         let before = self.known_sizes(cache, path);
@@ -1339,7 +1343,8 @@ impl<'a> RewriteReplay<'a> {
         if let Some(hit) = hit {
             assert!(hit == expected, "memory held wrong bytes: {path} {range:?}");
         }
-        let bypasses = intent.is_none() && resolved.end - resolved.start < self.bypass_below;
+        let bypasses = intent == Some(ReadIntent::Bypass)
+            || (intent.is_none() && resolved.end - resolved.start < self.bypass_below);
         if bypasses {
             assert_eq!(after, before, "a bypassed read changed the known sizes");
             self.coverage.bypassed_cold_reads += usize::from(before == [None; 3]);

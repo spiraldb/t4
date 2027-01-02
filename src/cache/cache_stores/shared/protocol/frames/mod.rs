@@ -25,7 +25,7 @@ use crate::io::error::Result;
 
 /// `Hello` and `Welcome` stay the same in every version, so that peers of different versions
 /// learn each other's; a version that needs more handshake adds frames after the welcome.
-pub(in crate::cache::cache_stores::shared) const PROTOCOL_VERSION: u32 = 12;
+pub(in crate::cache::cache_stores::shared) const PROTOCOL_VERSION: u32 = 13;
 
 /// A read's bytes come back in one frame, which holds 2 GiB, or in a span of a 1 GiB region: a
 /// client asks for no more, and its owner serves no more.
@@ -827,6 +827,7 @@ impl FrameWriter {
             Some(ReadIntent::Latency) => 1,
             Some(ReadIntent::Throughput) => 2,
             Some(ReadIntent::Warm) => 3,
+            Some(ReadIntent::Bypass) => 4,
         });
     }
 
@@ -1062,6 +1063,7 @@ impl<'a> FrameReader<'a> {
             1 => Ok(Some(ReadIntent::Latency)),
             2 => Ok(Some(ReadIntent::Throughput)),
             3 => Ok(Some(ReadIntent::Warm)),
+            4 => Ok(Some(ReadIntent::Bypass)),
             _ => Err(Self::malformed("read intent")),
         }
     }

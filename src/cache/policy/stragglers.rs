@@ -270,6 +270,7 @@ mod tests {
             );
             assert_eq!(late_races(&policy, Some(ReadIntent::Throughput)), [None]);
             assert_eq!(late_races(&policy, Some(ReadIntent::Warm)), [None]);
+            assert_eq!(late_races(&policy, Some(ReadIntent::Bypass)), [None]);
         });
     }
 

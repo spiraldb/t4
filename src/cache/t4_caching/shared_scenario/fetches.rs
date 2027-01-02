@@ -177,6 +177,10 @@ impl<'a> ReadWindow<'a> {
         if self.range.is_empty() || intent == Some(ReadIntent::Warm) {
             return;
         }
+        if intent == Some(ReadIntent::Bypass) {
+            self.uncached = self.blocks();
+            return;
+        }
         let len = self.range.end - self.range.start;
         let stream = matches!(
             self.read.request,
@@ -282,24 +286,20 @@ impl<'a> ReadWindow<'a> {
         if self.content != content {
             return 0;
         }
-        let uncached = matches!(self.allowance, Allowance::Uncached);
-        // Cancellation already covers one GET per block. Two windows can share a block.
+        // Two uncached windows can each fetch part of the block at their boundary.
+        // Direct fallback skips the first window because its GET has no If-Match.
+        let both_windows = self.is_shared_window_boundary(block)
+            && (self.uncached.start < block
+                || matches!(self.allowance, Allowance::Uncached)
+                || (matches!(self.allowance, Allowance::Direct) && block > self.direct_from));
+        // Cancellation already covers one GET per block.
         if matches!(self.read.request, ReadRequest::Canceled(..)) {
-            let direct = matches!(self.allowance, Allowance::Direct);
-            return usize::from(
-                (uncached || (direct && block > self.direct_from))
-                    && self.is_shared_window_boundary(block),
-            );
+            return usize::from(both_windows);
         }
         if !self.uncached.contains(&block) {
             return 0;
         }
-        // Direct fallback skips the first window because its GET has no If-Match.
-        1 + usize::from(
-            matches!(self.read.request, ReadRequest::Path(..))
-                && (uncached || block > self.direct_from)
-                && self.is_shared_window_boundary(block),
-        )
+        1 + usize::from(matches!(self.read.request, ReadRequest::Path(..)) && both_windows)
     }
 
     pub(super) fn check_heap_output(&mut self, previous: &mut [Self], region: u64) {
@@ -363,14 +363,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn bypass_counts_only_nonempty_windows_below_the_threshold() {
+    fn bypass_counts_each_uncached_window_at_block_boundaries() {
         // The window only needs an identity. Avoid a 64 MiB allocation for its extent.
         let content = Model::default().write(0, 1, Some(1)).unwrap().content();
         for request in [
             ReadRequest::Path(None, None),
             ReadRequest::Canceled(None, None),
         ] {
-            let read = PendingRead {
+            let mut read = PendingRead {
                 file: 0,
                 request,
                 started: 1,
@@ -391,6 +391,23 @@ mod tests {
                 window.apply_bypass(8192);
                 assert!(!window.uncached(63));
                 assert_eq!(window.uncached(64), tail > 0 && tail < 8192);
+            }
+            let canceled = matches!(read.request, ReadRequest::Canceled(..));
+            let intent = Some(ReadIntent::Bypass);
+            read.request = if canceled {
+                ReadRequest::Canceled(None, intent)
+            } else {
+                ReadRequest::Path(None, intent)
+            };
+            let mut window = ReadWindow::new(&read, content, 10..end + 1);
+            window.apply_bypass(0);
+            for block in 0..=64 {
+                assert!(window.uncached(block));
+                let overlap = usize::from(block == 32 || block == 64);
+                assert_eq!(
+                    window.permitted_gets(content, block),
+                    usize::from(!canceled) + overlap
+                );
             }
         }
     }

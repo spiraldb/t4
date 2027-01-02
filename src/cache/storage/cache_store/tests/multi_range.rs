@@ -187,7 +187,7 @@ fn cold_plans_split_only_at_holes_limits_or_raced_footers() {
                 );
             }
         }
-        for intent in [ReadIntent::Warm, ReadIntent::Throughput] {
+        for intent in [ReadIntent::Warm, ReadIntent::Throughput, ReadIntent::Bypass] {
             assert_eq!(
                 plan(b"t.vortex", 8 * MIB, &ranges, Some(intent)),
                 [(0..8, 1)]
@@ -500,6 +500,7 @@ fn arbtest_sparse_reads_match_a_virtual_file_across_tiers() {
             Some(ReadIntent::Latency),
             Some(ReadIntent::Throughput),
             Some(ReadIntent::Warm),
+            Some(ReadIntent::Bypass),
         ])?;
         let (memory, disk) = *u.choose(&[(3, 0), (0, 4), (2, 3)])?;
         let min = *u.choose(&[0, 128, 4096, 65536, usize::MAX])?;
@@ -653,6 +654,7 @@ fn concurrent_sparse_reads_match_a_virtual_file_across_tiers() {
                 Some(ReadIntent::Latency),
                 Some(ReadIntent::Throughput),
                 Some(ReadIntent::Warm),
+                Some(ReadIntent::Bypass),
             ]);
             let warm = rng.gen_range(0..MIB - PAGE);
             let ranges = [

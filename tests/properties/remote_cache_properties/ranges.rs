@@ -91,7 +91,8 @@ impl RemoteScenario {
                 cancel_after,
             })
         };
-        self.ops.insert(0, batch(client, handle, None, None));
+        self.ops
+            .insert(0, batch(client, handle, Self::arbitrary_intent(u)?, None));
         let at = u.int_in_range(1..=self.ops.len())?;
         self.ops.insert(
             at,
@@ -127,17 +128,20 @@ impl BatchRead {
         let (file, content) = &actor.files[self.handle];
         let size = content.size();
         // A warm batch can pin both ends of a file even with a nonzero copy threshold.
-        let width = if self.intent == Some(ReadIntent::Warm) {
-            64 << 10
-        } else {
-            1
+        let width = match self.intent {
+            Some(ReadIntent::Warm) => 64 << 10,
+            Some(ReadIntent::Bypass) => (size / 3).max(1),
+            _ => 1,
         };
         let last = size.saturating_sub(width);
         let spans = [last..u64::MAX, 0..width, last..u64::MAX];
+        let small = scenario.bypass_below > 0
+            && (size < scenario.bypass_below || last >= 2 * t4_models::PAGE_SIZE);
         let bypass = self.cancel_after.is_none()
-            && self.intent != Some(ReadIntent::Warm)
-            && scenario.bypass_below > 0
-            && (size < scenario.bypass_below || last >= 2 * t4_models::PAGE_SIZE)
+            && size > 0
+            && matches!(scenario.policy, RemotePolicyMode::Clock)
+            && (self.intent == Some(ReadIntent::Bypass)
+                || (small && self.intent != Some(ReadIntent::Warm)))
             && !(scenario.log_can_readopt() && logged.names(spec))
             && actor.known(file).await.is_none();
         let previous = if bypass {

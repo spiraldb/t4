@@ -476,12 +476,7 @@ impl SharedScenario {
             _ => Some(GetRange::Suffix(Self::offset(u)?)),
         };
         let mut read = ScenarioRead::new(file, range);
-        read.intent = [
-            None,
-            Some(ReadIntent::Warm),
-            Some(ReadIntent::Throughput),
-            Some(ReadIntent::Latency),
-        ][usize::from((selector >> 2) % 4)];
+        read.intent = PinnedFile::intent(u64::from(selector >> 2));
         Ok(read)
     }
 

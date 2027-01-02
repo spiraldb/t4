@@ -889,11 +889,12 @@ fn read_plan_acceptance_and_fallback_matrix() {
 #[test]
 fn arbtest_fetch_runs_plans_satisfy_validated_read_plan_and_skip_bypass() {
     const SUFFIXES: [&str; 3] = [".bin", ".parquet", ".vortex"];
-    const INTENTS: [Option<ReadIntent>; 4] = [
+    const INTENTS: [Option<ReadIntent>; 5] = [
         None,
         Some(ReadIntent::Latency),
         Some(ReadIntent::Throughput),
         Some(ReadIntent::Warm),
+        Some(ReadIntent::Bypass),
     ];
 
     let source = GateableSource::new();

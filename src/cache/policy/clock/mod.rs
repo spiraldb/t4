@@ -17,7 +17,8 @@ use crate::io::sync::atomic::AtomicUsize;
 use crate::io::sync::atomic::Ordering;
 
 /// Maintains a CLOCK eviction ring for each tier.
-/// With both tiers, a second disk hit since the last CLOCK sweep requests promotion to memory.
+/// [`ReadIntent::Bypass`] hits leave reference bits unchanged and keep disk blocks on disk.
+/// For other reads with both tiers, a second disk hit since the last CLOCK sweep requests promotion to memory.
 /// With only a disk tier, reads and writes go directly to disk.
 /// If memory allocation fails, the cache serves the block from disk.
 /// A first hit on an unreferenced disk block returns [`DiskHit::Stay`] and leaves memory
@@ -38,11 +39,8 @@ impl ClockPolicy {
         }
     }
 
-    /// Bypasses cold misses strictly smaller than `bytes`, except for [`ReadIntent::Warm`] reads.
-    ///
-    /// See [`PlacementPolicy::bypasses_cold_read`] for the cold-bypass contract, including warm
-    /// hits, persistence-log restoration, and alignment.
-    /// The default of zero disables bypass.
+    /// Sets the threshold for [`PlacementPolicy::bypasses_cold_read`].
+    /// Zero disables the size rule. [`ReadIntent::Bypass`] and [`ReadIntent::Warm`] ignore the threshold.
     #[must_use]
     pub fn with_bypass_below(mut self, bytes: u64) -> Self {
         self.bypass_below = bytes;
@@ -70,11 +68,16 @@ impl ClockPolicy {
 }
 
 impl PlacementPolicy for ClockPolicy {
-    fn on_memory_hit(&self, chunk: ChunkId, _read: &BlockRead<'_>) {
-        self.memory.mark_referenced(chunk);
+    fn on_memory_hit(&self, chunk: ChunkId, read: &BlockRead<'_>) {
+        if read.intent() != Some(ReadIntent::Bypass) {
+            self.memory.mark_referenced(chunk);
+        }
     }
 
-    fn on_disk_hit(&self, chunk: ChunkId, _read: &BlockRead<'_>) -> DiskHit {
+    fn on_disk_hit(&self, chunk: ChunkId, read: &BlockRead<'_>) -> DiskHit {
+        if read.intent() == Some(ReadIntent::Bypass) {
+            return DiskHit::Stay;
+        }
         if self.clock(Tier::Disk).mark_referenced(chunk) && self.memory.chunk_count != 0 {
             DiskHit::Promote
         } else {
@@ -82,16 +85,18 @@ impl PlacementPolicy for ClockPolicy {
         }
     }
 
-    /// Returns `true` for nonempty reads shorter than the configured bypass threshold, except
-    /// [`ReadIntent::Warm`].
+    /// For nonempty reads, [`ReadIntent::Bypass`] always bypasses the cache on a cold miss.
+    /// Other reads bypass only below the threshold, except that [`ReadIntent::Warm`] never bypasses.
     fn bypasses_cold_read(&self, read: Range<u64>, intent: Option<ReadIntent>) -> bool {
         read.start < read.end
-            && intent != Some(ReadIntent::Warm)
-            && read.end - read.start < self.bypass_below
+            && (intent == Some(ReadIntent::Bypass)
+                || (intent != Some(ReadIntent::Warm) && read.end - read.start < self.bypass_below))
     }
 
     fn on_remote_read(&self, read: &BlockRead<'_>) -> Admit {
-        if read.asked() && self.bypasses_cold_read(read.read(), read.intent()) {
+        if read.intent() == Some(ReadIntent::Bypass)
+            || (read.asked() && self.bypasses_cold_read(read.read(), read.intent()))
+        {
             Admit::Bypass
         } else {
             self.admission()
@@ -621,6 +626,42 @@ mod tests {
     }
 
     #[test]
+    fn bypass_skips_admission_and_preserves_second_chances() {
+        TestSchedule::once(|| {
+            let policy = policy(2);
+            let intent = Some(ReadIntent::Bypass);
+            let size = 4 << 20;
+            assert!(policy.bypasses_cold_read(7..size, intent));
+            for end in [7, 6] {
+                assert!(!policy.bypasses_cold_read(7..end, intent));
+            }
+            let read = |asked| BlockRead::new(block(), size, 7..size, b"a", intent, asked);
+            for asked in [false, true] {
+                assert_eq!(policy.on_remote_read(&read(asked)), Admit::Bypass);
+            }
+
+            for tier in [Tier::Memory, Tier::Disk] {
+                admit(&policy, tier, [0, 1]);
+            }
+            hit(&policy, 1);
+            assert_eq!(disk_hit(&policy, 1), DiskHit::Stay);
+            for index in [0, 0, 1] {
+                let chunk = ChunkId::new(index);
+                policy.on_memory_hit(chunk, &read(true));
+                assert_eq!(policy.on_disk_hit(chunk, &read(true)), DiskHit::Stay);
+            }
+            for tier in [Tier::Memory, Tier::Disk] {
+                assert_eq!(
+                    policy.clock(tier).words[0]
+                        .referenced
+                        .load(Ordering::Relaxed),
+                    0b10
+                );
+            }
+        });
+    }
+
+    #[test]
     fn bypass_below_bypasses_small_cold_reads_only() {
         TestSchedule::once(|| {
             let default_policy = policy(4);
@@ -774,6 +815,20 @@ mod tests {
                                 1
                             };
                             assert_eq!(policy.pick_disk_victims(count), model.pick(count));
+                        }
+                        5 if model.slots[index].occupied => {
+                            let bypass = BlockRead::new(
+                                block(),
+                                1,
+                                0..1,
+                                b"a",
+                                Some(ReadIntent::Bypass),
+                                true,
+                            );
+                            assert_eq!(
+                                policy.on_disk_hit(ChunkId::new(index as u32), &bypass),
+                                DiskHit::Stay
+                            );
                         }
                         3 | 4 if model.slots[index].occupied => {
                             let slot = &mut model.slots[index];

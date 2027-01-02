@@ -912,6 +912,64 @@ fn try_read_memory_hits_on_owner_and_returns_none_on_client() {
 }
 
 #[test]
+fn bypass_reads_exact_spans_before_and_after_takeover() {
+    TestSchedule::check(|| {
+        for region in [0, 8 * MIB] {
+            let dir = CacheDirectory::new();
+            let transport = TestTransport::default().with_region_bytes(region);
+            let inner = Arc::new(CountingStore::default());
+            let build = || sharing_builder(&inner, &dir, &transport).build().unwrap();
+            let owner = build();
+            let client = build();
+            let connection = client.cache_store().owner_connection().unwrap();
+            assert_eq!(connection.has_region(), region != 0);
+            drop(connection);
+            let path = Path::from("bypass");
+            let data = file_bytes(3 * MIB, 19);
+            put(inner.as_ref(), &path, &data);
+            let file = block_on(client.open(&path)).unwrap();
+            inner.take_asked();
+            let tag = file.meta().e_tag.clone().unwrap();
+            inner.on_get(move |mem, path, options| {
+                assert_eq!(options.if_match.as_ref(), Some(&tag));
+                mem.get_opts(path, options)
+            });
+            let intent = Some(ReadIntent::Bypass);
+            let check = |local: &T4Caching| {
+                let end = 2 * MIB + 7;
+                let bytes = block_on(file.read(13..end, intent)).unwrap();
+                assert_eq!(bytes, data.slice(13..end as usize));
+                assert!(agrees_with_its_offset(&bytes, 13));
+                assert_eq!(inner.take_asked(), [bounded(13..end)]);
+                let ranges = [end..end + 11, 9..25];
+                let parts = block_on(file.read_ranges(&ranges, intent)).unwrap();
+                assert_eq!(parts.len(), ranges.len());
+                let asked = inner.take_asked();
+                assert_eq!(asked.len(), ranges.len());
+                for (part, range) in parts.iter().zip(ranges) {
+                    assert_eq!(part, &data.slice(range.start as usize..range.end as usize));
+                    assert!(agrees_with_its_offset(part, range.start));
+                    assert!(asked.contains(&bounded(range)));
+                }
+                assert_eq!(block_on(local.known_size(&path)), None);
+                assert_eq!(local.stats().memory_used_bytes(), 0);
+                assert_eq!(local.stats().disk_used_bytes(), 0);
+            };
+            check(&owner);
+            drop(owner);
+            wait_until(
+                || {
+                    assert_eq!(block_on(client.known_size(&path)), None);
+                    owns(&client)
+                },
+                "client takes over",
+            );
+            check(&client);
+        }
+    });
+}
+
+#[test]
 fn a_clients_bypass_read_fetches_exact_range_and_uses_owner_hits() {
     TestSchedule::check(|| {
         let dir = CacheDirectory::new();

@@ -403,6 +403,7 @@ fn footer_races_respect_intent_and_compose_with_late_gets() {
                 Some(ReadIntent::Latency),
                 Some(ReadIntent::Throughput),
                 Some(ReadIntent::Warm),
+                Some(ReadIntent::Bypass),
             ] {
                 let normal = matches!(intent, None | Some(ReadIntent::Latency));
                 for offset in [2 * BLOCK - 1, 2 * BLOCK, 4 * BLOCK - 1] {

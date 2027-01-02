@@ -266,7 +266,12 @@ fn bypassed_version_preserves_the_resident_version() {
 #[cfg(unix)]
 #[test]
 fn cold_bypass_skips_version_ids_and_preserves_disk_hits() {
-    for shared in [false, true] {
+    for (shared, intent, threshold) in [
+        (false, None, 1024),
+        (true, None, 1024),
+        (false, Some(ReadIntent::Bypass), 0),
+        (true, Some(ReadIntent::Bypass), 0),
+    ] {
         let dir = tempfile::tempdir().unwrap();
         let size = 4096;
         let source = TestStorage::bytes(Bytes::from(vec![2; size]));
@@ -286,7 +291,7 @@ fn cold_bypass_skips_version_ids_and_preserves_disk_hits() {
             let builder = source
                 .disk_builder(&dir)
                 .with_max_tracked_paths(1)
-                .with_bypass_below(1024);
+                .with_bypass_below(threshold);
             if shared {
                 builder.with_multiprocess_sharing()
             } else {
@@ -303,7 +308,10 @@ fn cold_bypass_skips_version_ids_and_preserves_disk_hits() {
         let next = cache.next_version_id();
         let cold = reader.open("cold", "v1", size as u64);
         for _ in 0..4 {
-            assert_eq!(block_on(cold.read(4000..5000, None)).unwrap(), vec![2; 96]);
+            assert_eq!(
+                block_on(cold.read(4000..5000, intent)).unwrap(),
+                vec![2; 96]
+            );
         }
         assert_eq!(cache.next_version_id(), next);
         // Replay omits a. Each subsequent adoption evicts the other path.
@@ -311,9 +319,16 @@ fn cold_bypass_skips_version_ids_and_preserves_disk_hits() {
         for path in ["b", "a", "b"] {
             let file = reader.open(path, "v1", size as u64);
             assert_eq!(
-                block_on(file.read(0..512, None)).unwrap(),
+                block_on(file.read(0..512, intent)).unwrap(),
                 disk.slice(..512)
             );
+            if intent == Some(ReadIntent::Bypass) {
+                assert_eq!(
+                    block_on(file.read(0..512, intent)).unwrap(),
+                    disk.slice(..512)
+                );
+                assert_eq!(owner.stats().memory_used_bytes(), 0);
+            }
         }
         assert_eq!(source.get_count(), 4);
         assert_eq!(cache.next_version_id(), next);
@@ -321,6 +336,63 @@ fn cold_bypass_skips_version_ids_and_preserves_disk_hits() {
             block_on(client.shutdown()).unwrap();
         }
         block_on(owner.shutdown()).unwrap();
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn bypass_reuses_both_tiers_and_fetches_only_the_cold_tail() {
+    let dir = tempfile::tempdir().unwrap();
+    let mib = crate::cache::BLOCK_SIZE_U64;
+    let data = Bytes::from((0..3 * mib).map(|i| (i % 251) as u8).collect::<Vec<_>>());
+    let source = TestStorage::bytes(data.clone());
+    // Seed one disk block without a race with the eviction writer.
+    {
+        let seed = source
+            .disk_builder(&dir)
+            .with_memory_capacity(0)
+            .build()
+            .unwrap();
+        let file = seed.open("mixed", "v1", 3 * mib);
+        block_on(file.read(0..1, None)).unwrap();
+        block_on(seed.shutdown()).unwrap();
+    }
+    let build = || {
+        source
+            .disk_builder(&dir)
+            .with_multiprocess_sharing()
+            .build()
+            .unwrap()
+    };
+    let owner = build();
+    let client = build();
+    let file = owner.open("mixed", "v1", 3 * mib);
+    block_on(file.read(mib..mib + 1, Some(ReadIntent::Warm))).unwrap();
+    assert_eq!(owner.stats().disk_used_bytes(), mib);
+    assert_eq!(file.try_read_memory(0..1), None);
+    let end = 2 * mib + 17;
+    let intent = Some(ReadIntent::Bypass);
+    for reader in [&client, &owner] {
+        let handle = reader.open("mixed", "v1", 3 * mib);
+        let bytes = block_on(handle.read(13..end, intent)).unwrap();
+        assert_eq!(bytes, data.slice(13..end as usize));
+        assert_eq!(bytes.as_ptr() as usize % crate::PAGE_SIZE, 13);
+        let ranges = [mib + 13..end, 13..41];
+        let parts = block_on(handle.read_ranges(&ranges, intent)).unwrap();
+        assert_eq!(parts.len(), ranges.len());
+        for (part, range) in parts.iter().zip(ranges) {
+            assert_eq!(part, &data.slice(range.start as usize..range.end as usize));
+            assert_eq!(part.as_ptr() as usize % crate::PAGE_SIZE, 13);
+        }
+        assert_eq!(file.try_read_memory(0..1), None);
+        assert!(file.try_read_memory(mib..mib + 1).is_some());
+        assert_eq!(owner.stats().disk_used_bytes(), mib);
+    }
+    let gets = source.gets.lock().unwrap();
+    assert_eq!(gets.len(), 6);
+    for get in &gets[2..] {
+        assert_eq!(get.range, 2 * mib..end);
+        assert_eq!(get.version.as_deref(), Some("v1"));
     }
 }
 
