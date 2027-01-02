@@ -625,8 +625,8 @@ mod tests {
         use crate::RemoteCache;
         use crate::RemoteResult;
         use crate::RemoteStorage;
-        use crate::policy::Admit;
-        use crate::policy::FixedPlacementPolicy;
+        use crate::cache::policy::Admit;
+        use crate::cache::policy::FixedPlacementPolicy;
 
         #[derive(Debug)]
         struct Source;

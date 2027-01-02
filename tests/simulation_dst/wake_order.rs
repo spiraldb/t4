@@ -5,13 +5,13 @@
 use std::sync::atomic::AtomicBool;
 use std::task::Wake;
 
-use t4::policy::FetchRuns;
-use t4::policy::Io;
-use t4::policy::IoEvent;
-use t4::policy::IoPhase;
-use t4::policy::LocatedRead;
-use t4::policy::ReadPlan;
-use t4::policy::ReadPolicy;
+use t4::__internal::policy::FetchRuns;
+use t4::__internal::policy::Io;
+use t4::__internal::policy::IoEvent;
+use t4::__internal::policy::IoPhase;
+use t4::__internal::policy::LocatedRead;
+use t4::__internal::policy::ReadPlan;
+use t4::__internal::policy::ReadPolicy;
 
 use super::*;
 
@@ -252,7 +252,7 @@ impl CrashReads {
                 .with_memory_capacity(BLOCK)
                 .with_disk_file(format!("{path}.cache"), BLOCK)
                 .with_log_file(format!("{path}.log"))
-                .with_queue_depth(2)
+                .with_disk_queue_depth(2)
                 .with_read_policy(DiskFailures(Arc::clone(&self.failures)))
                 .with_placement_policy(|sizes| FixedPlacementPolicy::new(sizes, Admit::Disk))
                 .with_simulation(&self.sim)
@@ -699,7 +699,7 @@ fn reentrant_full_queue_enqueue_landed_from_read_waker_in_auto_mode_does_not_spi
         RemoteCache::builder(store)
             .with_memory_capacity(BLOCK)
             .with_disk_file("reentrant_full_queue.cache", 8 * BLOCK)
-            .with_queue_depth(2)
+            .with_disk_queue_depth(2)
             .with_placement_policy(|sizes| FixedPlacementPolicy::new(sizes, Admit::Disk))
             .with_simulation(&sim)
             .build()

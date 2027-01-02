@@ -80,7 +80,7 @@ fn admit_committed_serves_single_multi_block_and_empty_objects_with_zero_gets() 
         let file =
             block_on(cache.admit_committed("dir/single.bin", version.clone(), [single.clone()]));
         assert_eq!(file.path(), "dir/single.bin");
-        assert_eq!(file.version(), version.as_tag());
+        assert_eq!(file.object_version().as_tag(), version.as_tag());
         assert_eq!(file.size(), single.len() as u64);
         let offset = 13u64;
         let range = offset..5000;
@@ -469,7 +469,7 @@ fn admit_committed_multi_piece_preserves_alignment_across_blocks_and_ignores_emp
             pieces.iter().cloned(),
         ));
         assert_eq!(file.path(), "dir/chunked.bin");
-        assert_eq!(file.version(), version.as_tag());
+        assert_eq!(file.object_version().as_tag(), version.as_tag());
         assert_eq!(file.size(), expected.len() as u64);
 
         for range in [

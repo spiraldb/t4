@@ -13,7 +13,7 @@ fn open_listed_write_through_fence_and_many_writes() {
             .builder(&inner)
             .with_memory_capacity(16 * MIB)
             .with_max_tracked_paths(2)
-            .with_write_through()
+            .with_write_through(64 << 20)
             .with_placement_policy(move |tiers: TierSizes| {
                 let gate = Arc::clone(&gate);
                 ScriptedPlacement::new(tiers, |_| Admit::Memory).with_write_policy(move |w| {
@@ -211,7 +211,7 @@ fn get_range_issues_zero_heads_after_list_and_write_through() {
         let inner = Arc::new(CountingStore::default());
         let build = || {
             dir.builder(&inner)
-                .with_write_through()
+                .with_write_through(64 << 20)
                 .with_direct_io(false)
                 .with_placement_policy(|sizes| FixedPlacementPolicy::new(sizes, Admit::Disk))
                 .build()
@@ -314,7 +314,7 @@ fn retained_handle_etag_restoration_and_unrelated_admission_preserve_newest_veri
         let store = dir
             .builder(&inner)
             .with_direct_io(false)
-            .with_write_through()
+            .with_write_through(64 << 20)
             .build()
             .unwrap();
         let (path_a, path_b) = (Path::from("etag-restore-a"), Path::from("unrelated-put-b"));
@@ -377,7 +377,7 @@ fn retained_handle_etag_restoration_and_unrelated_admission_preserve_newest_veri
         let meta_a1 = head(inner.as_ref(), &path_a);
         let store2 = T4Caching::builder(Arc::<CountingStore>::clone(&inner))
             .with_memory_capacity(16 * MIB)
-            .with_write_through()
+            .with_write_through(64 << 20)
             .build()
             .unwrap();
         assert_eq!(get_range(&store2, &path_a, 0..4096), v1);
@@ -799,7 +799,11 @@ fn explicit_invalidation_fences_earlier_probes_and_write_admission() {
         for all in [false, true] {
             let dir = CacheDirectory::new();
             let inner = Arc::new(CountingStore::default());
-            let store = dir.builder(&inner).with_write_through().build().unwrap();
+            let store = dir
+                .builder(&inner)
+                .with_write_through(64 << 20)
+                .build()
+                .unwrap();
             let path = Path::from("target");
             let sibling = Path::from("sibling");
             let old = file_bytes(64, 1);

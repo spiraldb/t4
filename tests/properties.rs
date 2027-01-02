@@ -1,4 +1,5 @@
 #![cfg(test)]
+#![cfg(feature = "__internal")]
 //! PR-gated `arbtest` property tests and deterministic regression tests backed by `t4-models`.
 
 #[cfg(feature = "object-store")]

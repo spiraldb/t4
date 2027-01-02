@@ -45,6 +45,7 @@ fn metadata_provenance_distinguishes_verified_and_write_through_listed_sequences
     let mut cached = CachedStore::new(CacheShape {
         bypass_below: 0,
         merged_up_to: 4 * BLOCK_SIZE,
+        footer_racing: false,
         intent: None,
         zero_copy_min_bytes: 0,
         memory_blocks: 2,
@@ -113,6 +114,7 @@ fn listing_replays_fifo_watermarks_at_capacity_one_followed_by_open_listed() {
     let shape = CacheShape {
         bypass_below: 0,
         merged_up_to: 4 * BLOCK_SIZE,
+        footer_racing: false,
         intent: None,
         zero_copy_min_bytes: 0,
         memory_blocks: 2,
@@ -214,6 +216,7 @@ fn retired_versions_stay_retired_across_graceful_and_drop_restarts_and_cancellat
         let shape = CacheShape {
             bypass_below: 0,
             merged_up_to: 4 * BLOCK_SIZE,
+            footer_racing: false,
             intent: None,
             zero_copy_min_bytes: 0,
             memory_blocks: 2,
@@ -396,6 +399,7 @@ fn conditional_errors_preserve_verified_metadata_only_for_one_strong_tag() {
     let mut cached = CachedStore::new(CacheShape {
         bypass_below: 0,
         merged_up_to: 4 * BLOCK_SIZE,
+        footer_racing: false,
         intent: None,
         zero_copy_min_bytes: 0,
         memory_blocks: 1,
@@ -439,6 +443,7 @@ fn weak_range_reads_publish_only_accepted_metadata() {
     let mut cached = CachedStore::new(CacheShape {
         bypass_below: 0,
         merged_up_to: 0,
+        footer_racing: false,
         intent: None,
         zero_copy_min_bytes: 0,
         memory_blocks: 1,
@@ -492,6 +497,7 @@ fn invalidate_all_detaches_weak_handles_from_later_listed_entries() {
     let mut cached = CachedStore::new(CacheShape {
         bypass_below: 0,
         merged_up_to: 0,
+        footer_racing: false,
         intent: None,
         zero_copy_min_bytes: 0,
         memory_blocks: 1,

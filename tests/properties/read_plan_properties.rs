@@ -24,29 +24,30 @@ use futures_util::future::join;
 use futures_util::future::join_all;
 use futures_util::stream;
 use pollster::block_on;
+use t4::__internal::policy::Admit;
+use t4::__internal::policy::BlockKey;
+use t4::__internal::policy::BlockRead;
+use t4::__internal::policy::BlockSource;
+use t4::__internal::policy::BlockWrite;
+use t4::__internal::policy::ChunkId;
+use t4::__internal::policy::DiskHit;
+use t4::__internal::policy::FetchRuns;
+use t4::__internal::policy::Io;
+use t4::__internal::policy::IoEvent;
+use t4::__internal::policy::IoPhase;
+use t4::__internal::policy::LocatedRead;
+use t4::__internal::policy::MemoryVictim;
+use t4::__internal::policy::PlacementPolicy;
+use t4::__internal::policy::PlannedGet;
+use t4::__internal::policy::ReadPlan;
+use t4::__internal::policy::ReadPolicy;
+use t4::__internal::policy::Tier;
+use t4::__internal::policy::VictimAction;
+use t4::ReadIntent;
 use t4::RemoteByteStream;
 use t4::RemoteCache;
 use t4::RemoteResult;
 use t4::RemoteStorage;
-use t4::policy::Admit;
-use t4::policy::BlockKey;
-use t4::policy::BlockRead;
-use t4::policy::BlockSource;
-use t4::policy::ChunkId;
-use t4::policy::DiskHit;
-use t4::policy::FetchRuns;
-use t4::policy::Io;
-use t4::policy::IoEvent;
-use t4::policy::IoPhase;
-use t4::policy::LocatedRead;
-use t4::policy::MemoryVictim;
-use t4::policy::PlacementPolicy;
-use t4::policy::PlannedGet;
-use t4::policy::ReadIntent;
-use t4::policy::ReadPlan;
-use t4::policy::ReadPolicy;
-use t4::policy::Tier;
-use t4::policy::VictimAction;
 use t4_models::BLOCK_SIZE;
 use t4_models::ModelBlockSource;
 use t4_models::ModelPlannedGet;
@@ -211,7 +212,7 @@ impl PlacementPolicy for PlacementAdapter {
             .configured_admit(read.path(), read.block())
             .unwrap_or(Admit::Discard)
     }
-    fn on_write(&self, write: &t4::policy::BlockWrite<'_>) -> Admit {
+    fn on_write(&self, write: &BlockWrite<'_>) -> Admit {
         self.inner
             .configured_admit(write.path(), write.block())
             .unwrap_or(Admit::Memory)

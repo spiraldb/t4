@@ -81,6 +81,38 @@ fn a_widened_get_caches_past_the_read() {
 }
 
 #[test]
+fn footer_races_and_late_gets_are_independent() {
+    TestSchedule::check(|| {
+        for quantile in [None, Some(0.9)] {
+            let inner = Arc::new(CountingStore::default());
+            // Each GET yields once, so the timer can expire before the first answer.
+            inner.answer_gets_late(true);
+            let dir = CacheDirectory::new();
+            let cache = dir
+                .builder(&inner)
+                .with_memory_capacity(0)
+                .with_footer_racing(true)
+                .with_sleep(|_| std::future::ready(()).boxed())
+                .with_straggler_quantile(quantile)
+                .build()
+                .unwrap();
+            let data = file_bytes(4096, 7);
+            for (name, primary_gets) in [("a.parquet", 2), ("b.vortex", 2), ("c.bin", 1)] {
+                let path = Path::from(name);
+                put(inner.as_ref(), &path, &data);
+                let before = cache.stats().remote_gets();
+                assert_eq!(get_range(&cache, &path, 0..4096), data);
+                assert_eq!(
+                    cache.stats().remote_gets() - before,
+                    primary_gets + u64::from(quantile.is_some()),
+                    "{name} at {quantile:?}"
+                );
+            }
+        }
+    });
+}
+
+#[test]
 fn racing_gets_take_the_first_answer() {
     TestSchedule::check(|| {
         let three = std::num::NonZeroU8::new(3).unwrap();
@@ -477,7 +509,7 @@ fn capped(
     let store = dir
         .builder(inner)
         .with_memory_capacity(8 * MIB)
-        .with_network_rate(most, Duration::from_secs(1))
+        .with_network_bytes_in_flight(most)
         .with_waiting_gets_merged(merged_up_to)
         .build()
         .unwrap();
@@ -583,7 +615,7 @@ fn a_late_race_goes_beside_the_cap() {
             .builder(&inner)
             .with_read_policy(reads)
             .with_sleep(sleep)
-            .with_network_rate(MIB, Duration::from_secs(1))
+            .with_network_bytes_in_flight(MIB)
             .build()
             .unwrap();
         let data = file_bytes(3 * MIB, 7);

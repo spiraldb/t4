@@ -374,7 +374,7 @@ fn listed_range_past_eof_can_fail_before_the_first_get_returns_headers() {
         let inner = Arc::new(CountingStore::default());
         let store = T4Caching::builder(Arc::<CountingStore>::clone(&inner))
             .with_memory_capacity(6 * MIB)
-            .with_network_rate(1 << 30, Duration::from_millis(100))
+            .with_network_bytes_in_flight((1 << 30) / 10)
             .build()
             .unwrap();
         let path = Path::from("split");

@@ -369,7 +369,7 @@ impl SharedSettings {
             poll_lock_executor: false,
             custom_reads: false,
             bypass_below: 0,
-            merged_up_to: crate::cache::T4CachingBuilder::DEFAULT_MERGED_UP_TO,
+            merged_up_to: crate::cache::CacheBuilder::<T4Caching>::DEFAULT_MERGED_UP_TO,
             in_flight_wait_timeout: None,
         }
     }

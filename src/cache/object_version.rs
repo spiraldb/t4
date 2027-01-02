@@ -62,7 +62,7 @@ impl ObjectVersion {
     }
 
     /// Returns whether this policy permits the cache to store blocks.
-    pub fn is_cached(&self) -> bool {
+    pub(crate) fn is_cached(&self) -> bool {
         !matches!(self, Self::Uncached)
     }
 }

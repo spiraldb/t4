@@ -26,13 +26,13 @@ use object_store::PutPayload;
 use object_store::PutResult;
 use object_store::memory::InMemory;
 use object_store::path::Path;
+use t4::__internal::policy::Io;
+use t4::__internal::policy::IoEvent;
+use t4::__internal::policy::IoPhase;
+use t4::__internal::policy::LocatedRead;
+use t4::__internal::policy::ReadPlan;
+use t4::__internal::policy::ReadPolicy;
 use t4::T4Caching;
-use t4::policy::Io;
-use t4::policy::IoEvent;
-use t4::policy::IoPhase;
-use t4::policy::LocatedRead;
-use t4::policy::ReadPlan;
-use t4::policy::ReadPolicy;
 use t4_models::ByteRange;
 use t4_models::FileName;
 use t4_models::ObjectContent;
@@ -654,8 +654,8 @@ impl PathReadResult {
         result
     }
 
-    pub(super) fn intent(selector: usize) -> Option<t4::policy::ReadIntent> {
-        use t4::policy::ReadIntent;
+    pub(super) fn intent(selector: usize) -> Option<t4::ReadIntent> {
+        use t4::ReadIntent;
         [
             None,
             Some(ReadIntent::Warm),

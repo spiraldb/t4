@@ -26,17 +26,17 @@ use futures_util::TryStreamExt;
 use futures_util::future::join_all;
 use futures_util::stream;
 use pollster::block_on;
+#[cfg(unix)]
+use t4::__internal::policy::Admit;
+#[cfg(unix)]
+use t4::__internal::policy::FixedPlacementPolicy;
 use t4::ObjectVersion;
+use t4::ReadIntent;
 use t4::RemoteByteStream;
 use t4::RemoteCache;
 use t4::RemoteFile;
 use t4::RemoteResult;
 use t4::RemoteStorage;
-#[cfg(unix)]
-use t4::policy::Admit;
-#[cfg(unix)]
-use t4::policy::FixedPlacementPolicy;
-use t4::policy::ReadIntent;
 use t4_models::BLOCK_SIZE;
 use t4_models::ByteRange;
 use t4_models::ByteScript;
@@ -229,6 +229,9 @@ struct RemoteScenario {
     zero_copy_min_bytes: usize,
     bypass_below: u64,
     merged_up_to: Option<u64>,
+    footer_racing: bool,
+    // The outer option installs a timer. The inner option controls late GETs.
+    sleep_quantile: Option<Option<f64>>,
     shared: bool,
     memory_blocks: u64,
     #[cfg(unix)]
@@ -359,6 +362,11 @@ impl<'a> Arbitrary<'a> for RemoteScenario {
             _ => 0,
         };
 
+        let columnar_path = if flags & 16 == 0 {
+            "dir/\0part.parquet"
+        } else {
+            "dir/\0part.vortex"
+        };
         // Slot 5 can receive a new tag or repeat its current tag and bytes.
         let templates = [
             ("alpha", ObjectVersion::Immutable),
@@ -367,8 +375,8 @@ impl<'a> Arbitrary<'a> for RemoteScenario {
             ("beta", ObjectVersion::Uncached),
             ("beta", "v1".into()),
             ("alpha", "".into()),
-            ("dir/\0part.parquet", ObjectVersion::Immutable),
-            ("dir/\0part.parquet", "".into()),
+            (columnar_path, ObjectVersion::Immutable),
+            (columnar_path, "".into()),
         ];
         let mut handles = Vec::with_capacity(templates.len());
         for (idx, (path, version)) in templates.into_iter().enumerate() {
@@ -524,6 +532,13 @@ impl<'a> Arbitrary<'a> for RemoteScenario {
             zero_copy_min_bytes,
             shared,
             bypass_below,
+            // Unused disk bits vary both race settings without a change to the operation stream.
+            footer_racing: flags & 8 != 0,
+            sleep_quantile: match (flags >> 5) & 3 {
+                0 => None,
+                2 => Some(None),
+                _ => Some(Some(0.9)),
+            },
             merged_up_to: *u.choose(&[None, Some(0), Some(128 << 10), Some(1 << 20)])?,
             memory_blocks,
             #[cfg(unix)]
@@ -582,7 +597,7 @@ impl VersionedRemoteSource {
                     (spec.path.clone(), spec.version.as_tag().map(str::to_owned)),
                     RemoteVersion {
                         content: spec.content,
-                        can_refill: spec.version.is_cached(),
+                        can_refill: spec.version != ObjectVersion::Uncached,
                         retired: false,
                         superseded: false,
                     },
@@ -598,14 +613,15 @@ impl VersionedRemoteSource {
 
     fn register(&self, path: String, version: &ObjectVersion, content: RemoteContent) {
         self.invalidate(Some(&path));
+        let uncached = matches!(version, ObjectVersion::Uncached);
         self.entries.lock().unwrap().insert(
             (path, version.as_tag().map(str::to_owned)),
             RemoteVersion {
                 content,
-                can_refill: version.is_cached(),
+                can_refill: !uncached,
                 // An uncached write also retires the immutable key for this path.
-                retired: !version.is_cached(),
-                superseded: !version.is_cached(),
+                retired: uncached,
+                superseded: uncached,
             },
         );
     }
@@ -655,7 +671,10 @@ impl VersionedRemoteSource {
 
     /// Reports whether a commit or an invalidation retired the key of `file`.
     fn is_superseded(&self, file: &RemoteFile) -> bool {
-        let key = (file.path().to_owned(), file.version().map(str::to_owned));
+        let key = (
+            file.path().to_owned(),
+            file.object_version().as_tag().map(str::to_owned),
+        );
         self.entries.lock().unwrap()[&key].superseded
     }
 
@@ -784,6 +803,11 @@ impl RemoteStorage for ActorSource {
         range: Range<u64>,
     ) -> RemoteResult<RemoteByteStream> {
         self.counters.start_get();
+        // The scheduler counts both footer GETs at dispatch. Let both reach the source
+        // before an immediate response can cancel a racer before its first poll.
+        if path.ends_with(".parquet") || path.ends_with(".vortex") {
+            VersionedRemoteSource::yield_once().await;
+        }
         let stream = self.origin.get(path, version, range).await?;
         let counters = Arc::clone(&self.counters);
         Ok(Box::pin(
@@ -911,12 +935,18 @@ impl RemoteHarness {
         scenario: &RemoteScenario,
         source: Arc<dyn RemoteStorage>,
         pickable: &Arc<PickableChunks>,
-    ) -> t4::RemoteCacheBuilder {
+    ) -> t4::CacheBuilder<RemoteCache> {
         let mut builder = RemoteCache::builder(source)
             .with_memory_capacity(scenario.memory_blocks * BLOCK_SIZE)
             .with_zero_copy_min_bytes(scenario.zero_copy_min_bytes)
             .with_bypass_below(scenario.bypass_below)
+            .with_footer_racing(scenario.footer_racing)
             .with_direct_io(false);
+        if let Some(q) = scenario.sleep_quantile {
+            builder = builder
+                .with_sleep(|_| Box::pin(std::future::ready(())))
+                .with_straggler_quantile(q);
+        }
         if let Some(limit) = scenario.merged_up_to {
             builder = builder.with_waiting_gets_merged(limit);
         }
@@ -1205,7 +1235,7 @@ impl RemoteHarness {
                         };
                         let before = source.get_count();
                         let actual = file.read(range.clone(), *intent).await;
-                        if !file.object_version().is_cached() && !invalid {
+                        if file.object_version() == &ObjectVersion::Uncached && !invalid {
                             assert!(source.get_count() > before);
                         }
                         if let Some(slice) = Self::verify_read_outcome(
@@ -1254,7 +1284,7 @@ impl RemoteHarness {
                         let range = &request.range;
                         if let Some(bytes) = file.try_read_memory(range.clone()) {
                             assert_ne!(scenario.memory_blocks, 0);
-                            assert!(file.object_version().is_cached());
+                            assert_ne!(file.object_version(), &ObjectVersion::Uncached);
                             let expected =
                                 ByteRange::Bounded(range.clone()).resolve(content.size());
                             let slice = Self::verify_read_outcome(
@@ -1317,7 +1347,7 @@ impl RemoteHarness {
                                 // A warm read caches its block below the bypass threshold too.
                                 if previous.content.size() > 0 {
                                     let warm = Some(ReadIntent::Warm);
-                                    let old = if previous.version.is_cached() {
+                                    let old = if previous.version != ObjectVersion::Uncached {
                                         files[slot].0.read(0..1, warm).await.unwrap()
                                     } else {
                                         // An uncached write must displace an old immutable block.
@@ -1396,7 +1426,6 @@ impl RemoteHarness {
                             .await;
                         assert_eq!(admitted.path(), path);
                         assert_eq!(admitted.object_version(), version);
-                        assert_eq!(admitted.version(), version.as_tag());
                         assert_eq!(admitted.size(), content.size());
                         let known = if *actor == 0 {
                             spec.is_cacheable().then_some(content.size())
@@ -1446,7 +1475,7 @@ impl RemoteHarness {
                                 | AdmitTarget::Resized { .. }
                         ) {
                             let probe = 0..content.size().min(4097);
-                            if !version.is_cached() {
+                            if matches!(version, ObjectVersion::Uncached) {
                                 assert!(admitted.try_read_memory(probe.clone()).is_none());
                             }
                             if !probe.is_empty() {
@@ -1693,12 +1722,17 @@ fn remote_cache_deterministic_seeds() {
     let mut completed = 0usize;
     let mut saw_admit_committed = false;
     let mut saw_cancel_read = false;
+    let mut saw_vortex = false;
+    let mut saw_parquet = false;
+    let mut saw_timer_without_late_gets = false;
     #[cfg(unix)]
     let mut canceled_scopes = [[false; 2]; 2];
     #[cfg(unix)]
     let mut saw_takeover = false;
     #[cfg(unix)]
     let mut saw_multi_file_takeover = false;
+    #[cfg(unix)]
+    let mut saw_takeover_with_races = false;
     let mut shared_scripted_bypasses = 0usize;
     #[cfg(unix)]
     let mut saw_client_resize = false;
@@ -1755,6 +1789,11 @@ fn remote_cache_deterministic_seeds() {
     ] {
         arbtest(|u| {
             let scenario: RemoteScenario = u.arbitrary()?;
+            for handle in &scenario.handles {
+                saw_vortex |= handle.path.ends_with(".vortex");
+                saw_parquet |= handle.path.ends_with(".parquet");
+            }
+            saw_timer_without_late_gets |= matches!(scenario.sleep_quantile, Some(None));
             saw_admit_committed |= scenario
                 .ops
                 .iter()
@@ -1785,6 +1824,8 @@ fn remote_cache_deterministic_seeds() {
                 {
                     saw_takeover |= scenario.bypass_below > 0 && scenario.zero_copy_min_bytes > 0;
                     saw_multi_file_takeover |= matches!(scenario.disk, Some((3.., _)));
+                    saw_takeover_with_races |=
+                        scenario.footer_racing && matches!(scenario.sleep_quantile, Some(Some(_)));
                 }
                 saw_client_resize |=
                     scenario.resizes(1, |spec| matches!(spec.version, ObjectVersion::Immutable));
@@ -1813,6 +1854,12 @@ fn remote_cache_deterministic_seeds() {
         .run();
     }
     assert_eq!(completed, 27);
+    assert!(saw_vortex, "deterministic seeds must cover .vortex paths");
+    assert!(saw_parquet, "deterministic seeds must cover .parquet paths");
+    assert!(
+        saw_timer_without_late_gets,
+        "deterministic seeds must cover a timer with late GETs disabled"
+    );
     #[cfg(unix)]
     assert_eq!(
         canceled_scopes, [[true; 2]; 2],
@@ -1831,6 +1878,11 @@ fn remote_cache_deterministic_seeds() {
     assert!(
         saw_multi_file_takeover,
         "takeover with at least three cache files"
+    );
+    #[cfg(unix)]
+    assert!(
+        saw_takeover_with_races,
+        "takeover must cover both footer and late GET races"
     );
     // Only Unix shares a cache.
     assert!(

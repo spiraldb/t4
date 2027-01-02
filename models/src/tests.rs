@@ -635,8 +635,9 @@ fn tier_config_covers_compaction_bounded_paths_and_write_through() {
     let mut saw_unbounded_paths = false;
     let mut saw_write_through = false;
     let mut saw_no_write_through = false;
+    let mut disk_races = std::collections::BTreeSet::new();
 
-    for seed in 0u64..128 {
+    for seed in 0u64..256 {
         let mut entropy = Vec::with_capacity(64);
         let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(1);
         for _ in 0..8 {
@@ -647,6 +648,11 @@ fn tier_config_covers_compaction_bounded_paths_and_write_through() {
         }
         let mut u = Unstructured::new(&entropy);
         let config = TierConfig::arbitrary_with_mode(&mut u, true).unwrap();
+        if !config.is_memory_only()
+            && let ReadsChoice::Racing { stragglers } = config.reads()
+        {
+            disk_races.insert((config.use_default_queue_depth(), *stragglers));
+        }
         if let Some(cap) = config.max_log_bytes() {
             assert!(cap > 0 && cap <= 2048);
             saw_small_log = true;
@@ -672,6 +678,11 @@ fn tier_config_covers_compaction_bounded_paths_and_write_through() {
     assert!(saw_small_log && saw_default_log);
     assert!(saw_bounded_paths && saw_unbounded_paths);
     assert!(saw_write_through && saw_no_write_through);
+    assert_eq!(
+        disk_races.len(),
+        4,
+        "queue depth and late races vary independently"
+    );
     assert_eq!(FileName::from_path_str("file-0"), Some(FileName::new(0)));
     assert_eq!(FileName::from_path_str("file-7"), Some(FileName::new(7)));
     assert_eq!(FileName::from_path_str("file-8"), None);

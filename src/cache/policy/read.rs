@@ -11,25 +11,19 @@ use crate::cache::BLOCK_SIZE_U64;
 
 /// Describes the goal of a read.
 ///
-/// Pass it to [`RemoteFile::read`](crate::RemoteFile::read), `FileHandle::read`, or
-/// `GetOptions::extensions` with the `object-store` feature.
+/// Pass the intent to [`RemoteFile::read`](crate::RemoteFile::read).
+/// With the `object-store` feature, `FileHandle::read` and `GetOptions::extensions` also accept it.
 ///
-/// The GET size limits below apply to planned [`FetchRuns`] cache GETs.
-/// Direct bypassed reads fetch the requested range directly and skip the read planner.
+/// The GET limits apply to planned reads. A bypass fetches the requested range directly.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ReadIntent {
-    /// Marks a latency-sensitive read, such as interactive or metadata reads.
-    /// Default policies cap planned [`FetchRuns`] cache GETs at [`FetchRuns::NORMAL_GET_MOST`]
-    /// (4 MiB) and allow straggler racing.
+    /// Marks a latency-sensitive read. The cache limits planned GETs to 4 MiB and permits backup requests.
     Latency,
-    /// Marks a bulk streaming read.
-    /// Default policies cap planned [`FetchRuns`] cache GETs at [`FetchRuns::BULK_GET_MOST`]
-    /// (32 MiB) and skip straggler racing.
+    /// Marks a bulk read. The cache limits planned GETs to 32 MiB and skips backup requests.
     Throughput,
-    /// Marks a cache-warming read.
-    /// Default policies cap planned [`FetchRuns`] cache GETs at [`FetchRuns::BULK_GET_MOST`]
-    /// (32 MiB), skip straggler racing, and exempt the read from
-    /// [`ClockPolicy::with_bypass_below`](crate::policy::ClockPolicy::with_bypass_below).
+    /// Populates the cache. The same GET limits apply as for [`Self::Throughput`].
+    /// The cache skips backup requests and ignores [`crate::CacheBuilder::with_bypass_below`].
     Warm,
 }
 
@@ -85,7 +79,7 @@ impl<'r> LocatedRead<'r> {
         sources: &'r [BlockSource],
     ) -> Self {
         Self {
-            path: crate::cache::CachePath::logical_path(path),
+            path,
             file_size,
             asked,
             intent,
@@ -96,7 +90,7 @@ impl<'r> LocatedRead<'r> {
 
     /// Returns the object path bytes.
     pub fn path(&self) -> &'r [u8] {
-        self.path
+        crate::cache::CachePath::logical_path(self.path)
     }
 
     /// Returns the total file size in bytes.
@@ -105,6 +99,7 @@ impl<'r> LocatedRead<'r> {
     }
 
     /// Returns the requested byte range within this located sub-run, clamped to the file.
+    #[cfg_attr(not(any(test, feature = "__internal")), allow(dead_code))]
     pub fn asked(&self) -> Range<u64> {
         self.asked.clone()
     }
@@ -115,7 +110,7 @@ impl<'r> LocatedRead<'r> {
     }
 
     pub(super) fn is_bulk(&self) -> bool {
-        match self.intent {
+        match self.intent() {
             None | Some(ReadIntent::Latency) => false,
             Some(ReadIntent::Throughput | ReadIntent::Warm) => true,
         }
@@ -434,6 +429,7 @@ impl PlannedGet {
     /// This option requires a timer from [`crate::CacheBuilder::with_sleep`] or
     /// `CacheBuilder::with_simulation`.
     #[must_use]
+    #[cfg(any(unix, test, feature = "__internal"))]
     pub fn with_late_race(mut self, after: Duration) -> Self {
         self.set_late_race(after);
         self
@@ -460,7 +456,7 @@ impl PlannedGet {
 
     /// Returns the configured delay before an extra racer starts, if set.
     /// By default, merged GETs use the shortest configured delay.
-    /// [`crate::policy::RaceStragglers`] computes a new delay for the merged size.
+    /// `RaceStragglers` computes a new delay for the merged size.
     pub fn late_race(&self) -> Option<Duration> {
         self.late
     }

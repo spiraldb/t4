@@ -742,7 +742,7 @@ impl ClockTierFixture {
             .with_memory_capacity(self.memory_blocks * BLOCK)
             .with_disk_file("tiers.cache", self.disk_blocks * BLOCK)
             .with_log_file(Self::LOG)
-            .with_queue_depth(Self::QUEUE_DEPTH as u32)
+            .with_disk_queue_depth(Self::QUEUE_DEPTH as u32)
             .with_max_log_bytes(Self::MAX_LOG_BYTES)
             .with_max_tracked_paths(self.tracked_paths)
             .with_simulation(&self.sim);
@@ -830,7 +830,7 @@ fn clock_promotions_without_room_evict_each_failed_disk_block() {
         // The first hit marks all three blocks, so the next one asks to promote each.
         let three = tiers.file(&cache, "three");
         let range = 17..three.size() - 12;
-        let expected = store.expected("three", three.version(), range.clone());
+        let expected = store.expected("three", three.object_version().as_tag(), range.clone());
         let first = exec.drive(three.read(range.clone(), None)).unwrap();
         assert_eq!(first, expected);
         for path in &fillers {

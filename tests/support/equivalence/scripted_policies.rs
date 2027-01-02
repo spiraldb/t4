@@ -9,25 +9,25 @@ use std::sync::atomic::Ordering;
 use std::sync::atomic::fence;
 
 use bytes::Bytes;
+use t4::__internal::policy::Admit;
+use t4::__internal::policy::BlockKey;
+use t4::__internal::policy::BlockRead;
+use t4::__internal::policy::BlockSource;
+use t4::__internal::policy::BlockWrite;
+use t4::__internal::policy::ChunkId;
+use t4::__internal::policy::DiskHit;
+use t4::__internal::policy::FileVersionId;
+use t4::__internal::policy::IoEvent;
+use t4::__internal::policy::LocatedRead;
+use t4::__internal::policy::MemoryVictim;
+use t4::__internal::policy::PlacementPolicy;
+use t4::__internal::policy::PlannedGet;
+use t4::__internal::policy::ReadPlan;
+use t4::__internal::policy::ReadPolicy;
+use t4::__internal::policy::Tier;
+use t4::__internal::policy::TierSizes;
+use t4::__internal::policy::VictimAction;
 use t4::CacheStats;
-use t4::policy::Admit;
-use t4::policy::BlockKey;
-use t4::policy::BlockRead;
-use t4::policy::BlockSource;
-use t4::policy::BlockWrite;
-use t4::policy::ChunkId;
-use t4::policy::DiskHit;
-use t4::policy::FileVersionId;
-use t4::policy::IoEvent;
-use t4::policy::LocatedRead;
-use t4::policy::MemoryVictim;
-use t4::policy::PlacementPolicy;
-use t4::policy::PlannedGet;
-use t4::policy::ReadPlan;
-use t4::policy::ReadPolicy;
-use t4::policy::Tier;
-use t4::policy::TierSizes;
-use t4::policy::VictimAction;
 use t4_models::BLOCK_SIZE;
 use t4_models::ByteScript;
 
@@ -63,18 +63,7 @@ impl CacheCounters {
         snapshot: impl FnOnce() -> CacheStats,
         policy: Option<&PickableChunks>,
     ) {
-        let stats = match policy {
-            Some(policy) => policy.check_evictions(snapshot, &self.last_evicted),
-            None => {
-                let stats = snapshot();
-                let evicted = stats.evicted_blocks();
-                assert!(
-                    evicted >= self.last_evicted.swap(evicted, Ordering::Relaxed),
-                    "{stats:?}"
-                );
-                stats
-            }
-        };
+        let stats = self.check_evictions(snapshot, policy);
         assert_eq!(
             stats.remote_gets(),
             self.gets.load(Ordering::Relaxed),
@@ -85,6 +74,25 @@ impl CacheCounters {
             self.bytes.load(Ordering::Relaxed),
             "{stats:?}"
         );
+    }
+
+    pub(super) fn check_evictions(
+        &self,
+        snapshot: impl FnOnce() -> CacheStats,
+        policy: Option<&PickableChunks>,
+    ) -> CacheStats {
+        match policy {
+            Some(policy) => policy.check_evictions(snapshot, &self.last_evicted),
+            None => {
+                let stats = snapshot();
+                let evicted = stats.evicted_blocks();
+                assert!(
+                    evicted >= self.last_evicted.swap(evicted, Ordering::Relaxed),
+                    "{stats:?}"
+                );
+                stats
+            }
+        }
     }
 }
 

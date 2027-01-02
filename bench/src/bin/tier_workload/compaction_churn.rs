@@ -11,9 +11,9 @@ use std::time::Instant;
 
 use object_store::ObjectStore;
 use object_store::path::Path;
+use t4::__internal::policy::Admit;
+use t4::__internal::policy::FixedPlacementPolicy;
 use t4::T4Caching;
-use t4::policy::Admit;
-use t4::policy::FixedPlacementPolicy;
 use t4_bench::Error;
 use t4_bench::host_counters::ProcessCpuClock;
 use t4_bench::request_cost::CountedStore;

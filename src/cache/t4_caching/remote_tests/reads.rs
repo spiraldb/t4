@@ -9,12 +9,12 @@ use crate::cache::policy::IoPhase;
 fn immutable_and_versioned_reads_use_distinct_keys() {
     let source = TestStorage::versioned_table();
     let builder = source.builder();
-    assert!(format!("{builder:?}").starts_with("RemoteCacheBuilder"));
+    assert!(format!("{builder:?}").starts_with("CacheBuilder"));
     let cache = builder.build().unwrap();
     assert!(format!("{cache:?}").starts_with("RemoteCache"));
     let immutable = cache.open("file", ObjectVersion::Immutable, 4);
     assert_eq!(immutable.path(), "file");
-    assert_eq!(immutable.version(), None);
+    assert_eq!(immutable.object_version().as_tag(), None);
     assert_eq!(immutable.size(), 4);
     assert!(format!("{immutable:?}").contains("RemoteFile"));
     let empty = cache.open("file", String::new(), 4);
@@ -85,7 +85,7 @@ fn uncached_reads_fetch_each_bounded_range_without_a_tag() {
     for file in [opened, admitted] {
         assert_eq!(file.size(), 5000);
         assert_eq!(file.object_version(), &ObjectVersion::Uncached);
-        assert_eq!(file.version(), None);
+        assert_eq!(file.object_version().as_tag(), None);
         assert!(block_on(file.read(5000..5001, None)).is_err());
         for intent in [None, Some(ReadIntent::Warm)] {
             assert!(file.try_read_memory(13..5000).is_none());
@@ -739,7 +739,7 @@ fn bounded_remote_cache_validates_zero_and_caps_tracked_paths() {
             .local_cache()
             .unwrap()
             .tracked_paths_capacity(),
-        CacheBuilder::<RemoteCache>::DEFAULT_MIN_TRACKED_PATHS
+        PathTable::DEFAULT_MIN_CAPACITY
     );
 
     let cache = RemoteCache::builder(source)
@@ -801,13 +801,33 @@ fn shared_client_shutdown_disconnects_cleanly_while_owner_flushes_log() {
 }
 
 #[test]
+fn custom_reads_exclude_explicit_race_settings() {
+    let source = TestStorage::bytes(Bytes::new());
+    let custom = || source.builder().with_read_policy(FetchRuns::default());
+    for builder in [
+        custom().with_straggler_quantile(None),
+        custom().with_straggler_quantile(Some(0.9)),
+        custom().with_footer_racing(true),
+    ] {
+        assert!(matches!(
+            builder.build(),
+            Err(crate::Error::InvalidArgument(
+                "with_read_policy cannot be combined with straggler quantile or footer racing"
+            ))
+        ));
+    }
+    custom().with_footer_racing(false).build().unwrap();
+}
+
+#[test]
 fn only_a_timer_enables_the_default_late_race() {
     use crate::cache::policy::BlockSource;
     use crate::cache::policy::RaceStragglers;
 
     let source = TestStorage::bytes(Bytes::new());
     let read = LocatedRead::new(b"f", 4, 0..4, None, 0, &[BlockSource::Remote]);
-    let plan = |builder: RemoteCacheBuilder| builder.build().unwrap().inner.reads.plan(&read);
+    let plan =
+        |builder: CacheBuilder<RemoteCache>| builder.build().unwrap().inner.reads.plan(&read);
     assert_eq!(plan(source.builder()), FetchRuns::default().plan(&read));
     let timed = source
         .builder()
@@ -835,8 +855,6 @@ impl ReadPolicy for GetEvents {
 
 #[test]
 fn direct_reads_hold_the_byte_budget_until_the_body_ends() {
-    use std::time::Duration;
-
     use futures_util::StreamExt;
 
     use crate::cache::policy::IoPhase::*;
@@ -853,7 +871,7 @@ fn direct_reads_hold_the_byte_budget_until_the_body_ends() {
     let cache = source
         .builder()
         .with_read_policy(events.clone())
-        .with_network_rate(4, Duration::from_secs(1))
+        .with_network_bytes_in_flight(4)
         .build()
         .unwrap();
     let file = cache.open("x".repeat(1025), ObjectVersion::Immutable, 16);
@@ -922,7 +940,7 @@ fn a_direct_get_needs_a_full_window_without_progress_to_free_its_budget() {
     let cache = source
         .builder()
         .with_simulation(&sim)
-        .with_network_rate(2, window)
+        .with_network_bytes_in_flight(2)
         .with_in_flight_wait_timeout(window)
         .with_read_policy(events.clone())
         .build()
@@ -1169,7 +1187,7 @@ fn streaming_late_racer_keeps_hung_primary_place_unfrozen() {
     let cache = source
         .builder()
         .with_simulation(&sim)
-        .with_network_rate(mib, Duration::from_secs(1))
+        .with_network_bytes_in_flight(mib)
         .with_in_flight_wait_timeout(Duration::from_millis(40))
         .with_read_policy(QuickLateRace)
         .build()

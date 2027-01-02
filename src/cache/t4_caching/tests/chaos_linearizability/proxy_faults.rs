@@ -307,7 +307,7 @@ fn list_updates_stale_verified_entry_after_external_overwrite_and_preserves_unch
                     .with_memory_capacity(2 * MIB)
                     .with_disk_file(dir.path().join("listing.cache"), 4 * MIB)
                     .with_log_file(dir.path().join("listing.log"))
-                    .with_write_through_limit(MIB)
+                    .with_write_through(MIB)
                     .with_direct_io(false),
             )
             .build()
@@ -843,7 +843,7 @@ fn oversized_merged_remote_get_retires_the_joined_prefix() {
                 excess: Arc::clone(&excess),
             }))
             .with_memory_capacity(6 * MIB)
-            .with_network_rate(2 * MIB, Duration::from_secs(1))
+            .with_network_bytes_in_flight(2 * MIB)
             .with_waiting_gets_merged(2 * MIB)
             .build()
             .unwrap();

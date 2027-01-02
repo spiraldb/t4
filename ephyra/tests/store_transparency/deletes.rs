@@ -233,6 +233,7 @@ fn next_bulk_error_forgets_refilled_metadata_for_an_empty_object() {
     let mut cached = CachedStore::new(CacheShape {
         bypass_below: 0,
         merged_up_to: 0,
+        footer_racing: false,
         intent: None,
         zero_copy_min_bytes: 0,
         memory_blocks: 1,

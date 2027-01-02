@@ -21,18 +21,18 @@ use bytes::Bytes;
 use futures_util::future::join_all;
 use futures_util::stream;
 use pollster::block_on;
+use t4::__internal::policy::Admit;
+use t4::__internal::policy::FetchRuns;
+use t4::__internal::policy::FixedPlacementPolicy;
+use t4::__internal::policy::IoEvent;
+use t4::__internal::policy::LocatedRead;
+use t4::__internal::policy::RaceStragglers;
+use t4::__internal::policy::ReadPlan;
+use t4::__internal::policy::ReadPolicy;
 use t4::RemoteByteStream;
 use t4::RemoteCache;
 use t4::RemoteResult;
 use t4::RemoteStorage;
-use t4::policy::Admit;
-use t4::policy::FetchRuns;
-use t4::policy::FixedPlacementPolicy;
-use t4::policy::IoEvent;
-use t4::policy::LocatedRead;
-use t4::policy::RaceStragglers;
-use t4::policy::ReadPlan;
-use t4::policy::ReadPolicy;
 use t4_models::BLOCK_SIZE;
 use t4_models::FileSize;
 use t4_models::ObjectContent;
@@ -178,7 +178,7 @@ impl ReadPolicy for PeerReads {
         #[cfg(feature = "simulation")]
         if matches!(
             event.io(),
-            t4::policy::Io::Get {
+            t4::__internal::policy::Io::Get {
                 path: b"sample",
                 ..
             }
@@ -434,7 +434,7 @@ impl StalledPeerHarness {
             finish: Arc::new(TestGate::default()),
         });
 
-        let configure = |mut builder: t4::RemoteCacheBuilder| {
+        let configure = |mut builder: t4::CacheBuilder<RemoteCache>| {
             #[cfg(feature = "simulation")]
             if merged {
                 builder = builder.with_simulation(&source.sim);
@@ -456,7 +456,7 @@ impl StalledPeerHarness {
                     Duration::from_millis(25)
                 });
             if let Some(cap) = scenario.network_cap_blocks {
-                builder = builder.with_network_rate(cap * BLOCK_SIZE, Duration::from_secs(1));
+                builder = builder.with_network_bytes_in_flight(cap * BLOCK_SIZE);
             }
             match scenario.placement {
                 StallPlacementMode::Clock => builder,
@@ -788,15 +788,15 @@ mod mismatched_bodies {
     use futures_util::StreamExt;
     use futures_util::future::Either;
     use futures_util::future::select;
+    use t4::__internal::policy::BlockKey;
+    use t4::__internal::policy::BlockRead;
+    use t4::__internal::policy::ChunkId;
+    use t4::__internal::policy::DiskHit;
+    use t4::__internal::policy::MemoryVictim;
+    use t4::__internal::policy::PlacementPolicy;
+    use t4::__internal::policy::Tier;
     use t4::ObjectVersion;
-    use t4::policy::BlockKey;
-    use t4::policy::BlockRead;
-    use t4::policy::ChunkId;
-    use t4::policy::DiskHit;
-    use t4::policy::MemoryVictim;
-    use t4::policy::PlacementPolicy;
-    use t4::policy::ReadIntent;
-    use t4::policy::Tier;
+    use t4::ReadIntent;
 
     use super::*;
 

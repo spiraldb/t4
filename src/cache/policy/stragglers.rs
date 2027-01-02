@@ -51,6 +51,7 @@ impl RaceStragglers {
     }
 
     /// Returns the late-race delay for a one-block GET.
+    #[cfg(any(test, feature = "__internal"))]
     pub fn trigger(&self) -> Duration {
         self.trigger_for(BLOCK_SIZE_U64)
     }

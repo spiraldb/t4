@@ -17,10 +17,9 @@
 //! [`Simulation::manual`] or [`Simulation::set_manual_stepping`].
 //! Drive disk progress explicitly with [`Simulation::step`] and [`Simulation::run_until_idle`].
 //!
-//! [`crate::CacheBuilder::with_simulation`] keeps [`crate::policy::FetchRuns`] as the default read
-//! policy.
-//! Tests can pass `.with_read_policy(RaceStragglers::default())` without
-//! [`crate::CacheBuilder::with_sleep`] to drive late GET races on virtual time.
+//! Simulation leaves late GET races off by default.
+//! With `.with_straggler_quantile(Some(0.9))`, the cache uses virtual time for late GET races
+//! unless [`crate::CacheBuilder::with_sleep`] supplies a different timer.
 
 mod driver;
 mod faults;
@@ -1011,7 +1010,7 @@ mod tests {
         use crate::RemoteCache;
         use crate::RemoteResult;
         use crate::RemoteStorage;
-        use crate::policy::RaceStragglers;
+        use crate::cache::policy::RaceStragglers;
         use crate::sim::Simulation;
 
         const BLOCK: u64 = 1 << 20;
@@ -1066,41 +1065,72 @@ mod tests {
 
         #[test]
         fn simulation_supplies_a_timer_without_enabling_late_races() {
-            for (explicit_sleep, explicit_policy) in [(false, false), (true, false), (false, true)]
-            {
-                let sim = Simulation::new(7);
-                let store = MemoryRemote::new(4096);
-                let mut builder = RemoteCache::builder(Arc::<MemoryRemote>::clone(&store))
+            let sim = Simulation::new(7);
+            let store = MemoryRemote::new(4096);
+            let builder = || {
+                RemoteCache::builder(Arc::<MemoryRemote>::clone(&store))
                     .with_memory_capacity(BLOCK)
-                    .with_simulation(&sim);
-                if explicit_sleep {
-                    let clock = sim.clone();
-                    builder = builder.with_sleep(move |delay| clock.sleep(delay));
-                }
-                if explicit_policy {
-                    builder = builder.with_read_policy(RaceStragglers::default());
-                }
+                    .with_simulation(&sim)
+            };
+            let with_sleep = || {
+                let clock = sim.clone();
+                builder().with_sleep(move |delay| clock.sleep(delay))
+            };
+            for (builder, expect_race) in [
+                (builder(), false),
+                (with_sleep(), true),
+                (with_sleep().with_straggler_quantile(None), false),
+                (builder().with_read_policy(RaceStragglers::default()), true),
+            ] {
+                let samples = store.gets() + RaceStragglers::HEARD;
                 let cache = builder.build().unwrap();
                 for i in 0..RaceStragglers::HEARD {
                     let file = cache.open(format!("sample-{i}"), "v1", 4096);
                     pollster::block_on(file.read(0..4096, None)).unwrap();
                 }
-                assert_eq!(store.gets(), RaceStragglers::HEARD);
+                assert_eq!(store.gets(), samples);
 
                 store.stall_next.store(true, Ordering::Relaxed);
                 let file = cache.open("stalled", "v1", 4096);
                 let mut read = std::pin::pin!(file.read(0..4096, None));
                 let mut cx = Context::from_waker(Waker::noop());
                 assert!(read.as_mut().poll(&mut cx).is_pending());
-                assert_eq!(store.gets(), RaceStragglers::HEARD + 1);
+                assert_eq!(store.gets(), samples + 1);
                 sim.advance_time(RaceStragglers::START);
                 let result = read.as_mut().poll(&mut cx);
-                if explicit_sleep || explicit_policy {
-                    assert_eq!(store.gets(), RaceStragglers::HEARD + 2);
+                if expect_race {
+                    assert_eq!(store.gets(), samples + 2);
                     assert!(matches!(result, Poll::Ready(Ok(data)) if data == store.data));
                 } else {
-                    assert_eq!(store.gets(), RaceStragglers::HEARD + 1);
+                    assert_eq!(store.gets(), samples + 1);
                     assert!(result.is_pending());
+                }
+            }
+        }
+
+        #[test]
+        fn simulation_races_only_the_last_two_mib_of_columnar_files() {
+            let sim = Simulation::new(7);
+            let store = MemoryRemote::new(4 << 20);
+            let cache = RemoteCache::builder(store)
+                .with_memory_capacity(BLOCK)
+                .with_simulation(&sim)
+                .with_footer_racing(true)
+                .build()
+                .unwrap();
+
+            for path in ["data.vortex", "data.parquet", "data.bin"] {
+                let file = cache.open(path, "v1", 4 * BLOCK);
+                for offset in [2 * BLOCK - 1, 2 * BLOCK, 4 * BLOCK - 1] {
+                    // The first response can cancel the second GET before the source sees it.
+                    let before = cache.stats().remote_gets();
+                    pollster::block_on(file.read(offset..offset + 1, None)).unwrap();
+                    let footer = path != "data.bin" && offset >= 2 * BLOCK;
+                    assert_eq!(
+                        cache.stats().remote_gets() - before,
+                        if footer { 2 } else { 1 },
+                        "{path} at {offset}"
+                    );
                 }
             }
         }

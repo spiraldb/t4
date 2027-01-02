@@ -4,15 +4,15 @@
 )]
 use std::sync::atomic::AtomicBool;
 
-use t4::policy::BlockKey;
-use t4::policy::BlockRead;
-use t4::policy::BlockWrite;
-use t4::policy::ChunkId;
-use t4::policy::ClockPolicy;
-use t4::policy::DiskHit;
-use t4::policy::MemoryVictim;
-use t4::policy::PlacementPolicy;
-use t4::policy::Tier;
+use t4::__internal::policy::BlockKey;
+use t4::__internal::policy::BlockRead;
+use t4::__internal::policy::BlockWrite;
+use t4::__internal::policy::ChunkId;
+use t4::__internal::policy::ClockPolicy;
+use t4::__internal::policy::DiskHit;
+use t4::__internal::policy::MemoryVictim;
+use t4::__internal::policy::PlacementPolicy;
+use t4::__internal::policy::Tier;
 
 use super::*;
 
@@ -29,7 +29,7 @@ fn manual_simulation_writer_panic_recovers_slot_wakes_waiters_and_fails_shutdown
         .with_memory_capacity(4 * BLOCK)
         .with_disk_file("sim_panic.cache", 2 * BLOCK)
         .with_log_file("sim_panic.log")
-        .with_queue_depth(1)
+        .with_disk_queue_depth(1)
         .with_placement_policy(|sizes| OnAdmitHookPolicy {
             inner: FixedPlacementPolicy::new(sizes, Admit::Disk),
             on_admit_hook: |tier, _, _| {
@@ -344,7 +344,7 @@ impl PanicDstWorkload {
             .with_memory_capacity(32 * BLOCK)
             .with_disk_file("batch.cache", 4 * BLOCK)
             .with_log_file("batch.log")
-            .with_queue_depth(4)
+            .with_disk_queue_depth(4)
             .with_placement_policy(move |sizes| PanickingClockPolicy {
                 clock: ClockPolicy::new(sizes.memory_chunks(), sizes.disk_chunks()),
                 plan: policy_plan,

@@ -180,7 +180,7 @@ fn bounded_builder_rejects_zero_max_tracked_paths_and_checks_defaults_and_debug(
             .unwrap();
         assert_eq!(
             default_store.known_files_capacity(),
-            T4CachingBuilder::DEFAULT_MIN_TRACKED_PATHS
+            PathTable::DEFAULT_MIN_CAPACITY
         );
         assert_eq!(
             default_store
@@ -188,7 +188,7 @@ fn bounded_builder_rejects_zero_max_tracked_paths_and_checks_defaults_and_debug(
                 .local_cache()
                 .unwrap()
                 .tracked_paths_capacity(),
-            T4CachingBuilder::DEFAULT_MIN_TRACKED_PATHS
+            PathTable::DEFAULT_MIN_CAPACITY
         );
         assert_eq!(
             ObjectCache::default_tracked_paths(2, 20_000).get(),

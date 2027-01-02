@@ -45,11 +45,11 @@ use clap::ValueEnum;
 use object_store::ObjectStore;
 use object_store::ObjectStoreExt;
 use object_store::path::Path;
+use t4::__internal::policy::Admit;
+use t4::__internal::policy::FetchRuns;
+use t4::__internal::policy::FixedPlacementPolicy;
 use t4::FileHandle;
 use t4::T4Caching;
-use t4::policy::Admit;
-use t4::policy::FetchRuns;
-use t4::policy::FixedPlacementPolicy;
 use t4_bench::Error;
 #[cfg(test)]
 use t4_bench::host_counters::HostProbe;

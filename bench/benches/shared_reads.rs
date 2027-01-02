@@ -24,11 +24,11 @@ use object_store::ObjectStoreExt;
 use object_store::memory::InMemory;
 use object_store::path::Path;
 use pollster::block_on;
+use t4::__internal::policy::Admit;
+use t4::__internal::policy::FixedPlacementPolicy;
+use t4::CacheBuilder;
 use t4::FileHandle;
 use t4::T4Caching;
-use t4::T4CachingBuilder;
-use t4::policy::Admit;
-use t4::policy::FixedPlacementPolicy;
 use t4_bench::fixture_pool::FixturePool;
 use t4_bench::fixture_pool::RoundLifecycle;
 use t4_bench::sparse_ranges::SparseGap;
@@ -88,7 +88,7 @@ impl BenchCache {
         tempfile::tempdir().unwrap()
     }
 
-    fn build(builder: T4CachingBuilder) -> T4Caching {
+    fn build(builder: CacheBuilder<T4Caching>) -> T4Caching {
         if std::env::var("T4_BENCH_ALLOW_BUFFERED_IO").as_deref() == Ok("1") {
             eprintln!("Buffered I/O is active. Exclude this run from comparisons.");
             return builder.with_direct_io(false).build().unwrap();
@@ -235,7 +235,7 @@ impl WarmDiskFile {
 
     fn prewrite_disk_prefix(cache_file: &FsPath) {
         let mut file = std::fs::File::create(cache_file).unwrap();
-        let zeros = vec![0_u8; t4::PAGE_SIZE + WARM_DISK_BYTES as usize];
+        let zeros = vec![0_u8; t4::__internal::PAGE_SIZE + WARM_DISK_BYTES as usize];
         file.write_all(&zeros).unwrap();
         file.sync_all().unwrap();
     }

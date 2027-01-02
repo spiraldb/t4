@@ -370,7 +370,7 @@ fn stale_writer_resumed_across_reboot_in_queue_waker_does_not_consume_next_boot_
             .with_memory_capacity(4 * BLOCK)
             .with_disk_file("probe.cache", 2 * BLOCK)
             .with_log_file("probe.log")
-            .with_queue_depth(1)
+            .with_disk_queue_depth(1)
             .with_placement_policy(|sizes| FixedPlacementPolicy::new(sizes, Admit::Disk))
             .with_simulation(&sim)
             .build()

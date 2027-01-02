@@ -2,7 +2,7 @@ use super::*;
 use crate::cache::policy::FixedPlacementPolicy;
 use crate::io::test_schedule::TestSchedule;
 
-fn on_disk(inner: &Arc<CountingStore>, dir: &CacheDirectory) -> T4CachingBuilder {
+fn on_disk(inner: &Arc<CountingStore>, dir: &CacheDirectory) -> CacheBuilder<T4Caching> {
     dir.builder(inner)
         .with_placement_policy(|sizes| FixedPlacementPolicy::new(sizes, Admit::Disk))
 }

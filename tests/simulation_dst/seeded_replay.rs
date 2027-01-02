@@ -19,14 +19,15 @@ struct FetchedVersion {
 impl FetchedVersion {
     fn new(handle: &t4::RemoteFile) -> Self {
         Self {
-            version: handle.version().unwrap().to_owned(),
+            version: handle.object_version().as_tag().unwrap().to_owned(),
             size: handle.size(),
             blocks: BTreeSet::new(),
         }
     }
 
     fn matches(&self, handle: &t4::RemoteFile) -> bool {
-        Some(self.version.as_str()) == handle.version() && self.size == handle.size()
+        Some(self.version.as_str()) == handle.object_version().as_tag()
+            && self.size == handle.size()
     }
 
     fn covers(&self, range: &Range<u64>) -> bool {
@@ -80,23 +81,25 @@ impl ReplayStore {
             // A valid read never returns empty bytes in the transcript.
             return Bytes::new();
         }
-        let expected = self
-            .source
-            .expected(handle.path(), handle.version(), resolved.clone());
+        let expected = self.source.expected(
+            handle.path(),
+            handle.object_version().as_tag(),
+            resolved.clone(),
+        );
         if let Some(bytes) = hit {
-            assert!(handle.object_version().is_cached());
-            if handle.version().is_some() {
+            assert_ne!(handle.object_version(), &ObjectVersion::Uncached);
+            if handle.object_version().as_tag().is_some() {
                 assert!(self.fetched_range(handle, &resolved));
             }
             assert_eq!(bytes, expected);
         }
 
         // Untagged reads run alone. They must not change the evidence for tagged blocks.
-        if handle.version().is_none() {
+        if handle.object_version().as_tag().is_none() {
             let before = self.source.gets();
             let bytes = handle.read(range, None).await.unwrap();
             assert_eq!(bytes, expected);
-            if !handle.object_version().is_cached() {
+            if handle.object_version() == &ObjectVersion::Uncached {
                 assert!(self.source.gets() > before);
             }
             return bytes;
@@ -122,7 +125,7 @@ impl ReplayStore {
                 self.source.gets() > before && self.fetched_range(handle, &resolved),
                 "missing GET for {} {:?} size {} {range:?} after retirement",
                 handle.path(),
-                handle.version(),
+                handle.object_version().as_tag(),
                 handle.size(),
             );
         }

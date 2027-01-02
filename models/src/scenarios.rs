@@ -22,6 +22,7 @@ pub enum PolicyChoice {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ReadsChoice {
     Default,
+    Racing { stragglers: bool },
     Scripted(Vec<u8>),
 }
 
@@ -91,7 +92,7 @@ pub struct TierConfig {
 }
 
 impl TierConfig {
-    /// Default write-through staging budget matching `T4CachingBuilder::DEFAULT_WRITE_THROUGH_LIMIT`.
+    /// A 64 MiB budget for scenarios that enable write-through.
     pub const DEFAULT_WRITE_THROUGH_LIMIT: u64 = 64 << 20;
 
     /// Zero, the builder's default, comes most often, so that most reads stay eligible for a pin.
@@ -206,6 +207,12 @@ impl TierConfig {
             (None, FileName::DEFAULT_ACTIVE_COUNT)
         };
         let write = u.arbitrary::<u8>()?;
+        let reads = match reads {
+            ReadsChoice::Default if write & 0x20 != 0 => ReadsChoice::Racing {
+                stragglers: write & 0x10 != 0,
+            },
+            reads => reads,
+        };
         let bypass_below = match policy {
             PolicyChoice::Clock => [0, 0, 8 << 10, 64 << 10][usize::from((write >> 2) % 4)],
             PolicyChoice::Scripted(_) => 0,

@@ -333,27 +333,9 @@ pub struct T4Caching {
     backend: Arc<ObjectBackend>,
 }
 
-/// Configures a [`T4Caching`] instance through [`CacheBuilder`].
-///
-/// ```no_run
-/// # fn example(s3: std::sync::Arc<dyn object_store::ObjectStore>) -> t4::Result<()> {
-/// let store = t4::T4Caching::builder(s3)
-///     .with_memory_capacity(64 << 30)
-///     .with_disk_file("/mnt/nvme0/t4.cache", 3 << 40)
-///     .with_disk_file("/mnt/nvme1/t4.cache", 3 << 40)
-///     .with_log_file("/mnt/nvme0/t4.log")
-///     .build()?;
-/// # Ok(())
-/// # }
-/// ```
-pub type T4CachingBuilder = CacheBuilder<T4Caching>;
-
 impl CacheBuilder<T4Caching> {
-    /// Sets the 64 MiB default aggregate staging budget enabled by [`Self::with_write_through`].
-    pub const DEFAULT_WRITE_THROUGH_LIMIT: u64 = 64 << 20;
-
-    /// Enables best-effort write-through caching with the 64 MiB default staging budget
-    /// ([`Self::DEFAULT_WRITE_THROUGH_LIMIT`]).
+    /// Sets the byte budget for best-effort write-through across this cache and its clones.
+    /// Zero disables write-through by default. A positive budget such as `64 << 20` enables it.
     ///
     /// The cache can admit committed single-part and multipart writes with a strong ETag of at most 1,024 bytes.
     /// All clones share the byte budget and a limit of 16,384 pieces.
@@ -390,19 +372,7 @@ impl CacheBuilder<T4Caching> {
     ///
     /// Write-through populates the local cache or the cache in the shared owner process.
     /// Connected shared clients skip payload staging and queue path retirement on the owner.
-    pub fn with_write_through(self) -> Self {
-        self.with_write_through_limit(Self::DEFAULT_WRITE_THROUGH_LIMIT)
-    }
-
-    /// Sets the shared in-flight write-staging cap in bytes across this [`T4Caching`] instance
-    /// and its clones. Passing `0` disables write-through (the default).
-    ///
-    /// Admission, piece limits, metadata invalidation, and best-effort semantics match
-    /// [`Self::with_write_through`].
-    ///
-    /// Write-through populates the local cache or the cache in the shared owner process.
-    /// Connected shared clients skip payload staging and queue path retirement on the owner.
-    pub fn with_write_through_limit(mut self, max_staged_bytes: u64) -> Self {
+    pub fn with_write_through(mut self, max_staged_bytes: u64) -> Self {
         self.write_through_limit = Some(max_staged_bytes);
         self
     }
@@ -429,7 +399,7 @@ impl fmt::Display for T4Caching {
 }
 
 impl T4Caching {
-    /// Creates a [`T4CachingBuilder`] that wraps `inner`.
+    /// Creates a [`CacheBuilder`] that wraps `inner`.
     ///
     /// The cache treats objects as immutable outside this instance. Writes through this instance
     /// invalidate old data. Conditional responses and reads past EOF can also reveal external
@@ -437,8 +407,20 @@ impl T4Caching {
     /// metadata request.
     ///
     /// Call [`Self::invalidate`] or [`Self::invalidate_all`] after external writes or deletes.
-    pub fn builder(inner: Arc<dyn ObjectStore>) -> T4CachingBuilder {
-        CacheBuilder::new("T4CachingBuilder", |resources| {
+    ///
+    /// ```no_run
+    /// # fn example(s3: std::sync::Arc<dyn object_store::ObjectStore>) -> t4::Result<()> {
+    /// let store = t4::T4Caching::builder(s3)
+    ///     .with_memory_capacity(64 << 30)
+    ///     .with_disk_file("/mnt/nvme0/t4.cache", 3 << 40)
+    ///     .with_disk_file("/mnt/nvme1/t4.cache", 3 << 40)
+    ///     .with_log_file("/mnt/nvme0/t4.log")
+    ///     .build()?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn builder(inner: Arc<dyn ObjectStore>) -> CacheBuilder<Self> {
+        CacheBuilder::new(|resources| {
             let known = Arc::new(KnownFiles::new(
                 resources.known_files_capacity,
                 Arc::downgrade(&resources.cache.cache_store),
@@ -454,7 +436,7 @@ impl T4Caching {
                 }),
             }
         })
-        .with_write_through_limit(0)
+        .with_write_through(0)
     }
 
     /// This method returns a lock-free snapshot of this cache and its clones without I/O or IPC.

@@ -49,24 +49,24 @@ use object_store::PutResult;
 use object_store::memory::InMemory;
 use object_store::path::Path;
 use pollster::block_on;
+use t4::__internal::PAGE_SIZE_U64;
+use t4::__internal::policy::Admit;
+use t4::__internal::policy::BlockKey;
+use t4::__internal::policy::BlockRead;
+use t4::__internal::policy::ChunkId;
+use t4::__internal::policy::ClockPolicy;
+use t4::__internal::policy::DiskHit;
+use t4::__internal::policy::FixedPlacementPolicy;
+use t4::__internal::policy::MemoryVictim;
+use t4::__internal::policy::PlacementPolicy;
+use t4::__internal::policy::Tier;
 use t4::FileHandle;
-use t4::PAGE_SIZE_U64;
 use t4::RemoteByteStream;
 use t4::RemoteCache;
 use t4::RemoteFile;
 use t4::RemoteResult;
 use t4::RemoteStorage;
 use t4::T4Caching;
-use t4::policy::Admit;
-use t4::policy::BlockKey;
-use t4::policy::BlockRead;
-use t4::policy::ChunkId;
-use t4::policy::ClockPolicy;
-use t4::policy::DiskHit;
-use t4::policy::FixedPlacementPolicy;
-use t4::policy::MemoryVictim;
-use t4::policy::PlacementPolicy;
-use t4::policy::Tier;
 use t4_bench::fixture_pool::FixturePool;
 use t4_bench::fixture_pool::RoundLifecycle;
 use t4_bench::request_cost::CountedStore;
@@ -970,7 +970,7 @@ impl T4WriteThroughFixture {
         ));
         let cache = T4Caching::builder(store)
             .with_memory_capacity(POOLED_FIXTURE_CAPACITY_BYTES)
-            .with_write_through()
+            .with_write_through(64 << 20)
             .build()
             .unwrap();
         let fixture = Self {
@@ -1485,7 +1485,7 @@ impl KnownFilesScaleFixture {
         let cache = T4Caching::builder(Arc::clone(&store) as Arc<dyn ObjectStore>)
             .with_memory_capacity(BLOCK_BYTES)
             .with_max_tracked_paths(KNOWN_FILES_TRACKED_CAP)
-            .with_write_through()
+            .with_write_through(64 << 20)
             .with_placement_policy(|sizes| FixedPlacementPolicy::new(sizes, Admit::Discard))
             .build()
             .unwrap();

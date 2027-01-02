@@ -5,19 +5,17 @@
 use std::num::NonZeroU64;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
-use std::time::Duration;
 use std::time::Instant;
 
 use futures_util::future::try_join_all;
 use object_store::ObjectStore;
 use object_store::ObjectStoreExt;
 use object_store::path::Path;
+use t4::__internal::policy::Admit;
+use t4::__internal::policy::FixedPlacementPolicy;
+use t4::__internal::policy::RaceStragglers;
+use t4::ReadIntent;
 use t4::T4Caching;
-use t4::policy::Admit;
-use t4::policy::FetchRuns;
-use t4::policy::FixedPlacementPolicy;
-use t4::policy::RaceStragglers;
-use t4::policy::ReadIntent;
 use t4_bench::Error;
 use t4_bench::request_cost::CountedStore;
 use t4_bench::request_cost::RequestCounter;
@@ -192,8 +190,7 @@ impl WorkloadRunner<'_> {
             .with_memory_capacity(cap)
             .with_disk_file(&scoped.files()[0], cap)
             .with_direct_io(self.config.direct_io)
-            .with_read_policy(FetchRuns::default())
-            .with_network_rate(MERGE_CAP_BYTES, Duration::from_secs(1))
+            .with_network_bytes_in_flight(MERGE_CAP_BYTES)
             .with_waiting_gets_merged(MERGE_CAP_BYTES)
             .build()?;
         let handle = cache.open_listed(self.objects.head(path).await?);
@@ -206,7 +203,7 @@ impl WorkloadRunner<'_> {
         let groups = usize::try_from(distinct)? / per_reader;
         let per_group = (readers / groups).max(1);
         let total_ops = (readers * per_reader) as u64;
-        // `with_network_rate(MERGE_CAP_BYTES, 1 s)` caps in-flight bytes at 4 blocks, so blocks
+        // `with_network_bytes_in_flight(MERGE_CAP_BYTES)` caps in-flight bytes at 4 blocks, so blocks
         // 0..4 dispatch unmerged during the initial poll pass; `GetQueue`'s FCFS `admit` then
         // holds each remaining 4-block group until in-flight drains to zero.
         let in_flight_blocks = (MERGE_CAP_BYTES / BLOCK_BYTES).min(distinct);
@@ -339,7 +336,7 @@ impl WorkloadRunner<'_> {
             .with_disk_file(&scoped.files()[0], self.config.helper_disk_mib << 20)
             .with_direct_io(self.config.direct_io)
             .with_placement_policy(|sizes| FixedPlacementPolicy::new(sizes, Admit::Discard))
-            .with_read_policy(RaceStragglers::at(0.90))
+            .with_straggler_quantile(Some(0.9))
             .with_sleep(|after| Box::pin(tokio::time::sleep(after)))
             .build()?;
         let handle = Arc::new(cache.open_listed(self.objects.head(path).await?));
@@ -411,7 +408,7 @@ mod tests {
         let cache = T4Caching::builder(Arc::new(counted) as Arc<dyn ObjectStore>)
             .with_memory_capacity(8 << 20)
             .with_placement_policy(|sizes| FixedPlacementPolicy::new(sizes, Admit::Discard))
-            .with_read_policy(RaceStragglers::at(0.90))
+            .with_straggler_quantile(Some(0.9))
             .with_sleep(|_| Box::pin(std::future::pending()))
             .build()
             .unwrap();

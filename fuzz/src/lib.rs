@@ -29,9 +29,9 @@ use t4::__fuzz::FuzzedLogRecords;
 use t4::__fuzz::FuzzedSession;
 #[cfg(t4_simulated)]
 use t4::__fuzz::SharedScenario;
+use t4::__internal::policy::ChunkId;
+use t4::__internal::policy::Tier;
 use t4::T4Caching;
-use t4::policy::ChunkId;
-use t4::policy::Tier;
 use t4_models::Scenario;
 
 struct FuzzInspector;
