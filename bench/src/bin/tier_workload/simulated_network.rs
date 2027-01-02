@@ -6,6 +6,7 @@ use std::num::NonZeroU64;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::time::Duration;
+use std::time::Instant;
 
 use futures_util::future::try_join_all;
 use object_store::ObjectStore;
@@ -23,11 +24,13 @@ use t4_bench::request_cost::RequestCounter;
 use t4_bench::request_cost::RequestCounts;
 use t4_bench::simulated_store::NetworkModel;
 use t4_bench::simulated_store::SimulatedStore;
+use t4_bench::sparse_ranges::SparseGap;
 
 use super::BLOCK_BYTES;
 use super::CaseResult;
 use super::MeasurementWindow;
 use super::ScopedCacheFiles;
+use super::WorkloadConfig;
 use super::WorkloadRunner;
 use super::read_batch::ReadBatch;
 
@@ -79,6 +82,80 @@ impl WorkloadRunner<'_> {
             .into());
         }
         Ok(())
+    }
+
+    pub(super) fn sparse_paths(config: &WorkloadConfig) -> impl Iterator<Item = Path> {
+        let requests = if config.smoke { 2 } else { 32 };
+        (0..requests).map(|i| Path::from(format!("network/sparse-{i}.vortex")))
+    }
+
+    pub(super) async fn run_sparse_ranges(&self, gap: SparseGap) -> Result<CaseResult, Error> {
+        let name = match gap {
+            SparseGap::Bridge => "net_get_ranges_bridge",
+            SparseGap::Split => "net_get_ranges_split",
+        };
+        let counter = Arc::new(RequestCounter::default());
+        let counted = CountedStore::new(
+            Arc::clone(&self.objects) as Arc<dyn ObjectStore>,
+            Arc::clone(&counter),
+        );
+        let store = SimulatedStore::new(
+            Arc::new(counted),
+            NetworkModel::new(
+                self.config.net_coalesce_first_byte,
+                2_000_000_000,
+                4_000_000_000,
+            ),
+        );
+        // A single page bypasses the cache. A bridge can turn eight pages into a bulk GET.
+        let cache = T4Caching::builder(Arc::new(store))
+            .with_memory_capacity(2 * SparseGap::SPAN_BYTES)
+            .with_bypass_below(64 << 10)
+            .build()?;
+        let paths: Vec<_> = Self::sparse_paths(self.config).collect();
+        for path in &paths {
+            cache.head(path).await?;
+        }
+        let ranges = gap.ranges(0);
+        let ops = paths.len() as u64;
+        let mut latencies = Vec::with_capacity(paths.len());
+        let window = MeasurementWindow::start(&counter, &[])?;
+        for path in &paths {
+            let start = Instant::now();
+            let pages = cache.get_ranges(path, &ranges).await?;
+            latencies.push(u64::try_from(start.elapsed().as_nanos())?);
+            if pages.len() != ranges.len()
+                || !pages.iter().zip(&ranges).all(|(page, range)| {
+                    self.objects.matches_range(path, range.clone(), page, true)
+                })
+            {
+                return Err(format!("{name} returned incorrect pages for {path}").into());
+            }
+        }
+        let (elapsed, counts, cpu) = window.finish();
+        let asked = ops * SparseGap::ASKED_BYTES;
+        // Wave 18.4 will change Bridge when get_ranges stops bridging gaps.
+        // Today two 4 MiB GETs cover the span. Split bypasses the cache for each page.
+        let (gets, fetched) = match gap {
+            SparseGap::Bridge => (ops * 2, ops * SparseGap::SPAN_BYTES),
+            SparseGap::Split => (ops * SparseGap::PAGES as u64, asked),
+        };
+        if counts.gets() != gets || counts.get_bytes() != fetched {
+            return Err(format!(
+                "{name} expected {gets} GETs and {fetched} bytes for {asked} requested bytes. Got {} GETs and {} bytes.",
+                counts.gets(), counts.get_bytes()
+            ).into());
+        }
+        Ok(CaseResult::from_latencies(
+            name,
+            ops,
+            asked,
+            counts.get_bytes(),
+            counts.gets(),
+            elapsed,
+            latencies,
+            cpu,
+        ))
     }
 
     pub(super) async fn run_simulated_network(&self) -> Result<Vec<CaseResult>, Error> {

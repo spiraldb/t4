@@ -72,6 +72,7 @@ use t4_bench::fixture_pool::FixturePool;
 use t4_bench::fixture_pool::RoundLifecycle;
 use t4_bench::request_cost::CountedStore;
 use t4_bench::request_cost::RequestCounter;
+use t4_bench::sparse_ranges::SparseGap;
 use t4_bench::synthetic_objects::SyntheticObjects;
 
 #[cfg(feature = "mimalloc")]
@@ -153,7 +154,7 @@ impl WarmFixture {
             .build()
             .unwrap();
         let hot = cache.open_listed(hot_meta);
-        block_on(hot.read(0..FILE_BYTES, None)).unwrap();
+        block_on(hot.read(0..data.len() as u64, None)).unwrap();
         // Remove the hot file from the backing store so any unexpected cache miss fails.
         block_on(store.delete(&hot_path)).unwrap();
         let cold = cache.open_listed(cold_meta);
@@ -1388,6 +1389,55 @@ fn clock_evict(bencher: Bencher, density: &str) {
                 (VICTIMS as u32 - 1) * stride
             );
             victims
+        });
+}
+
+#[divan::bench(
+    args = SparseGap::BOTH,
+    sample_count = COPY_POOL_SAMPLE_COUNT,
+    sample_size = SINGLE_BLOCK_SAMPLE_SIZE,
+)]
+fn object_store_get_ranges_sparse_warm(bencher: Bencher, gap: SparseGap) {
+    let payload = WarmFixture::pattern_bytes(SparseGap::SPAN_BYTES);
+    let ranges = gap.ranges(0);
+    let read = |fixture: &WarmFixture| {
+        block_on(fixture.cache.get_ranges(&fixture.hot_path, &ranges)).unwrap()
+    };
+    let pool = FixturePool::pooled(COPY_POOL_FIXTURES, || {
+        let fixture =
+            WarmFixture::with_capacity_and_payload(POOLED_FIXTURE_CAPACITY_BYTES, &payload);
+        gap.check_pages(&payload, &read(&fixture));
+        fixture
+    });
+    bencher
+        .with_inputs(|| pool.acquire())
+        .bench_local_refs(|lease| {
+            divan::black_box(read(lease.fixture()));
+        });
+}
+
+// A fresh path per request keeps every block cold. The HEAD stays outside the timer.
+#[divan::bench(args = SparseGap::BOTH, sample_count = 32, sample_size = 1)]
+fn object_store_get_ranges_sparse_cold(bencher: Bencher, gap: SparseGap) {
+    let store = Arc::new(FastIndexedStore::new(SparseGap::SPAN_BYTES));
+    let cache = T4Caching::builder(Arc::clone(&store) as Arc<dyn ObjectStore>)
+        .with_memory_capacity(POOLED_FIXTURE_CAPACITY_BYTES)
+        .build()
+        .unwrap();
+    let ranges = gap.ranges(0);
+    let read = |path: &Path| block_on(cache.get_ranges(path, &ranges)).unwrap();
+    gap.check_pages(&store.payload, &read(&Path::from("check")));
+    let next = Cell::new(0);
+    bencher
+        .with_inputs(|| {
+            let index = next.get();
+            next.set(index + 1);
+            let path = Path::from(format!("cold-{index}"));
+            block_on(cache.head(&path)).unwrap();
+            path
+        })
+        .bench_local_refs(|path| {
+            divan::black_box(read(path));
         });
 }
 

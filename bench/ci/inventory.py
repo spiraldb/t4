@@ -94,6 +94,10 @@ DEFAULT_MIN_ABS_DELTA_S_PER_GB = 0.003
 TOKIO_TIMER_MIN_ABS_DELTA_NS: dict[str, float] = {
     "workloads/net_straggler_raced/p50_ns": 500_000.0,
     "workloads/net_straggler_raced/p99_ns": 1_200_000.0,
+    # Tokio rounds the simulated 4 ms RTT plus transfer time to timer-wheel ticks.
+    # The observed p50 spread was 0.45 ms for split pages and 1.43 ms for two 4 MiB bridge GETs.
+    "workloads/net_get_ranges_split/p50_ns": 600_000.0,
+    "workloads/net_get_ranges_bridge/p50_ns": 1_600_000.0,
 }
 
 SINGLE_MOUNT_STRIPE_COUNT = 3
@@ -178,12 +182,41 @@ SCHEMA_V6_ADDED_IDS = frozenset(
     }
 )
 
+SCHEMA_V7_CACHE_PATHS = frozenset(
+    f"micro/cache_paths/object_store_get_ranges_sparse_{tier}/{gap}"
+    for tier in ("warm", "cold")
+    for gap in ("Bridge", "Split")
+)
+SCHEMA_V7_SHARED_READS = frozenset(f"micro/shared_reads/client_get_ranges_hot/{gap}" for gap in ("bridge", "split"))
+SCHEMA_V7_WORKLOADS = frozenset(
+    f"workloads/net_get_ranges_{gap}/{metric}" for gap in ("bridge", "split") for metric in ("p50_ns", "p99_ns")
+)
+
+
+def nvme_caches(include_competitors: bool) -> tuple[str, ...]:
+    return ("t4", "t4-striped", "foyer-tuned", "kismet") if include_competitors else ("t4", "t4-striped")
+
+
+def sparse_nvme_ids(caches: tuple[str, ...]) -> frozenset[str]:
+    return frozenset(
+        f"nvme/cold_reads/{cache}-ranges-{gap}/{metric}"
+        for cache in caches
+        for gap in ("bridge", "split")
+        for metric in ("p50_ns", "p99_us", "cpu_s_per_gb")
+    )
+
+
+SCHEMA_V7_ADDED_IDS = (
+    SCHEMA_V7_CACHE_PATHS | SCHEMA_V7_SHARED_READS | SCHEMA_V7_WORKLOADS | sparse_nvme_ids(nvme_caches(True))
+)
+
 SCHEMA_ADDED_BY_VERSION: dict[int, frozenset[str]] = {
     2: SCHEMA_V2_ADDED_IDS,
     3: SCHEMA_V3_ADDED_IDS,
     4: SCHEMA_V4_ADDED_IDS,
     5: SCHEMA_V5_ADDED_IDS,
     6: SCHEMA_V6_ADDED_IDS,
+    7: SCHEMA_V7_ADDED_IDS,
 }
 WORKLOAD_SCHEMA_VERSION = max(SCHEMA_ADDED_BY_VERSION)
 
@@ -191,6 +224,7 @@ EXPECTED_MICRO_IDS_BY_BENCH: dict[str, frozenset[str]] = {
     "cache_paths": SCHEMA_V4_ADDED_IDS
     | SCHEMA_V5_CACHE_PATHS
     | SCHEMA_V6_ADDED_IDS
+    | SCHEMA_V7_CACHE_PATHS
     | frozenset(
         f"micro/cache_paths/{suffix}"
         for suffix in (
@@ -242,6 +276,7 @@ EXPECTED_MICRO_IDS_BY_BENCH: dict[str, frozenset[str]] = {
         )
     ),
     "shared_reads": SCHEMA_V5_SHARED_READS
+    | SCHEMA_V7_SHARED_READS
     | frozenset(
         f"micro/shared_reads/{name}/{size}"
         for name in (
@@ -255,19 +290,23 @@ EXPECTED_MICRO_IDS_BY_BENCH: dict[str, frozenset[str]] = {
     ),
 }
 
-EXPECTED_WORKLOAD_IDS: frozenset[str] = SCHEMA_V5_WORKLOADS | frozenset(
-    {
-        "workloads/spillover_scan_pass1_cold/gb_per_s",
-        "workloads/spillover_scan_pass2_warm/gb_per_s",
-        "workloads/cold_point_4k_bypass/p50_ns",
-        "workloads/cold_point_4k_widen/p50_ns",
-        "workloads/cold_tail_default_4k/p50_ns",
-        "workloads/net_coalesce_and_merge/gb_per_s",
-        "workloads/net_straggler_raced/p50_ns",
-        "workloads/net_straggler_raced/p99_ns",
-        "workloads/compaction_lazy_path_churn/gb_per_s",
-        "workloads/compaction_lazy_path_churn/durable_gb_per_s",
-    }
+EXPECTED_WORKLOAD_IDS: frozenset[str] = (
+    SCHEMA_V5_WORKLOADS
+    | SCHEMA_V7_WORKLOADS
+    | frozenset(
+        {
+            "workloads/spillover_scan_pass1_cold/gb_per_s",
+            "workloads/spillover_scan_pass2_warm/gb_per_s",
+            "workloads/cold_point_4k_bypass/p50_ns",
+            "workloads/cold_point_4k_widen/p50_ns",
+            "workloads/cold_tail_default_4k/p50_ns",
+            "workloads/net_coalesce_and_merge/gb_per_s",
+            "workloads/net_straggler_raced/p50_ns",
+            "workloads/net_straggler_raced/p99_ns",
+            "workloads/compaction_lazy_path_churn/gb_per_s",
+            "workloads/compaction_lazy_path_churn/durable_gb_per_s",
+        }
+    )
 )
 
 
@@ -295,8 +334,9 @@ def make_record(
 
 
 def expected_nvme_ids(*, smoke: bool, include_competitors: bool) -> frozenset[str]:
-    caches = ["t4", "t4-striped"] + (["foyer-tuned", "kismet"] if include_competitors else [])
+    caches = nvme_caches(include_competitors)
     ids = {f"nvme/cold_reads/{tag}/{m}" for tag in caches for m in ("throughput", "p99_us")}
+    ids |= sparse_nvme_ids(caches)
     ids |= {f"nvme/cold_reads/{tag}/cpu_s_per_gb" for tag in ("t4", "t4-striped")}
     ids |= {f"nvme/cold_reads/{tag}/{m}" for tag in ("t4-qd1-4k", "t4-qd1-1m") for m in ("p50_ns", "p99_us")}
     restarts = ("smoke-4m", "smoke-churn") if smoke else ("64m-files", "1m-files", "64m-churn")
@@ -366,6 +406,9 @@ def validate_suite_completeness(
             if smoke:
                 if not any(rec_id.startswith(prefix) for rec_id in present_ids):
                     missing_ids.add(f"{prefix}*")
+                # Legacy smoke binaries can lack both --list and the sparse cases.
+                if not allow_missing:
+                    missing_ids.update((bench_ids & SCHEMA_V7_ADDED_IDS) - exempt_ids - present_ids)
             else:
                 missing_ids.update((bench_ids - exempt_ids) - present_ids)
     if "workloads" in expected_suites:
@@ -392,8 +435,9 @@ def is_informational_record(rec: dict[str, Any]) -> bool:
         return False
     metric = rec.get("metric")
     key = metric if isinstance(metric, str) and metric else str(rec_id or "").rsplit("/", 1)[-1]
-    if key == "cpu_s_per_gb" and str(rec_id).startswith("nvme/cold_reads/t4-qd1-"):
-        return True
+    # At QD=1 the sparse pass requests only 1 MiB. CPU time per GB varies too much to gate.
+    if key == "cpu_s_per_gb" and isinstance(rec_id, str) and rec_id.startswith("nvme/cold_reads/"):
+        return rec_id.startswith("nvme/cold_reads/t4-qd1-") or "-ranges-" in rec_id
     return key in INFORMATIONAL_METRICS
 
 
@@ -420,6 +464,7 @@ class ColdReadCase:
     striped: bool = False
     read_bytes: int | None = None
     latency_primary: bool = False
+    sparse_gap: str | None = None
 
 
 def build_cold_read_cases(*, smoke: bool, include_competitors: bool) -> list[ColdReadCase]:
@@ -432,4 +477,20 @@ def build_cold_read_cases(*, smoke: bool, include_competitors: bool) -> list[Col
         ColdReadCase("t4", "t4-qd1-4k", qd1_blocks, 1, passes, read_bytes=4096, latency_primary=True),
         ColdReadCase("t4", "t4-qd1-1m", qd1_blocks, 1, passes, read_bytes=1_048_576, latency_primary=True),
     ]
+    # Each group visits eight distinct blocks once, even on a hybrid cache with a RAM tier.
+    for cache in nvme_caches(include_competitors):
+        for gap in ("bridge", "split"):
+            cases.append(
+                ColdReadCase(
+                    "t4" if cache == "t4-striped" else cache,
+                    f"{cache}-ranges-{gap}",
+                    blocks=8 if smoke else 256,
+                    in_flight=1,
+                    passes=1,
+                    striped=cache == "t4-striped",
+                    read_bytes=4096,
+                    latency_primary=True,
+                    sparse_gap=gap,
+                )
+            )
     return cases

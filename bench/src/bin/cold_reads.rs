@@ -34,6 +34,7 @@ use t4_bench::host_counters::PageCache;
 use t4_bench::host_counters::ProcessCpuClock;
 use t4_bench::request_cost::CountedStore;
 use t4_bench::request_cost::RequestCounter;
+use t4_bench::sparse_ranges::SparseGap;
 
 #[cfg(feature = "mimalloc")]
 #[global_allocator]
@@ -51,8 +52,18 @@ struct Args {
     #[arg(long, default_value_t = 128 << 10)]
     blocks: u64,
     /// Bytes read per block during each timed pass (`1..=1048576`; 4096 for QD=1 point reads).
-    #[arg(long, default_value_t = Blocks::SIZE)]
+    #[arg(
+        long,
+        default_value_t = Blocks::SIZE,
+        default_value_if("sparse_gap", clap::builder::ArgPredicate::IsPresent, "4096")
+    )]
     read_bytes: u64,
+    /// Read eight 4 KiB pages per request. The gap is 1 MiB minus (bridge) or plus (split) 4 KiB.
+    #[arg(long, value_enum)]
+    sparse_gap: Option<SparseGap>,
+    /// Use eight blocks and one pass at queue depth one. Keep the page cache.
+    #[arg(long)]
+    smoke: bool,
     /// Reads in flight at once (1 for QD=1 disk latency, 128 for saturated throughput).
     #[arg(long, default_value_t = 128)]
     in_flight: usize,
@@ -207,6 +218,7 @@ struct PassReport {
     elapsed: Duration,
     cpu_elapsed: Duration,
     read_bytes: u64,
+    sparse_gap: Option<SparseGap>,
     bytes: u64,
     moved: Option<HostCounters>,
     requests: Option<DriveSample>,
@@ -220,7 +232,7 @@ struct PassReport {
 impl PassReport {
     const CSV_COLUMNS: &str = "variant,cache,pass,blocks,in_flight,io_depth,seconds,gb_per_s,source_gets,misses,wrong,\
                                p50_us,p99_us,max_us,over_10ms,over_100ms,drive_requests,mean_request_kib,mean_in_flight";
-    const EXTRA_CSV_COLUMNS: &str = "read_bytes,p50_ns,mean_ns,cpu_seconds";
+    const EXTRA_CSV_COLUMNS: &str = "read_bytes,p50_ns,mean_ns,cpu_seconds,sparse_gap";
 
     fn percentile_ns(&self, fraction: f64) -> u64 {
         let last = self.latencies_ns.len().saturating_sub(1);
@@ -282,13 +294,18 @@ impl PassReport {
             ),
             _ => (String::new(), String::new(), String::new()),
         };
+        let (gap, pages) = match self.sparse_gap {
+            Some(SparseGap::Bridge) => ("bridge", SparseGap::PAGES),
+            Some(SparseGap::Split) => ("split", SparseGap::PAGES),
+            None => ("", 1),
+        };
         let p50_ns = self.percentile_ns(0.5);
         let p99_ns = self.percentile_ns(0.99);
         let max_ns = self.percentile_ns(1.0);
         format!(
-            "{variant},{cache:?},{},{},{in_flight},{io_depth},{:.6},{:.4},{},{},{},{:.3},{:.3},{:.3},{},{},{requests},{mean_kib},{drive_in_flight},{},{},{p50_ns},{:.1},{:.6}",
+            "{variant},{cache:?},{},{},{in_flight},{io_depth},{:.6},{:.4},{},{},{},{:.3},{:.3},{:.3},{},{},{requests},{mean_kib},{drive_in_flight},{},{},{p50_ns},{:.1},{:.6},{gap}",
             self.pass,
-            self.latencies_ns.len(),
+            self.latencies_ns.len() * pages,
             self.elapsed.as_secs_f64(),
             self.gb_per_second(),
             self.source_gets,
@@ -366,26 +383,80 @@ impl ColdReads {
         Ok(start.elapsed())
     }
 
-    /// Keep the actual results for verification, with at most 1 GiB of block data per batch.
-    /// Both clocks stop before the checks and buffer release.
-    async fn pass(&self, pass: u64, order: &[u64]) -> Result<PassReport, Error> {
+    async fn pass(
+        &self,
+        pass: u64,
+        order: &[u64],
+        gap: Option<SparseGap>,
+    ) -> Result<PassReport, Error> {
         let read_bytes = self.read_bytes;
+        if let Some(gap) = gap {
+            let store = self.cache.open_sparse_store(&self.blocks).await?;
+            self.measure_pass(
+                pass,
+                order,
+                Some(gap),
+                move |_, blocks, group| {
+                    let store = Arc::clone(&store);
+                    async move {
+                        let ranges = gap.ranges(group);
+                        let start = Instant::now();
+                        let pages = store.get_ranges(blocks.path(), &ranges).await?;
+                        Ok((group, Self::nanos(start.elapsed()), Some(pages)))
+                    }
+                },
+                |group, pages| self.blocks.matches_pages(&gap.ranges(group), pages),
+            )
+            .await
+        } else {
+            self.measure_pass(
+                pass,
+                order,
+                None,
+                move |cache, _, index| async move {
+                    let start = Instant::now();
+                    let read = cache.read_sized(index, read_bytes).await?;
+                    Ok((index, Self::nanos(start.elapsed()), read))
+                },
+                |index, bytes| self.blocks.matches(index, read_bytes, bytes),
+            )
+            .await
+        }
+    }
+
+    /// A slice can retain a whole block. Keep at most 1 GiB of results per batch.
+    /// Both clocks stop before the checks and buffer release.
+    async fn measure_pass<F, Fut, R>(
+        &self,
+        pass: u64,
+        order: &[u64],
+        sparse_gap: Option<SparseGap>,
+        read: F,
+        matches: impl Fn(u64, &R) -> bool,
+    ) -> Result<PassReport, Error>
+    where
+        F: Fn(Arc<DiskCache>, Arc<Blocks>, u64) -> Fut + Clone + Send + 'static,
+        Fut: Future<Output = Result<(u64, u64, Option<R>), Error>> + Send,
+        R: Send + 'static,
+    {
+        let pages = if sparse_gap.is_some() {
+            SparseGap::PAGES
+        } else {
+            1
+        };
         let mut report = PassReport {
             pass,
-            read_bytes,
+            read_bytes: self.read_bytes,
+            sparse_gap,
             latencies_ns: Vec::with_capacity(order.len()),
             ..PassReport::default()
         };
-        for batch in order.chunks(1024) {
+        for batch in order.chunks(1024 / pages) {
             let indices = Arc::new(batch.to_vec());
             let cpu_before = ProcessCpuClock::sample();
             let start = Instant::now();
             let results = self
-                .each_block(indices, self.in_flight, move |cache, _, index| async move {
-                    let start = Instant::now();
-                    let read = cache.read_sized(index, read_bytes).await?;
-                    Ok((index, Self::nanos(start.elapsed()), read))
-                })
+                .each_block(indices, self.in_flight, read.clone())
                 .await?;
             report.elapsed += start.elapsed();
             report.cpu_elapsed += ProcessCpuClock::sample().saturating_sub(cpu_before);
@@ -393,8 +464,8 @@ impl ColdReads {
             for (index, latency, read) in results {
                 report.latencies_ns.push(latency);
                 if let Some(bytes) = read {
-                    report.bytes += read_bytes;
-                    report.wrong += u64::from(!self.blocks.matches(index, read_bytes, &bytes));
+                    report.bytes += self.read_bytes * pages as u64;
+                    report.wrong += u64::from(!matches(index, &bytes));
                 } else {
                     report.misses += 1;
                 }
@@ -451,7 +522,21 @@ impl ColdReads {
     reason = "The benchmark reports the selected configuration."
 )]
 async fn main() -> Result<(), Error> {
-    let args = Args::parse();
+    let mut args = Args::parse();
+    if args.smoke {
+        args.blocks = SparseGap::PAGES as u64;
+        args.passes = 1;
+        args.in_flight = 1;
+        args.keep_page_cache = true;
+    }
+    if args.sparse_gap.is_some() {
+        if args.blocks == 0 || !args.blocks.is_multiple_of(SparseGap::PAGES as u64) {
+            return Err("--sparse-gap requires a positive multiple of eight blocks".into());
+        }
+        if args.read_bytes != SparseGap::PAGE_BYTES {
+            return Err("--sparse-gap requires 4096 bytes per block".into());
+        }
+    }
     if args.read_bytes == 0 || args.read_bytes > Blocks::SIZE {
         return Err(format!(
             "--read-bytes must be in 1..={}, got {}",
@@ -508,10 +593,15 @@ async fn main() -> Result<(), Error> {
         if !args.keep_page_cache && !reads.cache.reads_memory() {
             PageCache::drop_all()?;
         }
-        let order = ReadOrder::shuffled(args.blocks, args.seed.wrapping_add(pass));
+        let requests = if args.sparse_gap.is_some() {
+            args.blocks / SparseGap::PAGES as u64
+        } else {
+            args.blocks
+        };
+        let order = ReadOrder::shuffled(requests, args.seed.wrapping_add(pass));
         let counters_before = probe.sample();
         let requests_before = drive_requests.sample();
-        let mut report = reads.pass(pass, &order).await?;
+        let mut report = reads.pass(pass, &order, args.sparse_gap).await?;
         report.requests = drive_requests
             .sample()
             .zip(requests_before)

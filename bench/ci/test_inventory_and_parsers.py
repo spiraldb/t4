@@ -23,6 +23,7 @@ import binaries
 import compare
 import inventory
 import parsers
+import reports
 import workflow_policy
 from test_support import (
     CI_DIR,
@@ -141,6 +142,101 @@ print("╰─ {marker}")
                     with self.assertRaisesRegex(ValueError, "clock_evict"):
                         compare.compare_payloads(head, base)
 
+    def test_sparse_schema_for_smoke_full_and_paired_bases(self) -> None:
+        for smoke in (False, True):
+            for competitors in (False, True):
+                with self.subTest(smoke=smoke, competitors=competitors):
+                    flags = dict(smoke=smoke, include_competitors=competitors)
+                    current = make_full_v2_records(**flags)
+                    added = {
+                        r["id"]
+                        for r in current
+                        if "ranges" in r["id"] and r["id"] != "micro/cache_paths/object_store_get_ranges_warm"
+                    }
+                    self.assertEqual(len(added), 34 if competitors else 22)
+                    if competitors:
+                        self.assertEqual(added, inventory.SCHEMA_ADDED_BY_VERSION[7])
+                    previous = [r for r in current if r["id"] not in added]
+                    base = make_results_payload("base", previous, suite="all", workload_schema_version=6, **flags)
+                    head = make_results_payload("head", current, suite="all", **flags)
+                    summary, _ = compare.compare_payloads(base, head, paired_base_payload=base)
+                    self.assertEqual(summary["missing"], 0)
+                    self.assertEqual(summary["new"], len(added))
+                    for rec_id in added:
+                        with self.assertRaisesRegex(ValueError, rec_id):
+                            inventory.validate_suite_completeness(
+                                head["system"], [r for r in current if r["id"] != rec_id], "head"
+                            )
+
+    def test_sparse_binary_markers_distinguish_schema_six_from_seven(self) -> None:
+        for name, old, marker in (
+            (
+                "bench-cache_paths",
+                "├─ known_files_lookup_64k full_pool_try_read_memory_hit known_files_open_64k clock_evict",
+                "object_store_get_ranges_sparse_warm",
+            ),
+            ("bench-shared_reads", "├─ client_reads_warm_disk client_reads_cold_staged", "client_get_ranges_hot"),
+            ("cold_reads", "Usage: cold_reads --read-bytes", "--sparse-gap"),
+            ("tier_workload", "Usage: tier_workload clock-hot-scan", "sparse-ranges"),
+        ):
+            for version, output in ((6, old), (7, f"{old} {marker}")):
+                with self.subTest(name=name, version=version), tempfile.TemporaryDirectory() as tmp:
+                    write_executable(Path(tmp) / name, f"#!{sys.executable}\nprint({output!r})\n")
+                    self.assertEqual(binaries.detect_target_schema_version(Path(tmp), []), version)
+
+    def test_sparse_requests_validate_geometry_and_source_counts(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "tier.json"
+            for smoke, ops in ((True, 2), (False, 32)):
+                for gap, gets, fetched in (("bridge", 2, 8_388_608), ("split", 8, 32_768)):
+                    case = f"net_get_ranges_{gap}"
+                    row = wl_row(
+                        case, ops=ops, asked_bytes=ops * 32_768, source_gets=ops * gets, fetched_bytes=ops * fetched
+                    )
+                    path.write_text(json.dumps([row]))
+                    records = parsers.parse_tier_workload_json(path, smoke=smoke)
+                    self.assertEqual(
+                        {r["id"] for r in records}, {f"workloads/{case}/{m}" for m in ("p50_ns", "p99_ns")}
+                    )
+                    self.assertEqual(records[0]["details"]["fetched_bytes"], row["fetched_bytes"])
+                    system = make_results_payload("test", records)["system"]
+                    summary = reports.render_summary_markdown(system, records, 1.0)
+                    self.assertIn(f"fetched/asked {fetched // 32_768}×", summary)
+                    for key in ("ops", "asked_bytes", "source_gets", "fetched_bytes"):
+                        for delta in (-1, 1):
+                            path.write_text(json.dumps([row | {key: row[key] + delta}]))
+                            with self.assertRaisesRegex(ValueError, case):
+                                parsers.parse_tier_workload_json(path, smoke=smoke)
+
+    def test_sparse_nvme_cases_use_request_latency_and_logical_bytes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "cold.csv"
+            for smoke in (True, False):
+                cases = inventory.build_cold_read_cases(smoke=smoke, include_competitors=True)
+                sparse = [case for case in cases if case.sparse_gap]
+                self.assertEqual(len(sparse), 8)
+                parsed = set()
+                for case in sparse:
+                    self.assertEqual(case.striped, case.label.startswith("t4-striped-"))
+                    self.assertEqual((case.blocks, case.in_flight, case.passes), (8 if smoke else 256, 1, 1))
+                    csv = (
+                        "cache,pass,blocks,in_flight,seconds,gb_per_s,p50_us,p99_us,max_us,"
+                        "misses,wrong,source_gets,read_bytes,cpu_seconds,sparse_gap\n"
+                        f"{case.cache_kind},0,{case.blocks},1,0.5,0.1,65,250,400,0,0,0,4096,0.05,"
+                    )
+                    path.write_text(csv + f"{case.sparse_gap}\n")
+                    rows = parsers.parse_cold_reads_csv(path, case)
+                    parsed.update(r["id"] for r in rows)
+                    by_metric = {r["metric"]: r for r in rows}
+                    self.assertEqual(by_metric["p50_ns"]["details"]["ranges_per_request"], 8)
+                    self.assertTrue(inventory.is_informational_record(by_metric["cpu_s_per_gb"]))
+                    self.assertFalse(inventory.is_informational_record(by_metric["p50_ns"]))
+                    self.assertAlmostEqual(by_metric["cpu_s_per_gb"]["value"], 0.05e9 / (case.blocks * 4096), places=5)
+                    path.write_text(csv + "\n")
+                    with self.assertRaisesRegex(RuntimeError, "sparse_gap"):
+                        parsers.parse_cold_reads_csv(path, case)
+                self.assertEqual(parsed, {rid for rid in inventory.SCHEMA_V7_ADDED_IDS if rid.startswith("nvme/")})
+
     def test_clock_scan_rejects_source_fetches(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "tier.json"
@@ -160,7 +256,7 @@ print("╰─ {marker}")
                         parsers.parse_tier_workload_json(path)
 
     def test_independent_expected_sets_match_current_schema(self) -> None:
-        self.assertEqual(inventory.WORKLOAD_SCHEMA_VERSION, 6)
+        self.assertEqual(inventory.WORKLOAD_SCHEMA_VERSION, 7)
         self.assertEqual(
             inventory.EXPECTED_MICRO_IDS_BY_BENCH["cache_paths"],
             FE898A0_CACHE_PATHS_IDS
@@ -177,6 +273,10 @@ print("╰─ {marker}")
                 "micro/cache_paths/object_store_trait_get_range_warm/4096",
                 "micro/cache_paths/object_store_trait_get_range_warm/1048576",
                 "micro/cache_paths/object_store_get_ranges_warm",
+                "micro/cache_paths/object_store_get_ranges_sparse_cold/Bridge",
+                "micro/cache_paths/object_store_get_ranges_sparse_cold/Split",
+                "micro/cache_paths/object_store_get_ranges_sparse_warm/Bridge",
+                "micro/cache_paths/object_store_get_ranges_sparse_warm/Split",
             },
         )
         self.assertEqual(
@@ -188,6 +288,8 @@ print("╰─ {marker}")
                 "micro/shared_reads/client_reads_cold_staged",
                 "micro/shared_reads/client_reads_hot/2097152",
                 "micro/shared_reads/client_reads_hot_retained",
+                "micro/shared_reads/client_get_ranges_hot/bridge",
+                "micro/shared_reads/client_get_ranges_hot/split",
             },
         )
         expected_retired = {
@@ -239,6 +341,14 @@ cache_paths                       fastest       │ slowest       │ median    
             by_id["micro/cache_paths/distinct_try_read_memory_hit/4096/t=16"]["value"],
             1250.0,
         )
+
+    def test_shared_sparse_gap_ids(self) -> None:
+        sample = """╰─ client_get_ranges_hot │ │ │ │ │
+   ├─ Bridge  10 us │ 60 us │ 20 us │ 30 us │ 100 │ 1600
+   ╰─ Split   10 us │ 60 us │ 20 us │ 30 us │ 100 │ 1600
+"""
+        rows = parsers.parse_divan_output("shared_reads", sample)
+        self.assertEqual({row["id"] for row in rows}, inventory.SCHEMA_V7_SHARED_READS)
 
     def test_full_pool_and_fixed_thread_client_metrics(self) -> None:
         full = parsers.parse_divan_output(

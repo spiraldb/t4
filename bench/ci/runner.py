@@ -206,6 +206,11 @@ def cmd_run(args: argparse.Namespace) -> int:
                 smoke=bool(args.smoke), include_competitors=bool(args.include_competitors)
             ):
                 if cold_help is not None:
+                    if case.sparse_gap and "--sparse-gap" not in cold_help:
+                        print(f"Skipping {case.label} on legacy cold_reads without --sparse-gap", flush=True)
+                        skipped_flags[f"nvme/cold_reads/{case.label}"] = "--sparse-gap"
+                        skipped_targets.append(f"nvme/cold_reads/{case.label}")
+                        continue
                     if case.striped and "repeatable" not in cold_help:
                         print(f"Skipping {case.label} on legacy cold_reads without repeatable --dir", flush=True)
                         skipped_flags[f"nvme/cold_reads/{case.label}"] = "repeatable --dir"
@@ -236,6 +241,8 @@ def cmd_run(args: argparse.Namespace) -> int:
                         "--label",
                         case.label,
                     ]
+                    if case.sparse_gap:
+                        cmd += ["--sparse-gap", case.sparse_gap]
                     if case.read_bytes is not None:
                         cmd += ["--read-bytes", str(case.read_bytes)]
                     if args.keep_page_cache:
