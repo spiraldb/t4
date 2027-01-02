@@ -125,6 +125,71 @@ fn an_absent_owner_exhausts_the_builders_wait_on_the_manual_clock() {
 }
 
 #[test]
+fn a_promoted_owner_releases_the_cache_on_shutdown_and_drop() {
+    use std::task::Context;
+    use std::task::Waker;
+
+    use crate::CacheMode;
+    use crate::io::sync::Mutex;
+
+    struct HandoffWake {
+        ready: mpsc::Sender<()>,
+        release: Mutex<()>,
+    }
+
+    impl std::task::Wake for HandoffWake {
+        fn wake(self: Arc<Self>) {
+            self.ready.send(()).unwrap();
+            drop(self.release.lock().unwrap());
+        }
+    }
+
+    TestSchedule::check(|| {
+        let dir = TestDirectory::new();
+        let inner = Arc::new(InMemory::new());
+        let path = Path::from("file");
+        let owner = shared(&inner, &dir).build().unwrap();
+        let promoted = shared(&inner, &dir).build().unwrap();
+        assert_eq!(promoted.stats().mode(), CacheMode::SharedClient);
+
+        block_on(owner.shutdown()).unwrap();
+        drop(owner);
+        wait_until(|| owner_gone(&promoted));
+
+        // Pause the worker in the wake callback until the successor probes the cache.
+        let (ready, notified) = mpsc::channel();
+        let wake = Arc::new(HandoffWake {
+            ready,
+            release: Mutex::new(()),
+        });
+        let hold = wake.release.lock().unwrap();
+        {
+            let waker = Waker::from(Arc::clone(&wake));
+            let mut probe = std::pin::pin!(promoted.known_size(&path));
+            let mut cx = Context::from_waker(&waker);
+            if probe.as_mut().poll(&mut cx).is_pending() {
+                notified.recv().unwrap();
+                assert!(probe.poll(&mut cx).is_ready());
+            }
+        }
+        assert_eq!(promoted.stats().mode(), CacheMode::SharedOwner);
+
+        let successor = shared(&inner, &dir).build().unwrap();
+        assert_eq!(successor.stats().mode(), CacheMode::SharedClient);
+        block_on(promoted.shutdown()).unwrap();
+        drop(promoted);
+
+        // The first probe can detect the disconnect. The second must take over.
+        for _ in 0..2 {
+            block_on(successor.known_size(&path));
+        }
+        let mode = successor.stats().mode();
+        drop(hold);
+        assert_eq!(mode, CacheMode::SharedOwner);
+    });
+}
+
+#[test]
 fn shared_cache_store_drops_dead_client_connection_when_owner_is_gone() {
     TestSchedule::check(|| {
         let dir = TestDirectory::new();
