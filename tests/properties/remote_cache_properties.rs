@@ -232,7 +232,7 @@ struct RemoteScenario {
     shared: bool,
     memory_blocks: u64,
     #[cfg(unix)]
-    disk_blocks: Option<u64>,
+    disk: Option<(u8, u64)>,
     #[cfg(unix)]
     with_log: bool,
     max_paths: Option<usize>,
@@ -269,7 +269,7 @@ impl RemoteScenario {
 
     #[cfg(unix)]
     fn requests_disk(&self) -> bool {
-        self.disk_blocks.is_some()
+        self.disk.is_some()
     }
 
     /// A bounded path table can evict a path that the log still names. A read of that version
@@ -305,15 +305,19 @@ impl<'a> Arbitrary<'a> for RemoteScenario {
         // runs either policy.
         let memory = u.arbitrary::<u8>()?;
         let zero_copy_min_bytes = TierConfig::ZERO_COPY_THRESHOLDS[usize::from((memory >> 1) % 8)];
-        // Keep the disk flag in bit zero. The high bit selects disk-only caches
-        // without a change to the operation stream.
-        let disk = u.arbitrary::<u8>()?;
-        let disk_blocks = if disk & 1 != 0 {
-            Some(u.int_in_range(2u64..=4)?)
+        // Bit zero enables disk. Bits 1 and 2 select one to four drives.
+        // The high bit selects disk-only caches without a change to the operation stream.
+        let flags = u.arbitrary::<u8>()?;
+        let disk = if flags & 1 != 0 {
+            let drives = 1 + ((flags >> 1) & 3);
+            // Keep the disk tier small enough to force eviction even with four drives.
+            let blocks = u.int_in_range(2u64..=4)?;
+            let per_drive = (blocks / u64::from(drives)).max(1);
+            Some((drives, per_drive))
         } else {
             None
         };
-        let memory_blocks = if cfg!(unix) && disk_blocks.is_some() && disk & 0x80 != 0 {
+        let memory_blocks = if cfg!(unix) && disk.is_some() && flags & 0x80 != 0 {
             0
         } else {
             1 + u64::from(memory % 2)
@@ -333,7 +337,7 @@ impl<'a> Arbitrary<'a> for RemoteScenario {
         };
 
         let clock = matches!(policy, RemotePolicyMode::Clock);
-        let shared = cfg!(unix) && disk_blocks.is_some() && memory & 16 != 0;
+        let shared = cfg!(unix) && disk.is_some() && memory & 16 != 0;
         let bypass_below = match memory >> 5 {
             5 | 6 if clock => 8 << 10,
             7 if clock => 64 << 10,
@@ -508,7 +512,7 @@ impl<'a> Arbitrary<'a> for RemoteScenario {
             merged_up_to: *u.choose(&[None, Some(0), Some(128 << 10), Some(1 << 20)])?,
             memory_blocks,
             #[cfg(unix)]
-            disk_blocks,
+            disk,
             #[cfg(unix)]
             with_log: u.choose_index(3)? != 0,
             max_paths: u.arbitrary::<bool>()?.then_some(u.int_in_range(1..=3)?),
@@ -1112,7 +1116,7 @@ impl RemoteHarness {
         let mut scripted_bypasses = 0;
         let source = VersionedRemoteSource::new(&scenario.handles, chunk_script);
         #[cfg(unix)]
-        let dir = scenario.disk_blocks.map(|_| tempfile::tempdir().unwrap());
+        let dir = scenario.disk.map(|_| tempfile::tempdir().unwrap());
         let build = |specs: &[RemoteHandleSpec]| {
             let counters = Arc::new(CacheCounters::default());
             let pickable = Arc::new(PickableChunks::default());
@@ -1122,9 +1126,12 @@ impl RemoteHarness {
             });
             let builder = Self::make_base_builder(scenario, origin, &pickable);
             #[cfg(unix)]
-            let builder = if let (Some(dir), Some(blocks)) = (&dir, scenario.disk_blocks) {
-                let builder =
-                    builder.with_disk_file(dir.path().join("remote.cache"), blocks * BLOCK_SIZE);
+            let builder = if let (Some(dir), Some((drives, blocks))) = (&dir, scenario.disk) {
+                let mut builder = builder;
+                for drive in 0..drives {
+                    let path = dir.path().join(format!("remote{drive}.cache"));
+                    builder = builder.with_disk_file(path, blocks * BLOCK_SIZE);
+                }
                 if scenario.with_log {
                     builder.with_log_file(dir.path().join("remote.log"))
                 } else {
@@ -1510,7 +1517,13 @@ impl RemoteHarness {
                                     .known_size("alpha", &ObjectVersion::Immutable)
                                     .await;
                             }
-                            assert_eq!(actors[0].cache.stats().mode(), t4::CacheMode::SharedOwner);
+                            let stats = actors[0].cache.stats();
+                            assert_eq!(stats.mode(), t4::CacheMode::SharedOwner);
+                            let (drives, blocks) = scenario.disk.unwrap();
+                            assert_eq!(
+                                stats.disk_capacity_bytes(),
+                                u64::from(drives) * blocks * BLOCK_SIZE
+                            );
                         } else {
                             Self::shutdown(&actors).await;
                             actors.clear();
@@ -1650,6 +1663,8 @@ fn remote_cache_deterministic_seeds() {
     let mut canceled_scopes = [[false; 2]; 2];
     #[cfg(unix)]
     let mut saw_takeover = false;
+    #[cfg(unix)]
+    let mut saw_scaled_takeover = false;
     let mut shared_scripted_bypasses = 0usize;
     #[cfg(unix)]
     let mut saw_client_resize = false;
@@ -1728,13 +1743,15 @@ fn remote_cache_deterministic_seeds() {
                         canceled_scopes[usize::from(*regionless)][usize::from(*all)] = true;
                     }
                 }
-                saw_takeover |= scenario.shared
-                    && scenario.bypass_below > 0
-                    && scenario.zero_copy_min_bytes > 0
+                if scenario.shared
                     && scenario
                         .ops
                         .iter()
-                        .any(|op| matches!(op, RemoteOp::ShutdownOwnerAndTakeover));
+                        .any(|op| matches!(op, RemoteOp::ShutdownOwnerAndTakeover))
+                {
+                    saw_takeover |= scenario.bypass_below > 0 && scenario.zero_copy_min_bytes > 0;
+                    saw_scaled_takeover |= matches!(scenario.disk, Some((3.., _)));
+                }
                 saw_client_resize |=
                     scenario.resizes(1, |spec| matches!(spec.version, ObjectVersion::Immutable));
                 saw_boundary_resize |= scenario.resizes(0, |spec| {
@@ -1776,6 +1793,8 @@ fn remote_cache_deterministic_seeds() {
         saw_memory_only && saw_disk_backed && saw_shutdown_reopen && saw_takeover,
         "deterministic seeds must cover memory, disk, reopen, and shared takeover with both thresholds"
     );
+    #[cfg(unix)]
+    assert!(saw_scaled_takeover, "takeover with at least three drives");
     // Only Unix shares a cache.
     assert!(
         cfg!(not(unix)) || shared_scripted_bypasses > 0,
