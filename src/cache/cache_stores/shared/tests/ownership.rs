@@ -222,6 +222,64 @@ fn failed_listener_releases_the_file_lock() {
 
 #[cfg(feature = "shuttle")]
 #[test]
+fn queue_depth_survives_takeover_and_listener_retry() {
+    for (files, devices, depth, expected) in [
+        (4, 1, None, 64),
+        (4, 4, None, 128),
+        (6, 3, None, 96),
+        (4, 4, Some(17), 17),
+    ] {
+        for retry in [false, true] {
+            TestSchedule::check(move || {
+                let dir = TestDirectory::new();
+                let inner = Arc::new(InMemory::new());
+                // shared() puts the first file on device zero.
+                let paths = (1..files)
+                    .map(|i| {
+                        let path = dir.path().join(format!("cache{i}"));
+                        dir.file_system.create_file_on_device(&path, i % devices);
+                        path
+                    })
+                    .collect::<Vec<_>>();
+                let builder = || {
+                    paths.iter().fold(shared(&inner, &dir), |builder, path| {
+                        builder.with_disk_file(path, 8 * MIB)
+                    })
+                };
+                let owner = builder().build().unwrap();
+                let mut client = builder();
+                if let Some(depth) = depth {
+                    client = client.with_disk_queue_depth(depth);
+                }
+                let client = client.build().unwrap();
+                let store = client.cache_store();
+                assert!(store.local_cache().is_none());
+                drop(owner);
+                wait_until(|| owner_gone(&client));
+                store.forget_all_paths();
+                if retry {
+                    let id = dir
+                        .file_system
+                        .file_identity(&dir.path().join("cache"))
+                        .unwrap();
+                    let address = OwnerAddress::of(id, &dir.transport).unwrap();
+                    let holder = address.listen().unwrap();
+                    block_on(store.sync_forgets());
+                    assert!(store.local_cache().is_none());
+                    assert_eq!(store.unconfirmed_retirements(), 1);
+                    drop(holder);
+                    address.remove();
+                }
+                block_on(store.sync_forgets());
+                assert_eq!(store.unconfirmed_retirements(), 0);
+                assert_eq!(store.local_cache().unwrap().disk_queue_depth(), expected);
+            });
+        }
+    }
+}
+
+#[cfg(feature = "shuttle")]
+#[test]
 fn takeover_after_listener_failure_succeeds_for_default_and_custom_placement() {
     use crate::cache::policy::ClockPolicy;
     for custom_placement in [false, true] {

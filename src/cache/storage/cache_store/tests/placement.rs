@@ -379,7 +379,7 @@ fn disk_admitting_cache(
 ) -> (ObjectCache, Arc<TestPolicy>) {
     let file = DiskFile::new("cache".into(), u64::from(disk_chunks) * MIB);
     let log = Some(Path::new("cache.log"));
-    let disk = CacheFiles::open(file_system, &[file], log, NonZeroU32::new(8).unwrap(), true)
+    let disk = CacheFiles::open(file_system, &[file], log, NonZeroU32::new(8), true)
         .unwrap()
         .keeping_free(keep_free);
     let policy = Arc::new(TestPolicy::new());
@@ -462,7 +462,7 @@ fn a_scan_larger_than_memory_lands_overflow_on_disk_for_zero_refetches() {
             &file_system,
             &[disk_file],
             Some(Path::new("cache.log")),
-            NonZeroU32::new(8).unwrap(),
+            NonZeroU32::new(8),
             true,
         )
         .unwrap();
@@ -607,7 +607,7 @@ fn a_short_move_reuses_the_chunk_that_a_full_move_skipped_in_the_same_batch() {
             &fs,
             &[DiskFile::new("cache".into(), 2 * MIB)],
             Some(Path::new("cache.log")),
-            NonZeroU32::new(8).unwrap(),
+            NonZeroU32::new(8),
             true,
         )
         .unwrap()
@@ -655,7 +655,7 @@ fn short_disk_extent_below_reserve_keeps_full_ram_admission_rate() {
             &fs,
             &[DiskFile::new("cache".into(), 2 * MIB)],
             Some(Path::new("cache.log")),
-            NonZeroU32::new(8).unwrap(),
+            NonZeroU32::new(8),
             true,
         )
         .unwrap()
@@ -703,7 +703,7 @@ fn pinned_full_extent_below_reserve_discards_ram_victims_without_scanning_sparse
                 u64::from(sparse_chunks) * MIB,
             )],
             Some(Path::new("cache.log")),
-            NonZeroU32::new(8).unwrap(),
+            NonZeroU32::new(8),
             true,
         )
         .unwrap()

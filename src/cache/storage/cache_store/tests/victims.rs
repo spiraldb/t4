@@ -532,7 +532,7 @@ fn a_memory_admitted_block_evicts_and_drops_victim_when_memory_is_full_and_drive
             &file_system,
             &[disk_file],
             Some(Path::new("cache.log")),
-            NonZeroU32::new(8).unwrap(),
+            NonZeroU32::new(8),
             true,
         )
         .unwrap()

@@ -68,7 +68,7 @@ fn cache_with_policy(
         &FileSystem::default(),
         &[file],
         Some(Path::new("cache.log")),
-        NonZeroU32::new(8).unwrap(),
+        NonZeroU32::new(8),
         true,
     )
     .unwrap();
@@ -156,7 +156,7 @@ impl TruncationFixture {
             &self.file_system,
             &files,
             Some(Path::new("cache.log")),
-            NonZeroU32::new(8).unwrap(),
+            NonZeroU32::new(8),
             true,
         )?
         .keeping_free(0);
