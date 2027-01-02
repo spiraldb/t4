@@ -1,10 +1,11 @@
 use std::num::NonZeroU8;
 use std::ops::Range;
-use std::task::Context;
+use std::pin::Pin;
 use std::task::Poll;
 use std::time::Duration;
 
 use bytes::Bytes;
+#[cfg(all(test, any(unix, feature = "shuttle")))]
 use futures_util::future::BoxFuture;
 
 use super::FileVersionId;
@@ -249,10 +250,6 @@ pub(super) enum StoreRound<'s> {
 
 impl<'s> StoreRound<'s> {
     /// Cache errors return `None` for fallback. Fetch errors reach the caller.
-    #[expect(
-        clippy::expect_used,
-        reason = "The branch checks for exactly one fetch."
-    )]
     pub(super) async fn drive<E, F>(
         mut self,
         fetch: impl Fn(StoreFetch<'s>) -> F,
@@ -261,77 +258,93 @@ impl<'s> StoreRound<'s> {
         F: Future<Output = std::result::Result<(), E>>,
     {
         loop {
-            let Ok(RoundFetches { fetches, ended }) = self.plan_gets().await else {
-                return Ok(None);
-            };
-            // Poll all active GETs before the tier work. Each sibling must run its
-            // invalidations before the first error cancels stalled GETs.
-            let ended = match fetches.len() {
-                0 => ended.await,
-                1 => {
-                    let blocks = fetches.into_iter().next().expect("checked single fetch");
-                    let mut get = std::pin::pin!(fetch(blocks));
-                    let mut done = false;
-                    Self::wait_for_fetches(ended, |cx| {
-                        if !done && let Poll::Ready(res) = get.as_mut().poll(cx) {
-                            res?;
-                            done = true;
+            self = match self {
+                Self::InProcess(round) => {
+                    let Ok((fetches, fetching)) = round.plan_gets_by_policy() else {
+                        return Ok(None);
+                    };
+                    let ended = std::pin::pin!(fetching.ended());
+                    let gets = fetches.into_iter().map(StoreFetch::InProcess);
+                    match Self::wait_for_fetches(gets, ended, &fetch).await? {
+                        Ok(RoundEnd::Retry(next)) => Self::InProcess(next),
+                        Ok(RoundEnd::Served(output)) => {
+                            return Ok(Some(StoreOutput::InProcess(output)));
                         }
-                        Ok(done)
-                    })
-                    .await?
+                        Err(_) => return Ok(None),
+                    }
                 }
-                _ => {
-                    let mut fetches: Vec<_> = fetches
-                        .into_iter()
-                        .map(|blocks| Box::pin(fetch(blocks)))
-                        .collect();
-                    Self::wait_for_fetches(ended, |cx| {
-                        let mut first_err = None;
-                        fetches.retain_mut(|fetch| match fetch.as_mut().poll(cx) {
-                            Poll::Ready(Ok(())) => false,
-                            Poll::Ready(Err(err)) => {
-                                first_err.get_or_insert(err);
-                                false
-                            }
-                            Poll::Pending => true,
-                        });
-                        first_err.map_or(Ok(fetches.is_empty()), Err)
-                    })
-                    .await?
+                #[cfg(unix)]
+                Self::Client(round) => {
+                    let Ok((fetches, ended)) = round.plan_gets().await else {
+                        return Ok(None);
+                    };
+                    let ended = std::pin::pin!(ended);
+                    let gets = fetches.map(StoreFetch::Client);
+                    match Self::wait_for_fetches(gets, ended, &fetch).await? {
+                        Ok(RoundEnd::Retry(next)) => Self::Client(next),
+                        Ok(RoundEnd::Served(output)) => {
+                            return Ok(Some(StoreOutput::Client(output)));
+                        }
+                        Err(_) => return Ok(None),
+                    }
                 }
             };
-            match ended {
-                Ok(RoundEnd::Retry(next)) => self = next,
-                Ok(RoundEnd::Served(output)) => return Ok(Some(output)),
-                Err(_) => return Ok(None),
-            }
         }
     }
 
-    async fn wait_for_fetches<End, E>(
-        mut ended: BoxFuture<'_, Result<End>>,
-        mut poll_fetches: impl FnMut(&mut Context<'_>) -> std::result::Result<bool, E>,
-    ) -> std::result::Result<Result<End>, E> {
+    async fn wait_for_fetches<End, E, F>(
+        mut fetches: impl Iterator<Item = StoreFetch<'s>>,
+        mut ended: Pin<&mut impl Future<Output = Result<End>>>,
+        fetch: &impl Fn(StoreFetch<'s>) -> F,
+    ) -> std::result::Result<Result<End>, E>
+    where
+        F: Future<Output = std::result::Result<(), E>>,
+    {
+        // Keep the first GET inline. Only siblings need separate storage.
+        let mut first = std::pin::pin!(fetches.next().map(fetch));
+        let mut rest: Vec<_> = fetches.map(|blocks| Box::pin(fetch(blocks))).collect();
         let mut ended_ok = None;
         std::future::poll_fn(|cx| {
-            let fetches_done = poll_fetches(cx)?;
-            if ended_ok.is_none() {
-                match ended.as_mut().poll(cx) {
-                    Poll::Ready(Ok(end)) => ended_ok = Some(end),
-                    // A cache error cancels outstanding GETs immediately.
-                    Poll::Ready(Err(err)) => return Poll::Ready(Ok(Err(err))),
-                    Poll::Pending => {}
+            // Each sibling must run its invalidations before the first error cancels stalled GETs.
+            let mut first_err = None;
+            let mut pending = |get: Pin<&mut F>| match get.poll(cx) {
+                Poll::Ready(Ok(())) => false,
+                Poll::Ready(Err(err)) => {
+                    first_err.get_or_insert(err);
+                    false
                 }
+                Poll::Pending => true,
+            };
+            if let Some(get) = first.as_mut().as_pin_mut()
+                && !pending(get)
+            {
+                first.set(None);
             }
-            match ended_ok.take_if(|_| fetches_done) {
-                Some(end) => Poll::Ready(Ok(Ok(end))),
-                None => Poll::Pending,
+            rest.retain_mut(|get| pending(get.as_mut()));
+            if let Some(err) = first_err {
+                return Poll::Ready(Err(err));
+            }
+
+            let fetches_done = first.is_none() && rest.is_empty();
+            if ended_ok.is_some() {
+                return match ended_ok.take_if(|_| fetches_done) {
+                    Some(end) => Poll::Ready(Ok(Ok(end))),
+                    None => Poll::Pending,
+                };
+            }
+            match ended.as_mut().poll(cx) {
+                Poll::Ready(Ok(end)) if !fetches_done => {
+                    ended_ok = Some(end);
+                    Poll::Pending
+                }
+                // A cache error cancels outstanding GETs immediately.
+                result => result.map(Ok),
             }
         })
         .await
     }
 
+    #[cfg(all(test, any(unix, feature = "shuttle")))]
     pub(super) async fn plan_gets(self) -> Result<RoundFetches<'s>> {
         match self {
             Self::InProcess(round) => {
@@ -397,11 +410,17 @@ pub(super) enum StoreFetch<'s> {
     Client(shared::ClientFetch),
 }
 
+/// Tests can hold individual GETs apart from the rest of the round.
+#[cfg(all(test, any(unix, feature = "shuttle")))]
 pub(super) struct RoundFetches<'s> {
     pub(super) fetches: Vec<StoreFetch<'s>>,
-    /// Success waits for the fetches and tier reads. Any error immediately aborts this
-    /// read's in-flight GETs for the round. A shared owner can disconnect, or an
-    /// in-process disk page read can fail.
+    #[cfg_attr(
+        not(any(feature = "object-store", feature = "shuttle")),
+        expect(
+            dead_code,
+            reason = "The remote shutdown test drops the round before it ends."
+        )
+    )]
     pub(super) ended: BoxFuture<'s, Result<RoundEnd<StoreRound<'s>, StoreOutput>>>,
 }
 
