@@ -101,7 +101,7 @@ pub struct CacheBuilder<T> {
     log_file: Option<PathBuf>,
     max_log_bytes: u64,
     max_tracked_paths: Option<usize>,
-    queue_depth: Option<u32>,
+    queue_depth: u32,
     direct_io: bool,
     placement: Option<PlacementMaker>,
     bypass_below: u64,
@@ -135,7 +135,7 @@ impl<T> CacheBuilder<T> {
             log_file: None,
             max_log_bytes: Self::DEFAULT_MAX_LOG_BYTES,
             max_tracked_paths: None,
-            queue_depth: None,
+            queue_depth: 64,
             direct_io: true,
             placement: None,
             bypass_below: 0,
@@ -321,10 +321,9 @@ impl<T> CacheBuilder<T> {
         self
     }
 
-    /// This limit sets the maximum number of concurrent I/O operations across all cache files.
-    /// The default is `(drives * 32).clamp(64, 256)`, with one cache file per drive.
+    /// Sets the maximum concurrent I/Os across all cache files. Defaults to 64.
     pub fn with_queue_depth(mut self, queue_depth: u32) -> Self {
-        self.queue_depth = Some(queue_depth);
+        self.queue_depth = queue_depth;
         self
     }
 
@@ -539,7 +538,7 @@ impl<T> CacheBuilder<T> {
             )?),
             None => None,
         };
-        let queue_depth = NonZeroU32::new(self.resolved_queue_depth())
+        let queue_depth = NonZeroU32::new(self.queue_depth)
             .ok_or(crate::Error::InvalidArgument("queue depth must be > 0"))?;
         if let Some(timeout) = self.in_flight_wait_timeout {
             if timeout.is_zero() {
@@ -620,15 +619,6 @@ impl<T> CacheBuilder<T> {
         }))
     }
 
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "The default is at most 256."
-    )]
-    fn resolved_queue_depth(&self) -> u32 {
-        self.queue_depth
-            .unwrap_or_else(|| self.disk_files.len().saturating_mul(32).clamp(64, 256) as u32)
-    }
-
     fn memory_chunks(&self) -> crate::Result<u32> {
         match self.memory_capacity {
             0 if self.disk_files.is_empty() => Err(crate::Error::InvalidArgument(
@@ -654,7 +644,7 @@ impl<T> fmt::Debug for CacheBuilder<T> {
             .field("log_file", &self.log_file)
             .field("max_log_bytes", &self.max_log_bytes)
             .field("max_tracked_paths", &self.max_tracked_paths)
-            .field("queue_depth", &self.resolved_queue_depth())
+            .field("queue_depth", &self.queue_depth)
             .field("direct_io", &self.direct_io)
             .field("bypass_below", &self.bypass_below)
             .field("in_flight_wait_timeout", &self.in_flight_wait_timeout)
@@ -1113,6 +1103,82 @@ mod builder_tests {
     }
 
     #[test]
+    fn default_path_limit_counts_whole_chunks_across_both_tiers() {
+        TestSchedule::once(|| {
+            arbtest::arbtest(|u| {
+                let small = u.int_in_range(1..=16_383u32)?;
+                let tail = u.int_in_range(0..=BLOCK_SIZE_U64 - 1)?;
+                // Check the counts before build allocates a pool or opens a file.
+                for (memory, disk) in [
+                    (0, small),
+                    (small, 0),
+                    (small, 16_384 - small),
+                    (small, 16_385 - small),
+                    (u.arbitrary()?, u.int_in_range(1..=u32::MAX)?),
+                    (u32::MAX, u32::MAX),
+                ] {
+                    let mut cache = builder();
+                    if memory != 0 {
+                        cache =
+                            cache.with_memory_capacity(u64::from(memory) * BLOCK_SIZE_U64 + tail);
+                    }
+                    if disk != 0 {
+                        cache =
+                            cache.with_disk_file("disk", u64::from(disk) * BLOCK_SIZE_U64 + tail);
+                    }
+                    let memory_chunks = cache.memory_chunks().unwrap();
+                    let disk_chunks = CacheFiles::disk_chunks(&cache.disk_files).unwrap();
+                    assert_eq!(memory_chunks, memory);
+                    assert_eq!(disk_chunks, disk as usize);
+                    let paths = 4 * (u64::from(memory) + u64::from(disk));
+                    assert_eq!(
+                        ObjectCache::default_tracked_paths(memory_chunks, disk_chunks).get(),
+                        usize::try_from(paths.max(65_536)).unwrap_or(usize::MAX)
+                    );
+                }
+                Ok(())
+            })
+            .budget_ms(50)
+            .run();
+        });
+    }
+
+    #[test]
+    fn tier_limits_reject_invalid_sizes_before_open() {
+        TestSchedule::once(|| {
+            arbtest::arbtest(|u| {
+                let block = BLOCK_SIZE_U64;
+                let overflow = (u64::from(u32::MAX) + 1) * block;
+                let short = u.int_in_range(1..=block - 1)?;
+                for bytes in [0, short, overflow, u64::MAX] {
+                    assert!(
+                        builder()
+                            .with_memory_capacity(bytes)
+                            .memory_chunks()
+                            .is_err()
+                    );
+                    let cache = builder().with_disk_file("disk", bytes);
+                    assert!(CacheFiles::disk_chunks(&cache.disk_files).is_err());
+                }
+
+                let chunks = u.int_in_range(1..=u32::MAX / 2)?;
+                let bytes = u64::from(chunks) * block;
+                let disks = |second| {
+                    let cache = builder()
+                        .with_disk_file("first", bytes)
+                        .with_disk_file("second", second);
+                    CacheFiles::disk_chunks(&cache.disk_files)
+                };
+                assert_eq!(disks(bytes + short).unwrap(), 2 * chunks as usize);
+                assert!(disks(bytes + block).is_err());
+                Ok(())
+            })
+            .budget_ms(50)
+            .run();
+        });
+    }
+
+    #[test]
     fn memory_capacity_counts_whole_blocks_without_truncation() {
         TestSchedule::once(|| {
             let overflow = (u64::from(u32::MAX) + 1) * BLOCK_SIZE_U64;
@@ -1180,36 +1246,6 @@ mod builder_tests {
                     ));
                 }
             }
-        });
-    }
-
-    #[test]
-    fn queue_depth_scales_with_drive_count_unless_explicit() {
-        TestSchedule::once(|| {
-            for (drives, expected) in [
-                (0, 64),
-                (1, 64),
-                (2, 64),
-                (3, 96),
-                (4, 128),
-                (8, 256),
-                (12, 256),
-            ] {
-                let mut cache = builder().with_memory_capacity(BLOCK_SIZE_U64);
-                for drive in 0..drives {
-                    cache = cache.with_disk_file(drive.to_string(), BLOCK_SIZE_U64);
-                }
-                assert_eq!(cache.resolved_queue_depth(), expected);
-                assert!(format!("{cache:?}").contains(&format!("queue_depth: {expected},")));
-                assert_eq!(cache.with_queue_depth(7).resolved_queue_depth(), 7);
-            }
-            assert!(matches!(
-                builder()
-                    .with_memory_capacity(BLOCK_SIZE_U64)
-                    .with_queue_depth(0)
-                    .build(),
-                Err(crate::Error::InvalidArgument("queue depth must be > 0"))
-            ));
         });
     }
 }

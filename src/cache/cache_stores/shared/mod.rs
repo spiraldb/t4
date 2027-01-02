@@ -994,6 +994,14 @@ impl CacheRole {
         ret.unconfirmed()
     }
 
+    #[cfg(all(test, feature = "shuttle", feature = "object-store"))]
+    pub(in crate::cache) fn retirement_capacity(&self) -> usize {
+        self.retirements
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .capacity
+    }
+
     #[cfg(all(any(test, t4_simulated), feature = "shuttle", feature = "object-store"))]
     pub(in crate::cache) fn client_closed(&self) -> bool {
         self.is_closed() && self.local_store().is_none()

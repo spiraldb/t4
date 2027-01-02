@@ -875,6 +875,11 @@ impl<'s> ScenarioRun<'s> {
                     "process {slot}"
                 );
                 assert!(stats.metadata_entries() <= expected_capacity);
+                assert_eq!(
+                    store.shared_role().map(|role| role.retirement_capacity()),
+                    Some(expected_capacity),
+                    "process {slot}"
+                );
                 if let Some(owner) = store.local_cache() {
                     // Test builds yield inside retirement under the log lock.
                     // Wait for that critical section before we sample the chunks.

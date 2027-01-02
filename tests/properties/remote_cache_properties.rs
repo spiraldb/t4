@@ -245,6 +245,24 @@ struct RemoteScenario {
 }
 
 impl RemoteScenario {
+    fn check_path_limits(&self, actors: &[RemoteActor]) {
+        let local = actors[0].cache.stats();
+        if self.shared {
+            assert_eq!(local.mode(), t4::CacheMode::SharedOwner);
+            let client = actors[1].cache.stats();
+            assert_eq!(client.mode(), t4::CacheMode::SharedClient);
+            // Only the owner has a path index. The client opens its own on takeover.
+            assert_eq!(client.tracked_paths_capacity(), 0);
+        } else {
+            assert_eq!(local.mode(), t4::CacheMode::InProcess);
+        }
+        // The generated tiers hold at most six blocks in total.
+        assert_eq!(
+            local.tracked_paths_capacity(),
+            self.max_paths.unwrap_or(65_536)
+        );
+    }
+
     fn arbitrary_range(u: &mut Unstructured<'_>) -> arbitrary::Result<Range<u64>> {
         if u.choose_index(16)? == 0 {
             let start = if u.arbitrary()? {
@@ -1140,6 +1158,7 @@ impl RemoteHarness {
         if scenario.shared {
             actors.push(build(&active_specs));
         }
+        scenario.check_path_limits(&actors);
         let mut held = HeldSlices::default();
         let mut logged = LoggedVersions::default();
         let threshold = scenario.zero_copy_min_bytes;
@@ -1523,6 +1542,7 @@ impl RemoteHarness {
                         if scenario.shared {
                             actors.push(build(&active_specs));
                         }
+                        scenario.check_path_limits(&actors);
                     }
                     RemoteOp::ReleasePins => held.release_pins(),
                 }
@@ -1598,9 +1618,12 @@ fn remote_cache_matches_reference_model() {
 #[cfg(unix)]
 #[test]
 fn remote_cache_disk_only_seeds() {
-    let mut saw_in_process = false;
-    let mut saw_takeover = false;
+    let mut in_process = [false; 2];
+    let mut takeover = [false; 2];
     for seed in [
+        // Disk-only defaults in process and on a client that takes over.
+        0x0000_000c_0000_0200u64,
+        0x0000_001c_0000_0200u64,
         0x0000_0078_0000_0200u64,
         0x0000_0059_0000_0200u64,
         0x0000_0105_0000_0200u64,
@@ -1617,16 +1640,17 @@ fn remote_cache_disk_only_seeds() {
         arbtest(|u| {
             let scenario: RemoteScenario = u.arbitrary()?;
             if scenario.memory_blocks == 0 {
-                let takeover = scenario.shared
+                let explicit = usize::from(scenario.max_paths.is_some());
+                let takes_over = scenario.shared
                     && scenario
                         .ops
                         .iter()
                         .any(|op| matches!(op, RemoteOp::ShutdownOwnerAndTakeover));
-                if takeover {
-                    saw_takeover = true;
+                if takes_over {
+                    takeover[explicit] = true;
                     RemoteHarness::run(&scenario);
                 } else if !scenario.shared {
-                    saw_in_process = true;
+                    in_process[explicit] = true;
                     RemoteHarness::run(&scenario);
                 }
             }
@@ -1635,9 +1659,13 @@ fn remote_cache_disk_only_seeds() {
         .seed(seed)
         .run();
     }
-    assert!(
-        saw_in_process && saw_takeover,
-        "deterministic seeds must cover disk-only caches in process and across takeover"
+    assert_eq!(
+        in_process, [true; 2],
+        "default and explicit limits in process"
+    );
+    assert_eq!(
+        takeover, [true; 2],
+        "default and explicit limits across takeover"
     );
 }
 
