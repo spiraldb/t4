@@ -977,11 +977,13 @@ fn late_client_provisional_commit_does_not_regress_newer_published_version() {
         let gate_for_v1 = Arc::clone(&v1_gate);
         let (v1_entered_tx, v1_entered_rx) = mpsc::channel();
         inner.next_body(move |bytes| {
-            let _ = v1_entered_tx.send(());
-            Box::pin(stream::unfold(Some(bytes), move |pending| {
+            let first = Some((bytes, v1_entered_tx));
+            Box::pin(stream::unfold(first, move |pending| {
                 let gate = Arc::clone(&gate_for_v1);
                 async move {
-                    let bytes = pending?;
+                    let (bytes, v1_entered_tx) = pending?;
+                    // At the first body poll, the owner already processed ExceptVersion(v1).
+                    let _ = v1_entered_tx.send(());
                     gate.wait().await;
                     Some((Ok(bytes), None))
                 }
