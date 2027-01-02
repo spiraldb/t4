@@ -6,6 +6,7 @@ use bytes::Bytes;
 
 use super::ProvisionalRead;
 use super::located_run::LocatedRun;
+use super::spans::ReadSpans;
 use crate::cache::policy::Admit;
 use crate::cache::policy::PlannedGet;
 use crate::cache::policy::ReadPlan;
@@ -19,22 +20,12 @@ use crate::io::aligned_buf::AlignedBuf;
 use crate::io::error::Result;
 use crate::io::sync::Arc;
 
-pub(super) struct FetchedOutput {
-    pages: AlignedBuf,
-    fill: OutputFill,
-    start: u64,
+pub(super) enum FetchedOutput {
+    Single(FetchedPages),
+    Many(Vec<FetchedPages>),
 }
 
 impl FetchedOutput {
-    #[expect(clippy::expect_used, reason = "The read fits in memory.")]
-    fn offset(within_read: u64) -> usize {
-        usize::try_from(within_read).expect("a read's bytes fit in memory")
-    }
-
-    fn new(pages: AlignedBuf, fill: OutputFill, start: u64) -> Self {
-        Self { pages, fill, start }
-    }
-
     pub(super) fn fill_from(mut self, block: Range<u64>, pieces: &[Bytes]) {
         let mut at = block.start;
         for piece in pieces {
@@ -46,29 +37,64 @@ impl FetchedOutput {
     }
 
     pub(super) fn copy_in(&mut self, at: u64, bytes: &[u8]) {
-        let end = self.start + self.pages.len() as u64;
-        let overlap = at.max(self.start)..(at + bytes.len() as u64).min(end);
-        if overlap.is_empty() {
-            return;
+        let parts = match self {
+            Self::Single(part) => return part.copy_in(at, bytes),
+            Self::Many(parts) => parts,
+        };
+        let first = parts.partition_point(|part| part.end() <= at);
+        for part in &mut parts[first..] {
+            if part.start >= at + bytes.len() as u64 {
+                break;
+            }
+            part.copy_in(at, bytes);
         }
-        let from = Self::offset(overlap.start - at);
-        let len = Self::offset(overlap.end - overlap.start);
-        self.fill
-            .copy_in(&mut self.pages, overlap.start, &bytes[from..from + len]);
     }
 
     pub(super) fn finish(self) {
-        self.fill.finish();
+        match self {
+            Self::Single(part) => part.fill.finish(),
+            Self::Many(parts) => parts.into_iter().for_each(|part| part.fill.finish()),
+        }
+    }
+}
+
+pub(super) struct FetchedPages {
+    pages: AlignedBuf,
+    fill: OutputFill,
+    start: u64,
+}
+
+impl FetchedPages {
+    fn end(&self) -> u64 {
+        self.start + self.pages.len() as u64
+    }
+
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "Both offsets fit in the input slice."
+    )]
+    fn copy_in(&mut self, at: u64, bytes: &[u8]) {
+        let overlap = at.max(self.start)..(at + bytes.len() as u64).min(self.end());
+        if !overlap.is_empty() {
+            let from = (overlap.start - at) as usize;
+            let to = (overlap.end - at) as usize;
+            self.fill
+                .copy_in(&mut self.pages, overlap.start, &bytes[from..to]);
+        }
     }
 }
 
 #[derive(Debug)]
-enum ReadDestination {
+pub(super) enum ReadDestination {
     /// No output buffer allocated yet; allocates a `ReadOutput` on demand unless the entire read
     /// finishes zero-copy from a single resident memory chunk, landed block, or empty range.
     Deferred(Range<u64>),
-    /// The entire read was satisfied zero-copy without allocating a `ReadOutput`.
-    Ready { asked: Range<u64>, bytes: Bytes },
+    /// The span can share its source. Each caller range must also meet the source threshold.
+    Ready {
+        asked: Range<u64>,
+        bytes: Bytes,
+        copy_below: usize,
+    },
     /// A caller-provided or lazily allocated page-aligned buffer.
     Output(ReadOutput),
 }
@@ -77,7 +103,7 @@ enum ReadDestination {
 pub(in crate::cache) struct PartialRead {
     version: FileVersion,
     provisional: Option<Arc<ProvisionalRead>>,
-    destination: ReadDestination,
+    destinations: ReadSpans<ReadDestination>,
     zero_copy_min_bytes: usize,
     fetches: Vec<PlannedFetch>,
     /// Sorted block indices fetched via `Admit::Bypass` across all rounds of this read.
@@ -92,18 +118,22 @@ impl PartialRead {
         asked: Range<u64>,
         zero_copy_min_bytes: usize,
     ) -> Self {
-        let destination = if asked.is_empty() {
-            ReadDestination::Ready {
-                asked,
-                bytes: Bytes::new(),
-            }
-        } else {
-            ReadDestination::Deferred(asked)
-        };
+        Self::new(
+            version,
+            ReadSpans::Single(ReadDestination::Deferred(asked)),
+            zero_copy_min_bytes,
+        )
+    }
+
+    pub(super) fn new(
+        version: FileVersion,
+        destinations: ReadSpans<ReadDestination>,
+        zero_copy_min_bytes: usize,
+    ) -> Self {
         Self {
             version,
             provisional: None,
-            destination,
+            destinations,
             zero_copy_min_bytes,
             fetches: Vec::new(),
             bypassed: Vec::new(),
@@ -112,14 +142,33 @@ impl PartialRead {
 
     #[cfg(unix)]
     pub(super) fn into_output(version: FileVersion, output: ReadOutput) -> Self {
-        Self {
+        Self::new(
             version,
-            provisional: None,
-            destination: ReadDestination::Output(output),
-            zero_copy_min_bytes: 0,
-            fetches: Vec::new(),
-            bypassed: Vec::new(),
+            ReadSpans::Single(ReadDestination::Output(output)),
+            0,
+        )
+    }
+
+    #[cfg(unix)]
+    pub(super) fn supply_outputs(
+        &mut self,
+        mut output: impl FnMut(Range<u64>) -> Result<ReadOutput>,
+    ) -> Result<()> {
+        for destination in self.destinations.spans_mut() {
+            let asked = destination.asked();
+            let supplied = if asked.is_empty() {
+                ReadOutput::new(asked.clone())?
+            } else {
+                output(asked.clone())?
+            };
+            if supplied.asked() != asked {
+                return Err(crate::Error::InvalidArgument(
+                    "output does not match the requested span",
+                ));
+            }
+            *destination = ReadDestination::Output(supplied);
         }
+        Ok(())
     }
 
     pub(in crate::cache) fn with_provisional(
@@ -136,17 +185,21 @@ impl PartialRead {
         if let Err(at) = self.bypassed.binary_search(&index) {
             self.bypassed.insert(at, index);
         }
-        let wanted = block.window().bytes();
-        let start = block.object_range().start;
-        let bytes = start + u64::from(wanted.start)..start + u64::from(wanted.end);
-        if let Some(last) = self.fetches.last_mut()
-            && last.bytes.end == bytes.start
-            && matches!(last.blocks[0].fate, BlockFate::Bypass)
-        {
-            last.bytes.end = bytes.end;
-            last.blocks.push(FetchBlockPlan::bypass());
-        } else {
-            self.fetches.push(PlannedFetch::bypass(index, bytes));
+        for destination in self.destinations.overlapping(block.object_range()) {
+            let bytes = destination.intersection(block);
+            if let Some(last) = self
+                .fetches
+                .iter_mut()
+                .rfind(|fetch| matches!(fetch.blocks[0].fate, BlockFate::Bypass))
+                && last.bytes.end == bytes.start
+            {
+                last.bytes.end = bytes.end;
+                if u64::from(last.first) + last.blocks.len() as u64 == u64::from(index) {
+                    last.blocks.push(FetchBlockPlan::bypass());
+                }
+            } else {
+                self.fetches.push(PlannedFetch::bypass(index, bytes));
+            }
         }
     }
 
@@ -237,7 +290,16 @@ impl PartialRead {
         let blocks = (plan.first..)
             .zip(plan.blocks)
             .map(|(index, FetchBlockPlan { fate, claim })| {
-                let output = self.lend_for_fetch(index, fate)?;
+                let output = match fate {
+                    BlockFate::Asked(_) | BlockFate::Bypass => {
+                        let block = self.version.block_range(index);
+                        // Two bypass GETs can share a block, but never a span.
+                        let asked =
+                            block.start.max(plan.bytes.start)..block.end.min(plan.bytes.end);
+                        self.lend_for_block(block, asked)?
+                    }
+                    BlockFate::Widened(_) | BlockFate::Dropped => None,
+                };
                 Ok((fate, output, claim))
             })
             .collect::<Result<_>>()?;
@@ -260,12 +322,12 @@ impl PartialRead {
             .collect()
     }
 
+    #[cfg(any(unix, all(test, feature = "shuttle")))]
     pub(in crate::cache) fn bytes(&self) -> Range<u64> {
-        match &self.destination {
-            ReadDestination::Deferred(asked) | ReadDestination::Ready { asked, .. } => {
-                asked.clone()
-            }
-            ReadDestination::Output(output) => output.asked(),
+        let spans = self.destinations.spans();
+        match (spans.first(), spans.last()) {
+            (Some(first), Some(last)) => first.asked().start..last.asked().end,
+            _ => 0..0,
         }
     }
 
@@ -283,57 +345,66 @@ impl PartialRead {
 
     #[cfg(all(test, feature = "shuttle"))]
     pub(in crate::cache) fn fail_output_allocation(&mut self) {
-        self.destination = ReadDestination::Deferred(0..u64::MAX);
+        self.destinations = ReadSpans::Single(ReadDestination::Deferred(0..u64::MAX));
     }
 
-    pub(super) fn output_mut(&mut self) -> Result<&mut ReadOutput> {
-        if let ReadDestination::Deferred(asked) = &self.destination {
-            let output = ReadOutput::new(asked.clone())?;
-            self.destination = ReadDestination::Output(output);
-        }
-        match &mut self.destination {
-            ReadDestination::Output(output) => Ok(output),
-            ReadDestination::Deferred(_) => unreachable!("transitioned above"),
-            ReadDestination::Ready { .. } => {
-                unreachable!("a zero-copy single-block read has no other blocks to write")
-            }
-        }
+    pub(super) fn lend_for_block(
+        &mut self,
+        block: Range<u64>,
+        asked: Range<u64>,
+    ) -> Result<Option<FetchedOutput>> {
+        Ok(match self.destinations.overlapping(asked) {
+            [] => None,
+            [part] => Some(FetchedOutput::Single(part.lend(block)?)),
+            parts => Some(FetchedOutput::Many(
+                parts
+                    .iter_mut()
+                    .map(|part| part.lend(block.clone()))
+                    .collect::<Result<_>>()?,
+            )),
+        })
     }
 
-    fn lend_for_fetch(&mut self, index: u32, fate: BlockFate) -> Result<Option<FetchedOutput>> {
-        match fate {
-            BlockFate::Asked(_) | BlockFate::Bypass => {
-                self.lend_for_block(self.version.block_range(index))
-            }
-            BlockFate::Widened(_) | BlockFate::Dropped => Ok(None),
-        }
-    }
-
-    pub(super) fn lend_for_block(&mut self, block: Range<u64>) -> Result<Option<FetchedOutput>> {
-        let output = self.output_mut()?;
-        let Some(pages) = output.pages_over(block) else {
-            return Ok(None);
-        };
-        let start = pages.start;
-        let (pages, fill) = output.lend(pages)?;
-        Ok(Some(FetchedOutput::new(pages, fill, start)))
-    }
-
-    /// `None` while a read from disk it started still writes them, as after one failed.
+    /// A live or incomplete loan prevents the caller from taking the output.
     pub(in crate::cache) fn into_bytes(self) -> Option<Bytes> {
-        match self.destination {
-            ReadDestination::Deferred(asked) => asked.is_empty().then(Bytes::new),
-            ReadDestination::Ready { bytes, .. } => Some(bytes),
-            ReadDestination::Output(output) => output.into_bytes(),
-        }
+        let ReadSpans::Single(destination) = self.destinations else {
+            return None;
+        };
+        destination.into_bytes()
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(in crate::cache) fn into_ranges(self) -> Option<Vec<Bytes>> {
+        self.destinations
+            .try_map(|destination| {
+                let copy_below = match destination {
+                    ReadDestination::Ready { copy_below, .. } => copy_below,
+                    _ => self.zero_copy_min_bytes,
+                };
+                let asked = destination.asked();
+                destination
+                    .into_bytes()
+                    .map(|bytes| (asked, bytes, copy_below))
+                    .ok_or(())
+            })
+            .ok()
+            .map(ReadSpans::into_ranges)
     }
 
     #[cfg(unix)]
     pub(in crate::cache) fn filled_in_place(self) -> bool {
-        match self.destination {
+        let filled = |destination| match destination {
             ReadDestination::Output(output) => output.filled_in_place(),
-            ReadDestination::Deferred(_) | ReadDestination::Ready { .. } => false,
+            _ => false,
+        };
+        match self.destinations {
+            ReadSpans::Single(destination) => filled(destination),
+            ReadSpans::Batch { spans, .. } => spans.into_iter().all(filled),
         }
+    }
+
+    pub(super) fn windows(&mut self, block: &PlannedBlock) -> &mut [ReadDestination] {
+        self.destinations.overlapping(block.object_range())
     }
 
     pub(super) fn place_memory_hit(
@@ -341,59 +412,146 @@ impl PartialRead {
         block: &PlannedBlock,
         reader: MemoryChunkReader<'_>,
     ) -> Result<()> {
-        let wanted = block.window().bytes();
-        let at = block.object_range().start + u64::from(wanted.start);
-        let end = block.object_range().start + u64::from(wanted.end);
-        let slice = wanted.start as usize..wanted.end as usize;
-        let reader = if self.covers_deferred(at..end) {
-            match reader.try_into_bytes(slice.clone()) {
-                Ok(bytes) => {
-                    self.destination = ReadDestination::Ready {
-                        asked: at..end,
-                        bytes,
-                    };
-                    return Ok(());
-                }
-                Err(reader) => reader,
+        let min = self.zero_copy_min_bytes;
+        let windows = self.windows(block);
+        if let [part] = windows {
+            if part.can_slice(block, min) {
+                return match reader.try_into_bytes(part.window(block)) {
+                    Ok(bytes) => {
+                        *part = ReadDestination::Ready {
+                            asked: part.asked(),
+                            bytes,
+                            copy_below: min,
+                        };
+                        Ok(())
+                    }
+                    Err(reader) => part.copy_window(block, reader.bytes()),
+                };
             }
-        } else {
-            reader
-        };
-        self.output_mut()?.copy_in(at, &reader.bytes()[slice]);
-        Ok(())
+            return part.copy_window(block, reader.bytes());
+        }
+        // Convert the reader to one shared pin only if a complete span can use it.
+        if windows.iter().any(|part| part.can_slice(block, min)) {
+            let len = reader.bytes().len();
+            match reader.try_into_bytes(0..len) {
+                Ok(bytes) => return Self::place_slices(windows, block, bytes, min),
+                Err(reader) => return Self::copy_windows(windows, block, reader.bytes()),
+            }
+        }
+        Self::copy_windows(windows, block, reader.bytes())
     }
 
-    /// Copy small slices so callers cannot retain a large block outside the pin budget.
     pub(super) fn place_landed(&mut self, block: &PlannedBlock, chunk: Bytes) -> Result<()> {
-        let wanted = block.window().bytes();
-        let at = block.object_range().start + u64::from(wanted.start);
-        let end = block.object_range().start + u64::from(wanted.end);
-        let slice = wanted.start as usize..wanted.end as usize;
-        let small_slice =
-            slice.len() <= Self::SMALL_COLD_COPY_MAX && chunk.len() > Self::SMALL_COLD_COPY_MAX;
-        let must_copy = slice.len() < self.zero_copy_min_bytes || small_slice;
-        if !must_copy && self.covers_deferred(at..end) {
-            debug_assert!((chunk.as_ptr() as usize).is_multiple_of(crate::PAGE_SIZE));
-            self.destination = ReadDestination::Ready {
-                asked: at..end,
-                bytes: chunk.slice(slice),
-            };
-            return Ok(());
+        let mut min = self.zero_copy_min_bytes;
+        if chunk.len() > Self::SMALL_COLD_COPY_MAX {
+            min = min.max(Self::SMALL_COLD_COPY_MAX + 1);
         }
-        self.output_mut()?.copy_in(at, &chunk[slice]);
+        debug_assert!((chunk.as_ptr() as usize).is_multiple_of(crate::PAGE_SIZE));
+        Self::place_slices(self.windows(block), block, chunk, min)
+    }
+
+    fn place_slices(
+        windows: &mut [ReadDestination],
+        block: &PlannedBlock,
+        chunk: Bytes,
+        min: usize,
+    ) -> Result<()> {
+        for part in windows {
+            if part.can_slice(block, min) {
+                *part = ReadDestination::Ready {
+                    asked: part.asked(),
+                    bytes: chunk.slice(part.window(block)),
+                    copy_below: min,
+                };
+            } else {
+                part.copy_window(block, &chunk)?;
+            }
+        }
         Ok(())
     }
 
     pub(super) fn place_from_chunk(&mut self, block: &PlannedBlock, chunk: &[u8]) -> Result<()> {
-        let wanted = block.window().bytes();
-        let at = block.object_range().start + u64::from(wanted.start);
-        self.output_mut()?
-            .copy_in(at, &chunk[wanted.start as usize..wanted.end as usize]);
+        Self::copy_windows(self.windows(block), block, chunk)
+    }
+
+    fn copy_windows(
+        windows: &mut [ReadDestination],
+        block: &PlannedBlock,
+        chunk: &[u8],
+    ) -> Result<()> {
+        for part in windows {
+            part.copy_window(block, chunk)?;
+        }
+        Ok(())
+    }
+}
+
+impl ReadSpans<ReadDestination> {
+    fn overlapping(&mut self, bytes: Range<u64>) -> &mut [ReadDestination] {
+        let spans = self.spans_mut();
+        let first = spans.partition_point(|span| span.asked().end <= bytes.start);
+        let count = spans[first..].partition_point(|span| span.asked().start < bytes.end);
+        &mut spans[first..first + count]
+    }
+}
+
+impl ReadDestination {
+    pub(super) fn asked(&self) -> Range<u64> {
+        match self {
+            Self::Deferred(asked) | Self::Ready { asked, .. } => asked.clone(),
+            Self::Output(output) => output.asked(),
+        }
+    }
+
+    fn intersection(&self, block: &PlannedBlock) -> Range<u64> {
+        let asked = self.asked();
+        let bytes = block.object_range();
+        asked.start.max(bytes.start)..asked.end.min(bytes.end)
+    }
+
+    fn window(&self, block: &PlannedBlock) -> Range<usize> {
+        let wanted = block.within(self.asked()).window().bytes();
+        wanted.start as usize..wanted.end as usize
+    }
+
+    fn can_slice(&self, block: &PlannedBlock, min: usize) -> bool {
+        matches!(self, Self::Deferred(asked) if *asked == self.intersection(block) && asked.end - asked.start >= min as u64)
+    }
+
+    fn copy_window(&mut self, block: &PlannedBlock, chunk: &[u8]) -> Result<()> {
+        let wanted = self.window(block);
+        let at = block.object_range().start + wanted.start as u64;
+        self.output_mut()?.copy_in(at, &chunk[wanted]);
         Ok(())
     }
 
-    fn covers_deferred(&self, block_asked: Range<u64>) -> bool {
-        matches!(&self.destination, ReadDestination::Deferred(asked) if *asked == block_asked)
+    pub(super) fn output_mut(&mut self) -> Result<&mut ReadOutput> {
+        if let Self::Deferred(asked) = self {
+            *self = Self::Output(ReadOutput::new(asked.clone())?);
+        }
+        match self {
+            Self::Output(output) => Ok(output),
+            _ => unreachable!("a zero-copy span has no other blocks to write"),
+        }
+    }
+
+    #[expect(clippy::expect_used, reason = "The span intersects the block.")]
+    fn lend(&mut self, block: Range<u64>) -> Result<FetchedPages> {
+        let output = self.output_mut()?;
+        let pages = output
+            .pages_over(block)
+            .expect("the span intersects this block");
+        let start = pages.start;
+        let (pages, fill) = output.lend(pages)?;
+        Ok(FetchedPages { pages, fill, start })
+    }
+
+    fn into_bytes(self) -> Option<Bytes> {
+        match self {
+            Self::Deferred(asked) => asked.is_empty().then(Bytes::new),
+            Self::Ready { bytes, .. } => Some(bytes),
+            Self::Output(output) => output.into_bytes(),
+        }
     }
 }
 

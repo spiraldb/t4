@@ -41,6 +41,7 @@ use crate::io::sync::Mutex;
 use crate::io::time::Clock;
 
 mod fetches;
+mod multi_range;
 mod persistence;
 mod placement;
 mod reads;

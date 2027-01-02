@@ -202,7 +202,7 @@ impl<'c> TierWork<'c> {
         }
         let located = LocatedRun {
             first,
-            asked: Self::asked_within(read.bytes(), &self.blocks[blocks.clone()]),
+            asked: Self::asked_within(&self.blocks[blocks.clone()]),
             sources,
         };
         Ok(Some(HeldRun {
@@ -306,26 +306,43 @@ impl<'c> TierWork<'c> {
         block: &PlannedBlock,
         reader: DiskChunkReader<'c>,
     ) -> Result<()> {
-        let output = read.output_mut()?;
-        let pages = block.window().pages();
-        let report = IoReport::start(
-            self.reads,
-            Io::DiskRead {
-                drive: reader.position().file(),
-                bytes: pages.end - pages.start,
-            },
-            self.clock,
-        );
-        let pages = match self.tiers.read_pages(output, &reader, block) {
-            Ok(pages) => pages,
-            Err(err) => {
-                report.failed();
-                return Err(err);
+        let mut pending = Vec::new();
+        let windows = read.windows(block);
+        let submit = |part: &mut super::ReadDestination| {
+            let requested = block.within(part.asked());
+            let output = part.output_mut()?;
+            let pages = requested.window().pages();
+            let report = IoReport::start(
+                self.reads,
+                Io::DiskRead {
+                    drive: reader.position().file(),
+                    bytes: pages.end - pages.start,
+                },
+                self.clock,
+            );
+            match self.tiers.read_pages(output, &reader, &requested) {
+                Ok(pages) => Ok(report.awaiting(pages).boxed()),
+                Err(err) => {
+                    report.failed();
+                    Err(err)
+                }
             }
         };
-        self.page_reads
-            .push((reader, report.awaiting(pages).boxed()));
-        Ok(())
+        if let [part] = windows {
+            let pages = submit(part)?;
+            self.page_reads.push((reader, pages));
+            return Ok(());
+        }
+        // Retain the one reader until all its submissions drain, even on a later submit error.
+        let result = windows.iter_mut().try_for_each(|part| {
+            pending.push(submit(part)?);
+            Ok(())
+        });
+        if !pending.is_empty() {
+            let pages = async move { join_all(pending).await.into_iter().collect() };
+            self.page_reads.push((reader, pages.boxed()));
+        }
+        result
     }
 
     fn context(&self, key: BlockKey, asked: bool) -> BlockRead<'c> {
@@ -339,10 +356,12 @@ impl<'c> TierWork<'c> {
         )
     }
 
-    fn asked_within(bytes: Range<u64>, blocks: &[PlannedBlock]) -> Range<u64> {
-        let start = blocks[0].object_range().start;
-        let end = blocks[blocks.len() - 1].object_range().end;
-        bytes.start.max(start)..bytes.end.min(end)
+    fn asked_within(blocks: &[PlannedBlock]) -> Range<u64> {
+        let first = &blocks[0];
+        let last = &blocks[blocks.len() - 1];
+        let start = first.object_range().start + u64::from(first.window().bytes().start);
+        let end = last.object_range().start + u64::from(last.window().bytes().end);
+        start..end
     }
 
     #[expect(clippy::expect_used, reason = "A waiter requested this block.")]
@@ -373,7 +392,7 @@ impl<'c> TierWork<'c> {
                 }
                 FetchEnd::Pieces(pieces) => {
                     let range = block.object_range();
-                    read.lend_for_block(range.clone())?
+                    read.lend_for_block(range.clone(), range.clone())?
                         .expect("a waiter requested this block")
                         .fill_from(range, &pieces);
                     return Ok(());

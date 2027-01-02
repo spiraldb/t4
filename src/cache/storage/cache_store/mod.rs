@@ -66,6 +66,7 @@ mod locate;
 mod located_run;
 mod partial_read;
 mod publication;
+mod spans;
 mod tier_work;
 mod write_through;
 
@@ -77,6 +78,8 @@ pub use fuzzing::FuzzedLogRecords;
 #[cfg(unix)]
 pub(in crate::cache) use located_run::LocatedRun;
 pub(in crate::cache) use partial_read::PartialRead;
+use partial_read::ReadDestination;
+pub(in crate::cache) use spans::ReadSpans;
 pub(in crate::cache) use tier_work::HeldRun;
 pub(in crate::cache) use tier_work::TierWork;
 
@@ -432,6 +435,17 @@ impl ObjectCache {
             .expect("empty ranges never bypass resolution"))
     }
 
+    pub(in crate::cache) fn resolve_for_ranges<'p>(
+        &self,
+        path: &'p [u8],
+        e_tag: Option<&str>,
+        size: u64,
+        ranges: &ReadSpans,
+        intent: Option<ReadIntent>,
+    ) -> std::result::Result<Option<ResolvedRead<'p>>, UncacheableObject> {
+        self.resolve_for_read(path, e_tag, size, &ranges.summary(), intent)
+    }
+
     /// A cold bypass joins a matching fill or returns `None` for a direct fetch.
     /// Other cold misses can stage a new version.
     /// Each reader of a staged version holds a lease. Only an admitted block can commit it.
@@ -521,6 +535,55 @@ impl ObjectCache {
         let read = PartialRead::deferred(file.version, range.clone(), self.zero_copy_min_bytes);
         let work = self.tier_work(reads, *file, range, intent, plan.into_blocks());
         (read, work)
+    }
+
+    pub(in crate::cache) fn start_read_ranges<'c>(
+        &'c self,
+        file: &CacheableFile<'c>,
+        ranges: ReadSpans,
+        intent: Option<ReadIntent>,
+        reads: &'c dyn ReadPolicy,
+    ) -> (PartialRead, TierWork<'c>) {
+        if let ReadSpans::Single(span) = ranges {
+            return self.start_read(file, span, intent, reads);
+        }
+        let summary = ranges.summary();
+        let (read, blocks) = self.plan_ranges(file.version, ranges);
+        (read, self.tier_work(reads, *file, summary, intent, blocks))
+    }
+
+    fn plan_ranges(
+        &self,
+        version: FileVersion,
+        ranges: ReadSpans,
+    ) -> (PartialRead, Vec<PlannedBlock>) {
+        let blocks = ReadPlan::sparse(&self.tiers.blocks, version, ranges.spans());
+        let destinations = match ranges {
+            ReadSpans::Single(span) => ReadSpans::Single(ReadDestination::Deferred(span)),
+            ReadSpans::Batch { spans, ranges } => ReadSpans::Batch {
+                spans: spans.into_iter().map(ReadDestination::Deferred).collect(),
+                ranges,
+            },
+        };
+        (
+            PartialRead::new(version, destinations, self.zero_copy_min_bytes),
+            blocks,
+        )
+    }
+
+    #[cfg(unix)]
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(in crate::cache) fn start_read_ranges_into<'c>(
+        &'c self,
+        file: &CacheableFile<'c>,
+        ranges: ReadSpans,
+        intent: Option<ReadIntent>,
+        reads: &'c dyn ReadPolicy,
+        output: impl FnMut(Range<u64>) -> Result<ReadOutput>,
+    ) -> Result<(PartialRead, TierWork<'c>)> {
+        let (mut read, work) = self.start_read_ranges(file, ranges, intent, reads);
+        read.supply_outputs(output)?;
+        Ok((read, work))
     }
 
     #[cfg(unix)]

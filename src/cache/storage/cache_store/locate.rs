@@ -4,7 +4,8 @@ use std::ops::Range;
 use bytes::Bytes;
 
 use super::ObjectCache;
-use super::ReadPlan;
+use super::PartialRead;
+use super::ReadSpans;
 use super::Tiers;
 use super::partial_read::BlockFate;
 use super::partial_read::FetchBlockPlan;
@@ -48,8 +49,74 @@ impl ObjectCache {
     ) -> Option<Bytes> {
         let e_tag = PathTable::cacheable(path, Some(e_tag), size).ok()?;
         let version = self.tiers.paths.find_with_hint(path, e_tag, size, hint)?;
-        self.tiers
-            .try_read_memory_blocks(version, path, range, intent)
+        let clamped = version.clamp_range(range);
+        if clamped.is_empty() {
+            return Some(Bytes::new());
+        }
+        let first = clamped.start / BLOCK_SIZE_U64;
+        if (clamped.end - 1) / BLOCK_SIZE_U64 == first {
+            return self
+                .tiers
+                .try_read_single_memory_block(version, path, clamped, first, intent);
+        }
+        // Avoid a large plan when the first block already misses.
+        let key = BlockKey::new(version.id(), u32::try_from(first).ok()?);
+        if !matches!(self.tiers.blocks.get(key), Some(Location::Memory(_))) {
+            return None;
+        }
+        self.try_read_pinned(version, path, ReadSpans::Single(clamped), intent)?
+            .into_bytes()
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(in crate::cache) fn try_read_resident_ranges(
+        &self,
+        path: &[u8],
+        e_tag: &str,
+        size: u64,
+        ranges: &[Range<u64>],
+        intent: Option<ReadIntent>,
+        hint: Option<&VersionHint>,
+    ) -> Option<Vec<Bytes>> {
+        if let [range] = ranges {
+            return self
+                .try_read_resident_block(path, e_tag, size, range.clone(), intent, hint)
+                .map(|bytes| vec![bytes]);
+        }
+        let e_tag = PathTable::cacheable(path, Some(e_tag), size).ok()?;
+        let version = self.tiers.paths.find_with_hint(path, e_tag, size, hint)?;
+        self.try_read_pinned(version, path, ReadSpans::new(size, ranges), intent)?
+            .into_ranges()
+    }
+
+    #[cold]
+    fn try_read_pinned(
+        &self,
+        version: FileVersion,
+        path: &[u8],
+        ranges: ReadSpans,
+        intent: Option<ReadIntent>,
+    ) -> Option<PartialRead> {
+        let size = version.size();
+        let summary = ranges.summary();
+        let (mut read, blocks) = self.plan_ranges(version, ranges);
+        if !blocks
+            .iter()
+            .all(|block| matches!(block.location(), Some(Location::Memory(_))))
+        {
+            return None;
+        }
+        // Pin the complete batch before the first callback. Eviction can invalidate a scan.
+        let mut readers = Vec::with_capacity(blocks.len());
+        for block in &blocks {
+            readers.push(self.tiers.hold_memory(block.key(), block.location())?);
+        }
+        for (block, reader) in blocks.iter().zip(readers) {
+            let context = BlockRead::new(block.key(), size, summary.clone(), path, intent, true);
+            self.tiers.placement.on_memory_hit(reader.chunk(), &context);
+            read.place_memory_hit(block, reader).ok()?;
+        }
+        Some(read)
     }
 
     /// Synchronously serves `range` if every block it touches is resident in memory.
@@ -68,70 +135,6 @@ impl ObjectCache {
 }
 
 impl Tiers {
-    #[inline]
-    fn try_read_memory_blocks(
-        &self,
-        version: FileVersion,
-        path: &[u8],
-        range: Range<u64>,
-        intent: Option<ReadIntent>,
-    ) -> Option<Bytes> {
-        let clamped = version.clamp_range(range);
-        if clamped.is_empty() {
-            return Some(Bytes::new());
-        }
-        let block_index = clamped.start / BLOCK_SIZE_U64;
-        if (clamped.end - 1) / BLOCK_SIZE_U64 != block_index {
-            return self.try_read_multi_memory_blocks(version, path, clamped, block_index, intent);
-        }
-        self.try_read_single_memory_block(version, path, clamped, block_index, intent)
-    }
-
-    #[cold]
-    fn try_read_multi_memory_blocks(
-        &self,
-        version: FileVersion,
-        path: &[u8],
-        range: Range<u64>,
-        first_block: u64,
-        intent: Option<ReadIntent>,
-    ) -> Option<Bytes> {
-        let first_index = u32::try_from(first_block).ok()?;
-        let first_key = BlockKey::new(version.id(), first_index);
-        if !matches!(self.blocks.get(first_key), Some(Location::Memory(_))) {
-            return None;
-        }
-        let plan = ReadPlan::new(&self.blocks, version, range);
-        let bytes = plan.bytes();
-        let blocks = plan.into_blocks();
-        if !blocks
-            .iter()
-            .all(|block| matches!(block.location(), Some(Location::Memory(_))))
-        {
-            return None;
-        }
-        let mut output = ReadOutput::new(bytes.clone()).ok()?;
-        for block in &blocks {
-            let reader = self.hold_memory(block.key(), block.location())?;
-            let context = BlockRead::new(
-                block.key(),
-                version.size(),
-                bytes.clone(),
-                path,
-                intent,
-                true,
-            );
-            self.placement.on_memory_hit(reader.chunk(), &context);
-            let wanted = block.window().bytes();
-            let at = block.object_range().start + u64::from(wanted.start);
-            output.copy_in(
-                at,
-                &reader.bytes()[wanted.start as usize..wanted.end as usize],
-            );
-        }
-        output.into_bytes()
-    }
-
     #[inline]
     #[expect(
         clippy::cast_possible_truncation,

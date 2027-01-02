@@ -23,6 +23,7 @@ pub(in crate::cache) use cache_store::LocatedRun;
 pub(in crate::cache) use cache_store::ObjectCache;
 pub(in crate::cache) use cache_store::PartialRead;
 pub(in crate::cache) use cache_store::ProvisionalRead;
+pub(in crate::cache) use cache_store::ReadSpans;
 pub(in crate::cache) use cache_store::TierWork;
 pub(in crate::cache) use disk::CacheFiles;
 pub(in crate::cache) use disk::DiskFile;
