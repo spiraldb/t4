@@ -5,8 +5,8 @@ use std::time::Duration;
 use bytes::Bytes;
 
 use super::ProvisionalRead;
+use super::ReadSpans;
 use super::located_run::LocatedRun;
-use super::spans::ReadSpans;
 use crate::cache::policy::Admit;
 use crate::cache::policy::PlannedGet;
 use crate::cache::policy::ReadPlan;

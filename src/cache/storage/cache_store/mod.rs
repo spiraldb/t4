@@ -22,6 +22,7 @@ use super::index::PathRetirement;
 use super::index::PathTable;
 use super::index::PlannedBlock;
 use super::index::ReadPlan;
+use super::index::ReadSpans;
 use super::index::RetiredVersions;
 use super::index::UncacheableObject;
 use super::index::VersionHint;
@@ -66,7 +67,6 @@ mod locate;
 mod located_run;
 mod partial_read;
 mod publication;
-mod spans;
 mod tier_work;
 mod write_through;
 
@@ -79,7 +79,6 @@ pub use fuzzing::FuzzedLogRecords;
 pub(in crate::cache) use located_run::LocatedRun;
 pub(in crate::cache) use partial_read::PartialRead;
 use partial_read::ReadDestination;
-pub(in crate::cache) use spans::ReadSpans;
 pub(in crate::cache) use tier_work::HeldRun;
 pub(in crate::cache) use tier_work::TierWork;
 
