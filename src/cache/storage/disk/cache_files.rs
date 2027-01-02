@@ -141,7 +141,6 @@ impl CacheFiles {
         CacheFileOwner::PAGE + chunks_per_file as u64 * BLOCK_SIZE_U64
     }
 
-    #[cfg(feature = "object-store")]
     pub(in crate::cache) fn disk_chunks(files: &[DiskFile]) -> Result<usize> {
         if files.is_empty() {
             return Ok(0);

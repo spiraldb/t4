@@ -224,11 +224,40 @@ impl ObjectCache {
         )
     }
 
+    #[cfg(any(
+        all(test, any(unix, feature = "shuttle", feature = "simulation")),
+        all(unix, feature = "__fuzz")
+    ))]
     pub(in crate::cache) fn open(
+        memory_chunks: u32,
+        disk: Option<CacheFiles>,
+        placement: Arc<dyn PlacementPolicy>,
+        max_tracked_paths: Option<NonZeroUsize>,
+        clock: Clock,
+        #[cfg(feature = "simulation")] sim: Option<(crate::sim::Simulation, u64)>,
+    ) -> Result<Self> {
+        let capacity = max_tracked_paths.unwrap_or_else(|| {
+            let disk_chunks = disk
+                .as_ref()
+                .map_or(0, |files| files.chunk_count() as usize);
+            Self::default_tracked_paths(memory_chunks, disk_chunks)
+        });
+        Self::open_with_path_capacity(
+            memory_chunks,
+            disk,
+            placement,
+            capacity,
+            clock,
+            #[cfg(feature = "simulation")]
+            sim,
+        )
+    }
+
+    pub(in crate::cache) fn open_with_path_capacity(
         memory_chunks: u32,
         mut disk: Option<CacheFiles>,
         placement: Arc<dyn PlacementPolicy>,
-        max_tracked_paths: Option<NonZeroUsize>,
+        tracked_paths_capacity: NonZeroUsize,
         clock: Clock,
         #[cfg(feature = "simulation")] sim: Option<(crate::sim::Simulation, u64)>,
     ) -> Result<Self> {
@@ -241,12 +270,7 @@ impl ObjectCache {
                 "simulated process crashed or rebooted during cache open",
             )));
         }
-        let disk_chunks = disk
-            .as_ref()
-            .map_or(0, |files| files.chunk_count() as usize);
-        let max_paths = max_tracked_paths
-            .unwrap_or_else(|| Self::default_tracked_paths(memory_chunks, disk_chunks));
-        let paths = PathTable::with_capacity(max_paths);
+        let paths = PathTable::with_capacity(tracked_paths_capacity);
         let kept = disk
             .as_mut()
             .map(|files| files.restore_paths(&paths))
