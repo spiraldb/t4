@@ -23,9 +23,26 @@ impl ReadPlan {
         version: FileVersion,
         range: Range<u64>,
     ) -> Self {
-        let mut planner = ReadPlanner::new(version, range);
-        blocks.scan_range(planner.keys(), |key, location| planner.found(key, location));
-        planner.finish()
+        ReadPlanner::new(version, range, Vec::new()).scan(blocks)
+    }
+
+    /// Scan each contiguous run of touched blocks once. A window here bounds all
+    /// spans in the block. Each output uses only its own part of that window.
+    pub(in crate::cache::storage) fn sparse(
+        blocks: &BlockTable,
+        version: FileVersion,
+        spans: &[Range<u64>],
+    ) -> Vec<PlannedBlock> {
+        let mut planned = Vec::new();
+        for run in spans.chunk_by(|left, right| {
+            right.start / BLOCK_SIZE_U64 <= left.end.div_ceil(BLOCK_SIZE_U64)
+        }) {
+            let bytes = run[0].start..run[run.len() - 1].end;
+            planned = ReadPlanner::new(version, bytes, planned)
+                .scan(blocks)
+                .into_blocks();
+        }
+        planned
     }
 
     pub(in crate::cache::storage) fn bytes(&self) -> Range<u64> {
@@ -65,6 +82,16 @@ impl PlannedBlock {
 
     pub(in crate::cache::storage) fn window(&self) -> BlockWindow {
         self.window
+    }
+
+    pub(in crate::cache::storage) fn within(&self, span: Range<u64>) -> Self {
+        let block = self.object_range();
+        let start = ReadBlocks::narrow(span.start.max(block.start) - block.start);
+        let end = ReadBlocks::narrow(span.end.min(block.end) - block.start);
+        Self {
+            window: BlockWindow::new(start..end, self.len),
+            ..*self
+        }
     }
 
     pub(in crate::cache::storage) fn object_range(&self) -> Range<u64> {
@@ -278,12 +305,19 @@ struct ReadPlanner {
 }
 
 impl ReadPlanner {
-    fn new(version: FileVersion, range: Range<u64>) -> Self {
+    fn new(version: FileVersion, range: Range<u64>, mut planned: Vec<PlannedBlock>) -> Self {
         let blocks = ReadBlocks::new(version, range);
-        Self {
-            planned: Vec::with_capacity(blocks.unplanned.len()),
-            blocks,
+        if planned.is_empty() {
+            planned.reserve_exact(blocks.unplanned.len());
+        } else {
+            planned.reserve(blocks.unplanned.len());
         }
+        Self { blocks, planned }
+    }
+
+    fn scan(mut self, blocks: &BlockTable) -> ReadPlan {
+        blocks.scan_range(self.keys(), |key, location| self.found(key, location));
+        self.finish()
     }
 
     fn keys(&self) -> Range<BlockKey> {
@@ -543,7 +577,7 @@ mod tests {
         let paths = PathTable::new();
         let target = paths.resolve(b"a", Some("v1"), 2 * MIB).unwrap();
         let other = paths.resolve(b"b", Some("v1"), 2 * MIB).unwrap();
-        let mut planner = ReadPlanner::new(target, 0..2 * MIB);
+        let mut planner = ReadPlanner::new(target, 0..2 * MIB, Vec::new());
         planner.found(BlockKey::new(other.id(), 0), memory(0));
     }
 
@@ -551,7 +585,7 @@ mod tests {
     #[should_panic(expected = "out of order or outside unplanned range")]
     fn read_planner_found_rejects_out_of_order_block() {
         let target = file(3 * MIB);
-        let mut planner = ReadPlanner::new(target, 0..3 * MIB);
+        let mut planner = ReadPlanner::new(target, 0..3 * MIB, Vec::new());
         planner.found(BlockKey::new(target.id(), 1), memory(0));
         planner.found(BlockKey::new(target.id(), 1), memory(1));
     }

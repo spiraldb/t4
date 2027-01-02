@@ -28,6 +28,7 @@ use crate::cache::storage::HeldRun;
 use crate::cache::storage::ObjectCache;
 use crate::cache::storage::PartialRead;
 use crate::cache::storage::ProvisionalRead;
+use crate::cache::storage::ReadSpans;
 use crate::cache::storage::TierWork;
 #[cfg(unix)]
 use crate::cache::storage::WaitDeadline;
@@ -309,6 +310,35 @@ impl InProcessCacheStore {
         &self.cache
     }
 
+    /// A cold bypass returns the canonical spans for direct GETs.
+    pub(in crate::cache) fn start_read_ranges<'s>(
+        &'s self,
+        path: &'s [u8],
+        e_tag: &str,
+        size: u64,
+        ranges: &[Range<u64>],
+        intent: Option<ReadIntent>,
+        reads: &'s dyn ReadPolicy,
+    ) -> ReadStart<InProcessRound<'s>, ReadSpans> {
+        let ranges = ReadSpans::new(size, ranges);
+        let Some((file, provisional)) = self
+            .cache
+            .resolve_for_ranges(path, Some(e_tag), size, &ranges, intent)
+            .map_err(|_| ReadFallback::Uncacheable)?
+        else {
+            return Err(ReadFallback::Bypass(ranges));
+        };
+        Ok(InProcessRound::start(
+            &self.cache,
+            self.sleep.as_ref(),
+            reads,
+            file,
+            provisional,
+            ranges,
+            intent,
+        ))
+    }
+
     pub(super) fn start_read<'s>(
         &'s self,
         path: &'s [u8],
@@ -318,25 +348,20 @@ impl InProcessCacheStore {
         intent: Option<ReadIntent>,
         reads: &'s dyn ReadPolicy,
     ) -> Result<ReadStart<StoreRound<'s>>> {
-        let (file, provisional) =
-            match self
-                .cache
-                .resolve_for_read(path, Some(e_tag), size, &range, intent)
-            {
-                Ok(Some(resolved)) => resolved,
-                Ok(None) => return Ok(Err(ReadFallback::Bypass(range))),
-                Err(_) => return Ok(Err(ReadFallback::Uncacheable)),
-            };
-        let round = InProcessRound::start(
-            &self.cache,
-            self.sleep.as_ref(),
-            reads,
-            file,
-            provisional,
-            range,
-            intent,
-        );
-        Ok(Ok(StoreRound::InProcess(round)))
+        Ok(
+            match self.start_read_ranges(
+                path,
+                e_tag,
+                size,
+                std::slice::from_ref(&range),
+                intent,
+                reads,
+            ) {
+                Ok(round) => Ok(StoreRound::InProcess(round)),
+                Err(ReadFallback::Bypass(_)) => Err(ReadFallback::Bypass(range)),
+                Err(ReadFallback::Uncacheable) => Err(ReadFallback::Uncacheable),
+            },
+        )
     }
 }
 
@@ -359,10 +384,11 @@ impl<'s> InProcessRound<'s> {
         reads: &'s dyn ReadPolicy,
         file: CacheableFile<'s>,
         provisional: Option<Arc<ProvisionalRead>>,
-        range: Range<u64>,
+        ranges: ReadSpans,
         intent: Option<ReadIntent>,
     ) -> Self {
-        let (read, work) = cache.start_read(&file, range.clone(), intent, reads);
+        let range = ranges.summary();
+        let (read, work) = cache.start_read_ranges(&file, ranges, intent, reads);
         Self {
             cache,
             sleep,
@@ -414,7 +440,7 @@ impl<'s> InProcessRound<'s> {
         Ok((fetches, FetchingRound(self)))
     }
 
-    pub(super) fn plan_gets_by_policy(
+    pub(in crate::cache) fn plan_gets_by_policy(
         mut self,
     ) -> Result<(Vec<FetchedBlocks<'s>>, FetchingRound<'s>)> {
         while let Some(held) = self.locate()? {
@@ -426,11 +452,11 @@ impl<'s> InProcessRound<'s> {
 }
 
 /// A round whose fetches are out.
-pub(in crate::cache::cache_stores) struct FetchingRound<'s>(InProcessRound<'s>);
+pub(in crate::cache) struct FetchingRound<'s>(InProcessRound<'s>);
 
 impl<'s> FetchingRound<'s> {
     /// Done once the round's fetches and its reads from the tiers are.
-    pub(super) async fn ended(self) -> Result<RoundEnd<InProcessRound<'s>, PartialRead>> {
+    pub(in crate::cache) async fn ended(self) -> Result<RoundEnd<InProcessRound<'s>, PartialRead>> {
         let timer = self.0.sleep.map(WaitTimer::sleep);
         self.ended_with(timer).await
     }
@@ -540,8 +566,15 @@ mod tests {
             let reads = FetchRuns::default();
             let plan = ReadPlan::new((0..64).map(|i| PlannedGet::once(i..i + 1)).collect());
             for fail in [false, true] {
-                let mut round =
-                    InProcessRound::start(&cache, None, &reads, file, None, MIB..2 * MIB, None);
+                let mut round = InProcessRound::start(
+                    &cache,
+                    None,
+                    &reads,
+                    file,
+                    None,
+                    super::ReadSpans::Single(MIB..2 * MIB),
+                    None,
+                );
                 let held = round.locate().unwrap().unwrap();
                 round.take_gets(held, &plan);
                 if fail {
@@ -610,7 +643,15 @@ mod tests {
                     .start_planned_read(&file, range, None, &reads)
                     .unwrap()
             });
-            let mut round = InProcessRound::start(&cache, None, &Widen, file, None, 0..size, None);
+            let mut round = InProcessRound::start(
+                &cache,
+                None,
+                &Widen,
+                file,
+                None,
+                super::ReadSpans::Single(0..size),
+                None,
+            );
             let held = round.locate().unwrap().unwrap();
             let plan = held.run().planned_by(&reads, &file, None);
             round.take_gets(held, &plan);
@@ -632,6 +673,131 @@ mod tests {
                 RoundEnd::Served(_)
             ));
             cache.check_at_rest().unwrap();
+        });
+    }
+
+    #[test]
+    fn sparse_round_serves_caller_order_and_shared_outputs() {
+        #[cfg(not(feature = "shuttle"))]
+        use pollster::block_on;
+        #[cfg(feature = "shuttle")]
+        use shuttle::future::block_on;
+
+        #[cfg(unix)]
+        use super::ReadSpans;
+        use super::RoundEnd;
+        use crate::cache::policy::FetchRuns;
+        use crate::cache::policy::ReadIntent;
+        #[cfg(unix)]
+        use crate::cache::read_output::ReadOutput;
+
+        TestSchedule::once(|| {
+            let mut tiers = TierSettings::for_test(
+                FileSystem::default(),
+                NonZeroU32::new(3).unwrap(),
+                Vec::new(),
+                None,
+                NonZeroU32::MIN,
+                false,
+                None,
+            );
+            tiers.placement = super::PlacementSource::Clock { bypass_below: 14 };
+            let store = InProcessCacheStore::open(&mut tiers).unwrap();
+            let reads = FetchRuns::default();
+            let path = b"ranges";
+            let size = 16389;
+            let ranges = [16385..u64::MAX, 5..12, 7..13, 5..12, 9..9, size..size + 1];
+            assert!(matches!(
+                store.start_read_ranges(
+                    path,
+                    "v",
+                    u64::MAX,
+                    &[0..u64::MAX, 1..u64::MAX],
+                    None,
+                    &reads
+                ),
+                Err(super::ReadFallback::Uncacheable)
+            ));
+            let start = |intent| store.start_read_ranges(path, "v", size, &ranges, intent, &reads);
+            let Err(super::ReadFallback::Bypass(bypass)) = start(None) else {
+                panic!("12 canonical bytes bypass")
+            };
+            assert_eq!(bypass.spans(), [5..13, 16385..size]);
+            assert!(
+                store
+                    .cache
+                    .try_read_resident_ranges(path, "v", size, &ranges, None, None)
+                    .is_none()
+            );
+            let round = start(Some(ReadIntent::Warm)).unwrap();
+            let (mut fetches, pending) = round.plan_gets_by_policy().unwrap();
+            assert_eq!(fetches.len(), 1);
+            let mut fetch = fetches.pop().unwrap();
+            assert_eq!(fetch.range(), 0..size);
+            let data = (0..size)
+                .map(|i| u8::try_from(i % 251).unwrap())
+                .collect::<Vec<_>>();
+            for piece in data.chunks(997) {
+                block_on(fetch.land(piece)).unwrap();
+            }
+            block_on(fetch.finish()).unwrap();
+            let RoundEnd::Served(read) = block_on(pending.ended()).unwrap() else {
+                panic!("no waits")
+            };
+            let bytes = read.into_ranges().unwrap();
+            assert_eq!(
+                bytes,
+                [
+                    &data[16385..],
+                    &data[5..12],
+                    &data[7..13],
+                    &data[5..12],
+                    &[],
+                    &[]
+                ]
+            );
+            for (part, range) in bytes.iter().zip(&ranges) {
+                if !part.is_empty() {
+                    assert_eq!(part.as_ptr() as u64 % 4096, range.start % 4096);
+                }
+            }
+            assert_eq!(
+                store
+                    .cache
+                    .try_read_resident_ranges(path, "v", size, &ranges, None, None)
+                    .unwrap(),
+                bytes
+            );
+            assert_eq!(
+                store
+                    .cache
+                    .try_read_resident_ranges(path, "v", size, &ranges, None, None)
+                    .unwrap(),
+                bytes
+            );
+            #[cfg(unix)]
+            {
+                let spans = ReadSpans::new(size, &ranges);
+                let (file, _) = store
+                    .cache
+                    .resolve_for_ranges(path, Some("v"), size, &spans, None)
+                    .unwrap()
+                    .unwrap();
+                let mut supplied = Vec::new();
+                let (mut read, mut work) = store
+                    .cache
+                    .start_read_ranges_into(&file, spans, None, &reads, |span| {
+                        supplied.push(span.clone());
+                        ReadOutput::new(span)
+                    })
+                    .unwrap();
+                assert_eq!(supplied, [5..13, 16385..size]);
+                assert!(work.locate(&mut read).unwrap().is_none());
+                assert!(block_on(work.finish(&mut read, None)).unwrap().is_empty());
+                assert!(read.filled_in_place());
+            }
+            drop(bytes);
+            store.cache.check_at_rest().unwrap();
         });
     }
 }

@@ -44,12 +44,12 @@ pub(super) use shared::fuzzing;
 /// An unavailable cache leaves the fallback to the adapter. A policy bypass
 /// requires a direct GET with the same version pin and page offset.
 #[derive(Debug)]
-pub(super) enum ReadFallback {
+pub(super) enum ReadFallback<B = Range<u64>> {
     Uncacheable,
-    Bypass(Range<u64>),
+    Bypass(B),
 }
 
-pub(super) type ReadStart<R> = std::result::Result<R, ReadFallback>;
+pub(super) type ReadStart<R, B = Range<u64>> = std::result::Result<R, ReadFallback<B>>;
 
 pub(super) enum CacheStore {
     InProcess(InProcessCacheStore),

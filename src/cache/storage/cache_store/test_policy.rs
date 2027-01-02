@@ -23,6 +23,7 @@ pub(super) enum Heard {
     MemoryHit(ChunkId),
     DiskHit(ChunkId),
     Remote(BlockKey),
+    Widened(BlockKey),
     Admit(Tier, ChunkId, BlockKey),
 }
 
@@ -63,6 +64,18 @@ impl TestPolicy {
         self.heard.lock().unwrap().clone()
     }
 
+    pub(super) fn widened_indices(&self) -> Vec<u32> {
+        self.heard
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|event| match event {
+                Heard::Widened(key) => Some(key.index()),
+                _ => None,
+            })
+            .collect()
+    }
+
     pub(super) fn queued(&self, tier: Tier) -> Vec<ChunkId> {
         self.queue(tier).lock().unwrap().iter().copied().collect()
     }
@@ -96,7 +109,11 @@ impl PlacementPolicy for TestPolicy {
     }
 
     fn on_remote_read(&self, read: &BlockRead<'_>) -> Admit {
-        self.hear(Heard::Remote(read.block()));
+        self.hear(if read.asked() {
+            Heard::Remote(read.block())
+        } else {
+            Heard::Widened(read.block())
+        });
         *self.admit.lock().unwrap()
     }
 

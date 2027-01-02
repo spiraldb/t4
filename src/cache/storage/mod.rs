@@ -36,6 +36,7 @@ pub(in crate::cache) use index::PathRetirement;
 #[cfg(unix)]
 pub(in crate::cache) use index::PathRetirementScope;
 pub(in crate::cache) use index::PathTable;
+pub(in crate::cache) use index::ReadSpans;
 pub(in crate::cache) use index::VersionHint;
 #[cfg(feature = "object-store")]
 pub(in crate::cache) use write_admission::AdmissionGate;
