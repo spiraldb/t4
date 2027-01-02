@@ -208,13 +208,12 @@ impl PartialRead {
         plan: &ReadPlan,
         bounds: Range<u32>,
         run: &LocatedRun,
-        mut plan_block: impl FnMut(u32, NonZeroU8) -> FetchBlockPlan,
+        mut plan_asked: impl FnMut(u32, NonZeroU8) -> Option<FetchBlockPlan>,
+        mut plan_widened: impl FnMut(u32, NonZeroU8) -> FetchBlockPlan,
     ) {
         self.fetches.reserve(plan.gets().len());
         for get in plan.gets() {
-            self.plan_get(get, bounds.clone(), run, |index| {
-                plan_block(index, get.race())
-            });
+            self.plan_get(get, bounds.clone(), run, &mut plan_asked, &mut plan_widened);
         }
     }
 
@@ -225,7 +224,8 @@ impl PartialRead {
         get: &PlannedGet,
         bounds: Range<u32>,
         run: &LocatedRun,
-        mut plan_block: impl FnMut(u32) -> FetchBlockPlan,
+        plan_asked: &mut impl FnMut(u32, NonZeroU8) -> Option<FetchBlockPlan>,
+        plan_widened: &mut impl FnMut(u32, NonZeroU8) -> FetchBlockPlan,
     ) {
         let run_end = run.first + u32::try_from(run.sources.len()).expect("a run fits in a file");
         let blocks = get.blocks();
@@ -244,21 +244,30 @@ impl PartialRead {
             }
             // Resolve the requested blocks before any widened block can claim a slot.
             let inside = run.first.clamp(part.start, part.end)..run_end.clamp(part.start, part.end);
-            let mut fetched = Vec::with_capacity(part.len());
-            let mut has_asked = false;
-            for index in inside.clone() {
-                let block = plan_block(index);
-                has_asked |= matches!(block.fate, BlockFate::Asked(_));
-                fetched.push(block);
-            }
+            let slots: Vec<_> = inside
+                .clone()
+                .map(|index| plan_asked(index, get.race()))
+                .collect();
+            let has_asked = slots
+                .iter()
+                .flatten()
+                .any(|block| matches!(block.fate, BlockFate::Asked(_)));
             // Only a standalone policy GET that never had a target can survive without one.
             if !has_asked && (part != blocks || run.has_target(part.clone())) {
                 continue;
             }
-            if part.start < inside.start {
-                fetched.splice(..0, (part.start..inside.start).map(&mut plan_block));
-            }
-            fetched.extend((inside.end..part.end).map(&mut plan_block));
+            let mut slots = slots.into_iter();
+            let fetched = part
+                .clone()
+                .map(|index| {
+                    if inside.contains(&index)
+                        && let Some(block) = slots.next().flatten()
+                    {
+                        return block;
+                    }
+                    plan_widened(index, get.race())
+                })
+                .collect();
             self.fetches
                 .push(PlannedFetch::new(&self.version, get, part, fetched));
         }
