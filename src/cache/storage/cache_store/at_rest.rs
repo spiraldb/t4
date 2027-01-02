@@ -373,9 +373,9 @@ mod tests {
         TestSchedule::check(|| {
             let mem = NonZeroU32::MIN;
             let cache = ObjectCache::open(
-                mem,
+                mem.get(),
                 None,
-                Arc::new(ClockPolicy::new(mem, None)),
+                Arc::new(ClockPolicy::new(mem.get(), None)),
                 None,
                 Clock::default(),
                 #[cfg(feature = "simulation")]
@@ -402,9 +402,9 @@ mod tests {
             let make_cache = || {
                 let mem = NonZeroU32::new(4).unwrap();
                 ObjectCache::open(
-                    mem,
+                    mem.get(),
                     None,
-                    Arc::new(ClockPolicy::new(mem, None)),
+                    Arc::new(ClockPolicy::new(mem.get(), None)),
                     None,
                     Clock::default(),
                     #[cfg(feature = "simulation")]

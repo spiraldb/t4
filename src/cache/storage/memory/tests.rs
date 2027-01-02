@@ -7,7 +7,18 @@ use crate::io::sync::thread;
 use crate::io::test_schedule::TestSchedule;
 
 fn pool(chunk_count: u32) -> MemoryPool {
-    MemoryPool::new(NonZeroU32::new(chunk_count).unwrap()).unwrap()
+    MemoryPool::new(chunk_count).unwrap()
+}
+
+#[test]
+fn empty_pool_has_no_mapping_or_chunks() {
+    TestSchedule::once(|| {
+        let pool = pool(0);
+        assert!(pool.inner.memory.is_none());
+        assert_eq!(pool.free_count(), 0);
+        assert_eq!(pool.caller_pinned_chunks(), 0);
+        assert!(pool.allocate().is_none());
+    });
 }
 
 fn fill(writer: &mut MemoryChunkWriter<'_>, block: BlockKey) {
@@ -418,7 +429,7 @@ fn loom_memory_pool_unstriped_drop_races_reallocate_and_repromote() {
 fn the_chunks_start_at_a_huge_pages_boundary() {
     TestSchedule::once(|| {
         let pool = pool(3);
-        let first = pool.inner.memory.chunk_start(ChunkId::new(0)).as_ptr() as usize;
+        let first = pool.inner.chunk_start(ChunkId::new(0)).as_ptr() as usize;
         assert!(first.is_multiple_of(PoolMemory::HUGE_PAGE));
     });
 }

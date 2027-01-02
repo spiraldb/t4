@@ -370,7 +370,7 @@ impl ScenarioRun<'_> {
         if let Outcome::Shutdown(result, client) = outcome {
             if client.is_some() {
                 self.allow_direct(started, Some(slot));
-            } else if self.settings.on_disk {
+            } else if self.settings.admits_only_to_disk() {
                 self.allow_uncached(started, |_| true);
             }
             self.finish_shutdown(slot, start.barrier.unwrap(), result, client);

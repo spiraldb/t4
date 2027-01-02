@@ -310,12 +310,12 @@ fn dropping_final_cache_from_io_worker_waker_with_queued_write_batch_releases_fl
     )
     .unwrap();
     let placement: Arc<dyn PlacementPolicy> = Arc::new(FixedPlacementPolicy::new(
-        TierSizes::new(NonZeroU32::MIN, NonZeroU32::new(4)),
+        TierSizes::new(1, NonZeroU32::new(4)),
         Admit::Disk,
     ));
     let cache = Arc::new(
         ObjectCache::open(
-            NonZeroU32::MIN,
+            1,
             Some(disk),
             placement,
             None,
@@ -484,12 +484,12 @@ fn dropping_final_cache_on_io_worker_thread_fails_files_without_deadlocking_writ
     )
     .unwrap();
     let placement: Arc<dyn PlacementPolicy> = Arc::new(FixedPlacementPolicy::new(
-        TierSizes::new(NonZeroU32::MIN, NonZeroU32::new(4)),
+        TierSizes::new(1, NonZeroU32::new(4)),
         Admit::Disk,
     ));
     let cache = Arc::new(
         ObjectCache::open(
-            NonZeroU32::MIN,
+            1,
             Some(disk),
             placement,
             None,

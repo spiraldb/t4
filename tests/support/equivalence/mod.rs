@@ -120,6 +120,7 @@ pub(super) struct EquivalenceHarness<I: CacheInspector> {
     #[cfg(unix)]
     dir: Option<tempfile::TempDir>,
     config: TierConfig,
+    memory_blocks: u64,
     store: Arc<RaceStore>,
     cache: Option<T4Caching>,
     model: ReferenceStore,
@@ -144,8 +145,20 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
                 ),
                 _ => None,
             });
-        let harness = Self::with_writes(scenario, writes.collect());
-        if scenario.config().queue_depth().is_multiple_of(4) {
+        let config = scenario.config();
+        // The fuzz corpus encodes the first write size separately from the queue byte.
+        let disk_only = scenario.operations().iter().find_map(|op| match op {
+            Op::Put { size, .. } | Op::PutBehind { size, .. } | Op::PutMultipart { size, .. } => {
+                Some(size.bytes() & PAGE_SIZE != 0)
+            }
+            _ => None,
+        });
+        let harness = if cfg!(unix) && !config.is_memory_only() && disk_only == Some(true) {
+            Self::with_memory(scenario, writes.collect(), 0)
+        } else {
+            Self::with_writes(scenario, writes.collect())
+        };
+        if config.queue_depth().is_multiple_of(4) {
             harness.omit_list_tag();
         }
         harness
@@ -156,17 +169,26 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
     }
 
     pub(super) fn with_writes(scenario: &Scenario, writes: Vec<WriteIdentity>) -> Self {
-        let mut harness = Self::unbuilt(scenario, writes);
+        Self::with_memory(scenario, writes, scenario.config().memory_blocks())
+    }
+
+    pub(super) fn with_memory(
+        scenario: &Scenario,
+        writes: Vec<WriteIdentity>,
+        memory_blocks: u64,
+    ) -> Self {
+        let mut harness = Self::unbuilt(scenario, writes, memory_blocks);
         harness.build().expect("T4Caching builds");
         harness
     }
 
-    fn unbuilt(scenario: &Scenario, writes: Vec<WriteIdentity>) -> Self {
+    fn unbuilt(scenario: &Scenario, writes: Vec<WriteIdentity>, memory_blocks: u64) -> Self {
         Self {
             #[cfg(unix)]
             dir: (!scenario.config().is_memory_only())
                 .then(|| tempfile::tempdir().expect("tempdir")),
             config: scenario.config().clone(),
+            memory_blocks,
             store: Arc::new(RaceStore::default()),
             cache: None,
             model: ReferenceStore::with_log_slot(scenario.config().disk_files().primary()),
@@ -203,7 +225,7 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
     fn build_once(&mut self) -> t4::Result<()> {
         let config = &self.config;
         let mut builder = T4Caching::builder(Arc::clone(&self.store) as Arc<dyn ObjectStore>)
-            .with_memory_capacity(config.memory_blocks() * BLOCK_SIZE)
+            .with_memory_capacity(self.memory_blocks * BLOCK_SIZE)
             .with_queue_depth(config.queue_depth())
             .with_zero_copy_min_bytes(config.zero_copy_min_bytes())
             .with_bypass_below(config.bypass_below())
@@ -294,6 +316,13 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
     }
 
     fn check_counters(&self) {
+        let stats = self.cache().stats();
+        let expected = self.memory_blocks * BLOCK_SIZE;
+        assert_eq!(stats.memory_capacity_bytes(), expected);
+        if self.memory_blocks == 0 {
+            assert_eq!(stats.memory_used_bytes(), 0);
+            assert_eq!(stats.memory_pinned_bytes(), 0);
+        }
         self.counters
             .check(|| self.cache().stats(), self.pickable.as_deref());
     }
@@ -330,15 +359,20 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
         scenario: &Scenario,
         operations: &[script::Op],
         writes: Vec<WriteIdentity>,
+        memory_blocks: [u64; 2],
     ) {
-        let mut harness = Self::unbuilt(scenario, writes);
+        let mut harness = Self::unbuilt(scenario, writes, memory_blocks[0]);
         let dir = harness.dir.as_ref().unwrap().path();
         let counters = [Arc::default(), Arc::default()];
-        let build = |counter| {
+        let build = |role: usize| {
             let mut builder = T4Caching::builder(Arc::<RaceStore>::clone(&harness.store))
-                .with_read_policy(harness.store.record_reads(FetchRuns::default(), counter))
+                .with_read_policy(
+                    harness
+                        .store
+                        .record_reads(FetchRuns::default(), &counters[role]),
+                )
                 .with_bypass_below(scenario.config().bypass_below())
-                .with_memory_capacity(16 * BLOCK_SIZE)
+                .with_memory_capacity(memory_blocks[role] * BLOCK_SIZE)
                 .with_zero_copy_min_bytes(scenario.config().zero_copy_min_bytes())
                 .with_disk_file(dir.join("cache"), 4 * BLOCK_SIZE)
                 .with_log_file(dir.join("cache.log"))
@@ -350,7 +384,7 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
             }
             builder.build().unwrap()
         };
-        let roles = [build(&counters[0]), build(&counters[1])];
+        let roles = [build(0), build(1)];
         let check_counters = || {
             for (counter, cache) in counters.iter().zip(&roles) {
                 counter.check(|| cache.stats(), None);
@@ -441,7 +475,7 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
                             "cold bypass admitted {path} at step {step}"
                         );
                     } else {
-                        assert_eq!(hit, (role == 0).then_some(bytes));
+                        assert_eq!(hit, (role == 0 && memory_blocks[0] > 0).then_some(bytes));
                         assert_eq!(cache.known_size(&path).await, Some(size));
                     }
                 }
@@ -789,7 +823,7 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
         self.cache = None;
         let dir = self.dir.as_ref().unwrap().path();
         let mut builder = T4Caching::builder(Arc::<RaceStore>::clone(&self.store))
-            .with_memory_capacity(BLOCK_SIZE)
+            .with_memory_capacity(self.memory_blocks * BLOCK_SIZE)
             .with_direct_io(false)
             .with_log_file(stale);
         for &file in self.config.disk_files().indices() {

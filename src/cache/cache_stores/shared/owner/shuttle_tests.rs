@@ -74,8 +74,7 @@ impl SessionPeer {
     }
     fn cache() -> Arc<ObjectCache> {
         let disk = CacheFiles::in_memory(NonZeroU32::MIN, NonZeroU32::MIN, 1).unwrap();
-        let policy: Arc<dyn PlacementPolicy> =
-            Arc::new(ClockPolicy::new(NonZeroU32::MIN, NonZeroU32::MIN));
+        let policy: Arc<dyn PlacementPolicy> = Arc::new(ClockPolicy::new(1, NonZeroU32::MIN));
         Arc::new(ObjectCache::new(NonZeroU32::MIN, disk, policy).unwrap())
     }
 }

@@ -111,7 +111,7 @@ impl FuzzedLogBase {
         let paths = PathTable::with_capacity(capacity);
         let blocks = BlockTable::new();
         let chunks = ChunkTable::new(Self::DISK_CHUNKS.get());
-        let policy = ClockPolicy::new(NonZeroU32::MIN, Self::DISK_CHUNKS);
+        let policy = ClockPolicy::new(1, Self::DISK_CHUNKS);
         base.restore_paths(&paths);
         paths.check_at_rest().unwrap();
         let mut count = 0;
@@ -289,9 +289,9 @@ impl FuzzedLogRecords {
         let disk = CacheFiles::on(io, NonZeroU32::MIN, self.chunks.get()).unwrap();
         let epoch = sim.core().process_epoch();
         let cache = ObjectCache::open(
-            NonZeroU32::MIN,
+            1,
             Some(disk),
-            Arc::new(ClockPolicy::new(NonZeroU32::MIN, self.chunks)),
+            Arc::new(ClockPolicy::new(1, self.chunks)),
             None,
             sim.clock(),
             Some((sim, epoch)),

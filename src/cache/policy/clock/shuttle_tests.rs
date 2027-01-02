@@ -36,10 +36,7 @@ fn pick(policy: &ClockPolicy, count: usize) -> Vec<u32> {
 #[test]
 fn every_admission_is_picked_once() {
     TestSchedule::iterations(500, || {
-        let policy = Arc::new(ClockPolicy::new(
-            NonZeroU32::new(66).unwrap(),
-            NonZeroU32::MIN,
-        ));
+        let policy = Arc::new(ClockPolicy::new(66, NonZeroU32::MIN));
         let mut admitted = vec![0, 1, 64, 65];
         for &chunk in &admitted {
             admit(&policy, Tier::Memory, chunk);
@@ -88,7 +85,7 @@ fn every_admission_is_picked_once() {
 #[test]
 fn of_two_racing_first_disk_hits_one_promotes() {
     TestSchedule::iterations(500, || {
-        let policy = Arc::new(ClockPolicy::new(NonZeroU32::MIN, NonZeroU32::MIN));
+        let policy = Arc::new(ClockPolicy::new(1, NonZeroU32::MIN));
         admit(&policy, Tier::Disk, 0);
         let hits: Vec<_> = (0..2)
             .map(|_| {

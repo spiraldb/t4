@@ -1198,6 +1198,7 @@ struct RewriteCoverage {
     /// Indexed by whether the old and the new version are immutable.
     commits: [[usize; 2]; 2],
     bypassed_cold_reads: usize,
+    disk_only_evictions: usize,
     invalid_reads: usize,
     restarts: [usize; 3],
 }
@@ -1269,10 +1270,30 @@ impl<'a> RewriteReplay<'a> {
         let old = self.store.replace(path, object);
         let immutable = [old.unwrap().0, version.clone()].map(|v| v == ObjectVersion::Immutable);
         self.coverage.commits[usize::from(immutable[0])][usize::from(immutable[1])] += 1;
+        let before = cache.stats();
         let file = self
             .exec
             .drive(cache.admit_committed(path, version.clone(), pieces));
         assert_eq!(file.size(), size);
+        // A single block can evict a victim even on a full disk. A larger batch can
+        // displace its own blocks. Only require a full hit if the batch fits.
+        if self.memory_blocks == 0
+            && size > 0
+            && before.in_flight_blocks() == 0
+            && (size <= BLOCK || before.disk_capacity_bytes() - before.disk_used_bytes() >= size)
+        {
+            self.exec.simulation().run_until_idle();
+            assert!(file.try_read_memory(0..size).is_none());
+            let gets = cache.stats().remote_gets();
+            let read = self.exec.drive(file.read(0..size, None)).unwrap();
+            assert_eq!(read, self.store.object(path).1);
+            assert_eq!(cache.stats().remote_gets(), gets);
+            if before.disk_used_bytes() == before.disk_capacity_bytes()
+                && cache.stats().evicted_blocks() > before.evicted_blocks()
+            {
+                self.coverage.disk_only_evictions += 1;
+            }
+        }
         assert_eq!(
             self.known_sizes(cache, path),
             self.cached_sizes(path),
@@ -1322,6 +1343,8 @@ impl<'a> RewriteReplay<'a> {
         }
     }
 
+    const LEGACY_SEEDS: [u64; 10] = [1, 2, 3, 7, 11, 42, 99, 535, 2025, 0x5eed_cafe];
+
     /// Returns each known size and the log. Two runs of a seed must agree.
     fn run(
         seed: u64,
@@ -1331,7 +1354,11 @@ impl<'a> RewriteReplay<'a> {
         let mut rng = SimRng::new(seed);
         let sim = Simulation::manual(seed);
         sim.set_completion_order(DstSeedRange::order(&mut rng));
+        // Keep the original draw for legacy seeds and mix sweep ranges across both modes.
         let memory_blocks = 1 + rng.next_usize(2) as u64;
+        let is_disk_only =
+            seed >> 63 != 0 || (!Self::LEGACY_SEEDS.contains(&seed) && seed.is_multiple_of(4));
+        let memory_blocks = if is_disk_only { 0 } else { memory_blocks };
         let bypass_below = [4096, 64 * 1024, BLOCK][rng.next_usize(3)];
         let mut replay = Self {
             exec: LocalExecutor::new(sim.clone()),
@@ -1406,7 +1433,20 @@ impl<'a> RewriteReplay<'a> {
 
 #[test]
 fn seeded_replay_rewrites_versions_with_bypass_across_restarts() {
-    const SEEDS: [u64; 10] = [1, 2, 3, 7, 11, 42, 99, 535, 2025, 0x5eed_cafe];
+    const SEEDS: [u64; 12] = [
+        1,
+        2,
+        3,
+        7,
+        11,
+        42,
+        99,
+        535,
+        2025,
+        0x5eed_cafe,
+        (1 << 63) | 5,
+        (1 << 63) | 8,
+    ];
 
     let contents = PatternBuilder::bytes(77, (3 * BLOCK) as usize);
     let mut coverage = RewriteCoverage::default();
@@ -1416,6 +1456,10 @@ fn seeded_replay_rewrites_versions_with_bypass_across_restarts() {
         let first = RewriteReplay::run(seed, &contents, &mut coverage);
         let second = RewriteReplay::run(seed, &contents, &mut coverage);
         assert!(first == second, "seed {seed} produced divergent replay");
+    }
+    // A custom seed range can select a memory tier for every run.
+    if seeds == SEEDS {
+        assert!(coverage.disk_only_evictions > 0, "{coverage:?}");
     }
     if seeds.len() >= SEEDS.len() {
         let commits = coverage.commits.as_flattened().iter();

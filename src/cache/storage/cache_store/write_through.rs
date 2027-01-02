@@ -322,7 +322,8 @@ mod shuttle_tests {
         TestSchedule::once(|| {
             let memory = NonZeroU32::MIN;
             let cache =
-                ObjectCache::new(memory, None, Arc::new(ClockPolicy::new(memory, None))).unwrap();
+                ObjectCache::new(memory, None, Arc::new(ClockPolicy::new(memory.get(), None)))
+                    .unwrap();
             block_on(cache.admit_written(b"ram", "v", 3, &[Bytes::from_static(b"abc")])).unwrap();
             assert_eq!(cache.check_at_rest().unwrap().len(), 1);
             // Bypass tier retirement to reproduce a lost capacity victim.
@@ -360,7 +361,7 @@ mod shuttle_tests {
         let policy = Arc::new(TestPolicy::new());
         policy.set_admit(Admit::Disk);
         ObjectCache::open(
-            NonZeroU32::new(2).unwrap(),
+            2,
             Some(disk),
             policy,
             Some(NonZeroUsize::MIN),
@@ -451,7 +452,7 @@ mod shuttle_tests {
     fn admit_written_handles_chunked_pieces_spanning_multiple_blocks() {
         TestSchedule::once(|| {
             let memory = NonZeroU32::new(4).unwrap();
-            let policy = Arc::new(ClockPolicy::new(memory, None));
+            let policy = Arc::new(ClockPolicy::new(memory.get(), None));
             let cache = ObjectCache::new(memory, None, policy).unwrap();
 
             let total_len = (2 * BLOCK_SIZE_U64 + 37) as usize;
@@ -487,7 +488,8 @@ mod shuttle_tests {
         TestSchedule::once(|| {
             let memory = NonZeroU32::MIN;
             let cache =
-                ObjectCache::new(memory, None, Arc::new(ClockPolicy::new(memory, None))).unwrap();
+                ObjectCache::new(memory, None, Arc::new(ClockPolicy::new(memory.get(), None)))
+                    .unwrap();
             let pieces = [
                 Bytes::from_static(b"ab"),
                 Bytes::new(),
@@ -552,7 +554,7 @@ mod shuttle_tests {
             let disk =
                 CacheFiles::in_memory(NonZeroU32::new(4).unwrap(), NonZeroU32::MIN, 4).unwrap();
             let policy = Arc::new(CountPicks {
-                clock: ClockPolicy::new(memory, NonZeroU32::new(4)),
+                clock: ClockPolicy::new(memory.get(), NonZeroU32::new(4)),
                 picks: AtomicUsize::new(0),
             });
             let cache = ObjectCache::new(memory, disk, Arc::<CountPicks>::clone(&policy)).unwrap();
@@ -614,7 +616,7 @@ mod shuttle_tests {
             let disk =
                 CacheFiles::in_memory(NonZeroU32::new(4).unwrap(), NonZeroU32::MIN, 4).unwrap();
             let policy: Arc<dyn PlacementPolicy> = Arc::new(FixedPlacementPolicy::new(
-                TierSizes::new(memory, NonZeroU32::new(4)),
+                TierSizes::new(memory.get(), NonZeroU32::new(4)),
                 admit,
             ));
             let cache = Arc::new(ObjectCache::new(memory, disk, policy).unwrap());
@@ -670,7 +672,7 @@ mod shuttle_tests {
     fn admit_written_streams_across_multiple_64_block_windows() {
         TestSchedule::once(|| {
             let memory = NonZeroU32::new(72).unwrap();
-            let policy = Arc::new(ClockPolicy::new(memory, None));
+            let policy = Arc::new(ClockPolicy::new(memory.get(), None));
             let cache = ObjectCache::new(memory, None, policy).unwrap();
 
             let total_len = (66 * BLOCK_SIZE_U64 + 513) as usize;

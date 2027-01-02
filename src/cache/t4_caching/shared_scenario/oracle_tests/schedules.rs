@@ -17,6 +17,48 @@ fn write_behind(file: usize, size: u64) -> SharedOperation {
 }
 
 #[test]
+fn client_recovers_disk_blocks_with_its_own_memory_tier_after_owner_kill() {
+    for (disk_only_slots, owner_blocks, client_blocks) in [(3, 0, 0), (1, 0, 4), (2, 4, 0)] {
+        TestSchedule::check(move || {
+            let mut settings = SharedSettings::new(2).with_tiers(0, 3);
+            if owner_blocks != client_blocks {
+                settings = settings.with_tiers(4, 3).on_disk();
+                settings.disk_only_slots = disk_only_slots;
+            }
+            let mut run = ScenarioRun::start(&settings);
+            assert_eq!(
+                run.process_cache(0).stats().memory_capacity_bytes(),
+                owner_blocks * BLOCK_SIZE_U64
+            );
+            assert_eq!(
+                run.process_cache(1).stats().mode(),
+                crate::CacheMode::SharedClient
+            );
+            run.apply(1, &write_behind(0, BLOCK_SIZE_U64 + 37));
+            run.apply(2, &whole(1, 0));
+            run.apply(3, &whole(0, 0));
+            run.apply(4, &whole(1, 0));
+            assert_eq!(run.fetched_blocks(), 2);
+            // The next disk batch flushes the two Add records before the crash.
+            run.apply(5, &write_behind(1, 64));
+            run.apply(6, &whole(0, 1));
+            run.apply(7, &Kill { process: 0 });
+            assert_eq!(run.known_size(1, 0), Some(BLOCK_SIZE_U64 + 37));
+            run.apply(8, &whole(1, 0));
+            let stats = run.process_cache(1).stats();
+            assert_eq!(stats.mode(), crate::CacheMode::SharedOwner);
+            assert_eq!(
+                stats.memory_capacity_bytes(),
+                client_blocks * BLOCK_SIZE_U64
+            );
+            assert_eq!(stats.disk_used_bytes(), 2 * BLOCK_SIZE_U64);
+            assert_eq!(run.fetched_blocks(), 3);
+            run.finish(9);
+        });
+    }
+}
+
+#[test]
 fn confirmed_retirement_survives_owner_kill_and_client_takeover() {
     TestSchedule::once(|| {
         for fail_append in [false, true] {

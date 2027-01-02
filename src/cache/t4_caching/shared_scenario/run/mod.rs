@@ -340,7 +340,7 @@ impl<'s> ScenarioRun<'s> {
             self.release_handshakes();
         }
         // Shutdown preserves disk hits but closes allocation. CLOCK can still admit to memory.
-        let owner_disk_closed = self.settings.on_disk
+        let owner_disk_closed = self.settings.admits_only_to_disk()
             && (self.local_owner().is_some_and(|(slot, _)| {
                 self.process(slot)
                     .is_some_and(|owner| owner.shutdown_started)
@@ -528,7 +528,7 @@ impl<'s> ScenarioRun<'s> {
         });
         let builder = builder
             .with_log_file(format!("cache{}.log", self.files[0]))
-            .with_memory_capacity(settings.memory_blocks * BLOCK_SIZE_U64)
+            .with_memory_capacity(settings.memory_blocks(slot) * BLOCK_SIZE_U64)
             .with_zero_copy_min_bytes(settings.zero_copy_min_bytes)
             .with_network_rate(
                 settings.network_blocks * BLOCK_SIZE_U64,
@@ -845,20 +845,30 @@ impl<'s> ScenarioRun<'s> {
         };
         let local = live().find(|(_, process)| process.cache.cache_store().local_cache().is_some());
         let mut clients = 0;
-        #[cfg(test)]
-        let expected_capacity = self.settings.max_tracked_paths.unwrap_or_else(|| {
-            let blocks =
-                self.settings.memory_blocks + self.settings.disk_blocks * self.files.len() as u64;
-            usize::try_from(4 * blocks).unwrap().max(65_536)
-        });
         for (slot, process) in live() {
+            let memory_blocks = self.settings.memory_blocks(slot);
             let store = process.cache.cache_store();
             let stats = process.cache.stats();
+            let local_blocks = if stats.mode() == crate::CacheMode::SharedOwner {
+                memory_blocks
+            } else {
+                0
+            };
+            assert_eq!(stats.memory_capacity_bytes(), local_blocks * BLOCK_SIZE_U64);
+            if local_blocks == 0 {
+                assert_eq!(stats.memory_used_bytes(), 0);
+                assert_eq!(stats.memory_pinned_bytes(), 0);
+            }
             if stats.in_flight_blocks() != 0 {
                 return Some(format!("process {slot} still has blocks in flight"));
             }
             #[cfg(test)]
             {
+                let expected_capacity = self.settings.max_tracked_paths.unwrap_or_else(|| {
+                    let blocks =
+                        memory_blocks + self.settings.disk_blocks * self.files.len() as u64;
+                    usize::try_from(4 * blocks).unwrap().max(65_536)
+                });
                 assert_eq!(
                     stats.metadata_capacity(),
                     expected_capacity,

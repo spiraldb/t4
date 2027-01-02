@@ -66,7 +66,7 @@ pub(in crate::cache) struct TierSettings {
     max_log_bytes: NonZeroU64,
     max_tracked_paths: Option<NonZeroUsize>,
     file_system: FileSystem,
-    memory_chunks: NonZeroU32,
+    memory_chunks: u32,
     zero_copy_min_bytes: usize,
     disk_files: Vec<DiskFile>,
     log_file: Option<PathBuf>,
@@ -82,7 +82,7 @@ impl TierSettings {
     )]
     pub(in crate::cache) fn new(
         file_system: FileSystem,
-        memory_chunks: NonZeroU32,
+        memory_chunks: u32,
         zero_copy_min_bytes: usize,
         disk_files: Vec<DiskFile>,
         log_file: Option<PathBuf>,
@@ -131,7 +131,7 @@ impl TierSettings {
     ) -> Self {
         Self::new(
             file_system,
-            memory_chunks,
+            memory_chunks.get(),
             0,
             disk_files,
             log_file,
@@ -501,7 +501,7 @@ mod tests {
                 false,
                 Some(Box::new(move |sizes| {
                     made.fetch_add(1, Ordering::Relaxed);
-                    Arc::new(ClockPolicy::new(NonZeroU32::MIN, sizes.disk_chunks()))
+                    Arc::new(ClockPolicy::new(1, sizes.disk_chunks()))
                 })),
             );
 
@@ -511,7 +511,7 @@ mod tests {
             );
             assert_eq!(calls.load(Ordering::Relaxed), 1);
 
-            tiers.memory_chunks = NonZeroU32::MIN;
+            tiers.memory_chunks = 1;
             let opened = InProcessCacheStore::open(&mut tiers);
             assert!(
                 opened.is_ok(),
@@ -536,7 +536,7 @@ mod tests {
         use crate::cache::storage::ObjectCache;
 
         TestSchedule::once(|| {
-            let policy = Arc::new(ClockPolicy::new(NonZeroU32::MIN, None));
+            let policy = Arc::new(ClockPolicy::new(1, None));
             let cache = ObjectCache::new(NonZeroU32::MIN, None, policy).unwrap();
             let file = cache.resolve(b"fragmented", Some("v1"), 64 * MIB).unwrap();
             let reads = FetchRuns::default();
@@ -602,7 +602,7 @@ mod tests {
         }
 
         TestSchedule::once(|| {
-            let policy = Arc::new(ClockPolicy::new(NonZeroU32::MIN, None));
+            let policy = Arc::new(ClockPolicy::new(1, None));
             let cache = ObjectCache::new(NonZeroU32::MIN, None, policy).unwrap();
             let size = 258 * MIB;
             let file = cache.resolve(b"sparse", Some("v1"), size).unwrap();

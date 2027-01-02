@@ -80,7 +80,8 @@ struct CacheResources {
 /// Configures a [`RemoteCache`] or (with `object-store`) a `T4Caching`.
 ///
 /// Set [`Self::with_memory_capacity`] alone for a memory-only cache.
-/// Add one or more [`Self::with_disk_file`] calls for a disk tier on Unix or with simulation.
+/// On Unix or with simulation, use [`Self::with_disk_file`] alone for a disk-only cache.
+/// Set both capacities for a two-tier cache.
 ///
 /// For `T4Caching`, `with_write_through` and `with_write_through_limit` admit blocks only
 /// in a local cache or the shared owner process. A connected client queues path
@@ -94,7 +95,7 @@ pub struct CacheBuilder<T> {
     simulation: Option<crate::sim::Simulation>,
     builder_name: &'static str,
     finish: Box<dyn FnOnce(CacheResources) -> T + Send>,
-    memory_capacity: Option<u64>,
+    memory_capacity: u64,
     zero_copy_min_bytes: usize,
     disk_files: Vec<DiskFile>,
     log_file: Option<PathBuf>,
@@ -128,7 +129,7 @@ impl<T> CacheBuilder<T> {
             simulation: None,
             builder_name,
             finish: Box::new(finish),
-            memory_capacity: None,
+            memory_capacity: 0,
             zero_copy_min_bytes: Self::DEFAULT_ZERO_COPY_MIN_BYTES,
             disk_files: Vec::new(),
             log_file: None,
@@ -197,9 +198,10 @@ impl<T> CacheBuilder<T> {
     /// [`crate::Error::Busy`].
     pub const OWNER_WAIT: Duration = Duration::from_secs(10);
 
-    /// The memory capacity must be at least 1 MiB. The cache uses whole 1 MiB blocks.
+    /// The cache uses whole 1 MiB blocks. A positive capacity must hold at least one block.
+    /// The default of zero disables the memory tier and requires a disk file.
     pub fn with_memory_capacity(mut self, bytes: u64) -> Self {
-        self.memory_capacity = Some(bytes);
+        self.memory_capacity = bytes;
         self
     }
 
@@ -488,7 +490,7 @@ impl<T> CacheBuilder<T> {
     /// if no owner responds within [`Self::OWNER_WAIT`].
     /// Returns [`crate::Error::Io`] on filesystem or socket errors.
     pub fn build(mut self) -> crate::Result<T> {
-        let memory_chunks = Self::chunks(self.memory_capacity)?;
+        let memory_chunks = self.memory_chunks()?;
         if self.bypass_below > 0 && self.placement.is_some() {
             return Err(crate::Error::InvalidArgument(
                 "with_bypass_below cannot be combined with a custom placement policy",
@@ -622,18 +624,17 @@ impl<T> CacheBuilder<T> {
         }))
     }
 
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "The capacity check bounds the chunk count to u32."
-    )]
-    fn chunks(capacity: Option<u64>) -> crate::Result<NonZeroU32> {
-        let capacity = capacity.ok_or(crate::Error::InvalidArgument(
-            "cache needs a memory capacity",
-        ))?;
-        let chunks = (capacity / BLOCK_SIZE_U64).min(u64::from(u32::MAX));
-        NonZeroU32::new(chunks as u32).ok_or(crate::Error::InvalidArgument(
-            "cache memory capacity must be at least one 1 MiB block",
-        ))
+    fn memory_chunks(&self) -> crate::Result<u32> {
+        match self.memory_capacity {
+            0 if self.disk_files.is_empty() => Err(crate::Error::InvalidArgument(
+                "the cache needs a memory capacity or a disk file",
+            )),
+            0 => Ok(0),
+            bytes if bytes < BLOCK_SIZE_U64 => Err(crate::Error::InvalidArgument(
+                "a positive memory capacity must be at least 1 MiB",
+            )),
+            bytes => Ok(u32::try_from(bytes / BLOCK_SIZE_U64).unwrap_or(u32::MAX)),
+        }
     }
 }
 

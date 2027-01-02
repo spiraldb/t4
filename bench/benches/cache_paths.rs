@@ -14,7 +14,6 @@
 
 use std::cell::Cell;
 use std::collections::HashMap;
-use std::num::NonZeroU32;
 use std::ops::Range;
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -1373,7 +1372,7 @@ fn clock_evict(bencher: Bencher, density: &str) {
     let key = ClockSeed::block();
     bencher
         .with_inputs(|| {
-            let clock = ClockPolicy::new(NonZeroU32::new(CHUNKS).unwrap(), None);
+            let clock = ClockPolicy::new(CHUNKS, None);
             // CLOCK tracks occupancy by chunk and ignores the block identity.
             for index in (0..CHUNKS).step_by(stride as usize) {
                 clock.on_admit(Tier::Memory, ChunkId::new(index), key);

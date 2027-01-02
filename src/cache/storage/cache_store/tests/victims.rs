@@ -215,7 +215,7 @@ impl ObjectCache {
         let policy = Arc::new(TestPolicy::new());
         policy.set_admit(admit);
         let cache = Self::open(
-            NonZeroU32::new(2).unwrap(),
+            2,
             Some(disk),
             Arc::clone(&policy) as Arc<dyn PlacementPolicy>,
             Some(NonZeroUsize::MIN),
@@ -537,10 +537,7 @@ fn a_memory_admitted_block_evicts_and_drops_victim_when_memory_is_full_and_drive
         )
         .unwrap()
         .keeping_free(u64::MAX);
-        let policy = Arc::new(ClockPolicy::new(
-            NonZeroU32::MIN,
-            NonZeroU32::new(2).unwrap(),
-        ));
+        let policy = Arc::new(ClockPolicy::new(1, NonZeroU32::new(2).unwrap()));
         assert!(policy.spill_to_disk_when_memory_full());
         let cache = ObjectCache::new(NonZeroU32::MIN, disk, policy).unwrap();
 
@@ -569,10 +566,7 @@ fn a_memory_admitted_block_evicts_and_drops_victim_when_memory_is_full_and_drive
 fn a_memory_admitted_block_evicts_and_drops_victim_when_memory_is_full_and_disk_is_closed() {
     TestSchedule::once(|| {
         let disk = CacheFiles::in_memory(NonZeroU32::new(8).unwrap(), NonZeroU32::MIN, 2).unwrap();
-        let policy = Arc::new(ClockPolicy::new(
-            NonZeroU32::MIN,
-            NonZeroU32::new(2).unwrap(),
-        ));
+        let policy = Arc::new(ClockPolicy::new(1, NonZeroU32::new(2).unwrap()));
         assert!(policy.spill_to_disk_when_memory_full());
         let cache = ObjectCache::new(NonZeroU32::MIN, disk, policy).unwrap();
 
@@ -739,7 +733,7 @@ fn fixed_placement_memory_policy_does_not_spill_to_disk() {
         let pause = disk_file.pausing_next_write();
         let io = IoWorker::new(NonZeroU32::new(4).unwrap(), vec![disk_file]).unwrap();
         let disk = CacheFiles::on(io, NonZeroU32::MIN, 2).unwrap();
-        let sizes = TierSizes::new(NonZeroU32::MIN, NonZeroU32::new(2));
+        let sizes = TierSizes::new(1, NonZeroU32::new(2));
         let policy = Arc::new(FixedPlacementPolicy::new(sizes, Admit::Memory));
         assert!(!policy.spill_to_disk_when_memory_full());
         let cache = ObjectCache::new(NonZeroU32::MIN, disk, policy).unwrap();
@@ -849,7 +843,7 @@ fn a_small_memory_tier_flushes_one_victim_even_when_queue_depth_matches_memory()
 fn retired_reader_pinned_chunk_does_not_abort_memory_eviction_rounds() {
     TestSchedule::once(|| {
         let two = NonZeroU32::new(2).unwrap();
-        let policy = Arc::new(ClockPolicy::new(two, None));
+        let policy = Arc::new(ClockPolicy::new(two.get(), None));
         let cache = ObjectCache::new(two, None, policy).unwrap();
 
         let data_a = vec![0x41u8; MIB as usize];

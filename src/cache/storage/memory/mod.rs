@@ -55,7 +55,7 @@ use caller_pins::CallerPins;
 use caller_pins::PromoteOutcome;
 
 struct PoolInner {
-    memory: PoolMemory,
+    memory: Option<PoolMemory>,
     table: ChunkTable,
     caller_pins: CallerPins,
     // The builder sets this once before publication. Reads need no synchronization.
@@ -63,6 +63,17 @@ struct PoolInner {
 }
 
 impl PoolInner {
+    #[expect(
+        clippy::expect_used,
+        reason = "Only a nonempty pool can lease a chunk."
+    )]
+    fn chunk_start(&self, chunk: ChunkId) -> NonNull<u8> {
+        self.memory
+            .as_ref()
+            .expect("a chunk requires a memory tier")
+            .chunk_start(chunk)
+    }
+
     fn zero_copy_min_bytes(&self) -> usize {
         self.zero_copy_min_bytes.load(Ordering::Relaxed)
     }
@@ -85,10 +96,9 @@ pub(in crate::cache) struct MemoryPool {
 }
 
 impl MemoryPool {
-    pub(in crate::cache) fn new(chunk_count: NonZeroU32) -> Result<Self> {
-        let count = chunk_count.get();
+    pub(in crate::cache) fn new(count: u32) -> Result<Self> {
         let inner = Arc::new(PoolInner {
-            memory: PoolMemory::map(chunk_count)?,
+            memory: NonZeroU32::new(count).map(PoolMemory::map).transpose()?,
             table: ChunkTable::new(count),
             caller_pins: CallerPins::new(count),
             zero_copy_min_bytes: AtomicUsize::new(0),
@@ -116,7 +126,7 @@ impl MemoryPool {
 
     #[cfg(test)]
     pub(in crate::cache) fn chunk_addr(&self, chunk: ChunkId) -> usize {
-        self.inner.memory.chunk_start(chunk).as_ptr() as usize
+        self.inner.chunk_start(chunk).as_ptr() as usize
     }
 
     pub(in crate::cache) fn caller_pinned_chunks(&self) -> u32 {
@@ -239,7 +249,7 @@ pub(in crate::cache) struct MemoryChunkWriter<'pool> {
 impl<'pool> MemoryChunkWriter<'pool> {
     #[cfg(test)]
     pub(in crate::cache) fn bytes_mut(&mut self) -> &mut [u8] {
-        let start = self.inner.memory.chunk_start(self.lease.chunk());
+        let start = self.inner.chunk_start(self.lease.chunk());
         // SAFETY: leased to this writer alone; the slice borrows it, so it ends before `publish`.
         unsafe { std::slice::from_raw_parts_mut(start.as_ptr(), BLOCK_SIZE) }
     }
@@ -267,7 +277,7 @@ impl<'pool> MemoryChunkWriter<'pool> {
         let len = NonZeroU32::new(len_bytes as u32).expect("non-zero actual_len rounds up > 0");
         // A disk spill includes the last page. Clear any bytes from the previous block.
         if actual < len_bytes {
-            let start = self.inner.memory.chunk_start(self.lease.chunk());
+            let start = self.inner.chunk_start(self.lease.chunk());
             // SAFETY: `self` exclusively owns this unpublished chunk (`actual < len_bytes <= BLOCK_SIZE`).
             unsafe {
                 start
@@ -289,7 +299,7 @@ impl<'pool> MemoryChunkWriter<'pool> {
         actual_len: NonZeroU32,
     ) -> (AlignedBuf, LentMemoryChunk<'pool>) {
         let fill = self.prepare_fill(actual_len);
-        let start = fill.inner.memory.chunk_start(fill.lease.chunk());
+        let start = fill.inner.chunk_start(fill.lease.chunk());
         let hold = fill.lease.hold_owned(pool);
         // SAFETY: The lease grants exclusive access to these pages. The hold pins them for I/O.
         let buffer = unsafe { AlignedBuf::lent(start, fill.len, Arc::new(hold)) };
@@ -311,7 +321,7 @@ impl<'pool> FillingMemoryChunk<'pool> {
                 .is_some_and(|end| end <= self.len.get() as usize)
         );
         if !src.is_empty() {
-            let start = self.inner.memory.chunk_start(self.lease.chunk());
+            let start = self.inner.chunk_start(self.lease.chunk());
             // SAFETY: The lease grants exclusive access. The range fits in the leased pages.
             unsafe {
                 start
@@ -336,7 +346,7 @@ impl<'pool> LentMemoryChunk<'pool> {
         block: BlockKey,
     ) -> MemoryChunkReader<'pool> {
         let fill = self.0;
-        let start = fill.inner.memory.chunk_start(fill.lease.chunk());
+        let start = fill.inner.chunk_start(fill.lease.chunk());
         assert_eq!(
             filled.as_ptr(),
             start.as_ptr().cast_const(),
@@ -426,7 +436,7 @@ impl MemoryChunkReader<'_> {
                 self.inner.table.initialized_len(chunk),
             ),
         };
-        let start = self.inner.memory.chunk_start(chunk);
+        let start = self.inner.chunk_start(chunk);
         // SAFETY: page-aligned whole pages; `hold` keeps it unfreed and mapped; nothing writes it.
         unsafe { AlignedBuf::lent(start, len, Arc::new((hold, with))) }
     }
@@ -434,7 +444,7 @@ impl MemoryChunkReader<'_> {
     /// All `BLOCK_SIZE` bytes: only the block's length of them are `block`'s.
     #[inline]
     pub(in crate::cache) fn bytes(&self) -> &[u8] {
-        let start = self.inner.memory.chunk_start(self.chunk());
+        let start = self.inner.chunk_start(self.chunk());
         // SAFETY: the pin keeps writers out, and saw the publish that followed their writes.
         unsafe { std::slice::from_raw_parts(start.as_ptr(), BLOCK_SIZE) }
     }
@@ -595,7 +605,7 @@ impl AsRef<[u8]> for PinnedMemorySlice {
         // SAFETY: The pin keeps the pool mapped and the chunk immutable.
         // `try_pin` checked the range against BLOCK_SIZE.
         let inner = unsafe { &*self.raw };
-        let start = inner.memory.chunk_start(self.chunk);
+        let start = inner.chunk_start(self.chunk);
         unsafe {
             std::slice::from_raw_parts(start.add(self.offset as usize).as_ptr(), self.len as usize)
         }

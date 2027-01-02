@@ -17,8 +17,8 @@ use crate::io::sync::atomic::AtomicUsize;
 use crate::io::sync::atomic::Ordering;
 
 /// Maintains a CLOCK eviction ring for each tier.
-/// On a disk block's second hit since the hand last passed it, this policy requests promotion to
-/// memory.
+/// With both tiers, a second disk hit since the last CLOCK sweep requests promotion to memory.
+/// With only a disk tier, reads and writes go directly to disk.
 /// If memory allocation fails, the cache serves the block from disk.
 /// A first hit on an unreferenced disk block returns [`DiskHit::Stay`] and leaves memory
 /// untouched.
@@ -30,10 +30,10 @@ pub struct ClockPolicy {
 
 impl ClockPolicy {
     /// With no disk tier, eviction drops memory blocks.
-    pub fn new(memory_chunks: NonZeroU32, disk_chunks: impl Into<Option<NonZeroU32>>) -> Self {
+    pub fn new(memory_chunks: u32, disk_chunks: impl Into<Option<NonZeroU32>>) -> Self {
         Self {
             memory: Clock::new(memory_chunks),
-            disk: disk_chunks.into().map(Clock::new),
+            disk: disk_chunks.into().map(|chunks| Clock::new(chunks.get())),
             bypass_below: 0,
         }
     }
@@ -42,11 +42,19 @@ impl ClockPolicy {
     ///
     /// See [`PlacementPolicy::bypasses_cold_read`] for the cold-bypass contract, including warm
     /// hits, persistence-log restoration, and alignment.
-    /// Defaults to `0`, which disables bypass so every cold miss returns [`Admit::Memory`].
+    /// The default of zero disables bypass.
     #[must_use]
     pub fn with_bypass_below(mut self, bytes: u64) -> Self {
         self.bypass_below = bytes;
         self
+    }
+
+    fn admission(&self) -> Admit {
+        if self.memory.chunk_count == 0 {
+            Admit::Disk
+        } else {
+            Admit::Memory
+        }
     }
 
     #[expect(clippy::expect_used, reason = "The disk tier owns every disk chunk.")]
@@ -67,7 +75,7 @@ impl PlacementPolicy for ClockPolicy {
     }
 
     fn on_disk_hit(&self, chunk: ChunkId, _read: &BlockRead<'_>) -> DiskHit {
-        if self.clock(Tier::Disk).mark_referenced(chunk) {
+        if self.clock(Tier::Disk).mark_referenced(chunk) && self.memory.chunk_count != 0 {
             DiskHit::Promote
         } else {
             DiskHit::Stay
@@ -86,14 +94,13 @@ impl PlacementPolicy for ClockPolicy {
         if read.asked() && self.bypasses_cold_read(read.read(), read.intent()) {
             Admit::Bypass
         } else {
-            Admit::Memory
+            self.admission()
         }
     }
 
-    /// Admits writes into memory so recent writes stay hot, spilling to disk under pressure
-    /// when a disk tier is present (unaffected by [`Self::with_bypass_below`]).
+    /// The cold bypass threshold does not apply to writes.
     fn on_write(&self, _write: &BlockWrite<'_>) -> Admit {
-        Admit::Memory
+        self.admission()
     }
 
     fn on_admit(&self, tier: Tier, chunk: ChunkId, _block: BlockKey) {
@@ -150,12 +157,12 @@ impl Clock {
     const WORD_BITS: u32 = u64::BITS;
     const MAX_HAND_CAS_RETRIES: usize = 8;
 
-    fn new(chunk_count: NonZeroU32) -> Self {
-        let word_count = chunk_count.get().div_ceil(Self::WORD_BITS);
+    fn new(chunk_count: u32) -> Self {
+        let word_count = chunk_count.div_ceil(Self::WORD_BITS);
         Self {
             words: (0..word_count).map(|_| ClockWord::default()).collect(),
             hand: AtomicUsize::new(0),
-            chunk_count: chunk_count.get(),
+            chunk_count,
         }
     }
 
@@ -425,7 +432,25 @@ mod tests {
 
     fn policy(chunk_count: u32) -> ClockPolicy {
         let chunk_count = NonZeroU32::new(chunk_count).unwrap();
-        ClockPolicy::new(chunk_count, chunk_count)
+        ClockPolicy::new(chunk_count.get(), chunk_count)
+    }
+
+    #[test]
+    fn disk_only_clock_never_promotes() {
+        TestSchedule::once(|| {
+            let policy = ClockPolicy::new(0, NonZeroU32::MIN);
+            assert_eq!(policy.on_remote_read(&read()), Admit::Disk);
+            assert_eq!(
+                policy.on_write(&BlockWrite::new(block(), 1, b"a")),
+                Admit::Disk
+            );
+            assert!(policy.pick_memory_victims(1).is_empty());
+            admit(&policy, Tier::Disk, [0]);
+            for _ in 0..2 {
+                assert_eq!(policy.on_disk_hit(ChunkId::new(0), &read()), DiskHit::Stay);
+            }
+            assert_eq!(policy.pick_disk_victims(1), [ChunkId::new(0)]);
+        });
     }
 
     fn block() -> BlockKey {
@@ -644,7 +669,7 @@ mod tests {
     #[test]
     fn memory_only_clock_drops_victims_and_disables_disk_spillover() {
         TestSchedule::once(|| {
-            let policy = ClockPolicy::new(NonZeroU32::new(4).unwrap(), None);
+            let policy = ClockPolicy::new(4, None);
             assert!(!policy.spill_to_disk_when_memory_full());
             assert!(policy.pick_disk_victims(4).is_empty());
 

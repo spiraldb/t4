@@ -144,6 +144,11 @@ impl SharedScenario {
             settings.custom_reads,
         ] = if current {
             let flags = u.arbitrary::<u8>()?;
+            // Spare bits keep the operation stream and the legacy decoder intact.
+            settings.disk_only_slots = flags >> 4;
+            if flags & 0x30 == 0x30 {
+                settings.memory_blocks = 0;
+            }
             std::array::from_fn(|bit| flags & (1 << bit) != 0)
         } else {
             u.arbitrary()?

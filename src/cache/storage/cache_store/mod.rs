@@ -1,5 +1,6 @@
 //! Tiers are exclusive: a block is in one at a time, and the index names it there.
 
+#[cfg(all(test, feature = "shuttle"))]
 use std::num::NonZeroU32;
 use std::num::NonZeroUsize;
 use std::ops::Range;
@@ -213,7 +214,7 @@ impl ObjectCache {
         placement: Arc<dyn PlacementPolicy>,
     ) -> Result<Self> {
         Self::open(
-            memory_chunks,
+            memory_chunks.get(),
             disk.into(),
             placement,
             None,
@@ -224,7 +225,7 @@ impl ObjectCache {
     }
 
     pub(in crate::cache) fn open(
-        memory_chunks: NonZeroU32,
+        memory_chunks: u32,
         mut disk: Option<CacheFiles>,
         placement: Arc<dyn PlacementPolicy>,
         max_tracked_paths: Option<NonZeroUsize>,
@@ -258,7 +259,7 @@ impl ObjectCache {
             disk: disk.map(|files| {
                 DiskTier::new(
                     files,
-                    memory_chunks.get(),
+                    memory_chunks,
                     #[cfg(feature = "simulation")]
                     sim.as_ref().map(|(sim, _)| sim.clone()),
                 )
@@ -363,10 +364,10 @@ impl ObjectCache {
 
     #[expect(clippy::expect_used, reason = "The default path limit is positive.")]
     pub(in crate::cache) fn default_tracked_paths(
-        memory_chunks: NonZeroU32,
+        memory_chunks: u32,
         disk_chunks: usize,
     ) -> NonZeroUsize {
-        let total_chunks = (memory_chunks.get() as usize).saturating_add(disk_chunks);
+        let total_chunks = (memory_chunks as usize).saturating_add(disk_chunks);
         let default = PathTable::DEFAULT_MIN_CAPACITY.max(total_chunks.saturating_mul(4));
         NonZeroUsize::new(default).expect("default tracked paths is non-zero")
     }

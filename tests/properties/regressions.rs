@@ -106,6 +106,57 @@ impl RegressionRunner {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn disk_only_remote_cache_evicts_and_replays_committed_bytes() {
+    let dir = tempfile::tempdir().unwrap();
+    let content = ObjectContent::new(17, 37);
+    let build = || {
+        RemoteCache::builder(SingleObjectSource::new(content))
+            .with_memory_capacity(0)
+            .with_disk_file(dir.path().join("cache"), BLOCK_SIZE)
+            .with_log_file(dir.path().join("cache.log"))
+            .with_queue_depth(1)
+            .with_direct_io(false)
+            .build()
+            .unwrap()
+    };
+    block_on(async {
+        let cache = build();
+        for path in ["first", "second"] {
+            let file = cache.open(path, "v1", content.size());
+            let range = 0..content.size();
+            assert_eq!(
+                file.read(range.clone(), None).await.unwrap(),
+                content.bytes(range)
+            );
+        }
+        cache.shutdown().await.unwrap();
+        assert_eq!(cache.stats().memory_capacity_bytes(), 0);
+        assert_eq!(cache.stats().remote_gets(), 2);
+        assert_eq!(cache.stats().evicted_blocks(), 1);
+        drop(cache);
+
+        let cache = build();
+        assert_eq!(cache.stats().disk_used_bytes(), BLOCK_SIZE);
+        let bytes = Bytes::from_static(b"committed");
+        let file = cache.admit_committed("third", "v1", [bytes.clone()]).await;
+        let range = 0..file.size();
+        assert!(file.try_read_memory(range.clone()).is_none());
+        assert_eq!(file.read(range.clone(), None).await.unwrap(), bytes);
+        drop(file);
+        cache.shutdown().await.unwrap();
+        assert_eq!(cache.stats().evicted_blocks(), 1);
+        assert_eq!(cache.stats().remote_gets(), 0);
+        drop(cache);
+
+        let cache = build();
+        let file = cache.open("third", "v1", range.end);
+        assert_eq!(file.read(range, None).await.unwrap(), bytes);
+        assert_eq!(cache.stats().remote_gets(), 0);
+    });
+}
+
 #[test]
 fn regression_zero_byte_object() {
     // ReadPlanOracle on 0-byte file.

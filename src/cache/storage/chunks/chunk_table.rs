@@ -1072,15 +1072,13 @@ mod loom_tests {
 
     #[test]
     fn loom_clock_retire_refill_race() {
-        use std::num::NonZeroU32;
-
         use crate::cache::policy::ClockPolicy;
         use crate::cache::policy::PlacementPolicy;
         use crate::cache::policy::Tier;
 
         loom::model(|| {
             let table = Arc::new(ChunkTable::new(1));
-            let policy = Arc::new(ClockPolicy::new(NonZeroU32::MIN, None));
+            let policy = Arc::new(ClockPolicy::new(1, None));
             let chunk = ChunkId::new(0);
 
             // Retiring an entry leaves a stale occupied bit on the freed chunk until swept.
