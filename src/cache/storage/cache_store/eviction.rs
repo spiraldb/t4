@@ -278,7 +278,7 @@ mod tests {
                 u64::from(chunks) * BLOCK_SIZE_U64,
             )],
             None,
-            NonZeroU32::new(8).unwrap(),
+            NonZeroU32::new(8),
             false,
         )
         .unwrap()
@@ -529,8 +529,8 @@ mod tests {
             };
             let count = NonZeroU32::new(16).unwrap();
             let disk_file = DiskFile::new("partial.cache".into(), 16 * BLOCK_SIZE_U64);
-            let disk =
-                CacheFiles::open(&sim.file_system(), &[disk_file], None, count, false).unwrap();
+            let disk = CacheFiles::open(&sim.file_system(), &[disk_file], None, Some(count), false)
+                .unwrap();
             let policy = Arc::new(ClockPolicy::new(count.get(), Some(count)));
             let epoch = sim.core().process_epoch();
             let cache = ObjectCache::open(
@@ -699,7 +699,7 @@ mod tests {
                 &FileSystem::default(),
                 &[DiskFile::new("cache".into(), 3 * BLOCK_SIZE_U64)],
                 Some(Path::new("cache.log")),
-                NonZeroU32::new(3).unwrap(),
+                NonZeroU32::new(3),
                 true,
             )
             .unwrap();

@@ -675,7 +675,7 @@ mod tests {
                 &fs,
                 &[DiskFile::new(path.into(), size)],
                 None,
-                NonZeroU32::new(3).unwrap(),
+                NonZeroU32::new(3),
                 true,
             )
             .unwrap();

@@ -84,7 +84,7 @@ fn a_failed_temporary_base_preserves_the_old_owners_and_warm_replay() {
     drop(files);
 
     let disks = names.map(|name| DiskFile::new(dir.path().join(name), 4 * MIB));
-    let open = || CacheFiles::open(&fs, &disks, Some(&path), NonZeroU32::MIN, false);
+    let open = || CacheFiles::open(&fs, &disks, Some(&path), Some(NonZeroU32::MIN), false);
     let temporary = dir.path().join("log.tmp");
     std::fs::create_dir(&temporary).unwrap();
     assert!(open().is_err());
