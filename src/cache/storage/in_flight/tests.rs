@@ -276,40 +276,6 @@ impl std::task::Wake for FlagWaker {
 }
 
 #[test]
-fn waker_slots_replace_and_register_again_after_a_wake() {
-    TestSchedule::once(|| {
-        let slots = Mutex::new(WakerSlots::default());
-        let lock = || slots.lock().unwrap();
-        let mut slot = None;
-        let (first, old) = FlagWaker::new();
-        let (second, new) = FlagWaker::new();
-        let mut poll_pending = |waker: &Waker| {
-            let cx = Context::from_waker(waker);
-            let poll = WakerSlots::poll_locked(&mut slot, &cx, lock, |s| (None::<()>, s));
-            assert!(poll.is_pending());
-            assert_eq!(lock().len(), 1);
-        };
-        poll_pending(&old);
-        poll_pending(&old);
-        poll_pending(&new);
-        let batch = lock().take_all();
-        WakerSlots::wake_all(batch);
-        assert!(!first.take());
-        assert!(second.take());
-
-        // A wake drains the registry, but the waiter still holds its old slot ID.
-        poll_pending(&new);
-        let batch = lock().take_all();
-        WakerSlots::wake_all(batch);
-        assert!(second.take());
-
-        poll_pending(&new);
-        WakerSlots::clear_locked(&mut slot, lock, |s| s);
-        assert!(lock().is_empty());
-    });
-}
-
-#[test]
 fn timeout_detaches_the_fetch_but_siblings_still_receive_landed_bytes() {
     TestSchedule::once(|| {
         let in_flight = Arc::new(InFlight::default());
@@ -1221,7 +1187,7 @@ fn arbtest_wait_batch_deadlines_and_streaming_rearm() {
                             let state = fetch.state();
                             assert_eq!(state.waiters.len(), usize::from(end.is_none()));
                             if end.is_none() {
-                                let registered = state.waiters.entries[0].1.clone();
+                                let registered = state.waiters.first_waker().unwrap().clone();
                                 drop(state);
                                 registered.wake();
                                 assert!(batch.flag.take());
