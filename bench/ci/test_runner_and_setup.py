@@ -594,8 +594,7 @@ print("╰─ lookup  100 ns │ 100 ns │ 100 ns │ 100 ns │ 2 │ 4")
                 host.run_cmd([str(dummy_exe)], bench_cpus=None, timeout_s=5, log_path=tmp_path / "dummy.log")
             self.assertEqual(events, ["warm:dummy_exe", "exec"])
 
-            # `cache_paths` runs single-file hot microbenchmarks in one process (`--skip known_files_`)
-            # and 64K-path `known_files_*` scale benchmarks in a separate fresh process.
+            # The hot benchmarks share one process. Each 64K-path benchmark gets its own process.
             micro_bins, micro_nvme, micro_out = tmp_path / "micro-bins", tmp_path / "micro-nvme", tmp_path / "micro-out"
             micro_bins.mkdir()
             micro_nvme.mkdir()
@@ -682,9 +681,11 @@ for idx, item in enumerate(ids):
             )
             with mock.patch.object(host, "wrap_command", side_effect=spy_wrap):
                 self.assertEqual(runner.cmd_run(micro_args), 0)
-            self.assertEqual(len(seen_cache_invocations), 2)
+            self.assertEqual(len(seen_cache_invocations), 3)
             self.assertEqual(seen_cache_invocations[0][-2:], ["--skip", "known_files_"])
-            self.assertEqual(seen_cache_invocations[1][-1:], ["known_files_"])
+            divan_args = seen_cache_invocations[0][:-2]
+            self.assertEqual(seen_cache_invocations[1], [*divan_args, "known_files_lookup_64k"])
+            self.assertEqual(seen_cache_invocations[2], [*divan_args, "known_files_open_64k"])
             binaries.binary_list_text.cache_clear()
 
 

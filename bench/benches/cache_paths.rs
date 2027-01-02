@@ -1529,31 +1529,50 @@ fn known_files_lookup_64k(bencher: Bencher) {
         .bench_local_refs(|(lease, path)| lease.fixture().lookup(path));
 }
 
+/// Each cache has its own index of verified metadata and its own sealed store.
+struct KnownFilesOpenFixture {
+    cache: T4Caching,
+}
+
+impl RoundLifecycle for KnownFilesOpenFixture {}
+
+impl KnownFilesOpenFixture {
+    fn new(paths: &[Path]) -> Self {
+        let store = Arc::new(FastIndexedStore::new(KNOWN_FILES_OBJECT_BYTES));
+        let cache = T4Caching::builder(Arc::clone(&store) as Arc<dyn ObjectStore>)
+            .with_memory_capacity(WARM_FIXTURE_CAPACITY_BYTES)
+            .with_max_tracked_paths(paths.len())
+            .build()
+            .unwrap();
+        block_on(async {
+            for path in paths {
+                cache.open(path).await.unwrap();
+            }
+        });
+        // A miss after warmup fails the benchmark.
+        store.seal();
+        Self { cache }
+    }
+
+    fn open(&self, path: &Path) {
+        let file = block_on(self.cache.open(path)).unwrap();
+        assert_eq!(file.meta().size, KNOWN_FILES_OBJECT_BYTES);
+        divan::black_box(file);
+    }
+}
+
 /// `open` reuses verified metadata in `KnownFiles`. `known_size` queries the block cache's path table.
 #[divan::bench(sample_count = 1024, sample_size = SINGLE_BLOCK_SAMPLE_SIZE)]
 fn known_files_open_64k(bencher: Bencher) {
     let paths = KnownFilesScaleFixture::paths(KNOWN_FILES_TRACKED_CAP);
-    let store = Arc::new(FastIndexedStore::new(KNOWN_FILES_OBJECT_BYTES));
-    let cache = T4Caching::builder(Arc::clone(&store) as Arc<dyn ObjectStore>)
-        .with_memory_capacity(WARM_FIXTURE_CAPACITY_BYTES)
-        .with_max_tracked_paths(paths.len())
-        .build()
-        .unwrap();
-    block_on(async {
-        for path in &paths {
-            cache.open(path).await.unwrap();
-        }
-    });
-    // A miss now fails the benchmark. The odd stride visits every path in one run.
-    store.seal();
-    let cursor = AtomicUsize::new(0);
+    // Rotate allocator layouts each round. The odd stride visits every path across the pool.
+    let pool = FixturePool::pooled(4, || KnownFilesOpenFixture::new(&paths));
+    let cursor = Cell::new(0);
     bencher
         .with_inputs(|| {
-            &paths[cursor.fetch_add(KNOWN_FILES_STRIDE, Ordering::Relaxed) % paths.len()]
+            let index = cursor.get();
+            cursor.set((index + KNOWN_FILES_STRIDE) % paths.len());
+            (pool.acquire(), &paths[index])
         })
-        .bench_local_refs(|path| {
-            let file = block_on(cache.open(path)).unwrap();
-            assert_eq!(file.meta().size, KNOWN_FILES_OBJECT_BYTES);
-            divan::black_box(file);
-        });
+        .bench_local_refs(|(lease, path)| lease.fixture().open(path));
 }
