@@ -66,10 +66,13 @@ impl<'r> IoReport<'r> {
     }
 
     pub(super) async fn awaiting<T, E>(
-        mut self,
+        self,
         io: impl Future<Output = Result<T, E>>,
     ) -> Result<T, E> {
-        let done = io.await;
+        self.complete(io.await)
+    }
+
+    pub(super) fn complete<T, E>(mut self, done: Result<T, E>) -> Result<T, E> {
         match &done {
             Ok(_) => {
                 // Finished ends a disk read. A GET ends at Landed.

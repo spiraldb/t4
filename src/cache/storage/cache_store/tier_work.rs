@@ -1,13 +1,14 @@
-use std::future::Future;
+use std::future::poll_fn;
 use std::num::NonZeroU8;
 use std::ops::Range;
+use std::task::Context;
+use std::task::Poll;
+use std::task::ready;
 use std::time::Duration;
 
 use futures_util::FutureExt;
 use futures_util::StreamExt;
-use futures_util::future::BoxFuture;
 use futures_util::future::join;
-use futures_util::future::join_all;
 use futures_util::future::try_join;
 use futures_util::stream::FuturesUnordered;
 
@@ -33,8 +34,10 @@ use crate::cache::policy::Io;
 use crate::cache::policy::ReadIntent;
 use crate::cache::policy::ReadPlan;
 use crate::cache::policy::ReadPolicy;
+use crate::cache::read_output::OutputFill;
 use crate::cache::read_output::ReadOutput;
 use crate::cache::storage::disk::DiskChunkReader;
+use crate::cache::storage::disk::DiskRead;
 use crate::cache::storage::in_flight::BlockFetch;
 use crate::cache::storage::in_flight::FetchClaim;
 use crate::cache::storage::in_flight::FetchEnd;
@@ -53,18 +56,89 @@ impl Tiers {
         output: &mut ReadOutput,
         on_disk: &DiskChunkReader<'_>,
         block: &PlannedBlock,
-    ) -> Result<impl Future<Output = Result<()>> + use<>> {
+    ) -> Result<(DiskRead, OutputFill)> {
         let pages = block.window().pages();
         let start = block.object_range().start;
         let (into, fill) = output
             .lend_to_disk_read(start + u64::from(pages.start)..start + u64::from(pages.end))?;
         let reading = self.disk().files.read_into(on_disk, pages.start, into)?;
-        Ok(async move {
-            reading.await?;
-            // SAFETY: `read_into` succeeded after verifying `read_len == buf.len()` across all lent pages.
+        Ok((reading, fill))
+    }
+}
+
+struct SinglePageRead<'c> {
+    task: DiskRead,
+    completion: Option<(OutputFill, IoReport<'c>)>,
+}
+
+impl SinglePageRead<'_> {
+    #[expect(clippy::expect_used, reason = "Each read completes once.")]
+    fn poll(&mut self, cx: &mut Context<'_>) -> Poll<Result<()>> {
+        let result = ready!(self.task.poll_unpin(cx));
+        let (fill, report) = self.completion.take().expect("a pending read");
+        if result.is_ok() {
+            // SAFETY: DiskRead checked the full length of this loan.
             unsafe { fill.assume_filled() };
-            Ok(())
-        })
+        }
+        Poll::Ready(report.complete(result))
+    }
+}
+
+enum PageRead<'c> {
+    Single(SinglePageRead<'c>),
+    Many(Vec<Submitted<SinglePageRead<'c>>>),
+}
+
+/// Keep each result in its original slot until all windows or blocks finish.
+enum Submitted<T> {
+    Pending(T),
+    Done(Result<()>),
+}
+
+impl<T> Submitted<T> {
+    fn poll_all(
+        reads: &mut Vec<Self>,
+        mut poll: impl FnMut(&mut T) -> Poll<Result<()>>,
+    ) -> Poll<Result<()>> {
+        if let [Self::Pending(read)] = reads.as_mut_slice() {
+            return poll(read);
+        }
+        let mut pending = false;
+        for entry in &mut *reads {
+            if let Self::Pending(read) = entry {
+                match poll(read) {
+                    Poll::Pending => pending = true,
+                    Poll::Ready(result) => *entry = Self::Done(result),
+                }
+            }
+        }
+        if pending {
+            return Poll::Pending;
+        }
+        Poll::Ready(reads.drain(..).try_for_each(|entry| match entry {
+            Self::Done(result) => result,
+            Self::Pending(_) => unreachable!("all reads completed"),
+        }))
+    }
+}
+
+struct ChunkRead<'c> {
+    reader: Option<DiskChunkReader<'c>>,
+    pages: PageRead<'c>,
+}
+
+impl ChunkRead<'_> {
+    #[expect(clippy::expect_used, reason = "Each chunk completes once.")]
+    fn poll(&mut self, tiers: &Tiers, cx: &mut Context<'_>) -> Poll<Result<()>> {
+        let result = ready!(match &mut self.pages {
+            PageRead::Single(read) => read.poll(cx),
+            PageRead::Many(reads) => Submitted::poll_all(reads, |read| read.poll(cx)),
+        });
+        let reader = self.reader.take().expect("a pending chunk");
+        if result.is_err() {
+            tiers.evict_disk_reader(reader);
+        }
+        Poll::Ready(result)
     }
 }
 
@@ -81,7 +155,7 @@ pub(in crate::cache) struct TierWork<'c> {
     blocks: Vec<PlannedBlock>,
     next: usize,
     locate_error: Option<crate::Error>,
-    page_reads: Vec<(DiskChunkReader<'c>, BoxFuture<'c, Result<()>>)>,
+    page_reads: Vec<Submitted<ChunkRead<'c>>>,
     promotions: Vec<(DiskChunkReader<'c>, PlannedBlock)>,
     waits: Vec<(PlannedBlock, Arc<BlockFetch>)>,
 }
@@ -160,56 +234,72 @@ impl<'c> TierWork<'c> {
         let first = self.blocks[blocks.start].key().index();
         let last = self.blocks[blocks.end - 1].key().index();
         let span = (last - first + 1) as usize;
-        // The policy sees unrequested gaps as Memory. A GET across a gap can widen into it.
-        let mut sources = vec![BlockSource::Memory; span];
-        let mut remote: Vec<_> = std::iter::repeat_with(|| None).take(span).collect();
+        let first_read = self.page_reads.len();
+        let first_promotion = self.promotions.len();
+        let mut held = None;
         for i in blocks.clone() {
             let block = self.blocks[i];
             let context = self.context(block.key(), true);
-            let at = (block.key().index() - first) as usize;
-            let located = self.tiers.locate(self.in_flight, &block, &context);
-            (sources[at], remote[at]) = match located {
+            let (source, remote) = match self.tiers.locate(self.in_flight, &block, &context) {
                 Located::Memory(reader) => {
                     self.take_memory_hit(read, &block, reader)?;
-                    (BlockSource::Memory, None)
+                    continue;
                 }
                 Located::Disk(reader) => {
                     self.take_disk_hit(read, &block, reader)?;
-                    (BlockSource::Disk, None)
+                    continue;
                 }
                 Located::Landed(bytes) => {
                     read.place_landed(&block, bytes)?;
-                    (BlockSource::Memory, None)
+                    continue;
+                }
+                Located::Bypass => {
+                    read.plan_bypass(&block);
+                    continue;
                 }
                 Located::InFlight(fetch) => (
                     BlockSource::InFlight {
                         requests: fetch.requests(),
                     },
-                    Some(RemoteBlock::InFlight(fetch)),
+                    RemoteBlock::InFlight(fetch),
                 ),
-                Located::Remote { admit, claim } => (
-                    BlockSource::Remote,
-                    Some(RemoteBlock::Fetched { admit, claim }),
-                ),
-                Located::Bypass => {
-                    read.plan_bypass(&block);
-                    continue;
+                Located::Remote { admit, claim } => {
+                    (BlockSource::Remote, RemoteBlock::Fetched { admit, claim })
                 }
             };
+            let run = held.get_or_insert_with(|| HeldRun {
+                located: LocatedRun {
+                    first,
+                    asked: Self::asked_within(&self.blocks[blocks.clone()]),
+                    // Unrequested gaps count as memory. A GET can widen into them.
+                    sources: vec![BlockSource::Memory; span],
+                },
+                blocks: blocks.clone(),
+                remote: std::iter::repeat_with(|| None).take(span).collect(),
+            });
+            let at = (block.key().index() - first) as usize;
+            run.located.sources[at] = source;
+            run.remote[at] = Some(remote);
         }
-        if remote.iter().all(Option::is_none) {
-            return Ok(None);
+        // Use the actual hits in this run. A block's original location can be stale.
+        if let Some(run) = &mut held {
+            let reads = self.page_reads[first_read..]
+                .iter()
+                .map(|entry| match entry {
+                    Submitted::Pending(ChunkRead {
+                        reader: Some(reader),
+                        ..
+                    }) => reader,
+                    _ => unreachable!("location precedes the first poll"),
+                });
+            let promotions = self.promotions[first_promotion..]
+                .iter()
+                .map(|(reader, _)| reader);
+            for reader in reads.chain(promotions) {
+                run.located.sources[(reader.block().index() - first) as usize] = BlockSource::Disk;
+            }
         }
-        let located = LocatedRun {
-            first,
-            asked: Self::asked_within(&self.blocks[blocks.clone()]),
-            sources,
-        };
-        Ok(Some(HeldRun {
-            located,
-            blocks,
-            remote,
-        }))
+        Ok(held)
     }
 
     /// Falls back to the default's GETs: a policy's mistake, wherever it ran, costs a read nothing.
@@ -320,7 +410,6 @@ impl<'c> TierWork<'c> {
         block: &PlannedBlock,
         reader: DiskChunkReader<'c>,
     ) -> Result<()> {
-        let mut pending = Vec::new();
         let windows = read.windows(block);
         let submit = |part: &mut super::ReadDestination| {
             let requested = block.within(part.asked());
@@ -335,27 +424,38 @@ impl<'c> TierWork<'c> {
                 self.clock,
             );
             match self.tiers.read_pages(output, &reader, &requested) {
-                Ok(pages) => Ok(report.awaiting(pages).boxed()),
+                Ok((task, fill)) => Ok(SinglePageRead {
+                    task,
+                    completion: Some((fill, report)),
+                }),
                 Err(err) => {
                     report.failed();
                     Err(err)
                 }
             }
         };
-        if let [part] = windows {
-            let pages = submit(part)?;
-            self.page_reads.push((reader, pages));
-            return Ok(());
+        let (pages, result) = if let [part] = windows {
+            (PageRead::Single(submit(part)?), Ok(()))
+        } else {
+            // Retain the reader until all submissions drain, even after a later error.
+            let mut pending = Vec::with_capacity(windows.len());
+            let result = windows.iter_mut().try_for_each(|part| {
+                pending.push(Submitted::Pending(submit(part)?));
+                Ok(())
+            });
+            if pending.is_empty() {
+                return result;
+            }
+            (PageRead::Many(pending), result)
+        };
+        if self.page_reads.is_empty() {
+            // A single disk hit needs one slot. Other rounds need none.
+            self.page_reads.reserve_exact(1);
         }
-        // Retain the one reader until all its submissions drain, even on a later submit error.
-        let result = windows.iter_mut().try_for_each(|part| {
-            pending.push(submit(part)?);
-            Ok(())
-        });
-        if !pending.is_empty() {
-            let pages = async move { join_all(pending).await.into_iter().collect() };
-            self.page_reads.push((reader, pages.boxed()));
-        }
+        self.page_reads.push(Submitted::Pending(ChunkRead {
+            reader: Some(reader),
+            pages,
+        }));
         result
     }
 
@@ -388,7 +488,8 @@ impl<'c> TierWork<'c> {
             Self::page_reads_done(self.tiers, self.page_reads).await?;
             return Err(error);
         }
-        if self.waits.is_empty() && self.page_reads.is_empty() && self.promotions.is_empty() {
+        if self.waits.is_empty() {
+            self.finish_local(read, Ok(())).await?;
             return Ok(BlocksToFetch(self.blocks[self.next..].to_vec()));
         }
         let waits = std::mem::take(&mut self.waits);
@@ -473,20 +574,12 @@ impl<'c> TierWork<'c> {
         placement
     }
 
-    /// Awaited together, so each reports its end as its bytes land, not after those before it.
-    /// Evicts any disk chunk whose read fails so later reads refetch fresh bytes from remote.
-    async fn page_reads_done(
-        tiers: &Tiers,
-        page_reads: Vec<(DiskChunkReader<'c>, BoxFuture<'c, Result<()>>)>,
-    ) -> Result<()> {
-        join_all(page_reads.into_iter().map(|(held, pages)| async move {
-            pages.await.inspect_err(|_| {
-                tiers.evict_disk_reader(held);
-            })
-        }))
-        .await
-        .into_iter()
-        .collect()
+    /// Report each read as its bytes arrive. Evict each failed chunk after its windows finish.
+    fn page_reads_done(
+        tiers: &'c Tiers,
+        mut reads: Vec<Submitted<ChunkRead<'c>>>,
+    ) -> impl Future<Output = Result<()>> + 'c {
+        poll_fn(move |cx| Submitted::poll_all(&mut reads, |read| read.poll(tiers, cx)))
     }
 }
 
@@ -690,6 +783,84 @@ mod tests {
                 events.0.lock().unwrap().as_slice(),
                 [IoPhase::Started, IoPhase::Failed { .. }]
             ));
+        });
+    }
+
+    #[test]
+    fn page_reads_drain_in_reverse_order_and_return_the_first_submitted_error() {
+        let mut reads: Vec<_> = (0..32).map(Submitted::Pending).collect();
+        for first_ready in (0..32).rev() {
+            let mut polled = Vec::new();
+            let result = Submitted::poll_all(&mut reads, |&mut index| {
+                polled.push(index);
+                if index < first_ready {
+                    Poll::Pending
+                } else if index == 0 {
+                    Poll::Ready(Err(crate::Error::RangeOutOfBounds))
+                } else {
+                    Poll::Ready(Err(crate::Error::Busy))
+                }
+            });
+            assert_eq!(polled, (0..=first_ready).collect::<Vec<_>>());
+            if first_ready == 0 {
+                assert!(matches!(
+                    result,
+                    Poll::Ready(Err(crate::Error::RangeOutOfBounds))
+                ));
+            } else {
+                assert!(result.is_pending());
+            }
+        }
+    }
+
+    #[test]
+    fn sparse_run_reports_only_its_own_disk_hits_around_a_remote_target() {
+        use crate::cache::storage::ReadSpans;
+        use crate::cache::storage::index::Location;
+
+        TestSchedule::once(|| {
+            for hit in [DiskHit::Stay, DiskHit::Promote] {
+                let disk = CacheFiles::in_memory(NonZeroU32::MIN, NonZeroU32::MIN, 3).unwrap();
+                let policy = Arc::new(TestPolicy::new());
+                policy.set_disk_hit(hit);
+                let cache = ObjectCache::new(NonZeroU32::MIN, disk, policy).unwrap();
+                let size = 305 * MIB;
+                let file = cache.resolve(b"sparse", Some("v1"), size).unwrap();
+                let key = |i| BlockKey::new(file.version.id(), i);
+                for i in [0, 300, 304] {
+                    let chunk = cache.tiers.disk().files.allocate_chunk().unwrap();
+                    let reader = chunk.publish(key(i));
+                    cache
+                        .tiers
+                        .blocks
+                        .insert(key(i), Location::Disk(reader.chunk()));
+                }
+                for claimed in [false, true] {
+                    let _claim =
+                        claimed.then(|| cache.in_flight.claim(key(302), Admit::Disk).unwrap());
+                    let ranges = [0, 300, 302, 304].map(|i| i * MIB..i * MIB + 1);
+                    let spans = ReadSpans::new(size, &ranges);
+                    let reads = FetchRuns::default();
+                    let (mut read, mut work) = cache.start_read_ranges(&file, spans, None, &reads);
+                    let held = work.locate(&mut read).unwrap().unwrap();
+                    let target = if claimed {
+                        BlockSource::InFlight { requests: 1 }
+                    } else {
+                        BlockSource::Remote
+                    };
+                    assert_eq!(held.run().first, 300);
+                    assert_eq!(
+                        held.run().sources,
+                        [
+                            BlockSource::Disk,
+                            BlockSource::Memory,
+                            target,
+                            BlockSource::Memory,
+                            BlockSource::Disk
+                        ]
+                    );
+                }
+            }
         });
     }
 
