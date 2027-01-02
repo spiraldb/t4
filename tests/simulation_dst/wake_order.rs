@@ -829,7 +829,7 @@ fn custom_raw_waker_clone_and_drop_reentering_sim_never_deadlock() {
         state.drops.fetch_add(1, Ordering::AcqRel);
     }
 
-    const VTABLE: RawWakerVTable =
+    static VTABLE: RawWakerVTable =
         RawWakerVTable::new(raw_clone, raw_wake, raw_wake_by_ref, raw_drop);
 
     let make_waker = |state: &Arc<RawProbeState>| -> Waker {

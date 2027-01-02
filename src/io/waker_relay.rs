@@ -45,27 +45,23 @@ mod inline_waker {
 
     pub(super) fn wrap(inner: Waker) -> Waker {
         let raw = Arc::into_raw(Arc::new(inner)).cast::<()>();
-        // SAFETY: `raw` comes from `Arc::into_raw(Arc<Waker>)`, and `vtable()` upholds
+        // SAFETY: `raw` comes from `Arc::into_raw(Arc<Waker>)`, and `VTABLE` upholds
         // `RawWakerVTable`'s ownership contract on that `Arc<Waker>` across threads.
-        unsafe { Waker::from_raw(RawWaker::new(raw, vtable())) }
+        unsafe { Waker::from_raw(RawWaker::new(raw, &VTABLE)) }
     }
 
     #[inline]
     pub(super) fn is_inline_safe(waker: &Waker) -> bool {
-        std::ptr::eq(waker.vtable(), vtable())
+        std::ptr::eq(waker.vtable(), &raw const VTABLE)
     }
 
-    #[inline(never)]
-    fn vtable() -> &'static RawWakerVTable {
-        const VTABLE: RawWakerVTable =
-            RawWakerVTable::new(clone_raw, wake_raw, wake_by_ref_raw, drop_raw);
-        &VTABLE
-    }
+    static VTABLE: RawWakerVTable =
+        RawWakerVTable::new(clone_raw, wake_raw, wake_by_ref_raw, drop_raw);
 
     unsafe fn clone_raw(data: *const ()) -> RawWaker {
         // SAFETY: `data` is a live `Arc<Waker>` pointer owned by the cloned `Waker`.
         unsafe { Arc::increment_strong_count(data.cast::<Waker>()) };
-        RawWaker::new(data, vtable())
+        RawWaker::new(data, &VTABLE)
     }
 
     unsafe fn wake_raw(data: *const ()) {
@@ -455,7 +451,9 @@ mod tests {
             let relay = WakerRelay::new("t4-unstarted-miri-relay");
             let count = StdArc::new(Counter(AtomicUsize::new(0)));
             let w1 = WakerRelay::inline_safe_waker(Waker::from(StdArc::clone(&count)));
+            assert!(w1.clone().will_wake(&w1));
             let w2 = w1.clone();
+            assert!(WakerRelay::is_inline_safe(&w2));
             let w3 = w2.clone();
             w1.wake_by_ref();
             drop(w1);
