@@ -28,7 +28,7 @@ pub(super) use in_process::TierSettings;
 pub use shared::FuzzedFrame;
 #[cfg(all(
     unix,
-    any(test, all(feature = "object-store", feature = "shuttle", t4_simulated))
+    any(test, all(feature = "__fuzz", feature = "shuttle", t4_simulated))
 ))]
 use shared::OwnerConnection;
 #[cfg(unix)]
@@ -154,7 +154,7 @@ impl CacheStore {
 
     #[cfg(all(
         unix,
-        any(test, all(feature = "object-store", feature = "shuttle", t4_simulated))
+        any(test, all(feature = "__fuzz", feature = "shuttle", t4_simulated))
     ))]
     pub(super) fn shared_role(&self) -> Option<&shared::CacheRole> {
         match self {
@@ -183,7 +183,7 @@ impl CacheStore {
         unix,
         feature = "shuttle",
         feature = "object-store",
-        any(test, t4_simulated)
+        any(test, all(feature = "__fuzz", t4_simulated))
     ))]
     pub(super) fn live_sessions(&self) -> usize {
         self.shared_role()
@@ -192,7 +192,7 @@ impl CacheStore {
 
     #[cfg(all(
         unix,
-        any(test, all(feature = "object-store", feature = "shuttle", t4_simulated))
+        any(test, all(feature = "__fuzz", feature = "shuttle", t4_simulated))
     ))]
     pub(super) fn owner_connection(&self) -> Option<Arc<OwnerConnection>> {
         self.shared_role()?.owner_connection()

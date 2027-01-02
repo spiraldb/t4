@@ -453,7 +453,11 @@ impl OwnerConnection {
     }
 
     /// Every span free: none lent to the owner, none held by a caller's bytes.
-    #[cfg(all(feature = "shuttle", feature = "object-store", any(test, t4_simulated)))]
+    #[cfg(all(
+        feature = "shuttle",
+        feature = "object-store",
+        any(test, all(feature = "__fuzz", t4_simulated))
+    ))]
     pub(in crate::cache) fn region_all_free(&self) -> bool {
         self.region
             .as_ref()
@@ -484,7 +488,11 @@ impl OwnerConnection {
             .is_some_and(|region| region.holds(bytes))
     }
 
-    #[cfg(all(feature = "shuttle", feature = "object-store", any(test, t4_simulated)))]
+    #[cfg(all(
+        feature = "shuttle",
+        feature = "object-store",
+        any(test, all(feature = "__fuzz", t4_simulated))
+    ))]
     pub(in crate::cache) fn calls_waiting(&self) -> Vec<u64> {
         let mut waiting: Vec<u64> = self
             .calls
@@ -497,7 +505,11 @@ impl OwnerConnection {
         waiting
     }
 
-    #[cfg(all(any(test, t4_simulated), feature = "shuttle", feature = "object-store"))]
+    #[cfg(all(
+        any(test, all(feature = "__fuzz", t4_simulated)),
+        feature = "shuttle",
+        feature = "object-store"
+    ))]
     pub(in crate::cache) fn open_read_count(&self) -> usize {
         self.calls.calls().reads.len()
     }
@@ -628,11 +640,7 @@ impl CallSlots {
             .or_else(|| self.collisions.remove(&number))
     }
 
-    #[cfg(any(
-        test,
-        not(all(feature = "shuttle", t4_simulated)),
-        feature = "object-store"
-    ))]
+    #[cfg(any(test, not(all(feature = "shuttle", t4_simulated)), feature = "__fuzz"))]
     fn values(&self) -> impl Iterator<Item = &CallEntry> {
         self.slots.iter().flatten().chain(self.collisions.values())
     }

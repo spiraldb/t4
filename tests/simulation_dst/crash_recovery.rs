@@ -30,14 +30,21 @@ fn uncacheable_commit_flushes_both_namespaces_in_one_log_append() {
             pollster::block_on(cache.shutdown()).unwrap();
         }
         let cache = build();
-        assert_eq!(cache.check_at_rest().unwrap().len(), 2);
+        assert_eq!(
+            CacheVerifier::check_remote_at_rest(&cache).unwrap().len(),
+            2
+        );
         let before = sim.io_stats().log_appends();
         pollster::block_on(cache.admit_committed("p", version, [Bytes::from_static(b"new")]));
         assert_eq!(sim.io_stats().log_appends() - before, 1);
         sim.crash_process();
         drop(cache);
         let reopened = build();
-        assert!(reopened.check_at_rest().unwrap().is_empty());
+        assert!(
+            CacheVerifier::check_remote_at_rest(&reopened)
+                .unwrap()
+                .is_empty()
+        );
         pollster::block_on(reopened.shutdown()).unwrap();
     }
 }

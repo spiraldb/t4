@@ -14,11 +14,7 @@ use crate::io::sync::atomic::AtomicU64;
 use crate::io::sync::atomic::Ordering;
 use crate::io::sync::atomic::fence;
 
-#[cfg(any(
-    all(test, feature = "shuttle"),
-    feature = "__fuzz",
-    feature = "simulation"
-))]
+#[cfg(any(test, feature = "__verify"))]
 #[derive(Debug)]
 pub(in crate::cache::storage) enum ChunkAtRestError {
     Held(ChunkId),
@@ -64,11 +60,7 @@ impl ChunkTable {
         self.free_count.load(Ordering::Relaxed)
     }
 
-    #[cfg(any(
-        all(test, feature = "shuttle"),
-        feature = "__fuzz",
-        feature = "simulation"
-    ))]
+    #[cfg(any(test, feature = "__verify"))]
     pub(in crate::cache::storage) fn blocks_at_rest(
         &self,
     ) -> Result<Vec<Option<BlockKey>>, ChunkAtRestError> {

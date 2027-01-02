@@ -123,7 +123,11 @@ impl OwnerListener {
     }
 
     /// A session's socket is gone once its thread has dropped it, the last of its reads with it.
-    #[cfg(all(feature = "shuttle", feature = "object-store", any(test, t4_simulated)))]
+    #[cfg(all(
+        feature = "shuttle",
+        feature = "object-store",
+        any(test, all(feature = "__fuzz", t4_simulated))
+    ))]
     pub(super) fn live_sessions(&self) -> usize {
         let sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
         let live = sessions

@@ -57,7 +57,7 @@ use crate::cache::BLOCK_SIZE_U64;
 use crate::cache::cache_stores::CacheStore;
 use crate::cache::network::RangeReader;
 use crate::cache::policy::ReadIntent;
-#[cfg(any(feature = "__fuzz", feature = "simulation"))]
+#[cfg(feature = "__verify")]
 use crate::cache::policy::Tier;
 use crate::cache::read_output::ReadOutput;
 use crate::cache::storage::ObjectCache;
@@ -536,19 +536,16 @@ impl T4Caching {
         Arc::clone(&self.backend)
     }
 
-    /// For the fuzz target, not part of the API.
-    #[cfg(any(feature = "__fuzz", feature = "simulation"))]
-    #[doc(hidden)]
-    pub fn check_at_rest(&self) -> Result<Vec<(Tier, crate::cache::ChunkId)>, String> {
+    #[cfg(feature = "__verify")]
+    pub(super) fn check_at_rest(&self) -> Result<Vec<(Tier, crate::cache::ChunkId)>, String> {
         self.backend
             .staging
             .wait_until_at_rest(std::time::Duration::ZERO)?;
         self.backend.cache.check_at_rest()
     }
 
-    #[cfg(feature = "__fuzz")]
-    #[doc(hidden)]
-    pub fn wait_until_at_rest(
+    #[cfg(feature = "__verify")]
+    pub(super) fn wait_until_at_rest(
         &self,
         timeout: std::time::Duration,
     ) -> Result<Vec<(Tier, crate::cache::ChunkId)>, String> {
@@ -559,16 +556,16 @@ impl T4Caching {
             .wait_until_at_rest(timeout.saturating_sub(start.elapsed()))
     }
 
-    /// For the fuzz target, not part of the API.
     #[cfg(feature = "__fuzz")]
-    #[doc(hidden)]
-    pub async fn check_what_a_kill_keeps(&self, expected: &VersionBytes<'_>) -> Result<(), String> {
+    pub(super) async fn check_what_a_kill_keeps(
+        &self,
+        expected: &VersionBytes<'_>,
+    ) -> Result<(), String> {
         self.backend.cache.check_what_a_kill_keeps(expected).await
     }
 
-    #[cfg(feature = "__fuzz")]
-    #[doc(hidden)]
-    pub fn abandon_persistence(&self) {
+    #[cfg(feature = "__verify")]
+    pub(super) fn abandon_persistence(&self) {
         self.backend.cache.abandon_persistence();
     }
 

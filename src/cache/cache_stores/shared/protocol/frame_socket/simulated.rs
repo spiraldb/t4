@@ -39,7 +39,7 @@ pub(crate) struct Transport {
     reason = "A poisoned lock invalidates the queue state."
 )]
 impl Transport {
-    #[cfg(any(test, feature = "object-store"))]
+    #[cfg(any(test, feature = "__fuzz"))]
     pub(crate) fn clock(&self) -> &Clock {
         &self.clock
     }
@@ -52,13 +52,13 @@ impl Transport {
     /// A shutdown wakes no thread already waiting to read its own end, as macOS may lose that
     /// wakeup (`doc/11-shared-mode.md`, decision 7): such a thread wakes as its peer closes, or
     /// as it looks again once `FrameSocket::RECHECK` is up.
-    #[cfg(feature = "object-store")]
+    #[cfg(all(feature = "object-store", any(test, feature = "__fuzz")))]
     pub(crate) fn losing_shutdown_wakeups(mut self) -> Self {
         self.loses_wakeups = true;
         self
     }
 
-    #[cfg(any(test, feature = "object-store"))]
+    #[cfg(any(test, feature = "__fuzz"))]
     pub(crate) fn with_region_bytes(mut self, bytes: u64) -> Self {
         self.region_bytes = Some(bytes);
         self
@@ -71,36 +71,36 @@ impl Transport {
     /// Alternates sub-header / mid-frame partial reads with yield-then-drain bursts so
     /// `FrameReceiver` exercises partial-frame assembly and coalesced `[EndRead, StartRead]`
     /// batches in a single `fill()`.
-    #[cfg(feature = "object-store")]
+    #[cfg(all(feature = "object-store", any(test, feature = "__fuzz")))]
     pub(crate) fn coalescing_frames(mut self) -> Self {
         self.coalesces_frames = true;
         self
     }
 
-    #[cfg(feature = "object-store")]
+    #[cfg(all(feature = "object-store", any(test, feature = "__fuzz")))]
     pub(in crate::cache) fn with_partial_direct_sends(mut self) -> Self {
         self.partial = true;
         self
     }
 
-    #[cfg(feature = "object-store")]
+    #[cfg(all(feature = "object-store", any(test, feature = "__fuzz")))]
     pub(in crate::cache) fn with_sender_limits(mut self, frames: usize, bytes: usize) -> Self {
         assert!(frames >= 64 && bytes >= 2 * crate::cache::BLOCK_SIZE + 65_536);
         self.sender_limits = Some((frames, bytes));
         self
     }
 
-    #[cfg(feature = "object-store")]
+    #[cfg(all(feature = "object-store", any(test, feature = "__fuzz")))]
     pub(in crate::cache) fn fail_next_listen(&self) {
         *self.fail_listen.lock().unwrap() = true;
     }
 
-    #[cfg(any(test, feature = "object-store"))]
+    #[cfg(any(test, feature = "__fuzz"))]
     pub(in crate::cache) fn hold_handshakes(&self) {
         *self.handshakes.0.lock().unwrap() = true;
     }
 
-    #[cfg(any(test, feature = "object-store"))]
+    #[cfg(any(test, feature = "__fuzz"))]
     pub(in crate::cache) fn release_handshakes(&self) {
         *self.handshakes.0.lock().unwrap() = false;
         self.handshakes.1.notify_all();

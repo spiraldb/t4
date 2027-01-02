@@ -1,5 +1,5 @@
 #![cfg(test)]
-#![cfg(all(feature = "simulation", feature = "__internal"))]
+#![cfg(all(feature = "simulation", feature = "__verify"))]
 #![expect(
     clippy::cast_possible_truncation,
     reason = "The simulation uses bounded ranges and low bytes for data patterns."
@@ -20,6 +20,7 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use futures_util::future::BoxFuture;
 use futures_util::stream;
+use t4::__internal::CacheVerifier;
 use t4::__internal::PAGE_SIZE;
 use t4::__internal::policy;
 use t4::__internal::policy::Admit;

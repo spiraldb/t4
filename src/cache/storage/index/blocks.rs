@@ -48,11 +48,7 @@ impl BlockTable {
         self.blocks.insert(key.packed(), location).or_abort()
     }
 
-    #[cfg(any(
-        all(test, feature = "shuttle"),
-        feature = "__fuzz",
-        feature = "simulation"
-    ))]
+    #[cfg(any(test, feature = "__verify"))]
     pub(in crate::cache::storage) fn entries(&self) -> Vec<(BlockKey, Location)> {
         let mut entries = Vec::new();
         self.blocks.scan::<u64, ()>(.., |key, location| {

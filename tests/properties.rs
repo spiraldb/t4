@@ -1,5 +1,5 @@
 #![cfg(test)]
-#![cfg(feature = "__internal")]
+#![cfg(feature = "__verify")]
 //! PR-gated `arbtest` property tests and deterministic regression tests backed by `t4-models`.
 
 #[cfg(feature = "object-store")]
@@ -44,7 +44,7 @@ mod stalled_peer_properties;
 /// Property 1: `T4Caching` (disk-backed AND memory-only) matches `t4_models::ReferenceStore`
 /// across `put`, `put_multipart`, `delete`, external writes, `get`, `get_range`, `get_opts`,
 /// `open`, `open_listed`, `FileHandle::read`, `FileHandle::try_read_memory`, `Restart`, `Kill`
-/// (with `abandon_persistence`, `check_at_rest`, and `check_what_a_kill_keeps` under `__fuzz`),
+/// (with an extra check of replay bytes under `__fuzz`),
 /// online log compaction, bounded tracked paths, write-through, and 4 KiB pointer alignment.
 #[cfg(feature = "object-store")]
 #[path = "properties/t4_caching_properties.rs"]
@@ -101,11 +101,11 @@ mod untagged_and_list_fence_tests {
     use t4_models::Scenario;
 
     use super::equivalence::EquivalenceHarness;
-    use super::equivalence::NoopCacheInspector;
     use super::equivalence::PathReadResult;
+    use super::t4_caching_properties::ActiveInspector;
 
     fn seeded_harness() -> (
-        EquivalenceHarness<NoopCacheInspector>,
+        EquivalenceHarness<ActiveInspector>,
         ReadRequest,
         ObjectMeta,
         ReadOutcome<Bytes>,
@@ -114,7 +114,7 @@ mod untagged_and_list_fence_tests {
             Scenario::arbitrary_bounded(&mut Unstructured::new(&[0u8; 64]), 4, 0, true).unwrap();
         let f0 = FileName::new(0);
         let size = 2 * PAGE_SIZE;
-        let mut harness = EquivalenceHarness::<NoopCacheInspector>::new(&scenario);
+        let mut harness = EquivalenceHarness::<ActiveInspector>::new(&scenario);
         pollster::block_on(harness.run(&[Op::Put {
             file: f0,
             size: FileSize::new(size),
@@ -167,7 +167,7 @@ mod untagged_and_list_fence_tests {
             Scenario::arbitrary_bounded(&mut Unstructured::new(&[5; 64]), 2, 0, true).unwrap();
         assert_eq!(scenario.config().max_tracked_paths(), Some(3));
         assert_eq!(scenario.config().active_file_count(), 5);
-        let harness = EquivalenceHarness::<NoopCacheInspector>::new(&scenario);
+        let harness = EquivalenceHarness::<ActiveInspector>::new(&scenario);
         assert!(harness.list_retires_blocks(0));
         assert!(harness.list_retires_blocks(1));
         assert!(!harness.list_retires_blocks(2));

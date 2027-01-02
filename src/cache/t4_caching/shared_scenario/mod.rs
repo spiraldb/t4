@@ -65,9 +65,8 @@ pub struct SharedScenario {
 }
 
 /// Every process's: the owner's rule, and a client's count once it takes over.
-#[doc(hidden)]
 #[derive(Clone, Debug)]
-pub struct SharedSettings {
+struct SharedSettings {
     processes: usize,
     max_tracked_paths: Option<usize>,
     memory_blocks: u64,
@@ -95,9 +94,8 @@ pub struct SharedSettings {
 
 /// Each aimed at a process by its index, of a file by its index, both taken modulo their count; a
 /// process dropped does nothing till restarted.
-#[doc(hidden)]
 #[derive(Clone, Debug)]
-pub enum SharedOperation {
+enum SharedOperation {
     /// Reads one file or range to completion on the script's thread.
     Read { process: usize, read: ScenarioRead },
     /// Retains a slice of a client read until the next `CheckHeld`.
@@ -237,7 +235,7 @@ pub enum SharedOperation {
 }
 
 #[derive(Clone, Copy, Debug)]
-pub enum SharedDiskFault {
+enum SharedDiskFault {
     Read,
     Write,
     Log,
@@ -246,7 +244,7 @@ pub enum SharedDiskFault {
 }
 
 #[derive(Clone, Debug)]
-pub enum SpawnAction {
+enum SpawnAction {
     Read(ScenarioRead),
     Head {
         file: usize,
@@ -286,7 +284,7 @@ pub enum SpawnAction {
 }
 
 #[derive(Clone, Copy, Debug)]
-pub enum Condition {
+enum Condition {
     Match,
     Mismatch,
     NoneMatch,
@@ -300,9 +298,8 @@ pub enum Condition {
     Historical,
 }
 
-#[doc(hidden)]
 #[derive(Clone, Debug)]
-pub struct ScenarioRead {
+struct ScenarioRead {
     file: usize,
     range: Option<GetRange>,
     pin: Option<usize>,
@@ -310,7 +307,7 @@ pub struct ScenarioRead {
 }
 
 impl SharedScenario {
-    pub fn new(settings: SharedSettings, operations: Vec<SharedOperation>) -> Self {
+    fn new(settings: SharedSettings, operations: Vec<SharedOperation>) -> Self {
         Self {
             settings,
             operations,
@@ -350,7 +347,7 @@ impl SharedScenario {
 impl SharedSettings {
     /// One to four processes, the first the owner; tiers of a block each, one block's GETs in
     /// flight, blocks placed by CLOCK.
-    pub fn new(processes: usize) -> Self {
+    fn new(processes: usize) -> Self {
         Self {
             processes: processes.clamp(1, 4),
             max_tracked_paths: None,
@@ -374,36 +371,36 @@ impl SharedSettings {
         }
     }
 
-    pub fn with_max_tracked_paths(mut self, paths: usize) -> Self {
+    fn with_max_tracked_paths(mut self, paths: usize) -> Self {
         self.max_tracked_paths = Some(paths.max(1));
         self
     }
 
-    pub fn with_tiers(mut self, memory_blocks: u64, disk_blocks: u64) -> Self {
+    fn with_tiers(mut self, memory_blocks: u64, disk_blocks: u64) -> Self {
         self.memory_blocks = memory_blocks;
         self.disk_blocks = disk_blocks.max(1);
         self
     }
 
-    pub fn with_network_blocks(mut self, blocks: u64) -> Self {
+    fn with_network_blocks(mut self, blocks: u64) -> Self {
         self.network_blocks = blocks.max(1);
         self
     }
 
-    pub fn on_disk(mut self) -> Self {
+    fn on_disk(mut self) -> Self {
         self.on_disk = true;
         self
     }
 
     /// A socket's shutdown wakes no thread waiting to read its own end, as on macOS.
-    pub fn losing_wakeups(mut self) -> Self {
+    fn losing_wakeups(mut self) -> Self {
         self.loses_wakeups = true;
         self
     }
 
     /// Overrides each simulated client's shared region capacity (`ClientRegion::BYTES` by default)
     /// so smaller regions exercise overflow onto chunked inline `Land` and heap-output frames.
-    pub fn with_region_bytes(mut self, bytes: u64) -> Self {
+    fn with_region_bytes(mut self, bytes: u64) -> Self {
         assert!(
             bytes > 0 && bytes.is_multiple_of(crate::PAGE_SIZE_U64),
             "simulated region size {bytes} must be non-zero and page-aligned"
@@ -414,32 +411,35 @@ impl SharedSettings {
 
     /// Splits simulated socket reads across sub-header/mid-frame boundaries and coalesces
     /// back-to-back queued frames into single bursts.
-    pub fn coalescing_frames(mut self) -> Self {
+    fn coalescing_frames(mut self) -> Self {
         self.coalesces_frames = true;
         self
     }
 
-    pub fn congested_ipc(mut self) -> Self {
+    fn congested_ipc(mut self) -> Self {
         self.congested_ipc = true;
         self
     }
 
-    pub fn write_through(mut self) -> Self {
+    #[cfg(test)]
+    fn write_through(mut self) -> Self {
         self.write_through = true;
         self
     }
 
-    pub fn with_poll_lock_executor(mut self) -> Self {
+    #[cfg(test)]
+    fn with_poll_lock_executor(mut self) -> Self {
         self.poll_lock_executor = true;
         self
     }
 
-    pub fn with_custom_reads(mut self) -> Self {
+    #[cfg(test)]
+    fn with_custom_reads(mut self) -> Self {
         self.custom_reads = true;
         self
     }
 
-    pub fn with_in_flight_wait_timeout(mut self, timeout: Duration) -> Self {
+    fn with_in_flight_wait_timeout(mut self, timeout: Duration) -> Self {
         self.in_flight_wait_timeout = Some(timeout);
         self
     }
@@ -501,7 +501,7 @@ impl SharedSettings {
 }
 
 impl ScenarioRead {
-    pub fn new(file: usize, range: Option<GetRange>) -> Self {
+    fn new(file: usize, range: Option<GetRange>) -> Self {
         Self {
             file,
             range,

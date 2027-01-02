@@ -270,7 +270,10 @@ impl CrashReads {
         // The public read retries a failed disk read against the remote store.
         // With an empty store after restart, the fallback also fails.
         let cache = build(ReferenceStore::new([]));
-        assert_eq!(cache.check_at_rest().unwrap().len(), 1);
+        assert_eq!(
+            CacheVerifier::check_remote_at_rest(&cache).unwrap().len(),
+            1
+        );
         cache.open(path, t4::ObjectVersion::Immutable, BLOCK)
     }
 

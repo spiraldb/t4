@@ -14,11 +14,7 @@ use crate::cache::network::RemoteByteStream;
 use crate::cache::network::RemoteError;
 use crate::cache::network::RemoteResult;
 use crate::cache::policy::ReadIntent;
-#[cfg(any(
-    all(test, feature = "shuttle"),
-    feature = "__fuzz",
-    feature = "simulation"
-))]
+#[cfg(any(test, feature = "__verify"))]
 use crate::cache::policy::Tier;
 use crate::cache::storage::FileVersion;
 use crate::cache::storage::ObjectCache;
@@ -190,19 +186,20 @@ impl RemoteCache {
         self.inner.shutdown().await
     }
 
-    #[cfg(any(
-        all(test, feature = "shuttle"),
-        feature = "__fuzz",
-        feature = "simulation"
-    ))]
-    #[doc(hidden)]
-    pub fn check_at_rest(&self) -> Result<Vec<(Tier, crate::cache::ChunkId)>, String> {
+    #[cfg(any(test, feature = "__verify"))]
+    pub(super) fn tracked_paths_capacity(&self) -> usize {
+        self.inner
+            .local_cache()
+            .map_or(0, ObjectCache::tracked_paths_capacity)
+    }
+
+    #[cfg(any(test, feature = "__verify"))]
+    pub(super) fn check_at_rest(&self) -> Result<Vec<(Tier, crate::cache::ChunkId)>, String> {
         self.inner.check_at_rest()
     }
 
-    #[cfg(any(all(test, feature = "shuttle"), feature = "__fuzz"))]
-    #[doc(hidden)]
-    pub fn wait_until_at_rest(
+    #[cfg(feature = "__verify")]
+    pub(super) fn wait_until_at_rest(
         &self,
         timeout: std::time::Duration,
     ) -> Result<Vec<(Tier, crate::cache::ChunkId)>, String> {

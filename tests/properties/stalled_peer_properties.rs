@@ -41,7 +41,6 @@ use t4_models::PageAlignment;
 use t4_models::TestGate;
 
 use super::PropertyBudget;
-#[cfg(feature = "__fuzz")]
 use super::remote_cache_properties::RemoteHarness;
 use super::remote_cache_properties::VersionedRemoteSource;
 
@@ -624,7 +623,6 @@ impl StalledPeerHarness {
         PageAlignment::assert_offset(&after, 0, "post-stall coherence read");
         drop(after);
 
-        #[cfg(feature = "__fuzz")]
         RemoteHarness::assert_at_rest(&cache);
     }
 }
@@ -788,6 +786,7 @@ mod mismatched_bodies {
     use futures_util::StreamExt;
     use futures_util::future::Either;
     use futures_util::future::select;
+    use t4::__internal::CacheVerifier;
     use t4::__internal::policy::BlockKey;
     use t4::__internal::policy::BlockRead;
     use t4::__internal::policy::ChunkId;
@@ -1415,15 +1414,14 @@ mod mismatched_bodies {
                 let bytes = self.open(cache).read(0..self.size, None).await.unwrap();
                 self.assert_clean(&bytes, &(0..self.size), "a whole read");
             }
-            #[cfg(feature = "__fuzz")]
             RemoteHarness::assert_at_rest(&caches[0]);
         }
 
         /// Only a prior version that stays known can keep a chunk on the owner.
-        #[cfg(feature = "__fuzz")]
         fn assert_revoked_at_rest(&self, owner: &RemoteCache, prior_known: Option<u64>) {
             if prior_known.is_none() {
-                let used = owner.wait_until_at_rest(Duration::from_secs(5)).unwrap();
+                let used = CacheVerifier::wait_remote_until_at_rest(owner, Duration::from_secs(5))
+                    .unwrap();
                 assert!(used.is_empty(), "revoked chunk(s) {used:?} for {self:?}");
             } else {
                 RemoteHarness::assert_at_rest(owner);
@@ -1493,7 +1491,6 @@ mod mismatched_bodies {
                 "a block of the revoked version is a hit: {self:?}"
             );
             // The revoked version must leave no chunk or block before a clean read stages it again.
-            #[cfg(feature = "__fuzz")]
             self.assert_revoked_at_rest(&caches[0], prior_known);
 
             self.check_clean_refill(&caches).await;

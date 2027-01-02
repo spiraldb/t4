@@ -4,9 +4,8 @@ use std::ops::Range;
 use crate::cache::policy::ReadIntent;
 use crate::cache::policy::ReadPlan;
 
-#[doc(hidden)]
 #[derive(Clone, Debug)]
-pub enum FuzzedHello {
+pub(in crate::cache) enum FuzzedHello {
     DescriptorMismatch {
         region: bool,
     },
@@ -36,9 +35,8 @@ pub enum FuzzedHello {
 ///
 /// A read's number is wider than a byte, so that a script can open one read more than the 256
 /// a session may have open.
-#[doc(hidden)]
 #[derive(Clone, Debug)]
-pub enum FuzzedStep {
+pub(in crate::cache) enum FuzzedStep {
     Batch(Vec<FuzzedStep>),
     /// `count` `Abandon` frames in one write: 2,048 queued frames stall a session's inbox.
     Burst {
@@ -180,17 +178,15 @@ impl FuzzedStep {
     }
 }
 
-#[doc(hidden)]
 #[derive(Clone, Debug)]
-pub enum FuzzedPath {
+pub(in crate::cache) enum FuzzedPath {
     /// One of the store's files, or past them a path it doesn't hold.
     Picked(u8),
     Named(Vec<u8>),
 }
 
-#[doc(hidden)]
 #[derive(Clone, Debug)]
-pub enum FuzzedSpan {
+pub(in crate::cache) enum FuzzedSpan {
     /// Free in the region, and as long as the bytes need.
     Fresh,
     Named {
