@@ -160,7 +160,7 @@ impl<'c> TierWork<'c> {
         let first = self.blocks[blocks.start].key().index();
         let last = self.blocks[blocks.end - 1].key().index();
         let span = (last - first + 1) as usize;
-        // A gap is a memory hit to the policy: the read holds its bytes already.
+        // The policy sees unrequested gaps as Memory. A GET across a gap can widen into it.
         let mut sources = vec![BlockSource::Memory; span];
         let mut remote: Vec<_> = std::iter::repeat_with(|| None).take(span).collect();
         for i in blocks.clone() {
@@ -244,30 +244,44 @@ impl<'c> TierWork<'c> {
         } else {
             located.blocks().end
         };
-        read.plan_gets(gets, left..right, &run, |index, race| {
-            match located.source(index) {
-                Some(BlockSource::Memory | BlockSource::Disk) => FetchBlockPlan::dropped(),
-                Some(BlockSource::Remote | BlockSource::InFlight { .. }) => {
-                    let slot = &mut remote[(index - first) as usize];
-                    // A failed join leaves the fetch here for the wait batch below.
-                    let Some(plan) = slot
-                        .as_mut()
-                        .expect("a plan fetches a block in one GET at most")
-                        .fetched_by(self.in_flight, race)
-                    else {
-                        return FetchBlockPlan::dropped();
-                    };
-                    *slot = None;
-                    plan
+        let asked = &self.blocks[blocks];
+        read.plan_gets(
+            gets,
+            left..right,
+            &run,
+            |index, race| {
+                match located.source(index) {
+                    Some(BlockSource::Remote | BlockSource::InFlight { .. }) => {
+                        let slot = &mut remote[(index - first) as usize];
+                        // A failed join leaves the fetch here for the wait batch below.
+                        let Some(plan) = slot
+                            .as_mut()
+                            .expect("a plan fetches a block in one GET at most")
+                            .fetched_by(self.in_flight, race)
+                        else {
+                            return Some(FetchBlockPlan::dropped());
+                        };
+                        *slot = None;
+                        Some(plan)
+                    }
+                    Some(BlockSource::Disk) => Some(FetchBlockPlan::dropped()),
+                    Some(BlockSource::Memory)
+                        if asked
+                            .binary_search_by_key(&index, |block| block.key().index())
+                            .is_ok() =>
+                    {
+                        Some(FetchBlockPlan::dropped())
+                    }
+                    Some(BlockSource::Memory) | None => None,
                 }
-                None => {
-                    let key = BlockKey::new(self.file.version.id(), index);
-                    self.tiers
-                        .widened_block(self.in_flight, &self.context(key, false), race)
-                }
-            }
-        });
-        for block in &self.blocks[blocks] {
+            },
+            |index, race| {
+                let key = BlockKey::new(self.file.version.id(), index);
+                self.tiers
+                    .widened_block(self.in_flight, &self.context(key, false), race)
+            },
+        );
+        for block in asked {
             let at = (block.key().index() - first) as usize;
             if let Some(RemoteBlock::InFlight(fetch)) = remote[at].take() {
                 self.waits.push((*block, fetch));
@@ -575,7 +589,7 @@ mod tests {
                 drop(primary);
                 work.take_gets(&mut read, held, &plan);
                 assert_eq!(read.fetches(), [0..MIB, 4 * MIB..5 * MIB]);
-                let outer = [0, 4].map(|i| Heard::Remote(key(i)));
+                let outer = [0, 4].map(|i| Heard::Widened(key(i)));
                 assert_eq!(policy.heard(), outer);
                 assert!(cache.in_flight.get(key(1)).is_none());
                 assert!(cache.in_flight.get(key(3)).is_none());
@@ -1156,13 +1170,21 @@ mod tests {
                     .arbitrary::<bool>()?
                     .then_some(Duration::from_millis(u.int_in_range(0..=25)?)),
             };
-            let past_eof = u.arbitrary::<bool>()?;
-            TestSchedule::once(move || {
+            let size = (u64::from(*indices.last().unwrap()) + 10) * MIB;
+            let requested_end = if u.arbitrary::<bool>()? {
+                u64::MAX
+            } else {
+                size
+            };
+            // The largest run can claim and release 65,536 blocks on one thread.
+            let mut config = shuttle::Config::new();
+            config.max_steps = shuttle::MaxSteps::FailAfter(4_000_000);
+            let scheduler = shuttle::scheduler::RoundRobinScheduler::new(1);
+            shuttle::Runner::new(scheduler, config).run(move || {
                 let policy = Arc::new(TestPolicy::new());
                 let cache =
                     ObjectCache::new(NonZeroU32::MIN, None, Arc::<TestPolicy>::clone(&policy))
                         .unwrap();
-                let size = (u64::from(*indices.last().unwrap()) + 10) * MIB;
                 let file = cache.resolve(b"sparse", Some("v1"), size).unwrap();
                 let blocks = indices
                     .iter()
@@ -1188,12 +1210,12 @@ mod tests {
                     })
                     .collect();
                 let mut read = PartialRead::deferred(file.version(), 0..size, 0);
-                let requested_end = if past_eof { u64::MAX } else { size };
                 let mut work =
                     cache.retry(&file, 0..requested_end, None, BlocksToFetch(blocks), &reads);
                 let first = BlockKey::new(file.version().id(), indices[0]);
                 assert_eq!(work.context(first, true).read(), 0..size);
                 let mut retry = Vec::new();
+                let mut expected_widened = Vec::new();
                 let mut consumed_end = 0usize;
                 let mut end = 0;
                 while let Some(run) = work.next_run() {
@@ -1281,14 +1303,20 @@ mod tests {
                         .split(|b| bypassed_blocks.contains(b))
                         .filter_map(|part| {
                             let (&s, &e) = part.first().zip(part.last())?;
-                            part.iter()
-                                .any(|b| live_targets.contains(b))
-                                .then(|| u64::from(s) * MIB..u64::from(e + 1) * MIB)
+                            part.iter().any(|b| live_targets.contains(b)).then(|| {
+                                expected_widened.extend(
+                                    part.iter()
+                                        .copied()
+                                        .filter(|i| indices.binary_search(i).is_err()),
+                                );
+                                u64::from(s) * MIB..u64::from(e + 1) * MIB
+                            })
                         })
                         .collect();
                     let actual: Vec<_> = gets.iter().map(|(r, ..)| r.clone()).collect();
                     assert_eq!(actual, expected);
                 }
+                assert_eq!(policy.widened_indices(), expected_widened);
                 retry.extend_from_slice(&indices[consumed_end..]);
                 drop(holders);
                 let left = block_on(work.finish(&mut read, None)).unwrap();
