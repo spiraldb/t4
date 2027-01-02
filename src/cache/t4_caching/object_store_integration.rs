@@ -477,18 +477,27 @@ impl T4Caching {
         location: &Path,
         range: Range<u64>,
     ) -> object_store::Result<Bytes> {
-        let probe = self.probe_known_file(location);
-        if let KnownProbe::Ready(file) = &probe
-            && range.start < range.end
-            && !Self::bounded_crosses_eof(&range, file.meta().size)
-        {
+        let mut probe = self.probe_known_file(location);
+        let mut checked = false;
+        // Bound retries under repeated writes. Only a miss checks the final snapshot.
+        for _ in 0..2 {
+            let KnownProbe::Ready(file) = &probe else {
+                break;
+            };
+            if range.start >= range.end || Self::bounded_crosses_eof(&range, file.meta().size) {
+                break;
+            }
             match self.backend.cached_block(file, range.clone(), None) {
                 CachedBlock::Hit(bytes) => return Ok(bytes),
-                CachedBlock::Miss => {}
-                CachedBlock::Bypass => return Box::pin(self.forward_bytes(location, range)).await,
+                CachedBlock::Miss => {
+                    checked = true;
+                    break;
+                }
+                CachedBlock::Uncacheable => break,
+                CachedBlock::Superseded => probe = self.probe_known_file(location),
             }
         }
-        self.read_bytes_miss(location, range, probe).await
+        self.read_bytes_miss(location, range, probe, checked).await
     }
 
     /// Returns the size of `location` from the block-cache path index and sends no request to the
@@ -761,9 +770,9 @@ impl T4Caching {
         location: &'a Path,
         range: Range<u64>,
         probe: KnownProbe,
+        checked: bool,
     ) -> BoxFuture<'a, object_store::Result<Bytes>> {
         Box::pin(async move {
-            let checked = matches!(probe, KnownProbe::Ready(_));
             let (mut file, cached) = self
                 .resolve_known_file(location, probe, &Extensions::default())
                 .await?;
@@ -771,19 +780,22 @@ impl T4Caching {
             if refresh {
                 file = self.ask_store(location, &Extensions::default()).await?;
             }
-            if file.strong_etag().is_some()
-                && let Ok(known) = ObjectRead::bounded_bytes_of(range.clone(), file.meta().size)
-            {
+            if let Ok(known) = ObjectRead::bounded_bytes_of(range.clone(), file.meta().size) {
                 let extensions = Extensions::new();
-                let reader = ObjectRead::new(&self.backend, &file, &extensions, None);
+                let reader = ObjectRead::new(&self.backend, &file, &extensions, None)
+                    .with_clamped_eof(known.end < range.end);
                 let result = if checked && !refresh {
-                    reader.read_through_checked(known).await
+                    match reader.read_through_checked(known.clone()).await {
+                        Ok(Some(bytes)) => Ok(bytes),
+                        Ok(None) => reader.fetch_direct(known).await,
+                        Err(error) => Err(error),
+                    }
                 } else {
-                    reader.read_cached(known).await
+                    reader.read_pinned(known).await
                 };
                 match result {
-                    Ok(Some(bytes)) => return Ok(bytes),
-                    Ok(None) | Err(object_store::Error::Precondition { .. }) => {}
+                    Ok(bytes) => return Ok(bytes),
+                    Err(object_store::Error::Precondition { .. }) => {}
                     Err(error) => return Err(error),
                 }
             }
@@ -799,49 +811,6 @@ impl T4Caching {
     ) -> object_store::Result<Bytes> {
         let options = GetOptions::new().with_range(Some(range));
         self.forward(location, options).await?.bytes().await
-    }
-
-    /// Each untagged span must agree with the initial metadata and the other spans.
-    async fn fetch_untagged_span(
-        &self,
-        file: &Arc<KnownFile>,
-        merged: Range<u64>,
-        observed_version: &OnceLock<String>,
-    ) -> object_store::Result<Bytes> {
-        let location = &file.meta().location;
-        let mismatch = |reason: String| object_store::Error::Precondition {
-            path: location.to_string(),
-            source: reason.into(),
-        };
-        let result = async {
-            let options = GetOptions::new()
-                .with_range(Some(merged.clone()))
-                .with_version(file.meta().version.clone());
-            let answer = self.backend.inner.get_opts(location, options).await?;
-            ObjectRead::validate_extent(&answer, &merged).map_err(mismatch)?;
-            if !file.matches_untagged(&answer.meta) {
-                return Err(mismatch("object metadata changed during get_ranges".into()));
-            }
-            if let Some(version) = &answer.meta.version
-                && observed_version.get_or_init(|| version.clone()) != version
-            {
-                return Err(mismatch("object version changed between spans".into()));
-            }
-            KnownFiles::checked_span(answer).bytes().await
-        }
-        .await;
-        if let Err(error) = &result {
-            let known = &self.backend.known;
-            if file.meta().version.is_none()
-                && matches!(error, object_store::Error::NotFound { .. })
-            {
-                known.forget_path(location);
-            } else if !known.forget_if_current(file) {
-                return result;
-            }
-            known.sync_forgets().await;
-        }
-        result
     }
 
     /// `If-Match` on a non-HEAD read is missing on purpose: `get_opts` checks it.
@@ -1184,12 +1153,14 @@ impl ObjectStore for T4Caching {
                 )
                 .await
             } else {
-                let observed_version = OnceLock::new();
+                let reader = UntaggedSpans {
+                    store: &self.backend,
+                    file: &file,
+                    observed_version: OnceLock::new(),
+                };
                 coalesce_ranges(
                     &clamped,
-                    |merged| {
-                        self.fetch_untagged_span(&file, record_span(merged), &observed_version)
-                    },
+                    |merged| reader.fetch(record_span(merged)),
                     OBJECT_STORE_COALESCE_DEFAULT,
                 )
                 .await
@@ -1357,7 +1328,8 @@ impl MultipartUpload for ForgettingUpload {
 enum CachedBlock {
     Hit(Bytes),
     Miss,
-    Bypass,
+    Uncacheable,
+    Superseded,
 }
 
 impl ObjectBackend {
@@ -1375,10 +1347,10 @@ impl ObjectBackend {
     ) -> CachedBlock {
         let meta = file.meta();
         let Some((e_tag, hint)) = file.cache_identity() else {
-            return CachedBlock::Bypass;
+            return CachedBlock::Uncacheable;
         };
         if !file.is_live_verified() && !self.can_read_cache(meta) {
-            return CachedBlock::Bypass;
+            return CachedBlock::Superseded;
         }
         let Some(cache) = self.local_cache() else {
             return CachedBlock::Miss;
@@ -1412,6 +1384,72 @@ impl ObjectBackend {
 
     pub(super) fn can_read_cache(&self, meta: &ObjectMeta) -> bool {
         self.known.can_read_cache(meta)
+    }
+}
+
+/// All spans in one attempt must agree with the HEAD and with each other.
+struct UntaggedSpans<'a> {
+    store: &'a ObjectBackend,
+    file: &'a Arc<KnownFile>,
+    observed_version: OnceLock<String>,
+}
+
+impl UntaggedSpans<'_> {
+    async fn fetch(&self, range: Range<u64>) -> object_store::Result<Bytes> {
+        let result = self.store.cache.fetch_direct(self, range).await;
+        if let Err(error) = &result {
+            let known = &self.store.known;
+            let meta = self.file.meta();
+            if meta.version.is_none() && matches!(error, object_store::Error::NotFound { .. }) {
+                known.forget_path(&meta.location);
+            } else if !known.forget_if_current(self.file) {
+                return result;
+            }
+            known.sync_forgets().await;
+        }
+        result
+    }
+}
+
+impl RangeReader for UntaggedSpans<'_> {
+    type Error = object_store::Error;
+    type Body<'a>
+        = BoxStream<'static, object_store::Result<Bytes>>
+    where
+        Self: 'a;
+
+    fn path(&self) -> &str {
+        self.file.meta().location.as_ref()
+    }
+
+    async fn get(&self, range: Range<u64>) -> object_store::Result<Self::Body<'_>> {
+        let meta = self.file.meta();
+        let options = GetOptions::new()
+            .with_range(Some(range.clone()))
+            .with_version(meta.version.clone());
+        let answer = self.store.inner.get_opts(&meta.location, options).await?;
+        let mismatch = |reason: String| object_store::Error::Precondition {
+            path: meta.location.to_string(),
+            source: reason.into(),
+        };
+        ObjectRead::validate_extent(&answer, &range).map_err(mismatch)?;
+        if !self.file.matches_untagged(&answer.meta) {
+            return Err(mismatch("object metadata changed during get_ranges".into()));
+        }
+        if let Some(version) = &answer.meta.version
+            && self.observed_version.get_or_init(|| version.clone()) != version
+        {
+            return Err(mismatch("object version changed between spans".into()));
+        }
+        Ok(answer.into_stream())
+    }
+
+    fn cache_error(error: io_error::Error) -> object_store::Error {
+        ObjectRead::cache_error(error)
+    }
+
+    fn wrong_length(message: String) -> object_store::Error {
+        ObjectRead::wrong_length(message)
     }
 }
 
@@ -1453,6 +1491,8 @@ impl ReadCapture {
 
 pub(super) struct ObjectRead<'a> {
     capture: Option<&'a ReadCapture>,
+    // Only get_range must recover the original range if the object grows.
+    clamped_eof: bool,
     store: &'a ObjectBackend,
     file: &'a Arc<KnownFile>,
     extensions: &'a Extensions,
@@ -1506,11 +1546,17 @@ impl<'a> ObjectRead<'a> {
     ) -> Self {
         Self {
             capture: None,
+            clamped_eof: false,
             store,
             file,
             extensions,
             intent: intent.or_else(|| extensions.get::<ReadIntent>().copied()),
         }
+    }
+
+    fn with_clamped_eof(mut self, clamped_eof: bool) -> Self {
+        self.clamped_eof = clamped_eof;
+        self
     }
 
     fn with_capture(mut self, capture: &'a ReadCapture) -> Self {
@@ -1535,10 +1581,12 @@ impl<'a> ObjectRead<'a> {
             .store
             .cached_block(self.file, range.clone(), self.intent)
         {
-            CachedBlock::Hit(bytes) => Ok(Some(bytes)),
-            CachedBlock::Bypass => Ok(None),
-            CachedBlock::Miss => self.read_through_checked_miss(range).await,
+            CachedBlock::Hit(bytes) => return Ok(Some(bytes)),
+            CachedBlock::Uncacheable | CachedBlock::Superseded => return Ok(None),
+            CachedBlock::Miss => {}
         }
+        // Keep the CachedBlock out of the future across the await.
+        self.read_through_checked_miss(range).await
     }
 
     #[cold]
@@ -1567,8 +1615,11 @@ impl<'a> ObjectRead<'a> {
     }
 
     #[cold]
-    pub(super) async fn fetch_direct(&self, range: Range<u64>) -> object_store::Result<Bytes> {
-        self.store.cache.fetch_direct(self, range).await
+    pub(super) fn fetch_direct(
+        &self,
+        range: Range<u64>,
+    ) -> BoxFuture<'_, object_store::Result<Bytes>> {
+        self.store.cache.fetch_direct(self, range)
     }
 }
 
@@ -1615,6 +1666,12 @@ impl RangeReader for ObjectRead<'_> {
         self.file.clear_detached_hint();
         let mismatch = match Self::validate_extent(&answer, &range) {
             Err(reason) => Some(reason),
+            Ok(()) if tag.is_none() && self.clamped_eof && answer.meta.size > range.end => {
+                Some(format!(
+                    "object grew from {} to {} during clamped range read",
+                    range.end, answer.meta.size
+                ))
+            }
             Ok(()) if tag.is_some() && !self.file.has_bytes_of(&answer.meta) => Some(format!(
                 "expected ETag {:?} and size {}, got ETag {:?} and size {}",
                 tag, meta.size, answer.meta.e_tag, answer.meta.size,
@@ -1660,14 +1717,39 @@ impl RangeReader for ObjectRead<'_> {
 }
 
 #[cfg(test)]
-#[cfg(all(unix, not(loom)))]
+#[cfg(not(loom))]
 mod tests {
     use object_store::memory::InMemory;
 
     use super::*;
+    #[cfg(unix)]
     use crate::cache::test_waker::ReentrantWaker;
     use crate::io::test_schedule::TestSchedule;
 
+    #[test]
+    fn read_pinned_future_stays_small() {
+        TestSchedule::once(|| {
+            let store = T4Caching::builder(Arc::new(InMemory::new()))
+                .with_memory_capacity(BLOCK_SIZE_U64)
+                .build()
+                .unwrap();
+            let file = store.remember_listed(ObjectMeta {
+                location: Path::from("pinned"),
+                size: 1,
+                e_tag: Some("v1".into()),
+                last_modified: std::time::UNIX_EPOCH.into(),
+                version: None,
+            });
+            let extensions = Extensions::new();
+            let reader = ObjectRead::new(&store.backend, &file, &extensions, None);
+
+            // Each coalesced span and stream window carries this future, even on a cache hit.
+            let size = size_of_val(&reader.read_pinned(0..1));
+            assert!(size <= 128, "read_pinned future occupies {size} bytes");
+        });
+    }
+
+    #[cfg(unix)]
     #[test]
     fn head_waiter_reuses_its_waker_until_a_broadcast_drains_the_slot() {
         TestSchedule::once(|| {

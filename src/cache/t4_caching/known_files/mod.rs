@@ -42,6 +42,7 @@ use crate::cache::storage::AdmissionGate;
 use crate::cache::storage::AdmissionTickets;
 use crate::cache::storage::FileVersion;
 use crate::cache::storage::PathRetirement;
+use crate::cache::storage::PathTable;
 use crate::cache::storage::VersionHint;
 use crate::io::sync::Arc;
 use crate::io::sync::Mutex;
@@ -109,7 +110,9 @@ pub(super) struct KnownFile {
 impl KnownFile {
     #[inline]
     pub(super) fn cache_identity(&self) -> Option<(&str, &VersionHint)> {
-        self.strong_etag().map(|tag| (tag, &self.version_hint))
+        let path = self.meta.location.as_ref().as_bytes();
+        let tag = PathTable::cacheable(path, self.strong_etag(), self.meta.size).ok()?;
+        Some((tag, &self.version_hint))
     }
 
     fn snapshot(
@@ -1136,10 +1139,6 @@ impl KnownFiles {
             StreamSource::Forwarded(Arc::clone(self), location.clone(), conditions)
         };
         Self::checked_answer(answer, source)
-    }
-
-    pub(super) fn checked_span(answer: GetResult) -> GetResult {
-        Self::checked_answer(answer, StreamSource::Untracked)
     }
 
     fn checked_answer(mut answer: GetResult, source: StreamSource<'static>) -> GetResult {
