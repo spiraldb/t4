@@ -5,7 +5,11 @@
 //! whole, as a system call does, and adds no thread-switch point under Shuttle.
 
 use std::collections::BTreeMap;
-#[cfg(any(test, all(feature = "simulation", feature = "__verify")))]
+#[cfg(any(
+    test,
+    feature = "unstable-sim",
+    all(feature = "simulation", feature = "__verify")
+))]
 use std::collections::BTreeSet;
 use std::fmt;
 use std::io;
@@ -28,7 +32,10 @@ use crate::io::io_task::WorkerRequest;
 #[cfg(any(feature = "simulation", all(test, feature = "shuttle")))]
 use crate::io::sync::mpsc;
 
-#[cfg(all(feature = "simulation", any(test, feature = "__verify")))]
+#[cfg(all(
+    feature = "simulation",
+    any(test, feature = "unstable-sim", feature = "__verify")
+))]
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum LogAppendFault {
     Error(io::ErrorKind),
@@ -38,7 +45,7 @@ pub(crate) enum LogAppendFault {
 #[cfg(feature = "simulation")]
 pub(crate) trait SimHost: Send + Sync {
     fn clock_now(&self) -> Duration;
-    #[cfg(any(test, feature = "__verify"))]
+    #[cfg(any(test, feature = "unstable-sim", feature = "__verify"))]
     fn take_log_append_fault(&self) -> Option<LogAppendFault>;
 
     /// The guard keeps the worker registered until the last worker handle drops.
@@ -314,6 +321,15 @@ impl FileSystem {
         !self.disk().free_space_overrides.is_empty()
     }
 
+    #[cfg(test)]
+    pub(crate) fn create_file_on_device(&self, path: &Path, device: u64) {
+        let now = self.now();
+        let mut disk = self.disk();
+        assert!(!disk.names.contains_key(path));
+        let inode = disk.named_or_made(path, now);
+        disk.inode_mut(inode).device = device;
+    }
+
     pub(crate) fn set_free_bytes(&self, bytes: Option<u64>) {
         self.disk().set_free_space_override(bytes);
     }
@@ -340,13 +356,22 @@ pub(crate) struct InMemoryDisk {
     seed: u64,
     boot_id: String,
     process_epoch: u64,
-    #[cfg(all(feature = "simulation", any(test, feature = "__verify")))]
+    #[cfg(all(
+        feature = "simulation",
+        any(test, feature = "unstable-sim", feature = "__verify")
+    ))]
     path_devices: BTreeMap<PathBuf, u64>,
-    #[cfg(all(feature = "simulation", any(test, feature = "__verify")))]
+    #[cfg(all(
+        feature = "simulation",
+        any(test, feature = "unstable-sim", feature = "__verify")
+    ))]
     prefix_devices: BTreeMap<String, u64>,
-    #[cfg(all(feature = "simulation", any(test, feature = "__verify")))]
+    #[cfg(all(
+        feature = "simulation",
+        any(test, feature = "unstable-sim", feature = "__verify")
+    ))]
     cow_devices: BTreeSet<u64>,
-    #[cfg(any(test, feature = "__verify"))]
+    #[cfg(any(test, feature = "unstable-sim", feature = "__verify"))]
     free_space_overrides: BTreeMap<u64, u64>,
     #[cfg(all(test, feature = "shuttle"))]
     paused_paths: BTreeMap<PathBuf, PausedWrite>,
@@ -380,13 +405,22 @@ impl InMemoryDisk {
             process_epoch: 1,
             #[cfg(all(feature = "shuttle", any(test, all(feature = "__fuzz", t4_simulated))))]
             faults: DiskFaults::default(),
-            #[cfg(all(feature = "simulation", any(test, feature = "__verify")))]
+            #[cfg(all(
+                feature = "simulation",
+                any(test, feature = "unstable-sim", feature = "__verify")
+            ))]
             path_devices: BTreeMap::new(),
-            #[cfg(all(feature = "simulation", any(test, feature = "__verify")))]
+            #[cfg(all(
+                feature = "simulation",
+                any(test, feature = "unstable-sim", feature = "__verify")
+            ))]
             prefix_devices: BTreeMap::new(),
-            #[cfg(all(feature = "simulation", any(test, feature = "__verify")))]
+            #[cfg(all(
+                feature = "simulation",
+                any(test, feature = "unstable-sim", feature = "__verify")
+            ))]
             cow_devices: BTreeSet::new(),
-            #[cfg(any(test, feature = "__verify"))]
+            #[cfg(any(test, feature = "unstable-sim", feature = "__verify"))]
             free_space_overrides: BTreeMap::new(),
             #[cfg(all(test, feature = "shuttle"))]
             paused_paths: BTreeMap::new(),
@@ -403,7 +437,10 @@ impl InMemoryDisk {
     }
 }
 
-#[cfg(all(feature = "simulation", any(test, feature = "__verify")))]
+#[cfg(all(
+    feature = "simulation",
+    any(test, feature = "unstable-sim", feature = "__verify")
+))]
 impl InMemoryDisk {
     pub(crate) fn boot_id(&self) -> &str {
         &self.boot_id
@@ -543,7 +580,10 @@ impl InMemoryDisk {
     }
 }
 
-#[cfg(not(all(feature = "simulation", any(test, feature = "__verify"))))]
+#[cfg(not(all(
+    feature = "simulation",
+    any(test, feature = "unstable-sim", feature = "__verify")
+)))]
 impl InMemoryDisk {
     fn device_for_path(&self, _path: &Path) -> u64 {
         Self::DEFAULT_DEVICE
@@ -555,7 +595,10 @@ impl InMemoryDisk {
 }
 
 #[cfg(any(
-    all(feature = "simulation", any(test, feature = "__verify")),
+    all(
+        feature = "simulation",
+        any(test, feature = "unstable-sim", feature = "__verify")
+    ),
     all(unix, test, feature = "object-store")
 ))]
 impl InMemoryDisk {
@@ -657,7 +700,7 @@ impl InMemoryDisk {
             && gone.opens == 0
             && let Some(_removed) = self.inodes.remove(&inode)
         {
-            #[cfg(any(test, feature = "__verify"))]
+            #[cfg(any(test, feature = "unstable-sim", feature = "__verify"))]
             self.credit_freed_bytes(_removed.device, _removed.data.allocated());
         }
     }
@@ -685,7 +728,7 @@ impl InMemoryDisk {
     }
 
     fn free_bytes_on(&self, device: u64) -> u64 {
-        #[cfg(any(test, feature = "__verify"))]
+        #[cfg(any(test, feature = "unstable-sim", feature = "__verify"))]
         if let Some(&free) = self.free_space_overrides.get(&device) {
             return free;
         }
@@ -698,7 +741,7 @@ impl InMemoryDisk {
         Self::CAPACITY.saturating_sub(allocated)
     }
 
-    #[cfg(any(test, feature = "__verify"))]
+    #[cfg(any(test, feature = "unstable-sim", feature = "__verify"))]
     fn credit_freed_bytes(&mut self, device: u64, freed: u64) {
         if let Some(free) = self.free_space_overrides.get_mut(&device) {
             *free = free.saturating_add(freed);
@@ -707,13 +750,13 @@ impl InMemoryDisk {
 
     fn set_inode_size(&mut self, inode_id: u64, size: u64) -> io::Result<()> {
         SparsePages::check_extent(size, 0)?;
-        #[cfg(any(test, feature = "__verify"))]
+        #[cfg(any(test, feature = "unstable-sim", feature = "__verify"))]
         let (device, before) = {
             let inode = self.inode(inode_id);
             (inode.device, inode.data.allocated())
         };
         self.inode_mut(inode_id).data.set_size(size);
-        #[cfg(any(test, feature = "__verify"))]
+        #[cfg(any(test, feature = "unstable-sim", feature = "__verify"))]
         {
             let after = self.inode(inode_id).data.allocated();
             self.credit_freed_bytes(device, before.saturating_sub(after));
@@ -723,7 +766,7 @@ impl InMemoryDisk {
 
     fn write_inode_at(&mut self, inode_id: u64, bytes: &[u8], offset: u64) -> io::Result<()> {
         SparsePages::check_extent(offset, bytes.len())?;
-        #[cfg(any(test, feature = "__verify"))]
+        #[cfg(any(test, feature = "unstable-sim", feature = "__verify"))]
         {
             let inode = self.inode(inode_id);
             let device = inode.device;
@@ -862,8 +905,10 @@ impl OpenFile {
     }
 
     pub(crate) fn overwrites_allocate_blocks(&self) -> bool {
-        if cfg!(all(feature = "simulation", any(test, feature = "__verify")))
-            && let Ok(disk) = self.active_disk()
+        if cfg!(all(
+            feature = "simulation",
+            any(test, feature = "unstable-sim", feature = "__verify")
+        )) && let Ok(disk) = self.active_disk()
         {
             return disk.is_cow_device(disk.inode(self.0.inode).device);
         }
@@ -970,7 +1015,10 @@ impl OpenFile {
 
     pub(crate) fn append(&self, bytes: &[u8]) -> io::Result<()> {
         self.0.check_writable()?;
-        #[cfg(all(feature = "simulation", any(test, feature = "__verify")))]
+        #[cfg(all(
+            feature = "simulation",
+            any(test, feature = "unstable-sim", feature = "__verify")
+        ))]
         if let Some(host) = &self.0.file_system.sim {
             self.check_active()?;
             let fault = host.take_log_append_fault();
@@ -1204,7 +1252,7 @@ impl SparsePages {
         self.pages.len() as u64 * PAGE_SIZE_U64
     }
 
-    #[cfg(any(test, feature = "__verify"))]
+    #[cfg(any(test, feature = "unstable-sim", feature = "__verify"))]
     fn write_allocation_bytes(&self, len: usize, offset: u64, cow: bool) -> (u64, u64) {
         if len == 0 {
             return (0, 0);

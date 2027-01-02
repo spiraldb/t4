@@ -13,7 +13,10 @@ mod simulated;
 
 #[cfg(feature = "simulation")]
 pub(crate) use simulated::InMemoryDisk;
-#[cfg(all(feature = "simulation", any(test, feature = "__verify")))]
+#[cfg(all(
+    feature = "simulation",
+    any(test, feature = "unstable-sim", feature = "__verify")
+))]
 pub(crate) use simulated::LogAppendFault;
 #[cfg(any(
     feature = "simulation",

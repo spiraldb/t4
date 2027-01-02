@@ -44,6 +44,7 @@ use t4::__internal::CacheVerifier;
 use t4::__internal::policy::ChunkId;
 use t4::__internal::policy::FetchRuns;
 use t4::__internal::policy::Tier;
+use t4::CacheBuilder;
 use t4::FileHandle;
 use t4::T4Caching;
 use t4_models::BLOCK_SIZE;
@@ -81,6 +82,9 @@ pub(super) trait CacheInspector {
     }
 }
 
+type DiskBuilder =
+    Box<dyn Fn(CacheBuilder<T4Caching>, &std::path::Path, u64) -> CacheBuilder<T4Caching>>;
+
 struct PinnedHandle {
     file: FileName,
     handle: FileHandle,
@@ -91,6 +95,8 @@ struct PinnedHandle {
 pub(super) struct EquivalenceHarness<I: CacheInspector> {
     #[cfg(unix)]
     dir: Option<tempfile::TempDir>,
+    #[cfg(unix)]
+    disk_builder: Option<DiskBuilder>,
     config: TierConfig,
     memory_blocks: u64,
     store: Arc<RaceStore>,
@@ -126,7 +132,7 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
             _ => None,
         });
         let harness = if cfg!(unix) && !config.is_memory_only() && disk_only == Some(true) {
-            Self::with_memory(scenario, writes.collect(), 0)
+            Self::with_memory(scenario, writes.collect(), 0, None)
         } else {
             Self::with_writes(scenario, writes.collect())
         };
@@ -141,24 +147,34 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
     }
 
     pub(super) fn with_writes(scenario: &Scenario, writes: Vec<WriteIdentity>) -> Self {
-        Self::with_memory(scenario, writes, scenario.config().memory_blocks())
+        Self::with_memory(scenario, writes, scenario.config().memory_blocks(), None)
     }
 
     pub(super) fn with_memory(
         scenario: &Scenario,
         writes: Vec<WriteIdentity>,
         memory_blocks: u64,
+        disk_builder: Option<DiskBuilder>,
     ) -> Self {
-        let mut harness = Self::unbuilt(scenario, writes, memory_blocks);
+        let mut harness = Self::unbuilt(scenario, writes, memory_blocks, disk_builder);
         harness.build().expect("T4Caching builds");
         harness
     }
 
-    fn unbuilt(scenario: &Scenario, writes: Vec<WriteIdentity>, memory_blocks: u64) -> Self {
+    fn unbuilt(
+        scenario: &Scenario,
+        writes: Vec<WriteIdentity>,
+        memory_blocks: u64,
+        disk_builder: Option<DiskBuilder>,
+    ) -> Self {
+        #[cfg(not(unix))]
+        assert!(disk_builder.is_none());
         Self {
             #[cfg(unix)]
-            dir: (!scenario.config().is_memory_only())
+            dir: (!scenario.config().is_memory_only() && disk_builder.is_none())
                 .then(|| tempfile::tempdir().expect("tempdir")),
+            #[cfg(unix)]
+            disk_builder,
             config: scenario.config().clone(),
             memory_blocks,
             store: Arc::new(RaceStore::default()),
@@ -220,16 +236,21 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
         }
 
         #[cfg(unix)]
-        if let Some(dir) = &self.dir {
+        if !config.is_memory_only() {
+            let dir = self
+                .dir
+                .as_ref()
+                .map_or_else(|| std::path::Path::new("sim"), tempfile::TempDir::path);
             for &file in config.disk_files().indices() {
-                let path = dir.path().join(format!("cache{file}"));
+                let path = dir.join(format!("cache{file}"));
+                if let Some(configure) = &self.disk_builder {
+                    builder = configure(builder, &path, file);
+                }
                 builder = builder.with_disk_file(path, config.disk_blocks() * BLOCK_SIZE);
             }
             if config.with_log() {
-                builder = builder.with_log_file(
-                    dir.path()
-                        .join(format!("cache{}.log", config.disk_files().primary())),
-                );
+                builder = builder
+                    .with_log_file(dir.join(format!("cache{}.log", config.disk_files().primary())));
             }
         }
 
@@ -331,8 +352,6 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
     /// - `GetAtOnce`, `RaceWriteAndObserve`, `GiveUp`, and `GiveUpWrite` depend on the schedule.
     /// - `Restart` and `Kill` can change the owner.
     #[cfg(all(test, unix))]
-    // With `--all-targets`, `fuzz/src/lib.rs` includes this file via `#[path]` but its tests never call `run_shared`.
-    #[allow(dead_code)]
     #[expect(
         clippy::cognitive_complexity,
         reason = "The assertions follow one scenario in execution order."
@@ -343,7 +362,7 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
         writes: Vec<WriteIdentity>,
         memory_blocks: [u64; 2],
     ) {
-        let mut harness = Self::unbuilt(scenario, writes, memory_blocks[0]);
+        let mut harness = Self::unbuilt(scenario, writes, memory_blocks[0], None);
         let dir = harness.dir.as_ref().unwrap().path();
         let counters = [Arc::default(), Arc::default()];
         let build = |role: usize| {
@@ -501,7 +520,6 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
 
     /// A pinned span pauses while HEAD adds attributes and the origin deletes the object.
     #[cfg(test)]
-    #[allow(dead_code, reason = "The fuzz crate also includes this module.")]
     pub(super) async fn check_untagged_delete(
         scenario: &Scenario,
         file: FileName,

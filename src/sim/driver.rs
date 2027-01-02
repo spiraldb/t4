@@ -3,20 +3,20 @@
 
 use std::collections::VecDeque;
 use std::sync::Arc;
-#[cfg(any(test, feature = "__verify"))]
+#[cfg(any(test, feature = "unstable-sim", feature = "__verify"))]
 use std::sync::Mutex;
-#[cfg(any(test, feature = "__verify"))]
+#[cfg(any(test, feature = "unstable-sim", feature = "__verify"))]
 use std::sync::MutexGuard;
-#[cfg(any(test, feature = "__verify"))]
+#[cfg(any(test, feature = "unstable-sim", feature = "__verify"))]
 use std::sync::PoisonError;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 
-#[cfg(any(test, feature = "__verify"))]
+#[cfg(any(test, feature = "unstable-sim", feature = "__verify"))]
 use super::faults::ChunkReadFault;
-#[cfg(any(test, feature = "__verify"))]
+#[cfg(any(test, feature = "unstable-sim", feature = "__verify"))]
 use super::faults::ChunkWriteFault;
-#[cfg(any(test, feature = "__verify"))]
+#[cfg(any(test, feature = "unstable-sim", feature = "__verify"))]
 use super::faults::FaultQueue;
 use crate::io::backend_loop::AbortableDriver;
 use crate::io::backend_loop::CompletionEvent;
@@ -31,7 +31,7 @@ use crate::io::sync::mpsc;
 
 /// All drivers on one host share a fault queue and a submission sequence.
 pub(super) struct SimIoState {
-    #[cfg(any(test, feature = "__verify"))]
+    #[cfg(any(test, feature = "unstable-sim", feature = "__verify"))]
     faults: Mutex<FaultQueue>,
     next_submission_seq: AtomicU64,
 }
@@ -39,7 +39,7 @@ pub(super) struct SimIoState {
 impl SimIoState {
     pub(super) fn new() -> Self {
         Self {
-            #[cfg(any(test, feature = "__verify"))]
+            #[cfg(any(test, feature = "unstable-sim", feature = "__verify"))]
             faults: Mutex::new(FaultQueue::default()),
             next_submission_seq: AtomicU64::new(1),
         }
@@ -50,7 +50,7 @@ impl SimIoState {
             .fetch_add(count as u64, Ordering::AcqRel)
     }
 
-    #[cfg(any(test, feature = "__verify"))]
+    #[cfg(any(test, feature = "unstable-sim", feature = "__verify"))]
     pub(super) fn faults(&self) -> MutexGuard<'_, FaultQueue> {
         self.faults.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -103,11 +103,11 @@ impl SimDriver {
         if let Err(err) = file.check_active() {
             return CompletionEvent::encode_io_result(Err(err));
         }
-        #[cfg(not(any(test, feature = "__verify")))]
+        #[cfg(not(any(test, feature = "unstable-sim", feature = "__verify")))]
         // SAFETY: `BackendLoop` owns the buffer until it reaps the completion.
         return CompletionEvent::encode_io_result(unsafe { entry.execute_in_memory(file, None) });
 
-        #[cfg(any(test, feature = "__verify"))]
+        #[cfg(any(test, feature = "unstable-sim", feature = "__verify"))]
         match *entry {
             SubmissionEntry::Read { buf_len, .. } => {
                 let max_bytes = match self.io.faults().take_chunk_read() {

@@ -106,6 +106,11 @@ struct Tiers {
 }
 
 impl ObjectCache {
+    #[cfg(all(test, any(unix, feature = "simulation")))]
+    pub(in crate::cache) fn disk_queue_depth(&self) -> u32 {
+        self.tiers.disk().files.queue_depth().get()
+    }
+
     #[cfg(any(test, feature = "__verify"))]
     pub(in crate::cache) fn wait_for_disk_writes(&self) {
         if let Some(disk) = &self.tiers.disk {

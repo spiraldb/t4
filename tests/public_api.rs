@@ -262,3 +262,107 @@ fn virtual_time_and_manual_disk_progress() {
     let cache = build();
     assert_eq!(block_on(cache.known_size("file", &"v1".into())), None);
 }
+
+#[cfg(feature = "unstable-placement-policy")]
+#[test]
+fn custom_policy_admits_reads_and_evicts_for_writes() {
+    use t4::policy::*;
+
+    struct MemoryClock(ClockPolicy);
+
+    impl PlacementPolicy for MemoryClock {
+        fn on_memory_hit(&self, chunk: ChunkId, read: &BlockRead<'_>) {
+            self.0.on_memory_hit(chunk, read);
+        }
+
+        fn on_disk_hit(&self, chunk: ChunkId, read: &BlockRead<'_>) -> DiskHit {
+            self.0.on_disk_hit(chunk, read)
+        }
+
+        fn on_remote_read(&self, read: &BlockRead<'_>) -> Admit {
+            assert_eq!(read.path(), b"file");
+            assert_eq!(read.file_size(), 4);
+            self.0.on_remote_read(read)
+        }
+
+        fn on_write(&self, write: &BlockWrite<'_>) -> Admit {
+            assert_eq!(write.path(), b"other");
+            assert_eq!(write.file_size(), 4);
+            assert_eq!(write.block().index(), 0);
+            self.0.on_write(write)
+        }
+
+        fn on_admit(&self, tier: Tier, chunk: ChunkId, block: BlockKey) {
+            let _: FileVersionId = block.file_version();
+            assert_eq!(tier, Tier::Memory);
+            self.0.on_admit(tier, chunk, block);
+        }
+
+        fn pick_memory_victims(&self, count: usize) -> Vec<MemoryVictim> {
+            let victims = self.0.pick_memory_victims(count);
+            assert!(victims.iter().all(|v| v.action() == VictimAction::Drop));
+            victims
+        }
+
+        fn pick_disk_victims(&self, count: usize) -> Vec<ChunkId> {
+            self.0.pick_disk_victims(count)
+        }
+    }
+
+    let cache = RemoteCache::builder(Arc::new(Source))
+        .with_memory_capacity(BLOCK)
+        .with_placement_policy(|sizes: TierSizes| {
+            assert_eq!(sizes.memory_chunks(), 1);
+            assert_eq!(sizes.disk_chunks(), None);
+            MemoryClock(ClockPolicy::new(sizes.memory_chunks(), sizes.disk_chunks()))
+        })
+        .build()
+        .unwrap();
+    let file = cache.open("file", "v1", 4);
+    assert_eq!(block_on(file.read(0..4, None)).unwrap(), "data");
+    assert_eq!(file.try_read_memory(0..4).unwrap(), "data");
+    let other = block_on(cache.admit_committed("other", "v1", [Bytes::from_static(b"next")]));
+    assert_eq!(other.try_read_memory(0..4).unwrap(), "next");
+    assert!(file.try_read_memory(0..4).is_none());
+    assert_eq!(cache.stats().evicted_blocks(), 1);
+    block_on(cache.shutdown()).unwrap();
+}
+
+#[cfg(feature = "unstable-sim")]
+#[test]
+fn simulated_disk_read_error_falls_back_to_remote() {
+    use std::io::ErrorKind;
+
+    use t4::sim::SimIoStats;
+    use t4::sim::Simulation;
+
+    let sim = Simulation::new(11);
+    let boot = sim.boot_id();
+    sim.set_path_device("data", 7);
+    sim.set_device_free_space(7, Some(1 << 40));
+    let cache = RemoteCache::builder(Arc::new(Source))
+        .with_memory_capacity(0)
+        .with_disk_file("data", 2 * BLOCK)
+        .with_simulation(&sim)
+        .build()
+        .unwrap();
+    assert_eq!(sim.file_device("data").unwrap(), 7);
+    let file = cache.open("file", "v1", 4);
+    assert_eq!(block_on(file.read(0..4, None)).unwrap(), "data");
+    sim.run_until_idle();
+    let stats: SimIoStats = sim.io_stats();
+    assert_eq!(stats.chunk_writes(), 1);
+    assert_eq!(stats.failed_chunk_writes(), 0);
+    let bytes = sim.read_file("data").unwrap();
+    assert_eq!(sim.file_size("data").unwrap(), bytes.len() as u64);
+    assert!(bytes.windows(4).any(|window| window == b"data"));
+
+    sim.fail_next_chunk_read(ErrorKind::Other);
+    assert_eq!(block_on(file.read(0..4, None)).unwrap(), "data");
+    assert_eq!(sim.io_stats().chunk_reads(), stats.chunk_reads() + 1);
+    assert_eq!(sim.io_stats().bytes_read(), stats.bytes_read());
+    assert_eq!(cache.stats().remote_gets(), 2);
+    block_on(cache.shutdown()).unwrap();
+    sim.reboot_host();
+    assert_ne!(sim.boot_id(), boot);
+}

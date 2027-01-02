@@ -1,6 +1,13 @@
 //! The fuzz binaries and corpus tests use the same checks.
 
 #[path = "../../tests/support/equivalence/mod.rs"]
+#[cfg_attr(
+    test,
+    expect(
+        dead_code,
+        reason = "Only property tests use shared replay and untagged delete checks."
+    )
+)]
 #[expect(
     clippy::expect_used,
     clippy::panic,

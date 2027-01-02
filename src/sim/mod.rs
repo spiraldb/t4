@@ -13,6 +13,9 @@
 //! Simulation leaves late GET races off by default.
 //! With `.with_straggler_quantile(Some(0.9))`, the cache uses virtual time for late GET races
 //! unless [`crate::CacheBuilder::with_sleep`] supplies a different timer.
+//!
+//! The `unstable-sim` feature adds fault injection, device controls, and I/O statistics.
+//! These APIs can change in minor releases without SemVer guarantees.
 
 mod driver;
 mod faults;
@@ -21,7 +24,7 @@ mod rng;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::io;
-#[cfg(any(test, feature = "__verify"))]
+#[cfg(any(test, feature = "unstable-sim", feature = "__verify"))]
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -34,15 +37,14 @@ use std::time::Duration;
 
 use driver::SimDriver;
 use driver::SimIoState;
-#[cfg(any(test, feature = "__verify"))]
+#[cfg(any(test, feature = "unstable-sim", feature = "__verify"))]
 use faults::ChunkReadFault;
-#[cfg(any(test, feature = "__verify"))]
+#[cfg(any(test, feature = "unstable-sim", feature = "__verify"))]
 use faults::ChunkWriteFault;
-#[cfg(any(test, feature = "__verify"))]
+#[cfg(any(test, feature = "unstable-sim", feature = "__verify"))]
 use faults::FaultQueue;
 pub use faults::IoCompletionOrder;
-#[cfg(any(test, feature = "__verify"))]
-#[doc(hidden)]
+#[cfg(any(test, feature = "unstable-sim", feature = "__verify"))]
 pub use faults::SimIoStats;
 use futures_util::future::BoxFuture;
 #[cfg(any(test, feature = "__verify"))]
@@ -56,7 +58,7 @@ use crate::io::backend_loop::DeferredCompletion;
 use crate::io::error::Error;
 use crate::io::file_system::FileSystem;
 use crate::io::file_system::InMemoryDisk;
-#[cfg(any(test, feature = "__verify"))]
+#[cfg(any(test, feature = "unstable-sim", feature = "__verify"))]
 use crate::io::file_system::LogAppendFault;
 use crate::io::file_system::SimHost;
 use crate::io::file_system::SimOpenFile;
@@ -212,56 +214,55 @@ impl Simulation {
     }
 }
 
-#[cfg(any(test, feature = "__verify"))]
-#[doc(hidden)]
+#[cfg(any(test, feature = "unstable-sim", feature = "__verify"))]
+/// The `unstable-sim` feature exposes these methods.
+/// They can change in minor releases without SemVer guarantees.
 impl Simulation {
-    /// Switches between manual-stepping mode (`true`) and cooperative auto-stepping mode (`false`).
+    /// If `manual` is `true`, the host controls disk progress with [`Self::step`].
+    /// If `manual` is `false`, cache operations advance disk I/O automatically.
     pub fn set_manual_stepping(&self, manual: bool) {
         self.core.manual_stepping.store(manual, Ordering::Release);
     }
 
-    /// Returns `true` if simulated I/O and disk-writer batches wait for explicit [`Self::step`] calls.
+    /// This method returns `true` if disk operations wait for explicit [`Self::step`] calls.
     pub fn is_manual_stepping(&self) -> bool {
         self.core.is_manual_stepping()
     }
 
-    /// Counts queued and in-flight disk operations without any change to the schedule.
+    /// This method counts queued and in-flight disk operations without a change to the schedule.
     pub fn pending_io_count(&self) -> usize {
         self.core.pending_io_count()
     }
 
-    /// Overrides the simulated free disk space on the default device `0`.
-    /// `None` restores the default 1 TiB virtual drive.
-    /// `Some(bytes)` sets the remaining simulated free bytes on device `0`.
-    /// A write fails with a storage-full I/O error if its required allocation exceeds the
-    /// remaining free space.
+    /// This method sets the free space in bytes on the default device (`0`).
+    /// `None` restores the default capacity of 1 TiB.
+    /// If a write needs more space than the device can allocate, the write fails with a storage error.
     pub fn set_free_space(&self, bytes: Option<u64>) {
         self.core.disk().set_free_space_override(bytes);
     }
 
-    /// Returns the current simulated free disk space override on the default device `0`, or
-    /// `None` when using the default virtual drive capacity.
+    /// This method returns the free space override in bytes for device `0`, or `None` for the default capacity.
     pub fn free_space(&self) -> Option<u64> {
         self.core.disk().free_space_override()
     }
 
-    /// Sets the overwrite mode for the default device `0`.
-    /// With copy-on-write, an overwrite needs new blocks before the device can release the old blocks.
-    /// By default, the device overwrites the blocks in place.
+    /// This method sets the overwrite mode for device `0`.
+    /// With copy-on-write, the device allocates new blocks before it releases the old blocks.
+    /// By default, the device overwrites blocks in place.
     ///
     /// # Panics
     ///
-    /// This method panics if a file is open on the default device.
+    /// This method panics if a file is open on device `0`.
     pub fn set_overwrites_allocate_blocks(&self, enabled: bool) {
         self.core.disk().set_overwrites_allocate_blocks(enabled);
     }
 
-    /// Returns `true` if the default simulated device `0` uses Copy-on-Write overwrite semantics.
+    /// This method returns `true` if device `0` uses copy-on-write.
     pub fn overwrites_allocate_blocks(&self) -> bool {
         self.core.disk().overwrites_allocate_blocks()
     }
 
-    /// Sets the overwrite mode for `device` to copy-on-write (`true`) or in-place (`false`, the default).
+    /// This method selects copy-on-write (`true`) or in-place writes (`false`, the default) for `device`.
     ///
     /// # Panics
     ///
@@ -272,116 +273,118 @@ impl Simulation {
             .set_device_overwrites_allocate_blocks(device, enabled);
     }
 
-    /// Returns `true` if simulated filesystem `device` uses Copy-on-Write overwrite semantics.
+    /// This method returns `true` if `device` uses copy-on-write.
     pub fn device_overwrites_allocate_blocks(&self, device: u64) -> bool {
         self.core.disk().is_cow_device(device)
     }
 
-    /// Assigns an exact simulated file `path` to filesystem `device` (default `0`).
+    /// This method assigns the exact file path to `device`.
+    /// An exact path takes precedence over a prefix.
     ///
     /// # Panics
     ///
-    /// Panics if `path` is already open or has allocated bytes on a different simulated device.
+    /// This method panics if the change moves an open file or a file with allocated blocks to another device.
     pub fn set_path_device(&self, path: impl AsRef<Path>, device: u64) {
         self.core.disk().set_path_device(path.as_ref(), device);
     }
 
-    /// Assigns simulated files matching `prefix` (such as `"drive1/*"` or `"drive1/"`) to
-    /// filesystem `device` (default `0`).
+    /// This method assigns files with the specified prefix to `device`.
+    /// A prefix such as `"drive1/*"` matches any path that starts with `"drive1/"`.
+    /// The longest prefix takes precedence.
     ///
     /// # Panics
     ///
-    /// Panics if any matching file is already open or has allocated bytes on a different simulated
-    /// device.
+    /// This method panics if the change moves an open file or a file with allocated blocks to another device.
     pub fn set_prefix_device(&self, prefix: impl AsRef<str>, device: u64) {
         self.core.disk().set_prefix_device(prefix.as_ref(), device);
     }
 
-    /// Returns the filesystem `device` ID assigned to `path` on the simulated disk.
+    /// This method returns the device ID for the file at `path`.
     pub fn file_device(&self, path: impl AsRef<Path>) -> io::Result<u64> {
         self.core.disk().file_device(path.as_ref())
     }
 
-    /// Overrides the simulated free disk space on filesystem `device` (`None` restores the
-    /// default 1 TiB virtual drive capacity for `device`).
+    /// This method sets the free space in bytes on `device`.
+    /// `None` restores the default capacity of 1 TiB.
     pub fn set_device_free_space(&self, device: u64, bytes: Option<u64>) {
         self.core
             .disk()
             .set_device_free_space_override(device, bytes);
     }
 
-    /// Returns the current simulated free disk space override on filesystem `device`.
+    /// This method returns the free space override in bytes for `device`, or `None` for the default capacity.
     pub fn device_free_space(&self, device: u64) -> Option<u64> {
         self.core.disk().device_free_space_override(device)
     }
 
-    /// Injects an error of `kind` into the next simulated async chunk read.
+    /// The next asynchronous chunk read fails with an error of type `kind`.
     pub fn fail_next_chunk_read(&self, kind: io::ErrorKind) {
         self.core
             .faults()
             .push_chunk_read(ChunkReadFault::Error(kind));
     }
 
-    /// Truncates the next simulated async chunk read to at most `max_bytes`.
+    /// The next asynchronous chunk read returns at most `max_bytes` bytes.
     pub fn short_read_next_chunk(&self, max_bytes: usize) {
         self.core
             .faults()
             .push_chunk_read(ChunkReadFault::ShortRead(max_bytes));
     }
 
-    /// Injects an error of `kind` into the next simulated async chunk write.
+    /// The next asynchronous chunk write fails with an error of type `kind`.
     pub fn fail_next_chunk_write(&self, kind: io::ErrorKind) {
         self.core
             .faults()
             .push_chunk_write(ChunkWriteFault::Error(kind));
     }
 
-    /// Truncates the next simulated async chunk write to at most `max_bytes` to exercise
-    /// partial-write resumption (or `WriteZero` when `max_bytes == 0`).
+    /// The next asynchronous chunk write transfers at most `max_bytes` bytes.
+    /// The writer can resume a partial write.
+    /// If `max_bytes` is zero, the write fails with [`io::ErrorKind::WriteZero`].
     pub fn short_write_next_chunk(&self, max_bytes: usize) {
         self.core
             .faults()
             .push_chunk_write(ChunkWriteFault::ShortWrite(max_bytes));
     }
 
-    /// Injects an error of `kind` into the next simulated persistence log append without writing.
+    /// The next log append fails with an error of type `kind` before it writes any bytes.
     pub fn fail_next_log_append(&self, kind: io::ErrorKind) {
         self.core
             .faults()
             .push_log_append(LogAppendFault::Error(kind));
     }
 
-    /// Writes only `keep_bytes` of the next persistence log append to disk and fails with
-    /// [`io::ErrorKind::WriteZero`], leaving a torn tail on the simulated disk.
+    /// The next log append writes at most the first `keep_bytes` bytes.
+    /// It then fails with [`io::ErrorKind::WriteZero`].
     pub fn tear_next_log_append(&self, keep_bytes: usize) {
         self.core
             .faults()
             .push_log_append(LogAppendFault::Tear(keep_bytes));
     }
 
-    /// Truncates (or zero-extends) a file on the simulated disk.
-    /// Sizes above [`i64::MAX`] return [`io::ErrorKind::InvalidInput`].
+    /// This method truncates the file or extends it with zeros to `size` bytes.
+    /// If `size` exceeds [`i64::MAX`], this method returns [`io::ErrorKind::InvalidInput`].
     pub fn truncate_file(&self, path: impl AsRef<Path>, size: u64) -> io::Result<()> {
         self.core.disk().truncate_file(path.as_ref(), size)
     }
 
-    /// Returns the size in bytes of a file on the simulated disk.
+    /// This method returns the size of the file in bytes.
     pub fn file_size(&self, path: impl AsRef<Path>) -> io::Result<u64> {
         self.core.disk().file_size(path.as_ref())
     }
 
-    /// Reads the entire contents of a file on the simulated disk.
-    /// This returns [`io::ErrorKind::OutOfMemory`] if the file exceeds 1 GiB or the buffer allocation fails.
+    /// This method reads the entire file from the simulated disk.
+    /// If the file exceeds 1 GiB or the buffer allocation fails, this method returns [`io::ErrorKind::OutOfMemory`].
     pub fn read_file(&self, path: impl AsRef<Path>) -> io::Result<Vec<u8>> {
         self.core.disk().read_file(path.as_ref())
     }
 
-    /// Returns the deterministic virtual `boot_id` UUID currently exposed by this simulation.
+    /// This method returns the UUID for the current simulated boot.
     pub fn boot_id(&self) -> String {
         self.core.disk().boot_id().to_owned()
     }
 
-    /// Returns cumulative deterministic I/O counters observed in this simulation.
+    /// This method returns the cumulative I/O counters for this simulation.
     pub fn io_stats(&self) -> SimIoStats {
         self.core.faults().stats()
     }
@@ -706,7 +709,7 @@ impl SimHost for SimCore {
         self.clock.now()
     }
 
-    #[cfg(any(test, feature = "__verify"))]
+    #[cfg(any(test, feature = "unstable-sim", feature = "__verify"))]
     fn take_log_append_fault(&self) -> Option<LogAppendFault> {
         self.faults().take_log_append()
     }
@@ -959,7 +962,7 @@ impl SimCore {
         self.disk.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    #[cfg(any(test, feature = "__verify"))]
+    #[cfg(any(test, feature = "unstable-sim", feature = "__verify"))]
     fn faults(&self) -> MutexGuard<'_, FaultQueue> {
         self.io.faults()
     }
