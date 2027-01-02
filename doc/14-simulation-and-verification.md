@@ -1,19 +1,19 @@
 # 14 — Simulation and verification
 
-`t4` uses eight verification layers to check arithmetic bounds, weak-memory atomics, undefined behavior, thread interleavings, crash and fault recovery, and end-to-end storage equivalence.
+`t4` uses complementary verification layers to check arithmetic bounds, weak-memory atomics, undefined behavior, thread interleavings, crash and fault recovery, and end-to-end storage equivalence.
 
 ## Verification layers
 
 | Layer | Target / bug class | Local command | CI schedule |
 | --- | --- | --- | --- |
 | **Verus** | Arithmetic, range, bitmap, plan-validation, and log-replay invariants | `cargo verus focus --features verus` | PR, `merge_group`, push to `main` (`.#proofs`) |
-| **Loom** | Weak-memory atomic orderings in `ChunkTable`, `CallerPins`, `MemoryPool`, `AdmissionGate`, `BellLatch`, `SubmissionBell`, `TaskCompletion` / `PendingCompletion`, and `WakerRelay` | `RUSTFLAGS="--cfg loom" cargo test --locked -p t4 --no-default-features --lib ::loom_` | PR, `merge_group`, push to `main` (`.#loom`, 33 tests) |
+| **Loom** | Weak-memory atomic orderings in `ChunkTable`, `CallerPins`, `MemoryPool`, `AdmissionGate`, `BellLatch`, `SubmissionBell`, `TaskCompletion` / `PendingCompletion`, and `WakerRelay` | `RUSTFLAGS="--cfg loom" cargo test --locked -p t4 --no-default-features --lib ::loom_` | PR, `merge_group`, push to `main` (`.#loom`) |
 | **Miri** | Undefined behavior, aliasing, and alignment in pure-Rust unit tests | CI-only (see [Miri](#undefined-behavior-checking-miri)) | PR, `merge_group`, push to `main` (`miri` job) |
-| **Shuttle** | Multi-threaded races and deadlocks under Probabilistic Concurrency Testing (PCT) schedules (`12-seeded-concurrency-tests.md`) | `cargo test --locked --features shuttle` | PR and push to `main` (Linux, macOS, Windows `suite: shuttle`). `merge_group` (Linux, Windows `suite: shuttle`, and `mq-deep-verify` extra-seed pass, without macOS Shuttle). Nightly fresh seeds |
-| **Deterministic simulation (`t4::sim`)** | Zero-thread virtual clock, I/O reordering, disk/log faults, crash, and reboot | `cargo test --locked --features simulation,__verify --test simulation_dst` | PR, `merge_group`, push to `main` (Linux, macOS, Windows). Nightly 4096-seed sweep |
-| **Properties (`t4-models` + `arbtest`)** | Reference-model equivalence, `CacheVerifier` at-rest/kill invariants, compaction, write-through | `cargo test --locked --features __verify --test properties` | PR, `merge_group`, push to `main` (Linux and macOS via `.#tests`, Windows via Cargo). Nightly 30 s budget + chaos sweep |
+| **Shuttle** | Multi-threaded races and deadlocks under Probabilistic Concurrency Testing (PCT) schedules (`12-seeded-concurrency-tests.md`) | `cargo test --locked --features shuttle` | PR and push to `main` (Linux, macOS, Windows `suite: shuttle`). `merge_group` (Linux, Windows `suite: shuttle`, and `mq-deep-verify` masked-seed pass, without macOS Shuttle). Nightly masked-seed runs |
+| **Deterministic simulation (`t4::sim`)** | Zero-thread virtual clock, I/O reordering, disk/log faults, crash, and reboot | `cargo test --locked --features simulation,__verify --test simulation_dst` | PR, `merge_group`, push to `main` (Linux, macOS, Windows). Nightly multi-seed sweep |
+| **Properties (`t4-models` + `arbtest`)** | Reference-model equivalence, `CacheVerifier` at-rest/kill invariants, compaction, write-through | `cargo test --locked --features __verify --test properties` | PR, `merge_group`, push to `main` (Linux and macOS via `.#tests`, Windows via Cargo). Nightly extended property and chaos sweep |
 | **Transparency (`t4-ephyra`)** | Shrunk `ObjectStore` transparency tests (conditional reads, `HEAD`, listings, `read_ranges`, `delete_stream`) | `cargo test --locked -p t4-ephyra` | Path-filtered PR and `merge_group`, push to `main` (`.#workspace`, fixed seed). Nightly fresh seed |
-| **Fuzzing (`t4-fuzz`)** | Coverage-guided fuzzing across 6 targets (cache, log, frames, shared mode. `shared_owner` and `shared_mode` require `RUSTFLAGS="--cfg t4_simulated"`) | `TMPDIR=/dev/shm cargo fuzz run <target> -- -timeout=10` | Path-filtered PR and `merge_group`, push to `main` compile check (`.#workspace`). Nightly 25-minute run per target (75 m timeout for `shared_mode`, 45 m for others) |
+| **Fuzzing (`t4-fuzz`)** | Coverage-guided libFuzzer targets (cache, log, frames, and shared mode. `shared_owner` and `shared_mode` require `RUSTFLAGS="--cfg t4_simulated"`) | `TMPDIR=/dev/shm cargo fuzz run <target> -- -timeout=10` | Path-filtered PR and `merge_group`, push to `main` compile check (`.#workspace`). Nightly 25-minute run per target (75 m timeout for `shared_mode`, 45 m for others) |
 
 ## Deterministic simulation engine (`t4::sim`)
 
@@ -21,12 +21,12 @@ Deterministic simulation splits into a stable core feature (`simulation`) and a 
 
 ### Public API split (`simulation` vs. `unstable-sim`)
 
-- **`simulation` (stable, zero `FaultQueue` overhead):** Exports `IoCompletionOrder` (`Fifo`, `Lifo`, `SeededRandom`) and `t4::sim::Simulation` with 14 methods. Those methods cover construction (`new`, `manual`, `seed`), virtual time (`now`, `advance_time`, `next_timer_deadline`, `sleep`), stepping (`has_pending_work`, `step`, `run_until_idle`), ordering (`set_completion_order`, `completion_order`), and lifecycle (`crash_process`, `reboot_host`). Without `unstable-sim` or `__verify`, `SimIoState` compiles out `FaultQueue` completely.
-- **`unstable-sim` (SemVer-exempt, implies `simulation`):** Exports `SimIoStats` and 25 additional methods on `Simulation`:
-  - Manual-stepping controls and inspection (3): `set_manual_stepping`, `is_manual_stepping`, `pending_io_count`.
-  - Multi-device `st_dev`, copy-on-write, and free-space controls (11): `set_free_space`, `free_space`, `set_overwrites_allocate_blocks`, `overwrites_allocate_blocks`, `set_device_overwrites_allocate_blocks`, `device_overwrites_allocate_blocks`, `set_path_device`, `set_prefix_device`, `file_device`, `set_device_free_space`, `device_free_space`.
-  - Fault injection (6): `fail_next_chunk_read`, `short_read_next_chunk`, `fail_next_chunk_write`, `short_write_next_chunk`, `fail_next_log_append`, `tear_next_log_append`.
-  - Raw simulated file, boot ID, and I/O counter inspection (5): `truncate_file`, `file_size`, `read_file`, `boot_id`, `io_stats`.
+- **`simulation` (stable, zero `FaultQueue` overhead):** This stable feature exports `IoCompletionOrder` (`Fifo`, `Lifo`, `SeededRandom`) and the core `t4::sim::Simulation` clock and stepping API. It covers construction (`new`, `manual`, `seed`), virtual time (`now`, `advance_time`, `next_timer_deadline`, `sleep`), and stepping (`has_pending_work`, `step`, `run_until_idle`). It also covers completion ordering (`set_completion_order`, `completion_order`) and lifecycle controls (`crash_process`, `reboot_host`). Without `unstable-sim` or `__verify`, `SimIoState` compiles out `FaultQueue` completely.
+- **`unstable-sim` (SemVer-exempt, implies `simulation`):** This SemVer-exempt feature exports `SimIoStats` plus fault-injection, multi-device, and inspection controls on `Simulation`:
+  - Manual-stepping controls and inspection: `set_manual_stepping`, `is_manual_stepping`, `pending_io_count`.
+  - Multi-device `st_dev`, copy-on-write, and free-space controls: `set_free_space`, `free_space`, `set_overwrites_allocate_blocks`, `overwrites_allocate_blocks`, `set_device_overwrites_allocate_blocks`, `device_overwrites_allocate_blocks`, `set_path_device`, `set_prefix_device`, `file_device`, `set_device_free_space`, `device_free_space`.
+  - Fault injection: `fail_next_chunk_read`, `short_read_next_chunk`, `fail_next_chunk_write`, `short_write_next_chunk`, `fail_next_log_append`, `tear_next_log_append`.
+  - Raw simulated file, boot ID, and I/O counter inspection: `truncate_file`, `file_size`, `read_file`, `boot_id`, `io_stats`.
 
 ### Architecture
 
@@ -71,7 +71,7 @@ Deterministic simulation splits into a stable core feature (`simulation`) and a 
 
 ## Formal verification (Verus)
 
-Verus proves safety and structural invariants across 12 modules under `src/cache/` (plus `PAGE_SIZE`, `PAGE_SIZE_U32`, and `PAGE_SIZE_U64` in `src/lib.rs`):
+Verus proves safety and structural invariants across core cache modules under `src/cache/` (plus `PAGE_SIZE`, `PAGE_SIZE_U32`, and `PAGE_SIZE_U64` in `src/lib.rs`):
 
 - `src/cache/mod.rs` — `BlockKey` and `FileVersionId` encoding and ordering.
 - `src/cache/page_align.rs` — 4 KiB alignment checks and rounding.
@@ -88,16 +88,11 @@ Verus proves safety and structural invariants across 12 modules under `src/cache
 
 Proofs compile only when Verus sets `cfg(verus_only)` alongside `--features verus`. Run `cargo verus focus --features verus` to prove `t4` alone, or `cargo verus verify --features verus` to prove dependencies with Verus metadata such as `bbtree`.
 
-In CI, `nix build -L .#proofs` runs `cargo verus focus`. The check requires exactly 130 verified items and zero errors, and verifies `Cargo.toml` `vstd` and `verusVersion` alignment. A regex scan over `src/` also rejects unapproved proof bypasses (`external_body`, `assume_specification`, `axiom fn`, `verifier::external`, `assume(`, `admit()`).
+In CI, `nix build -L .#proofs` runs `cargo verus focus`. The check enforces the expected verified-item count in `flake.nix` with zero errors. It also verifies that `vstd` in `Cargo.toml` matches `verusVersion` in `flake.nix`. A regex scan over `src/` rejects unapproved proof bypasses (`external_body`, `assume_specification`, `axiom fn`, `verifier::external`, `assume(`, `admit()`).
 
-The `SeqCst` fences in `Tiers::publish_block` and `BlockTable::remove_version_with` depend on the atomic visibility rules in `bbtree 0.2.2`.
-The manifest pins that exact version.
+The `SeqCst` fences in `Tiers::publish_block` and `BlockTable::remove_version_with` depend on the audited atomic visibility rules of the pinned `bbtree` version in `Cargo.toml`.
 
-For a Verus upgrade, check these versions together.
-
-- `vstd` in `Cargo.toml` (`=0.0.0-2026-11-01-0251`)
-- `bbtree` in `Cargo.toml` (`=0.2.2`)
-- `verusVersion` in `flake.nix` (`0.2026.11.02.8bf68ee`)
+Verus upgrades keep `verusVersion` in `flake.nix` and `vstd` in `Cargo.toml` aligned. They also verify `bbtree` compatibility against its audited atomic visibility rules and update the `bbtree` pin only after a new audit.
 
 ## Weak-memory model checking (Loom)
 
@@ -117,7 +112,7 @@ Use the CI filter to select the Loom models.
 RUSTFLAGS="--cfg loom" cargo test --locked -p t4 --no-default-features --lib ::loom_
 ```
 
-CI runs `nix build -L .#loom` on every PR, merge group, and push to `main`. That check runs Clippy with `-D warnings` and requires all 33 Loom tests to pass.
+CI runs `nix build -L .#loom` on every PR, merge group, and push to `main`. That check runs Clippy with `-D warnings` and enforces the expected Loom test count in `flake.nix`.
 
 ## Undefined behavior checking (Miri)
 
@@ -125,7 +120,7 @@ Miri runs in CI only. The Linux job uses `nix develop .#miri` to enter the shell
 This shell supplies the Miri toolchain and `cargo-nextest`.
 
 The workflow runs both nextest profiles from `.github/miri-nextest.toml`.
-Both profiles disable default features. The `default` profile uses 24 alternation-free filter clauses with no extra features. The `simulation` profile adds 3 clauses with `--features simulation`, for 27 alternation-free `test(/^.../)` clauses in total.
+Both profiles disable default features and use alternation-free `test(/^.../)` filter clauses. The `default` profile runs with no extra features, and the `simulation` profile adds `--features simulation`.
 
 The default profile runs `concurrent_pins_and_owned_holds_delay_reuse` directly on `ChunkTable`.
 Two readers pin the same block while the publisher removes it.
@@ -166,19 +161,19 @@ They reject earlier-second metadata after `LIST` and accept current bytes after 
 `ReadListed` exercises invalid, empty, inverted, and past-EOF `FileHandle::read` ranges (`listed_range`).
 Scenarios vary `with_zero_copy_min_bytes` and retain short slices until rest, while unit-test (`#[cfg(test)]`) runs verify the scaled `KnownFiles` limit on every shared process.
 
-In `ChaosWorkload` (`src/cache/t4_caching/tests/chaos_linearizability/mod.rs`, `workload.rs`), workers draw from 24 random operations such as `Invalidate` and `InvalidateAll`.
+In `ChaosWorkload` (`src/cache/t4_caching/tests/chaos_linearizability/mod.rs`, `workload.rs`), workers draw random operations such as reads, writes, `Invalidate`, and `InvalidateAll`.
 Each worker uses its observed mutation commit sequence (`PathHistory::local_mutations`) as its read-your-writes floor and tracks origin-rejected `Precondition` outcomes (`OriginConditionRejected`).
 Workers treat sibling-path pressure under bounded `KnownFiles` capacity as contended for `TimestampRead`, and carry surviving client floors across owner takeover checks.
 
-See [`12-seeded-concurrency-tests.md`](12-seeded-concurrency-tests.md) for seed replay (`T4_SHUTTLE_REPLAY`), simulated OS boundaries, and real-OS test coverage. Nightly CI (`fuzz.yml`) runs `shuttle-fresh-seeds` for 25 minutes on fresh random seeds at `T4_SHUTTLE_BUDGET=8`.
+See [`12-seeded-concurrency-tests.md`](12-seeded-concurrency-tests.md) for seed replay (`T4_SHUTTLE_REPLAY`), `T4_SHUTTLE_SEED` XOR-mask rules, simulated OS boundaries, and real-OS test coverage. Nightly CI (`fuzz.yml`) runs `shuttle-fresh-seeds` for 25 minutes with random `T4_SHUTTLE_SEED` XOR masks and a raised `T4_SHUTTLE_BUDGET`.
 
 ## Workspace-private verification features
 
-Three `#[doc(hidden)]` Cargo features isolate workspace test and fuzz hooks from the public API:
+Workspace-private `#[doc(hidden)]` Cargo features isolate test and fuzz hooks from the public API:
 
 - **`__internal`** (implies `unstable-placement-policy`): exposes `t4::__internal::{PAGE_SIZE, PAGE_SIZE_U64, policy}` (including `ReadPolicy`, `FetchRuns`, `RaceStragglers`, and `FixedPlacementPolicy`) plus hidden builder hooks (`with_read_policy`, `with_waiting_gets_merged`, `with_max_log_bytes`).
 - **`__verify`** (implies `__internal`): exposes `t4::__internal::CacheVerifier` (`check_remote_at_rest`, `wait_remote_until_at_rest`, and `remote_tracked_paths_capacity` on `RemoteCache`) plus internal simulation fault hooks. With `object-store`, `CacheVerifier` also exposes `check_at_rest`, `wait_until_at_rest`, and `abandon_persistence` for `T4Caching` only. With `simulation`, `__verify` also exposes `t4::sim::SimRng`.
-- **`__fuzz`** (implies `object-store`, `unstable-sim`, `__verify`, `dep:arbitrary`): exposes `CacheVerifier::check_what_a_kill_keeps` and five Unix types in `t4::__fuzz`. Those types are `FuzzedFrame`, `FuzzedLogBase`, `FuzzedLogRecords`, and (under `shuttle`, `object-store`, and `--cfg t4_simulated`) `FuzzedSession` and `SharedScenario`.
+- **`__fuzz`** (implies `object-store`, `unstable-sim`, `__verify`, `dep:arbitrary`): This feature exposes `CacheVerifier::check_what_a_kill_keeps` and Unix harness types in `t4::__fuzz`. Those types are `FuzzedFrame`, `FuzzedLogBase`, `FuzzedLogRecords`, and (under `shuttle`, `object-store`, and `--cfg t4_simulated`) `FuzzedSession` and `SharedScenario`.
 
 ## Model-based equivalence, property testing, and fuzzing
 
@@ -207,17 +202,17 @@ Three `#[doc(hidden)]` Cargo features isolate workspace test and fuzz hooks from
 
 ### `ObjectStore` transparency (`t4-ephyra`)
 
-`ephyra/tests/store_transparency.rs` (`ephyra/README.md`, with submodules `deletes.rs`, `provenance.rs`, `requests.rs`, and `versioned_memory.rs`) enables `__verify` (`CacheVerifier`) and tests `T4Caching` against the underlying store. Operations include `get`, `get_opts` conditional reads, `get_ranges`, `FileHandle::read_ranges`, `head`, `list`, `put`, `delete`, `copy`, `rename`, `open_listed`, `invalidate`, `invalidate_all`, and restarts. `delete_stream` checks cover input errors, per-key `NotFound`, lost `Batch` responses, partial drops, and `InFlightDeletes` overflow past `32,768` distinct paths. Scenarios also test all four `ReadIntent` variants (including `ReadIntent::Bypass`), `with_zero_copy_min_bytes`, request `Extensions`, quoted-comma strong ETags (`"v1,{seq}"`), weak ETags (`W/...`), and `VersionedMemory` timestamp progression. Every operation must return matching metadata, attributes, non-`HEAD` body bytes, and error variants. Cached `If-Match` hits on `open_listed` hints can omit store attributes and `version`.
+`ephyra/tests/store_transparency.rs` (`ephyra/README.md`, with submodules `deletes.rs`, `provenance.rs`, `requests.rs`, and `versioned_memory.rs`) enables `__verify` (`CacheVerifier`) and tests `T4Caching` against the underlying store. Operations include `get`, `get_opts` conditional reads, `get_ranges`, `FileHandle::read_ranges`, `head`, `list`, `put`, `delete`, `copy`, `rename`, `open_listed`, `invalidate`, `invalidate_all`, and restarts. `delete_stream` checks cover input errors, per-key `NotFound`, lost `Batch` responses, partial drops, and `InFlightDeletes` overflow past `32,768` distinct paths. Scenarios also test all `ReadIntent` variants (including `ReadIntent::Bypass`), `with_zero_copy_min_bytes`, request `Extensions`, quoted-comma strong ETags (`"v1,{seq}"`), weak ETags (`W/...`), and `VersionedMemory` timestamp progression. Every operation must return matching metadata, attributes, non-`HEAD` body bytes, and error variants. Cached `If-Match` hits on `open_listed` hints can omit store attributes and `version`.
 
 The cancellation tests use the same checks as ordinary reads for each result or error that arrives within the poll budget.
 For a current or superseded hint, `open_listed` must preserve the location, size, and ETag.
 
-- PR gate: `.#workspace` runs `EPHYRA_SEED=1 EPHYRA_TESTS=20000 cargo test --locked --offline --package t4-ephyra`.
+- PR gate: `.#workspace` runs `cargo test --locked --offline --package t4-ephyra` on a fixed seed.
 - Nightly CI: `fuzz.yml` runs `ephyra-fresh-seed` for 25 minutes on a fresh random seed and uploads regression artifacts on failure.
 
 ### Coverage-guided fuzzing (`t4-fuzz`)
 
-`fuzz/Cargo.toml` defines 6 libFuzzer targets (`fuzz/README.md`):
+`fuzz/Cargo.toml` defines the libFuzzer targets (`fuzz/README.md`):
 
 - `cache_equivalence` tests full `T4Caching` vs. `ReferenceStore` equivalence on real tmpfs cache files (`TMPDIR=/dev/shm`) with scripted placement and read policies, dropped reads, restarts, and kill checks.
 - `frames` tests shared-mode protocol frame decode/encode round-trips.
@@ -226,34 +221,33 @@ For a current or superseded hint, `open_listed` must preserve the location, size
 - `shared_owner` (`RUSTFLAGS="--cfg t4_simulated"`) sends misbehaving client frames against a live Shuttle-simulated owner and a well-behaved peer client. Inputs cover `u16` read IDs, `255..=257` open-read batches past `MAX_OPEN_READS = 256`, `Burst` floods around `2,048` frames, `ForgetPath`/`ForgetAllPaths`, and `Oversized` frames.
 - `shared_mode` (`RUSTFLAGS="--cfg t4_simulated"`) runs multi-client shared-mode scripts under Shuttle's seeded random scheduler.
 
-PR CI compiles all `t4-fuzz` binaries with `RUSTFLAGS="--cfg t4_simulated"` in `.#workspace`. Nightly CI (`.github/workflows/fuzz.yml`, 10:00 UTC) fuzzes each of the 6 targets for 25 minutes with minimized `actions/cache` corpora and uploads failing inputs. `shared_mode` uses a 75-minute job timeout (versus 45 minutes for the other five targets) so `cargo fuzz cmin` finishes.
+PR CI compiles all `t4-fuzz` binaries with `RUSTFLAGS="--cfg t4_simulated"` in `.#workspace`. Nightly CI (`.github/workflows/fuzz.yml`, 10:00 UTC) fuzzes each target for 25 minutes with minimized `actions/cache` corpora and uploads inputs that cause failures. `shared_mode` uses a 75-minute job timeout (versus 45 minutes for the other targets) so `cargo fuzz cmin` finishes.
 
 ## CI and benchmark gates
 
 - `.github/workflows/rust-ci.yml` runs on PRs and merge groups. Pushes to `main` and manual dispatches also start the workflow.
-  - The Linux `ci` job builds `.#fmt` and `.#lint` alongside the Rust checks. It verifies Rust `1.95.0` MSRV (`cargo check --locked -p t4 --lib` across `--no-default-features`, default, `simulation`, `object-store`, and `io-uring`). It then runs pinned stable Rust `1.100.1` `cargo check --locked -p t4 --all-targets`, FreeBSD and NetBSD Clippy cross-checks, and published-`.crate` test checks.
+  - The Linux `ci` job builds `.#fmt` and `.#lint` alongside the Rust checks. It checks the `Cargo.toml` `rust-version` MSRV (`cargo check --locked -p t4 --lib` across `--no-default-features`, default, `simulation`, `object-store`, and `io-uring`). On the pinned stable toolchain, it runs `cargo check --locked -p t4 --all-targets` and FreeBSD and NetBSD Clippy cross-checks. It also unpacks the packaged `.crate` archive and checks its test targets with `cargo check --tests`.
     - `.#fmt` checks Rust with `rustfmt` and TOML with `taplo`. It runs `yamllint` on the workflow configuration and `ruff format --check` on `bench/ci`.
     - `.#lint` runs `typos` and `ruff check`. Ruff checks the Python code in `bench/ci`.
     - `.#clippy` checks `--all-features`, default, `--no-default-features`, `simulation`, `unstable-placement-policy,unstable-sim`, `shuttle`, `object-store`, `__verify` test targets, rustdoc (`RUSTDOCFLAGS="-D warnings"`), and Linux `--no-default-features --features io-uring`.
     - `.#tests` runs `--features __fuzz`, `--no-default-features`, `--features __verify --test properties` (with and without defaults), `--test public_api` (including `unstable-placement-policy,unstable-sim`), `--no-default-features --features simulation,__verify --test simulation_dst`, and `t4-models`. Linux also builds `.#loom` and `.#proofs`.
-    - `.#deslop` runs `deslop-please` in eleven configurations. Each run uses `.deslop-please.allow`.
+    - `.#deslop` runs `deslop-please` across the feature configurations in `flake.nix`. Each run uses `.deslop-please.allow`.
   - `macos` builds `.#clippy` and `.#tests`.
-  - `windows` runs on pinned stable Rust `1.100.1` in a `suite: [tests, shuttle]` matrix. Clippy checks default, `--no-default-features`, `__internal`, `__verify`, `shuttle`, `simulation`, and `simulation,__fuzz`. It tests `t4-models`, Shuttle (`--features shuttle --lib` with and without defaults), and `--features __verify --test properties`. It also runs `--test public_api` (including `unstable-placement-policy,unstable-sim`) and `simulation_dst` under `simulation,__verify` and `simulation,__fuzz`.
+  - `windows` runs on the pinned stable toolchain in `.github/workflows/rust-ci.yml` in a `suite: [tests, shuttle]` matrix. Clippy checks default, `--no-default-features`, `__internal`, `__verify`, `shuttle`, `simulation`, and `simulation,__fuzz`. It tests `t4-models`, Shuttle (`--features shuttle --lib` with and without defaults), and `--features __verify --test properties`. It also runs `--test public_api` (including `unstable-placement-policy,unstable-sim`) and `simulation_dst` under `simulation,__verify` and `simulation,__fuzz`.
   - `shuttle` builds `.#shuttle` (both `--features shuttle` and standalone `--no-default-features --features shuttle --lib`) on Linux and macOS. For merge groups, it runs only on Linux.
-  - `miri` runs the 27 alternation-free Linux Miri clauses (24 default, 3 simulation) with the per-clause zero-match guard.
+  - `miri` runs the `default` and `simulation` profiles in `.github/miri-nextest.toml` on Linux with the per-clause zero-match guard.
   - `workspace` uses path filters on PRs and merge groups. It always runs on pushes to `main` and manual dispatches.
     - `.#workspace` runs Clippy across the workspace and tests the `object-store` feature without defaults. It also tests `query-bench` and runs `t4-ephyra` with a fixed seed.
     - The same check runs Clippy with `--all-targets` on simulated `t4-fuzz` targets. It runs `cargo-deny` with the rules in `deny.toml` for bans, licenses, and sources.
     - `.#bench-smoke` runs Python tests and smoke tests for `tier_workload`, `cold_reads`, and `disk_restart`.
   - `mq-deep-verify` runs on every merge group and manual dispatch. It also runs on internal PRs that change `fuzz/` or `.github/workflows/rust-ci.yml`.
     - It replays native and simulated fuzz corpora. It requires nonempty corpora.
-    - It runs 512 simulation seeds and eight fixed property seeds.
-    - It checks linearizability with 16 workload seeds and runs Ephyra with `EPHYRA_TESTS=100000`.
-    - It runs concurrent Shuttle tests with an extra seed and twice the usual budget.
+    - It runs multi-seed simulation, fixed-seed property, and linearizability sweeps alongside an extended fixed-seed Ephyra pass.
+    - It runs concurrent Shuttle tests with a `T4_SHUTTLE_SEED` XOR mask and a raised `T4_SHUTTLE_BUDGET`. That mask applies an XOR to every default seed to derive each scheduler seed.
   - `nix-store` warms Nix build caches on push to `main`.
   - `required` is the single branch-ruleset gate aggregating all jobs above.
-- `.github/workflows/fuzz.yml` runs nightly at 10:00 UTC and on `workflow_dispatch`. It runs all 6 libFuzzer targets (`shared_mode` with a 75-minute timeout, others 45 minutes), `dst-and-chaos-sweep`, `shuttle-fresh-seeds`, and `ephyra-fresh-seed`. On `schedule` or `refs/heads/main`, it reports failures through `.github/actions/report-ci-failure`.
-- `.github/workflows/publish-crates.yml` verifies `.#proofs` and checks Rust `1.95.0` MSRV (`--no-default-features`, default, and `--no-default-features --features simulation`) before it publishes on pinned stable Rust `1.100.1`.
+- `.github/workflows/fuzz.yml` runs nightly at 10:00 UTC and on `workflow_dispatch`. It runs all libFuzzer targets (`shared_mode` with a 75-minute timeout, others 45 minutes), `dst-and-chaos-sweep`, `shuttle-fresh-seeds`, and `ephyra-fresh-seed`. On `schedule` or `refs/heads/main`, it reports failures through `.github/actions/report-ci-failure`.
+- `.github/workflows/publish-crates.yml` verifies `.#proofs` and checks the `Cargo.toml` MSRV (`--no-default-features`, default, and `--no-default-features --features simulation`) before it publishes on the pinned stable toolchain.
 - `.github/workflows/benchmarks.yml` and `.github/workflows/benchmarks-trigger.yml` manage paired bare-metal benchmarks:
   - The workflows run on RunsOn `c8gd.metal-24xl` (ARM64 Graviton4 with local NVMe RAID0) for `benchmark`-labeled internal PRs, benchmark-relevant `merge_group` batches, and daily `main` runs (`benchmarks-trigger.yml`). Internal PRs that change `bench/**` harness files or `.github/workflows/benchmarks.yml` also trigger paired runs automatically without that label. Paired NVMe preconditioning passes `--min-free-after-gib 100` when `T4_BENCH_KEEP_TEMP_DIRS != true`.
   - Only gated full runs with the `[scheduled]` tag can advance the daily reference. Manual dispatches carry the `[manual]` tag.
@@ -269,7 +263,7 @@ PR CI compiles all `t4-fuzz` binaries with `RUSTFLAGS="--cfg t4_simulated"` in `
 
 ## Code map
 
-- `src/sim/` — `Simulation` (14 stable methods + 25 `unstable-sim` methods), `SimDriver`, `FaultQueue`, `IoCompletionOrder`, `SimIoStats` (`unstable-sim`), `SimRng` (`simulation` + `__verify`).
+- `src/sim/` — `Simulation` (core `simulation` API plus `unstable-sim` extensions), `SimDriver`, `FaultQueue`, `IoCompletionOrder`, `SimIoStats` (`unstable-sim`), `SimRng` (`simulation` + `__verify`).
 - `src/io/time/virtual_clock.rs` — deterministic virtual clock and timer queue (`SimClock`).
 - `src/io/file_system/simulated.rs` — unified `InMemoryDisk` shared by `t4::sim` and Shuttle.
 - `src/io/test_schedule/mod.rs` — Shuttle PCT corpus seeds, budgets, and `T4_SHUTTLE_REPLAY`.

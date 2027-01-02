@@ -180,7 +180,7 @@ table.
      `Some(size)` only when its tag matches `tag`. It checks the
      `0xff`-prefixed entry for `ObjectVersion::Immutable` and always returns
      `None` for `ObjectVersion::Uncached`. Shared clients query the owner with
-     the optional ETag field added in protocol version 10.
+     the optional ETag field.
 
    `PathTable` uses second-chance FIFO. The path and ID indexes share one
    buffer for the path and ETag and one `referenced` bit per entry.
@@ -389,7 +389,7 @@ table.
 10. **Two front ends fetch from the remote store.**
     - **`T4Caching`** (`src/cache/t4_caching/object_store_integration.rs`,
       behind the default `object-store` feature) wraps an
-      `object_store::ObjectStore` (0.14, the version in DataFusion 56). It exposes
+      `object_store::ObjectStore`. It exposes
       `FileHandle` via `open` and `open_listed`, along with `get_range`,
       `known_size`, `invalidate`, `invalidate_all`, and `stats`.
     - **`RemoteCache`** (`src/cache/t4_caching/remote.rs`, also available with
@@ -614,7 +614,7 @@ table.
     with the cached ETag. A failed precondition can invalidate that version.
 
     Store listings supply verified metadata without attributes. The same
-    rules apply to all three methods.
+    rules apply to these methods.
 
     - `list`
     - `list_with_offset`
@@ -763,8 +763,8 @@ table.
 
 ### Observability
 
-12. **`T4Caching::stats()` and `RemoteCache::stats()` return a 64-byte
-    lock-free `CacheStats` snapshot.** `CacheStats` and `CacheMode`
+12. **`T4Caching::stats()` and `RemoteCache::stats()` return a lock-free
+    `CacheStats` snapshot.** `CacheStats` and `CacheMode`
     (`src/cache/stats.rs`) are both `#[non_exhaustive]` and implement
     `Clone, Copy, Debug, PartialEq, Eq`. `CacheMode` reports the local process
     role: `InProcess`, `SharedOwner`, `SharedClient`, or `SharedDisconnected`.
@@ -776,17 +776,17 @@ table.
     snapshot creation scales with memory chunk count. `memory_pinned_bytes()`
     multiplies that stored chunk count by the block size. The scan
     short-circuits each chunk via `UNSTRIPED_OWNER` (pinned) and
-    `STRIPED_OWNER` (unpinned when clear) before it scans the 61 stripes.
+    `STRIPED_OWNER` (unpinned when clear) before it scans the pin stripes.
 
     Shared clients (`SharedClient` and `SharedDisconnected`) report `0` for
     local tier, `tracked_paths`, and `evicted_blocks` fields, and report
     their own `remote_gets` and `remote_bytes_read`.
 
-    `CacheStats` is 64 bytes on 64-bit targets and exposes 12 public getters.
-    They cover role and health (`mode`, `disk_healthy`, `persistence_healthy`),
-    memory (`memory_capacity_bytes`, `memory_used_bytes`, `memory_pinned_bytes`),
-    and disk (`disk_capacity_bytes`, `disk_used_bytes`).
-    The remaining getters report `tracked_paths`, `remote_gets`,
+    `CacheStats` exposes getters for role and health (`mode`, `disk_healthy`,
+    `persistence_healthy`), memory (`memory_capacity_bytes`,
+    `memory_used_bytes`, `memory_pinned_bytes`), and disk
+    (`disk_capacity_bytes`, `disk_used_bytes`).
+    Additional getters report `tracked_paths`, `remote_gets`,
     `remote_bytes_read`, and `evicted_blocks`. `evicted_blocks` counts live
     block evictions across memory and disk tiers (including demotions) and
     excludes explicit path retirement. `disk_healthy` stays `true` after clean

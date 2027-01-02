@@ -3,7 +3,7 @@
 Status: built with default policies and bounded GET admission. Per-block drive
 mirroring and drive-level racing remain future work (see [Later](#later)).
 
-A read declares one of four intents via crate-root `t4::ReadIntent` (`#[non_exhaustive]`):
+A read declares an intent via crate-root `t4::ReadIntent` (`#[non_exhaustive]`):
 
 - **Cost (`ReadIntent::Warm`):** Populates the cache with 32 MiB planned GETs
   to minimize request count and ignores `with_bypass_below`. Within a region,
@@ -84,7 +84,7 @@ PVLDB 16(11), 2023) establish five constraints:
    read-policy types.
 
 2. **Mechanism enforces invariants, and policy makes all decisions.** The
-   cache enforces six invariants:
+   cache enforces these invariants:
    - Cached blocks align to fixed 1 MiB boundaries, except under
      `Admit::Bypass`.
    - Memory and disk tiers stay exclusive.
@@ -551,7 +551,7 @@ PVLDB 16(11), 2023) establish five constraints:
 
 Crate-root `t4::ReadIntent` (`#[non_exhaustive]`) is stable public API.
 The `unstable-placement-policy` feature exposes `t4::policy`
-(`PlacementPolicy`, `Admit`, and 11 supporting types). `ReadPolicy`,
+(`PlacementPolicy`, `Admit`, and related types). `ReadPolicy`,
 `LocatedRead`, `BlockSource`, `ReadPlan`, and `PlannedGet` are
 workspace-internal behind `__internal` (`src/cache/policy/mod.rs` and
 `src/cache/policy/read.rs`):

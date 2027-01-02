@@ -251,7 +251,7 @@ Spiral's `ManagedStore`), and an idle-exiting daemon drops warm cache state
        `ClientFrame::output_len` (non-empty, sorted,
        `PageAlign::up(prev.end) < PageAlign::down(next.start)`). Total padded
        output stays within `MOST_READ_BYTES` (`1 GiB`), and the frame body
-       stays within `4 MiB`. The owner returns one of four replies.
+       stays within `4 MiB`. The owner returns one of these replies.
        - `Started` supplies a file version and either `NextStep::Plan(LocatedRun)` or `NextStep::Fetch`. `ClientRead::start` verifies `version.size() == size`, and `ClientOutput::extract` checks exact byte extents across all spans. On a truncated reply or failed owner round, `Cache::read_through_slow` or `Cache::read_ranges_miss` falls back cleanly. `RemoteFile`, `FileHandle`, `T4Caching::get_range`, and `T4Caching::get_ranges` route `Ok(None)` fallbacks (and uncacheable or untagged range reads) through `Network::fetch_direct`. Untagged `get_opts` forwards directly to the inner store without `GetQueue` or its telemetry, along with `get_opts` `Ok(None)` and `Precondition` retries. `get_range` forwards directly only on invalid ranges or `Precondition` retries.
        - `Bypass` requests direct GETs for the exact spans. The client routes them through `Cache::fetch_direct` and retains the version condition and page offset.
        - `Uncacheable` leaves the fallback to the adapter.
@@ -585,8 +585,8 @@ Spiral's `ManagedStore`), and an idle-exiting daemon drops warm cache state
      across failover takeover. An explicit `with_max_tracked_paths` fixes the
      limit across all roles.
    - **Lock-free `CacheStats` and `CacheMode`:** Both `RemoteCache::stats()`
-     and `T4Caching::stats()` return a 64-byte lock-free `CacheStats` snapshot
-     with 12 public getters and no I/O or IPC. `SharedCacheStore::connected()`
+     and `T4Caching::stats()` return a lock-free `CacheStats` snapshot with
+     no I/O or IPC. `SharedCacheStore::connected()`
      tracks connection state lock-free for `CacheStats::mode()`, which returns
      `CacheMode::{InProcess, SharedOwner, SharedClient, SharedDisconnected}`.
      On `SharedClient` and `SharedDisconnected`, local tier sizes
@@ -706,7 +706,7 @@ reachable `v*` tag (`bench/ci/workflow_policy.py`).
 | `src/cache/cache_stores/shared/spin_wait.rs` | `SpinWait::BEFORE_SLEEP` (100 µs spin before sleep) |
 | `src/cache/cache_stores/shared/owner/` | `OwnerListener`, `Acceptor` (peer UID check, `MAX_LIVE_SESSIONS`), `ClientSession`, `client_reads/` (`ClientReads::take_outbound`, `mod.rs`, `tests.rs`), `session_waker.rs`, `simulated_waker.rs` |
 | `src/cache/cache_stores/shared/client/` | `connection/` (`OwnerConnection`, `WaitingCall`, `LentSpans`, `OwnerFramesShutdown`), `read_number.rs` (`ReadNumber`), `read.rs`, `fetch.rs` |
-| `src/cache/cache_stores/shared/protocol/frames/` | Wire framing (`PROTOCOL_VERSION = 13`, `OwnerFrame::served_spans`) and validation |
+| `src/cache/cache_stores/shared/protocol/frames/` | Wire framing (`PROTOCOL_VERSION`, `OwnerFrame::served_spans`) and validation |
 | `src/cache/cache_stores/shared/protocol/frame_socket/` | `FrameSocket` (`send_parts`, Unix and simulated), `Outbound`, `FrameReceiver`, `FrameSender` |
 | `src/cache/cache_stores/shared/protocol/shutdown_wake.rs` | `ShutdownWake` and `ShutdownBell` immediate shutdown wakeup alongside `poll` |
 | `src/cache/cache_stores/shared/protocol/address.rs`, `simulated_address.rs` | Owner socket addressing (private `t4-<uid>` dir in `std::env::temp_dir()` on BSDs) and peer UID verification (`SO_PEERCRED` / `getpeereid`) |

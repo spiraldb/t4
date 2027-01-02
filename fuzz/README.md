@@ -1,8 +1,8 @@
 # t4 fuzzing
 
-Six libFuzzer targets run nightly for 25 minutes in `.github/workflows/fuzz.yml`. `shared_mode` gets a 75-minute job timeout (versus 45 minutes for the other five targets) so `cargo fuzz cmin` finishes after build and fuzzing. The workflow restores, minimizes (`cargo fuzz cmin`), and saves each target's corpus across runs through `actions/cache/restore` and `actions/cache/save`. It also runs nightly release-with-debug-assertions DST/property/chaos sweeps (`dst-and-chaos-sweep`), seeded Shuttle tests on fresh seeds (`shuttle-fresh-seeds`), and ephyra tests on a fresh seed (`ephyra-fresh-seed`). See [ephyra/README.md](../ephyra/README.md) for ephyra details.
+The libFuzzer targets run nightly for 25 minutes in `.github/workflows/fuzz.yml`. `shared_mode` gets a 75-minute job timeout (versus 45 minutes for the other targets) so `cargo fuzz cmin` finishes after the build and fuzz run. The workflow restores, minimizes (`cargo fuzz cmin`), and saves each target's corpus across runs through `actions/cache/restore` and `actions/cache/save`. It also runs nightly release-with-debug-assertions DST/property/chaos sweeps (`dst-and-chaos-sweep`), seeded Shuttle tests on fresh seeds (`shuttle-fresh-seeds`), and ephyra tests on a fresh seed (`ephyra-fresh-seed`). See [ephyra/README.md](../ephyra/README.md) for ephyra details.
 
-`t4-fuzz` enables `t4`'s `__fuzz` and `shuttle` features (`__fuzz` implies `object-store`, `unstable-sim`, `__verify`, and `arbitrary`). On Unix, `t4::__fuzz` exports five types: `FuzzedFrame`, `FuzzedLogBase`, `FuzzedLogRecords`, and (under `--cfg t4_simulated`) `FuzzedSession` and `SharedScenario`. In `cache_equivalence`, at-rest and kill-replay checks use `t4::__internal::CacheVerifier`, while `shared_mode` and `shared_owner` verify internal `ObjectCache` state directly.
+`t4-fuzz` enables `t4`'s `__fuzz` and `shuttle` features (`__fuzz` implies `object-store`, `unstable-sim`, `__verify`, and `arbitrary`). On Unix, `t4::__fuzz` exports `FuzzedFrame`, `FuzzedLogBase`, `FuzzedLogRecords`, and (under `--cfg t4_simulated`) `FuzzedSession` and `SharedScenario`. In `cache_equivalence`, at-rest and kill-replay checks use `t4::__internal::CacheVerifier`, while `shared_mode` and `shared_owner` verify internal `ObjectCache` state directly.
 
 | Target | Scope | Extra flags |
 | --- | --- | --- |
@@ -164,17 +164,21 @@ cargo fuzz run <target> fuzz/artifacts/<target>/<file>
 
 The second command prints the decoded input, and the third replays it. For `shared_owner` and `shared_mode`, prefix both commands with `RUSTFLAGS="--cfg t4_simulated"` so the input's seed replays the exact same Shuttle schedule.
 
-The nightly Shuttle job prints each seed before running the suite and repeats the failing seed in its error message. Replay a failure with the same seed and budget:
+The nightly Shuttle job prints each `T4_SHUTTLE_SEED` XOR mask before each pass and repeats both `T4_SHUTTLE_SEED` and `T4_SHUTTLE_BUDGET` on failure. Replay a failure with that logged XOR mask and the CI job's `T4_SHUTTLE_BUDGET` value (or a local budget multiplier):
 
 ```bash
-T4_SHUTTLE_SEED=<seed> T4_SHUTTLE_BUDGET=8 cargo test --locked --features shuttle --lib <test>
+T4_SHUTTLE_SEED=<mask> T4_SHUTTLE_BUDGET=<budget> cargo test --locked --features shuttle --lib <test>
 ```
 
-`T4_SHUTTLE_REPLAY` replays both the schedule and the derived chaos workload seed. Pass the printed `T4_CHAOS_WORKLOAD_SEEDS=<seed>` to explore that workload across other schedules.
+Only non-replay `TestSchedule::run_seeded` passes (`check`, `iterations`, and `check_with_default_seeds`) print `shuttle: pct seed=...` or `shuttle: random seed=...` lines. Each printed value is the masked scheduler seed (`default_seed ^ mask`), not the `T4_SHUTTLE_SEED` XOR mask. `TestSchedule::once`, `TestSchedule::once_panics`, `TestSchedule::dfs`, and `TestSchedule::fuzzed` do not print those lines.
+
+`T4_SHUTTLE_REPLAY` applies only to single-schedule `TestSchedule::run_seeded` tests. For chaos tests, it replays both the schedule and the chaos workload seed. Pass `T4_CHAOS_WORKLOAD_SEEDS=<seed>` from the log to explore that workload across other schedules. Run a single-schedule replay with `-- --exact`:
 
 ```sh
-T4_SHUTTLE_REPLAY=<schedule> cargo test --locked --features shuttle --lib <test>
+T4_SHUTTLE_REPLAY='<schedule>' cargo test --locked --features shuttle --lib <test> -- --exact
 ```
+
+Every `TestSchedule::run_seeded` call in the test process uses the same `T4_SHUTTLE_REPLAY` schedule. Multi-scenario tests such as `arbtest_general_shared_scenarios` call `TestSchedule::run_seeded` more than once, so an earlier scenario rejects an incompatible schedule. Those tests reproduce failures with the `T4_SHUTTLE_SEED=<mask>` and `T4_SHUTTLE_BUDGET=<budget>` command above.
 
 ## What these targets leave to others
 

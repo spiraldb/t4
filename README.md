@@ -10,7 +10,7 @@
 - **Saturates memory and multi-NVMe disk tiers:** Exclusive 1 MiB tiers deliver zero-copy memory hits (~235 ns on ARM64, [baselines](bench/baselines/README.md)). Direct-to-output `O_DIRECT` reads and Linux `io_uring` striping reach 47.8 GiB/s on warm replay across 12 NVMe drives ([doc/04](doc/04-multi-device.md)). Engine-native sparse multi-range batches avoid gap DMA on unpromoted disk hits.
 - **Cuts tail latency on noisy object stores:** The fetch engine coalesces requests, splits ranges, and merges queued GETs. Declarative options enable straggler racing (`.with_straggler_quantile(...)`) and opt-in Parquet/Vortex footer racing (`.with_footer_racing(true)`).
 - **Survives restarts and scales across processes:** A crash-safe, boot-scoped persistence log avoids cold origin re-warming on Linux and macOS. Index rebuilds take `~4–6 ms` on reopen ([baselines](bench/baselines/README.md)). The cache supports disk-only tiers, write-through caching, and zero-daemon Unix multiprocess sharing over shared memory.
-- **Pluggable and runtime-agnostic:** Use `T4Caching` over `object_store` 0.14 or the `object_store`-free `RemoteCache` API. Optional features add custom placement policies (`unstable-placement-policy`) and deterministic simulation (`simulation` and `unstable-sim`).
+- **Pluggable and runtime-agnostic:** Use `T4Caching` over `object_store` or the `object_store`-free `RemoteCache` API. Optional features add custom placement policies (`unstable-placement-policy`) and deterministic simulation (`simulation` and `unstable-sim`).
 - **Verified end to end:** Verus formal proofs, Loom checks, Miri, seeded Shuttle tests, deterministic fault simulation, and continuous fuzzing verify correctness ([doc/14](doc/14-simulation-and-verification.md)).
 
 ## Usage
@@ -111,7 +111,7 @@ Without a strong ETag, `T4Caching::get_ranges` coalesces gaps up to `OBJECT_STOR
 
 The default `object-store` feature provides `T4Caching`. Without a strong ETag, `T4Caching::get_range`, `get_ranges`, and `FileHandle` read through the network queue and cache no blocks. Untagged `ObjectStore::get_opts` forwards directly to the inner `ObjectStore` without the network queue or its telemetry. `T4Caching::open` and `T4Caching::open_listed` return a `FileHandle` for repeated reads, and a strong ETag pins reads to one object version. `T4Caching::known_size` reads a cached object's size without remote I/O and queries the owner in shared mode.
 
-With `default-features = false`, `t4` drops the `object_store` dependency. You can still enable the `io-uring` feature on Linux. A `RemoteStorage` implementation supplies one method, `get(path, version, range)`, which returns a byte stream. The implementation must return an error if the version does not match.
+With `default-features = false`, `t4` drops the `object_store` dependency. You can still enable the `io-uring` feature on Linux. A `RemoteStorage` implementation supplies `get(path, version, range)`, which returns a byte stream. The implementation must return an error if the version does not match.
 
 ```rust,no_run
 use std::sync::Arc;
@@ -199,7 +199,7 @@ async fn admit_after_write(cache: &RemoteCache, payload: Bytes) {
 
 ### Cache statistics
 
-Both `T4Caching::stats()` and `RemoteCache::stats()` return a 64-byte lock-free `CacheStats` snapshot without I/O or IPC. `CacheStats` exposes 12 public getters:
+Both `T4Caching::stats()` and `RemoteCache::stats()` return a lock-free `CacheStats` snapshot without I/O or IPC. `CacheStats` exposes getters for these values:
 
 - Local role (`mode() -> CacheMode::{InProcess, SharedOwner, SharedClient, SharedDisconnected}`).
 - Health flags (`disk_healthy`, `persistence_healthy`). `disk_healthy` stays `true` after clean `shutdown()` and post-shutdown invalidations.
@@ -222,9 +222,9 @@ fn inspect_stats(store: &T4Caching) -> bool {
 
 ### Deterministic simulation
 
-The `simulation` feature exposes the stable 14-method `t4::sim::Simulation` and `IoCompletionOrder` with zero fault-queue overhead. A simulated cache starts no background OS threads. It runs on a deterministic virtual clock (`advance_time`, `next_timer_deadline`) and an in-memory disk with deterministic file identities and boot IDs.
+The `simulation` feature exposes the core `t4::sim::Simulation` clock and stepping API alongside `IoCompletionOrder` with zero fault-queue overhead. A simulated cache starts no background OS threads. It runs on a deterministic virtual clock (`advance_time`, `next_timer_deadline`) and an in-memory disk with deterministic file identities and boot IDs.
 
-The SemVer-exempt `unstable-sim` feature implies `simulation`. It adds `SimIoStats` and 25 advanced methods for fault injection, multi-device `st_dev` / copy-on-write / free-space control, stepping inspection, and simulated file inspection.
+The SemVer-exempt `unstable-sim` feature implies `simulation`. It adds `SimIoStats` plus fault-injection, multi-device, copy-on-write, free-space, pending-work, and simulated-file controls.
 
 Build a `t4::sim::Simulation` from a seed. Pass it to `.with_simulation(&sim)`.
 
@@ -316,7 +316,7 @@ fn build_with_controls(
 
 Tiers are exclusive: a 1 MiB block resides in memory or on disk, never both. By default, `t4` uses a lock-free CLOCK policy per tier. Disk blocks promote to memory on their second hit after a CLOCK sweep. On disk-only caches (`memory_capacity = 0`), reads and writes admit directly to disk without a custom policy.
 
-Enable the SemVer-exempt `unstable-placement-policy` feature to access `t4::policy` (13 placement items) and `CacheBuilder::with_placement_policy`. A nonzero `with_bypass_below` cannot combine with a custom `with_placement_policy`. Custom `ClockPolicy` builders can still call `ClockPolicy::with_bypass_below(bytes)`.
+Enable the SemVer-exempt `unstable-placement-policy` feature to access `t4::policy` and `CacheBuilder::with_placement_policy`. A nonzero `with_bypass_below` cannot combine with a custom `with_placement_policy`. Custom `ClockPolicy` builders can still call `ClockPolicy::with_bypass_below(bytes)`.
 
 ```rust
 use std::ops::Range;
@@ -370,13 +370,13 @@ pub trait PlacementPolicy: Send + Sync {
 
 | Feature | Default | Description |
 | --- | --- | --- |
-| `object-store` | Yes | Provides `T4Caching` and `FileHandle` over `object_store` 0.14. |
-| `io-uring` | Yes (Linux) | Uses Linux `io_uring` for the disk tier. If setup returns `EPERM` or `ENOSYS`, `t4` automatically uses the blocking thread pool. |
-| `simulation` | No | Exposes the stable 14-method `t4::sim::Simulation` and `IoCompletionOrder` with zero fault-queue overhead. |
-| `unstable-sim` | No | SemVer-exempt (implies `simulation`). Adds `SimIoStats` and 25 fault-injection, multi-device, stepping-inspection, and file-inspection methods. |
-| `unstable-placement-policy` | No | SemVer-exempt. Exposes `t4::policy` (13 placement items) and `CacheBuilder::with_placement_policy`. |
-| `shuttle` | No | Uses Shuttle concurrency primitives for seeded schedule testing. |
-| `verus` | No | Enables `vstd` specifications for Verus formal verification. |
+| `object-store` | Yes | This feature provides `T4Caching` and `FileHandle` over `object_store`. |
+| `io-uring` | Yes (Linux) | This feature uses Linux `io_uring` for the disk tier. If setup returns `EPERM` or `ENOSYS`, `t4` automatically uses the blocking thread pool. |
+| `simulation` | No | This feature exposes the core `t4::sim::Simulation` clock and stepping API alongside `IoCompletionOrder` with zero fault-queue overhead. |
+| `unstable-sim` | No | This SemVer-exempt feature implies `simulation`. It adds `SimIoStats` plus fault-injection, multi-device, pending-work, and simulated-file controls. |
+| `unstable-placement-policy` | No | This SemVer-exempt feature exposes `t4::policy` and `CacheBuilder::with_placement_policy`. |
+| `shuttle` | No | This feature uses Shuttle concurrency primitives for seeded schedule tests. |
+| `verus` | No | This feature enables `vstd` specifications for Verus formal verification. |
 
 Workspace-private features (`__internal`, `__verify`, `__fuzz`) are `#[doc(hidden)]` and reserved for internal tests, benchmarks, and fuzz targets.
 

@@ -11,32 +11,32 @@
 
 `t4` exposes two front ends over the same cache engine (`03-cache.md`):
 
-- `T4Caching` (with the default `object-store` feature): an `object_store::ObjectStore` 0.14 adapter for S3, GCS, Azure, or any other `ObjectStore`. It exposes `open` and `open_listed` for `FileHandle` single-range and sparse multi-range (`read_ranges`) reads without extra `HEAD` requests. It also provides `get_range`, `known_size`, `invalidate`, `invalidate_all`, and `stats() -> CacheStats`.
+- `T4Caching` (with the default `object-store` feature): This front end is an `object_store::ObjectStore` adapter for S3, GCS, Azure, or any other `ObjectStore`. It exposes `open` and `open_listed` for `FileHandle` single-range and sparse multi-range (`read_ranges`) reads without extra `HEAD` requests. It also provides `get_range`, `known_size`, `invalidate`, `invalidate_all`, and `stats() -> CacheStats`.
 - `RemoteCache` / `RemoteStorage` / `RemoteFile` (also available with `default-features = false`): a core API independent of both async runtimes and `object_store`. Callers implement `RemoteStorage::get` and pass an explicit `ObjectVersion` (`Tag(String)`, `Immutable`, or `Uncached`) to `open(path, version, size)`. `RemoteFile` supports `read`, `read_ranges`, and `try_read_memory`. `RemoteCache` also exposes `admit_committed`, `known_size`, `invalidate`, `invalidate_all`, and `stats() -> CacheStats`.
 
 Core capabilities built into the engine:
 
 - Memory-only, disk-only, and two-tier modes: without disk files, `t4` runs in memory-only mode with zero disk worker threads. When `memory_capacity` is `0` or omitted with disk files, `t4` runs a disk-only cache without custom policies. One or more disk files enable a striped local disk tier with automatic device-scaled queue depth (`04-multi-device.md`).
-- Declarative controls, read intents, and optional placement hooks: `CacheBuilder<T>` unifies configuration across both front ends. Crate-root `t4::ReadIntent` (`Latency`, `Throughput`, `Warm`, `Bypass`) controls per-read fetching and cold bypass behavior (`06-read-modes.md`). `with_straggler_quantile(Option<f64>)`, `with_footer_racing(bool)`, `with_network_bytes_in_flight(u64)`, `with_disk_queue_depth(u32)`, `with_bypass_below(u64)`, and `with_zero_copy_min_bytes(usize)` tune latency, concurrency, and pinning. Custom `PlacementPolicy` hooks sit behind `unstable-placement-policy`, while `ReadPolicy` is workspace-internal (`__internal`). Both front ends expose lock-free 64-byte `CacheStats` (12 public getters) and `CacheMode` snapshots. `t4::Error` is `#[non_exhaustive]` and forwards `Error::Io` through `std::error::Error::source()`.
+- Declarative controls, read intents, and optional placement hooks: `CacheBuilder<T>` unifies configuration across both front ends. Crate-root `t4::ReadIntent` (`Latency`, `Throughput`, `Warm`, `Bypass`) controls per-read fetching and cold bypass behavior (`06-read-modes.md`). `with_straggler_quantile(Option<f64>)`, `with_footer_racing(bool)`, `with_network_bytes_in_flight(u64)`, `with_disk_queue_depth(u32)`, `with_bypass_below(u64)`, and `with_zero_copy_min_bytes(usize)` tune latency, concurrency, and pinning. Custom `PlacementPolicy` hooks sit behind `unstable-placement-policy`, while `ReadPolicy` is workspace-internal (`__internal`). Both front ends expose lock-free `CacheStats` and `CacheMode` snapshots. `t4::Error` is `#[non_exhaustive]` and forwards `Error::Io` through `std::error::Error::source()`.
 - Engine-native sparse multi-range reads: `RemoteFile::read_ranges`, `FileHandle::read_ranges`, and strong-ETag `T4Caching::get_ranges` build `ReadSpans` batches and plan touched blocks once. `ReadSpans` merges ranges whose 4 KiB page windows overlap or touch and keeps the exact outer caller byte boundaries. Unpromoted disk hits (`DiskHit::Stay` or no memory room) round their I/O windows to 4 KiB page boundaries without gap DMA. A successful promotion into memory reads the entire block, up to 1 MiB, and cold misses coalesce into shared GETs.
 - Write-through: `.with_write_through(max_staged_bytes)` on `T4Caching` (default `0`, off) stages and admits committed remote writes best-effort in local caches or on the shared owner (`03-cache.md`). Connected shared clients skip staging and queue path retirement on the owner. On `RemoteCache`, `admit_committed` admits caller-committed vectored writes locally or retires superseded keys on the shared owner.
 - Boot-scoped persistence: an append-only persistence log keeps the disk tier warm across clean `shutdown().await` exits and `SIGKILL` crashes within one host boot (`13-persistence.md`). A host reboot starts the cache cold.
-- Unix multiprocess sharing: several processes on one host share a cache over a Unix domain socket and shared memory (protocol version 13, `11-shared-mode.md`). One owner holds the cache file locks and serves clients. Clients fetch remote misses using their own credentials.
+- Unix multiprocess sharing: several processes on one host share a cache over a Unix domain socket and shared memory (`11-shared-mode.md`). One owner holds the cache file locks and serves clients. Clients fetch remote misses using their own credentials.
 
 ## Crate layout and features
 
-- **Crate and MSRV:** `t4` `0.4.0`, Rust edition `2024`, MSRV `1.95` (`rust-version = "1.95"`). CI checks `t4 --lib` on Rust `1.95.0` across `--no-default-features`, default features, `simulation`, `object-store`, and `io-uring` combinations. CI also tests pinned stable Rust `1.100.1` (`.github/workflows/rust-ci.yml`) and Nix nightly (`flake.nix`).
+- **Crate and MSRV:** `Cargo.toml` defines the `t4` crate version, Rust edition, and `rust-version` MSRV. CI checks `t4 --lib` on that MSRV across `--no-default-features`, default features, `simulation`, `object-store`, and `io-uring` combinations. CI also tests the pinned stable toolchain in `.github/workflows/rust-ci.yml` and Nix nightly (`flake.nix`).
 - **Workspace members:** `.` (`t4`), `bench` (`t4-bench`), `ephyra` (`t4-ephyra`), `fuzz` (`t4-fuzz`), and `models` (`t4-models`).
 - **Feature flags:**
   - `default = ["io-uring", "object-store"]`.
-  - `object-store`: enables `T4Caching` and `FileHandle` over `object_store` `0.14`.
-  - `io-uring`: enables Linux `io_uring` support (`UringDriver`, with runtime fallback to `GenericIoDriver`).
-  - `simulation`: enables the stable 14-method `t4::sim::Simulation` and `IoCompletionOrder` with zero fault-queue overhead.
-  - `unstable-sim`: SemVer-exempt (implies `simulation`). Adds `SimIoStats` and 25 fault-injection, multi-device, stepping-inspection, and file-inspection methods.
-  - `unstable-placement-policy`: SemVer-exempt. Exposes `t4::policy` (13 placement items) and `CacheBuilder::with_placement_policy`.
-  - `shuttle`: switches concurrency primitives to Shuttle for PCT testing.
-  - `verus`: enables the `vstd` dependency for Verus proofs.
-  - `__internal`, `__verify`, `__fuzz`: workspace-private `#[doc(hidden)]` features for internal tests, `CacheVerifier`, `SimRng`, benchmarks, and `t4::__fuzz` targets. They are not part of the public API.
+  - `object-store`: This feature enables `T4Caching` and `FileHandle` over `object_store`.
+  - `io-uring`: This feature enables Linux `io_uring` support (`UringDriver`, with runtime fallback to `GenericIoDriver`).
+  - `simulation`: This feature enables the core `t4::sim::Simulation` clock and stepping API alongside `IoCompletionOrder` with zero fault-queue overhead.
+  - `unstable-sim`: This SemVer-exempt feature implies `simulation`. It adds `SimIoStats` plus fault-injection, multi-device, pending-work, and simulated-file controls.
+  - `unstable-placement-policy`: This SemVer-exempt feature exposes `t4::policy` and `CacheBuilder::with_placement_policy`.
+  - `shuttle`: This feature switches concurrency primitives to Shuttle for PCT tests.
+  - `verus`: This feature enables the `vstd` dependency for Verus proofs.
+  - `__internal`, `__verify`, `__fuzz`: These workspace-private `#[doc(hidden)]` features support internal tests, `CacheVerifier`, `SimRng`, benchmarks, and `t4::__fuzz` targets. They are not part of the public API.
 
 ## Documentation
 
@@ -79,17 +79,17 @@ Related crate and harness guides:
 
 ## Verification
 
-`t4` checks correctness across eight complementary layers.
+`t4` checks correctness across complementary verification layers.
 
 | Layer | Scope | Local command |
 | --- | --- | --- |
 | **Verus** | Formal proofs of arithmetic, bounds, bitmap, plan, and log-replay invariants | `cargo verus focus --features verus` |
-| **Loom** | Weak-memory model checking of `ChunkTable`, `CallerPins`, `MemoryPool`, `AdmissionGate`, `BellLatch`, `TaskCompletion` / `PendingCompletion`, `SubmissionBell`, and `WakerRelay` atomics (33 tests) | `RUSTFLAGS="--cfg loom" cargo test --locked --no-default-features --lib ::loom_` |
+| **Loom** | Weak-memory model checking of `ChunkTable`, `CallerPins`, `MemoryPool`, `AdmissionGate`, `BellLatch`, `TaskCompletion` / `PendingCompletion`, `SubmissionBell`, and `WakerRelay` atomics | `RUSTFLAGS="--cfg loom" cargo test --locked --no-default-features --lib ::loom_` |
 | **Miri** | Undefined behavior checks on pure-Rust unit tests (CI-only via `.github/miri-nextest.toml`) | CI-only (`nix develop .#miri`) |
 | **Shuttle** | Seeded PCT concurrency schedules over simulated disk, sockets, and clocks (run with no name filter) | `cargo test --locked --features shuttle` |
 | **Deterministic simulation (`t4::sim`)** | Zero-thread virtual clock, I/O reordering, fault injection, crash, and reboot testing | `cargo test --locked --features simulation,__verify --test simulation_dst` |
 | **Properties (`t4-models` + `arbtest`)** | Model equivalence, `CacheVerifier` at-rest and kill checks, compaction, write-through | `cargo test --locked --features __verify --test properties` |
 | **Transparency (`t4-ephyra`)** | Shrunk `ObjectStore` transparency tests against live storage | `cargo test --locked -p t4-ephyra` |
-| **Fuzzing (`t4-fuzz`)** | Six libFuzzer targets covering cache equivalence, log parsing, frames, and shared mode | `TMPDIR=/dev/shm cargo fuzz run cache_equivalence -- -timeout=10` |
+| **Fuzzing (`t4-fuzz`)** | LibFuzzer targets for cache equivalence, log parsing, wire frames, and shared mode | `TMPDIR=/dev/shm cargo fuzz run cache_equivalence -- -timeout=10` |
 
-See [`12-seeded-concurrency-tests.md`](12-seeded-concurrency-tests.md) and [`14-simulation-and-verification.md`](14-simulation-and-verification.md) for the Verus module inventory, proof floor, concurrency coverage, invariants, and CI schedules.
+See [`12-seeded-concurrency-tests.md`](12-seeded-concurrency-tests.md) and [`14-simulation-and-verification.md`](14-simulation-and-verification.md) for the Verus module inventory, proof checks, concurrency coverage, invariants, and CI schedules.
