@@ -760,7 +760,7 @@ fn first_opposite_stage_and_commit_share_the_admission_lock() {
         thread::scope(|scope| {
             let reader = scope.spawn(|| table.stage_read(b"\xffp", "", 64).unwrap().0);
             let prepared = table.opposite_key_if_seen(b"p");
-            let (tagged, _, _) = table.admit_committed(b"p", "v", 64, prepared);
+            let (tagged, ..) = table.admit_committed(b"p", "v", 64, prepared);
             let staged = reader.join().unwrap();
             assert_eq!(
                 table.commit_provisional(b"\xffp", "", staged).0,
