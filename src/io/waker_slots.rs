@@ -150,13 +150,16 @@ mod tests {
     }
 
     impl Counter {
+        // `will_wake` compares vtable addresses. Keep one address for the waker and its clones.
+        #[inline(never)]
         fn vtable() -> &'static RawWakerVTable {
-            &RawWakerVTable::new(
-                Self::clone_raw,
-                Self::wake_raw,
-                Self::wake_by_ref_raw,
-                Self::drop_raw,
-            )
+            const VTABLE: RawWakerVTable = RawWakerVTable::new(
+                Counter::clone_raw,
+                Counter::wake_raw,
+                Counter::wake_by_ref_raw,
+                Counter::drop_raw,
+            );
+            &VTABLE
         }
 
         fn waker(this: &Arc<Self>) -> Waker {
@@ -231,6 +234,7 @@ mod tests {
             poll_pending(&new);
             WakerSlots::clear_locked(&mut slot, lock, |s| s);
             assert!(lock().is_empty());
+            assert!(old.clone().will_wake(&old));
             drop((old, new));
             assert_eq!(Arc::strong_count(&first), 1);
             assert_eq!(Arc::strong_count(&second), 1);

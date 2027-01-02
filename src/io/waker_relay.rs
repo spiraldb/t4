@@ -455,7 +455,9 @@ mod tests {
             let relay = WakerRelay::new("t4-unstarted-miri-relay");
             let count = StdArc::new(Counter(AtomicUsize::new(0)));
             let w1 = WakerRelay::inline_safe_waker(Waker::from(StdArc::clone(&count)));
+            assert!(w1.clone().will_wake(&w1));
             let w2 = w1.clone();
+            assert!(WakerRelay::is_inline_safe(&w2));
             let w3 = w2.clone();
             w1.wake_by_ref();
             drop(w1);

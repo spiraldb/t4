@@ -799,7 +799,7 @@ fn custom_raw_waker_clone_and_drop_reentering_sim_never_deadlock() {
         let _ = state.sim.now();
         let _ = state.sim.pending_io_count();
         state.clones.fetch_add(1, Ordering::AcqRel);
-        RawWaker::new(ptr, &VTABLE)
+        RawWaker::new(ptr, vtable())
     }
 
     unsafe fn raw_wake(ptr: *const ()) {
@@ -826,13 +826,17 @@ fn custom_raw_waker_clone_and_drop_reentering_sim_never_deadlock() {
         state.drops.fetch_add(1, Ordering::AcqRel);
     }
 
-    const VTABLE: RawWakerVTable =
-        RawWakerVTable::new(raw_clone, raw_wake, raw_wake_by_ref, raw_drop);
+    #[inline(never)]
+    fn vtable() -> &'static RawWakerVTable {
+        const VTABLE: RawWakerVTable =
+            RawWakerVTable::new(raw_clone, raw_wake, raw_wake_by_ref, raw_drop);
+        &VTABLE
+    }
 
     let make_waker = |state: &Arc<RawProbeState>| -> Waker {
         let ptr = Arc::into_raw(Arc::clone(state)).cast::<()>();
         // SAFETY: `VTABLE` upholds `RawWaker` refcount invariants for `Arc<RawProbeState>`.
-        unsafe { Waker::from_raw(RawWaker::new(ptr, &VTABLE)) }
+        unsafe { Waker::from_raw(RawWaker::new(ptr, vtable())) }
     };
 
     let sim = Simulation::manual(603);
