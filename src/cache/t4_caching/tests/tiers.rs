@@ -684,13 +684,13 @@ fn stats_follow_disk_admission_invalidation_and_clean_shutdown() {
         assert_eq!(warm.disk_used_bytes(), MIB);
         assert_eq!(warm.memory_used_bytes(), 0);
         assert_eq!(warm.tracked_paths(), 1);
-        assert_eq!(warm.metadata_entries(), 1);
-        assert_eq!(warm.metadata_capacity(), 3);
+        assert_eq!(store.known_files_len(), 1);
+        assert_eq!(store.known_files_capacity(), 3);
         assert_eq!(warm.remote_gets(), 1);
         assert_eq!(warm.remote_bytes_read(), 64);
         block_on(store.invalidate(&path));
         let empty = store.stats();
-        assert_eq!(empty.metadata_entries(), 0);
+        assert_eq!(store.known_files_len(), 0);
         assert_eq!(empty.tracked_paths(), 0);
         assert_eq!(empty.disk_used_bytes(), 0);
         assert_eq!(empty.evicted_blocks(), 0);
@@ -698,6 +698,7 @@ fn stats_follow_disk_admission_invalidation_and_clean_shutdown() {
         let closed = store.stats();
         assert!(closed.disk_healthy());
         assert!(closed.persistence_healthy());
-        assert!(!closed.persistence_throttled());
+        let cache = store.cache_store();
+        assert!(!cache.local_cache().unwrap().persistence_throttled());
     });
 }

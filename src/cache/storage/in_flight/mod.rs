@@ -2,7 +2,9 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::num::NonZeroU8;
 use std::pin::Pin;
+#[cfg(any(test, all(unix, feature = "__fuzz", feature = "shuttle", t4_simulated)))]
 use std::sync::atomic::AtomicUsize;
+#[cfg(any(test, all(unix, feature = "__fuzz", feature = "shuttle", t4_simulated)))]
 use std::sync::atomic::Ordering;
 use std::task::Context;
 use std::task::Poll;
@@ -29,6 +31,7 @@ use crate::io::waker_relay::WakerRelay;
 #[derive(Debug, Default)]
 struct FetchShard {
     fetches: Mutex<HashMap<u64, Arc<BlockFetch>>>,
+    #[cfg(any(test, all(unix, feature = "__fuzz", feature = "shuttle", t4_simulated)))]
     count: AtomicUsize,
 }
 
@@ -72,6 +75,7 @@ impl InFlight {
             .sum()
     }
 
+    #[cfg(any(test, all(unix, feature = "__fuzz", feature = "shuttle", t4_simulated)))]
     pub(in crate::cache::storage) fn count(&self) -> usize {
         self.shards
             .iter()
@@ -104,6 +108,7 @@ impl InFlight {
             }),
         });
         fetches.insert(key.packed(), Arc::clone(&fetch));
+        #[cfg(any(test, all(unix, feature = "__fuzz", feature = "shuttle", t4_simulated)))]
         shard.count.store(fetches.len(), Ordering::Relaxed);
         Ok(FetchClaim {
             in_flight: Arc::clone(self),
@@ -151,6 +156,7 @@ impl InFlight {
             .is_some_and(|in_flight| Arc::ptr_eq(in_flight, fetch))
         {
             fetches.remove(&fetch.key.packed());
+            #[cfg(any(test, all(unix, feature = "__fuzz", feature = "shuttle", t4_simulated)))]
             self.shard(fetch.key)
                 .count
                 .store(fetches.len(), Ordering::Relaxed);
@@ -584,6 +590,7 @@ impl FetchClaim {
             return false;
         }
         let removed = fetches.remove(&key);
+        #[cfg(any(test, all(unix, feature = "__fuzz", feature = "shuttle", t4_simulated)))]
         shard.count.store(fetches.len(), Ordering::Relaxed);
         drop(fetches);
         drop(removed);

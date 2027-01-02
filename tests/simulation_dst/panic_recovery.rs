@@ -107,7 +107,6 @@ fn manual_simulation_writer_panic_recovers_slot_wakes_waiters_and_fails_shutdown
 
     assert!(!cache.stats().disk_healthy());
     assert!(!cache.stats().persistence_healthy());
-    assert!(!cache.stats().persistence_throttled());
 
     // Log mutex must remain unpoisoned so subsequent new-path reads still succeed.
     let exec = LocalExecutor::new(sim);

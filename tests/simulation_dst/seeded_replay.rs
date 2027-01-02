@@ -1270,6 +1270,8 @@ impl<'a> RewriteReplay<'a> {
         let old = self.store.replace(path, object);
         let immutable = [old.unwrap().0, version.clone()].map(|v| v == ObjectVersion::Immutable);
         self.coverage.commits[usize::from(immutable[0])][usize::from(immutable[1])] += 1;
+        // The executor completes each read, but its disk writes can still hold block claims.
+        let idle = !self.exec.simulation().has_pending_work();
         let before = cache.stats();
         let file = self
             .exec
@@ -1279,7 +1281,7 @@ impl<'a> RewriteReplay<'a> {
         // displace its own blocks. Only require a full hit if the batch fits.
         if self.memory_blocks == 0
             && size > 0
-            && before.in_flight_blocks() == 0
+            && idle
             && (size <= BLOCK || before.disk_capacity_bytes() - before.disk_used_bytes() >= size)
         {
             self.exec.simulation().run_until_idle();

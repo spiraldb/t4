@@ -280,30 +280,20 @@ impl ObjectCache {
 
     fn check_gauges(&self, in_use: &[(Tier, ChunkId)], live: usize) -> Result<(), AtRestError> {
         // ObjectCache owns only local counters. Exercise the public conversions too.
-        let stats = CacheStats::new(
-            CacheMode::InProcess,
-            self.stats(),
-            NetworkStats {
-                bytes_in_flight: 0,
-                gets_waiting: 0,
-                remote_gets: 0,
-                remote_bytes_read: 0,
-            },
-        );
+        let stats = CacheStats::new(CacheMode::InProcess, self.stats(), NetworkStats::default());
         let memory = in_use
             .iter()
             .filter(|(tier, _)| *tier == Tier::Memory)
             .count();
         let disk = in_use.len() - memory;
         // The chunk scan rejects all held readers before this check.
-        if stats.in_flight_blocks() != 0
-            || stats.memory_used_bytes() != memory as u64 * BLOCK_SIZE_U64
+        if stats.memory_used_bytes() != memory as u64 * BLOCK_SIZE_U64
             || stats.disk_used_bytes() != disk as u64 * BLOCK_SIZE_U64
             || stats.tracked_paths() != live
             || stats.memory_pinned_bytes() != 0
         {
             return Err(AtRestError::Invariant(format!(
-                "at rest expected {memory} memory chunks, {disk} disk chunks, no pins, {live} paths and no claims, got {stats:?}"
+                "at rest expected {memory} memory chunks, {disk} disk chunks, no pins and {live} paths, got {stats:?}"
             )));
         }
         Ok(())

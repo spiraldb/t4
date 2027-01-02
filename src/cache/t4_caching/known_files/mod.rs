@@ -1234,6 +1234,7 @@ impl KnownFiles {
         }
     }
 
+    #[cfg(all(unix, test))]
     pub(super) fn len(&self) -> usize {
         self.metas.len()
     }
@@ -1243,6 +1244,7 @@ impl KnownFiles {
         self.metas.queue_len()
     }
 
+    #[cfg(all(unix, test))]
     pub(super) fn capacity(&self) -> NonZeroUsize {
         self.metas.capacity()
     }

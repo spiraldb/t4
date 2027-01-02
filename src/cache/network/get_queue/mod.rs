@@ -8,7 +8,6 @@ use std::num::NonZeroU8;
 use std::num::NonZeroU64;
 use std::ops::Range;
 use std::sync::atomic::AtomicU64 as StdAtomicU64;
-use std::sync::atomic::AtomicUsize as StdAtomicUsize;
 use std::task::Context;
 use std::task::Poll;
 #[cfg(test)]
@@ -35,8 +34,6 @@ pub(super) struct GetQueue {
     merged_up_to: u64,
     track_stalls: bool,
     state: Mutex<QueueState>,
-    active_bytes: StdAtomicU64,
-    queued: StdAtomicUsize,
     remote_gets: StdAtomicU64,
     remote_bytes: StdAtomicU64,
     wakers: Arc<WakerRelay>,
@@ -84,8 +81,6 @@ impl GetQueue {
             merged_up_to,
             track_stalls,
             state: Mutex::default(),
-            active_bytes: Default::default(),
-            queued: Default::default(),
             remote_gets: Default::default(),
             remote_bytes: Default::default(),
             wakers: Arc::new(wakers),
@@ -205,7 +200,6 @@ impl GetQueue {
                 late_race,
                 turn: Arc::clone(&slot),
             });
-            self.queued.store(state.waiting.len(), Ordering::Relaxed);
             WaitingTurn {
                 armed: true,
                 queue: Arc::clone(self),
@@ -220,7 +214,6 @@ impl GetQueue {
 
     fn start_place(self: &Arc<Self>, state: &mut QueueState, cost: u64) -> GetPlace {
         state.unfrozen += u128::from(cost);
-        self.publish_active(state);
         let active = if self.track_stalls {
             ActivePermit::Tracked(state.start_active(cost))
         } else {
@@ -267,16 +260,7 @@ impl GetQueue {
             let place = self.start_place(state, cost);
             turns.extend(self.sent(state, group, place));
         }
-        self.publish_active(state);
-        self.queued.store(state.waiting.len(), Ordering::Relaxed);
         turns
-    }
-
-    fn publish_active(&self, state: &QueueState) {
-        self.active_bytes.store(
-            u64::try_from(state.unfrozen).unwrap_or(u64::MAX),
-            Ordering::Relaxed,
-        );
     }
 
     pub(super) fn start_get(&self) {
@@ -285,8 +269,6 @@ impl GetQueue {
 
     pub(super) fn stats(&self) -> NetworkStats {
         NetworkStats {
-            bytes_in_flight: self.active_bytes.load(Ordering::Relaxed),
-            gets_waiting: self.queued.load(Ordering::Relaxed),
             remote_gets: self.remote_gets.load(Ordering::Relaxed),
             remote_bytes_read: self.remote_bytes.load(Ordering::Relaxed),
         }
@@ -839,7 +821,6 @@ impl GetPlace {
             let mut state = self.queue.state();
             if active.thaw(frozen) {
                 state.unfrozen += u128::from(active.cost);
-                self.queue.publish_active(&state);
             }
         }
     }

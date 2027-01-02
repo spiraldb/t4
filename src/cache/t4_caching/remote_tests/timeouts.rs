@@ -1098,6 +1098,8 @@ fn stats_follow_claims_and_permits_across_queue_cancellation() {
         .unwrap();
     let first = cache.open("first", "v1", mib);
     let second = cache.open("second", "v1", mib);
+    let local = cache.inner.local_cache().unwrap();
+    let network = &cache.inner.network;
     let mut cx = std::task::Context::from_waker(futures_util::task::noop_waker_ref());
     let mut active = std::pin::pin!(first.read(0..mib, None));
     assert!(active.as_mut().poll(&mut cx).is_pending());
@@ -1105,19 +1107,19 @@ fn stats_follow_claims_and_permits_across_queue_cancellation() {
         let mut queued = std::pin::pin!(second.read(0..mib, None));
         assert!(queued.as_mut().poll(&mut cx).is_pending());
         let busy = cache.stats();
-        assert_eq!(busy.in_flight_blocks(), 2);
-        assert_eq!(busy.network_bytes_in_flight(), mib);
-        assert_eq!(busy.network_gets_waiting(), 1);
+        assert_eq!(local.in_flight_blocks(), 2);
+        assert_eq!(network.bytes_in_flight(), mib);
+        assert_eq!(network.gets_waiting(), 1);
         assert_eq!(busy.remote_gets(), 1);
         assert_eq!(busy.remote_bytes_read(), 0);
     }
-    assert_eq!(cache.stats().network_gets_waiting(), 0);
-    assert_eq!(cache.stats().in_flight_blocks(), 1);
+    assert_eq!(network.gets_waiting(), 0);
+    assert_eq!(local.in_flight_blocks(), 1);
     gate.open();
     assert_eq!(block_on(active).unwrap(), data);
     let idle = cache.stats();
-    assert_eq!(idle.in_flight_blocks(), 0);
-    assert_eq!(idle.network_bytes_in_flight(), 0);
+    assert_eq!(local.in_flight_blocks(), 0);
+    assert_eq!(network.bytes_in_flight(), 0);
     assert_eq!(idle.remote_bytes_read(), mib);
     assert_eq!(block_on(first.read(0..mib, None)).unwrap(), data);
     assert_eq!(cache.stats(), idle);

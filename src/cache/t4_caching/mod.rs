@@ -878,11 +878,6 @@ impl Cache {
     }
 
     #[cfg(all(unix, test, feature = "shuttle", feature = "object-store"))]
-    fn gets_waiting(&self) -> usize {
-        self.network.gets_waiting()
-    }
-
-    #[cfg(all(unix, test, feature = "shuttle", feature = "object-store"))]
     fn unconfirmed_client_retirements(&self) -> usize {
         self.cache_store.unconfirmed_retirements()
     }

@@ -37,7 +37,6 @@ pub(in crate::cache::storage) struct PersistenceLog {
     append: Mutex<Option<LogAppend>>,
     throttled: AtomicBool,
     failed: AtomicBool,
-    retry_pending: AtomicBool,
 }
 
 impl PersistenceLog {
@@ -132,7 +131,6 @@ impl PersistenceLog {
             append: Mutex::new(None),
             throttled: AtomicBool::new(true),
             failed: AtomicBool::new(false),
-            retry_pending: AtomicBool::new(false),
         }))
     }
 
@@ -204,10 +202,14 @@ impl PersistenceLog {
         clippy::unwrap_used,
         reason = "The log requires an intact append state."
     )]
+    fn lock_append(&self) -> MutexGuard<'_, Option<LogAppend>> {
+        self.append.lock().unwrap()
+    }
+
     pub(in crate::cache::storage) fn changes(&self) -> LogChanges<'_> {
         LogChanges {
             log: self,
-            append: self.append.lock().unwrap(),
+            append: self.lock_append(),
         }
     }
 
@@ -219,8 +221,12 @@ impl PersistenceLog {
         self.failed.load(Ordering::Relaxed)
     }
 
+    #[cfg(all(test, any(feature = "shuttle", all(unix, feature = "object-store"))))]
     pub(in crate::cache::storage) fn retry_pending(&self) -> bool {
-        self.retry_pending.load(Ordering::Relaxed)
+        // Seal and failure also close the admission gate. Only a retry counts here.
+        self.lock_append()
+            .as_ref()
+            .is_some_and(|append| append.state == AppendState::Active && append.retry.is_some())
     }
 
     fn publish_throttle(&self, throttled: bool) {
@@ -230,18 +236,10 @@ impl PersistenceLog {
     }
 
     #[cfg(all(unix, test, any(not(feature = "shuttle"), feature = "object-store")))]
-    #[expect(
-        clippy::unwrap_used,
-        reason = "The test fixture requires a live persistence log."
-    )]
     pub(in crate::cache::storage) fn pending_metadata_counts(&self) -> (usize, usize) {
-        self.append
-            .lock()
-            .unwrap()
-            .as_ref()
-            .map_or((0, 0), |append| {
-                (append.pending.len(), append.known_versions.len())
-            })
+        self.lock_append().as_ref().map_or((0, 0), |append| {
+            (append.pending.len(), append.known_versions.len())
+        })
     }
 
     pub(in crate::cache::storage) fn accepts_version(&self, version: FileVersionId) -> bool {
@@ -543,15 +541,10 @@ impl Drop for LogChanges<'_> {
     fn drop(&mut self) {
         // Publish every state transition before the mutex unlocks, even on error.
         self.log.publish_throttle(self.is_throttled());
-        if let Some(append) = self.append.as_ref() {
-            if !matches!(append.state, AppendState::Active | AppendState::Sealed) {
-                self.log.failed.store(true, Ordering::Relaxed);
-            }
-            // The admission gate also closes on seal or failure. Only a retry is a throttle.
-            let retry = append.state == AppendState::Active && append.retry.is_some();
-            if retry != self.log.retry_pending() {
-                self.log.retry_pending.store(retry, Ordering::Relaxed);
-            }
+        if let Some(append) = self.append.as_ref()
+            && !matches!(append.state, AppendState::Active | AppendState::Sealed)
+        {
+            self.log.failed.store(true, Ordering::Relaxed);
         }
     }
 }
