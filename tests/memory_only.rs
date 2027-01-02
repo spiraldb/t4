@@ -222,11 +222,7 @@ fn stats_count_whole_chunks_and_distinct_caller_pins() {
         assert_eq!(empty.disk_used_bytes(), 0);
         assert!(empty.disk_healthy());
         assert!(empty.persistence_healthy());
-        assert!(!empty.persistence_throttled());
-        assert_eq!(empty.tracked_paths_capacity(), 3);
         assert_eq!(empty.tracked_paths(), 0);
-        assert_eq!(empty.metadata_capacity(), 0);
-        assert_eq!(empty.metadata_entries(), 0);
 
         let file = cache.open("data", "v1", 3 * BLOCK);
         drop(file.read(0..16, None).await.unwrap());

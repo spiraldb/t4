@@ -385,6 +385,7 @@ impl CacheFiles {
         self.log.as_ref().is_some_and(PersistenceLog::failed)
     }
 
+    #[cfg(all(test, any(feature = "shuttle", all(unix, feature = "object-store"))))]
     pub(in crate::cache::storage) fn persistence_throttled(&self) -> bool {
         self.log.as_ref().is_some_and(PersistenceLog::retry_pending)
     }

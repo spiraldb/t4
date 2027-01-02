@@ -58,7 +58,10 @@ impl Network {
         self.gets.stats()
     }
 
-    #[cfg(all(test, not(feature = "shuttle")))]
+    #[cfg(all(
+        test,
+        any(not(feature = "shuttle"), all(unix, feature = "object-store"))
+    ))]
     pub(super) fn bytes_in_flight(&self) -> u64 {
         self.gets.in_flight()
     }
@@ -68,7 +71,10 @@ impl Network {
         self.gets.stalled_in_flight()
     }
 
-    #[cfg(all(unix, test, feature = "shuttle", feature = "object-store"))]
+    #[cfg(all(
+        test,
+        any(not(feature = "shuttle"), all(unix, feature = "object-store"))
+    ))]
     pub(super) fn gets_waiting(&self) -> usize {
         self.gets.waiting()
     }

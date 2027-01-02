@@ -63,8 +63,8 @@ fn untagged_get_range_queues_and_reports_cold_and_warm_reads() {
             assert!(pending.as_mut().now_or_never().is_none());
             assert_eq!(inner.take_asked(), [Asked::Head, bounded(4083..4147)]);
             let stats = store.stats();
-            assert_eq!(stats.network_bytes_in_flight(), 64);
-            assert_eq!(stats.network_gets_waiting(), 2);
+            assert_eq!(store.network().bytes_in_flight(), 64);
+            assert_eq!(store.network().gets_waiting(), 2);
             assert_eq!(stats.remote_gets(), 1);
 
             gate.open();
@@ -77,8 +77,8 @@ fn untagged_get_range_queues_and_reports_cold_and_warm_reads() {
             let stats = store.stats();
             assert_eq!(stats.remote_gets(), 3);
             assert_eq!(stats.remote_bytes_read(), 128);
-            assert_eq!(stats.network_bytes_in_flight(), 0);
-            assert_eq!(stats.network_gets_waiting(), 0);
+            assert_eq!(store.network().bytes_in_flight(), 0);
+            assert_eq!(store.network().gets_waiting(), 0);
             let expected = ranges.into_iter().flat_map(|bytes| {
                 Heard::get_phases(bytes, ["started", "answered", "finished", "landed"])
             });
@@ -124,11 +124,11 @@ fn untagged_get_ranges_queues_each_span_and_cancels_the_whole_read() {
             assert!(pending.as_mut().now_or_never().is_none());
             assert!(inner.stalled.load(Ordering::Relaxed));
             assert_eq!(inner.take_asked(), [Asked::Head, bounded(first.clone())]);
-            assert_eq!(store.stats().network_bytes_in_flight(), 64);
-            assert_eq!(store.stats().network_gets_waiting(), 1);
+            assert_eq!(store.network().bytes_in_flight(), 64);
+            assert_eq!(store.network().gets_waiting(), 1);
             drop(pending);
-            assert_eq!(store.stats().network_bytes_in_flight(), 0);
-            assert_eq!(store.stats().network_gets_waiting(), 0);
+            assert_eq!(store.network().bytes_in_flight(), 0);
+            assert_eq!(store.network().gets_waiting(), 0);
             assert_eq!(inner.gets_out_now(), 0);
             let mut events =
                 Heard::get_phases(first.clone(), ["started", "answered", "cancelled"]).to_vec();
@@ -195,8 +195,8 @@ fn uncacheable_strong_etag_queues_get_range_and_retries_only_after_precondition(
         let mut queued = Box::pin(store.get_range(&path, 6..22));
         assert!(queued.as_mut().now_or_never().is_none());
         assert_eq!(inner.take_asked(), [bounded(0..16)]);
-        assert_eq!(store.stats().network_bytes_in_flight(), 16);
-        assert_eq!(store.stats().network_gets_waiting(), 1);
+        assert_eq!(store.network().bytes_in_flight(), 16);
+        assert_eq!(store.network().gets_waiting(), 1);
 
         let new = file_bytes(64, 2);
         put(inner.as_ref(), &path, &new);
@@ -214,8 +214,8 @@ fn uncacheable_strong_etag_queues_get_range_and_retries_only_after_precondition(
             ]
         );
         let stats = store.stats();
-        assert_eq!(stats.network_bytes_in_flight(), 0);
-        assert_eq!(stats.network_gets_waiting(), 0);
+        assert_eq!(store.network().bytes_in_flight(), 0);
+        assert_eq!(store.network().gets_waiting(), 0);
         assert_eq!(stats.remote_gets(), 4);
         assert_eq!(stats.remote_bytes_read(), 32 + 4);
         let mut events = Vec::new();
@@ -260,7 +260,7 @@ fn queued_untagged_get_range_retries_the_original_range_after_growth() {
                 inner.take_asked(),
                 [Asked::Head, bounded(0..16), Asked::Head]
             );
-            assert_eq!(store.stats().network_gets_waiting(), 1);
+            assert_eq!(store.network().gets_waiting(), 1);
 
             let grown = file_bytes(64, 2);
             put(inner.as_ref(), &path, &grown);
@@ -442,13 +442,13 @@ fn untagged_get_range_cancellation_releases_the_waiter_and_the_partial_body() {
         assert!(inner.stalled.load(Ordering::Relaxed));
         let mut queued = Box::pin(store.get_range(&path, 16..32));
         assert!(queued.as_mut().now_or_never().is_none());
-        assert_eq!(store.stats().network_gets_waiting(), 1);
+        assert_eq!(store.network().gets_waiting(), 1);
         drop(queued);
-        assert_eq!(store.stats().network_gets_waiting(), 0);
-        assert_eq!(store.stats().network_bytes_in_flight(), 16);
+        assert_eq!(store.network().gets_waiting(), 0);
+        assert_eq!(store.network().bytes_in_flight(), 16);
         drop(body);
-        assert_eq!(store.stats().network_bytes_in_flight(), 0);
-        assert_eq!(store.stats().network_gets_waiting(), 0);
+        assert_eq!(store.network().bytes_in_flight(), 0);
+        assert_eq!(store.network().gets_waiting(), 0);
         assert_eq!(inner.gets_out_now(), 0);
         assert_eq!(inner.take_asked(), [Asked::Head, bounded(0..16)]);
         // Only the admitted GET starts I/O.

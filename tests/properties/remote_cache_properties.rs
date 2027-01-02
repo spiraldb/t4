@@ -252,15 +252,12 @@ impl RemoteScenario {
             let client = actors[1].cache.stats();
             assert_eq!(client.mode(), t4::CacheMode::SharedClient);
             // Only the owner has a path index. The client opens its own on takeover.
-            assert_eq!(client.tracked_paths_capacity(), 0);
+            assert_eq!(client.tracked_paths(), 0);
         } else {
             assert_eq!(local.mode(), t4::CacheMode::InProcess);
         }
         // The generated tiers hold at most six blocks in total.
-        assert_eq!(
-            local.tracked_paths_capacity(),
-            self.max_paths.unwrap_or(65_536)
-        );
+        assert!(local.tracked_paths() <= self.max_paths.unwrap_or(65_536));
     }
 
     fn arbitrary_range(u: &mut Unstructured<'_>) -> arbitrary::Result<Range<u64>> {
@@ -796,6 +793,7 @@ impl RemoteStorage for ActorSource {
 }
 
 struct RemoteActor {
+    max_paths: Option<usize>,
     counters: Arc<CacheCounters>,
     pickable: Arc<PickableChunks>,
     cache: RemoteCache,
@@ -806,6 +804,7 @@ struct RemoteActor {
 impl RemoteActor {
     fn new(
         cache: RemoteCache,
+        max_paths: Option<usize>,
         specs: &[RemoteHandleSpec],
         counters: Arc<CacheCounters>,
         pickable: Arc<PickableChunks>,
@@ -820,6 +819,7 @@ impl RemoteActor {
             })
             .collect();
         Self {
+            max_paths,
             counters,
             pickable,
             cache,
@@ -1097,7 +1097,7 @@ impl RemoteHarness {
         let path = path.filter(|key| {
             key.len() >= 1024
                 || cache.stats().mode() != t4::CacheMode::SharedDisconnected
-                || stats.tracked_paths_capacity() != 1
+                || owner.max_paths != Some(1)
         });
         source.invalidate(path);
         logged
@@ -1158,7 +1158,13 @@ impl RemoteHarness {
             } else {
                 builder
             };
-            RemoteActor::new(builder.build().unwrap(), specs, counters, pickable)
+            RemoteActor::new(
+                builder.build().unwrap(),
+                scenario.max_paths,
+                specs,
+                counters,
+                pickable,
+            )
         };
         let mut active_specs = scenario.handles.clone();
         let mut actors = vec![build(&active_specs)];

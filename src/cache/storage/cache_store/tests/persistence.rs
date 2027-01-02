@@ -455,7 +455,7 @@ fn temporary_log_enospc_preserves_disk_writes_and_retries_after_retirement() {
             assert!(files.replay_log().is_some());
         }
         assert!(fixture.size("cache.log") > 512);
-        assert!(files.persistence_throttled());
+        assert!(cache.persistence_throttled());
         assert!(!files.persistence_failed());
         fixture
             .file_system
@@ -472,7 +472,7 @@ fn temporary_log_enospc_preserves_disk_writes_and_retries_after_retirement() {
         cache.forget_path(last, PathRetirement::All);
         cache.wait_for_disk_writes();
         assert_ne!(fixture.file_system.file_identity(live).unwrap(), original);
-        assert!(!files.persistence_throttled());
+        assert!(!cache.persistence_throttled());
         assert!(!files.failed());
         let base = files.replay_log().unwrap();
         assert!(base.versions().iter().all(|version| version.path() != last));
@@ -909,16 +909,7 @@ fn retirement_modes_reach_fifo_evicted_persisted_versions_and_reject_size_mismat
 
 impl ObjectCache {
     fn cache_stats(&self) -> CacheStats {
-        CacheStats::new(
-            CacheMode::InProcess,
-            self.stats(),
-            NetworkStats {
-                bytes_in_flight: 0,
-                gets_waiting: 0,
-                remote_gets: 0,
-                remote_bytes_read: 0,
-            },
-        )
+        CacheStats::new(CacheMode::InProcess, self.stats(), NetworkStats::default())
     }
 }
 

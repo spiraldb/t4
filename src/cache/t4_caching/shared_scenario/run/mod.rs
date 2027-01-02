@@ -859,7 +859,8 @@ impl<'s> ScenarioRun<'s> {
                 assert_eq!(stats.memory_used_bytes(), 0);
                 assert_eq!(stats.memory_pinned_bytes(), 0);
             }
-            if stats.in_flight_blocks() != 0 {
+            let owner = store.local_cache();
+            if owner.is_some_and(|owner| owner.in_flight_blocks() != 0) {
                 return Some(format!("process {slot} still has blocks in flight"));
             }
             #[cfg(test)]
@@ -870,17 +871,17 @@ impl<'s> ScenarioRun<'s> {
                     usize::try_from(4 * blocks).unwrap().max(65_536)
                 });
                 assert_eq!(
-                    stats.metadata_capacity(),
+                    process.cache.known_files_capacity(),
                     expected_capacity,
                     "process {slot}"
                 );
-                assert!(stats.metadata_entries() <= expected_capacity);
+                assert!(process.cache.known_files_len() <= expected_capacity);
                 assert_eq!(
                     store.shared_role().map(|role| role.retirement_capacity()),
                     Some(expected_capacity),
                     "process {slot}"
                 );
-                if let Some(owner) = store.local_cache() {
+                if let Some(owner) = owner {
                     // Test builds yield inside retirement under the log lock.
                     // Wait for that critical section before we sample the chunks.
                     let _ = owner.pending_log_metadata_counts();

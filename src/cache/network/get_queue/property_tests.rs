@@ -233,9 +233,6 @@ fn arbtest_queue_admission_and_delivery() {
                     "a waiter passed the FIFO head"
                 );
             }
-            let stats = queue.stats();
-            assert_eq!(stats.gets_waiting, pending.len());
-            assert_eq!(u128::from(stats.bytes_in_flight), used);
             assert_eq!(queue.waiting(), pending.len());
             assert_eq!(u128::from(queue.in_flight()), used);
             assert!(
@@ -343,9 +340,7 @@ fn arbtest_queue_bidirectional_merge_coalesce_and_stalls() {
                     assert!(turn.poll_ready().is_none());
                 }
                 assert_eq!((queue.in_flight(), queue.stalled_in_flight()), (325, CAP));
-                assert_eq!(queue.stats().bytes_in_flight, 325);
                 blocker.0.note_progress();
-                assert_eq!(queue.stats().bytes_in_flight, 325 + CAP);
                 assert_eq!(
                     (queue.in_flight(), queue.stalled_in_flight()),
                     (325 + CAP, 0)

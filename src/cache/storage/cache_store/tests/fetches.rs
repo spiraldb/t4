@@ -75,6 +75,7 @@ fn a_read_waits_for_a_block_another_is_fetching() {
             .start_planned_read(&file, 10..20, None, &reads)
             .unwrap();
         assert_eq!(waiting.fetches(), [], "no second fetch");
+        assert_eq!(cache.in_flight_blocks(), 1);
 
         block_on(cache.take_fetched(&mut fetching, 0..MIB, &data)).unwrap();
         let left = block_on(work.finish(&mut waiting, None)).unwrap();

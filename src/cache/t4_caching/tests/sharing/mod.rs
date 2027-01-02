@@ -60,11 +60,11 @@ fn a_clients_cold_read_is_cached_for_its_owner() {
         assert_eq!(stats.memory_capacity_bytes(), 0);
         assert_eq!(stats.disk_capacity_bytes(), 0);
         assert_eq!(
-            stats.metadata_capacity(),
+            client.known_files_capacity(),
             T4CachingBuilder::DEFAULT_MIN_TRACKED_PATHS
         );
-        assert_eq!(stats.metadata_entries(), 1);
-        assert_eq!(stats.tracked_paths_capacity(), 0);
+        assert_eq!(client.known_files_len(), 1);
+        assert!(client.cache_store().local_cache().is_none());
         assert_eq!(stats.remote_gets(), 1);
         assert_eq!(stats.remote_bytes_read(), 2 * MIB);
         assert_eq!(owner.stats().remote_gets(), 0);
@@ -361,7 +361,7 @@ fn direct_reads_share_the_client_budget_after_owner_disconnect() {
         drop(owner);
         entered.recv().unwrap();
         wait_until(
-            || observer.gets_waiting() == 1 || store.most_gets_out() > 1,
+            || observer.network().gets_waiting() == 1 || store.most_gets_out() > 1,
             "both reads fall back to the store",
         );
         drop(release);
@@ -495,7 +495,7 @@ fn a_get_waiting_as_its_owner_goes_merges_with_none_of_the_next_cache() {
         wait_until(
             || {
                 assert!(third.as_mut().poll(&mut noop_cx).is_pending());
-                client.gets_waiting() == 1
+                client.network().gets_waiting() == 1
             },
             "b's third block waits",
         );
@@ -512,7 +512,10 @@ fn a_get_waiting_as_its_owner_goes_merges_with_none_of_the_next_cache() {
         );
         // `c`'s second block, just before `b`'s third.
         let second = read_on_thread(&client, c_meta, MIB..2 * MIB);
-        wait_until(|| client.gets_waiting() == 2, "c's second block waits");
+        wait_until(
+            || client.network().gets_waiting() == 2,
+            "c's second block waits",
+        );
 
         drop(open);
         // If the reads merged, the second read must wait for a poll of the third read.
@@ -1374,7 +1377,7 @@ fn first_size_probe_after_takeover_waits_for_local_retirement() {
         let disconnected = client.stats();
         assert_eq!(disconnected.mode(), CacheMode::SharedDisconnected);
         assert_eq!(
-            disconnected.metadata_capacity(),
+            client.known_files_capacity(),
             T4CachingBuilder::DEFAULT_MIN_TRACKED_PATHS
         );
         // After takeover, `own()` must apply the retirement before `known_size` reads the log.

@@ -1074,7 +1074,7 @@ mod retirement_unit_tests {
             let client = build();
             assert_eq!(client.stats().mode(), crate::CacheMode::SharedClient);
             let expected = 4 * (16_384 + 2);
-            assert_eq!(client.stats().metadata_capacity(), expected);
+            assert_eq!(client.known_files_capacity(), expected);
             let store = client.cache_store();
             let mut pending = store.shared_role().unwrap().retirements.lock().unwrap();
             assert_eq!(pending.capacity, expected);

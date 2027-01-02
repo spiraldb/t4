@@ -169,6 +169,11 @@ impl ObjectCache {
             .min()
     }
 
+    #[cfg(any(test, all(unix, feature = "__fuzz", feature = "shuttle", t4_simulated)))]
+    pub(in crate::cache) fn in_flight_blocks(&self) -> usize {
+        self.in_flight.count()
+    }
+
     #[cfg(all(test, not(feature = "shuttle")))]
     pub(in crate::cache) fn in_flight_is_empty(&self) -> bool {
         self.in_flight.is_empty()
@@ -349,6 +354,14 @@ impl ObjectCache {
         }
     }
 
+    #[cfg(all(test, any(feature = "shuttle", all(unix, feature = "object-store"))))]
+    pub(in crate::cache) fn persistence_throttled(&self) -> bool {
+        self.tiers
+            .disk
+            .as_ref()
+            .is_some_and(|disk| disk.files.persistence_throttled())
+    }
+
     pub(in crate::cache) fn stats(&self) -> LocalStats {
         let memory = &self.tiers.memory;
         let disk = self.tiers.disk.as_ref().map(|tier| &tier.files);
@@ -360,10 +373,7 @@ impl ObjectCache {
             disk_free: disk.map_or(0, CacheFiles::free_chunk_count),
             disk_failed: disk.is_some_and(CacheFiles::failed),
             persistence_failed: disk.is_some_and(CacheFiles::persistence_failed),
-            persistence_throttled: disk.is_some_and(CacheFiles::persistence_throttled),
             tracked_paths: self.tiers.paths.len(),
-            tracked_paths_capacity: self.tiers.paths.capacity().get(),
-            in_flight_blocks: self.in_flight.count(),
             evicted_blocks: self.tiers.evicted_blocks.load(Ordering::Relaxed),
         }
     }
