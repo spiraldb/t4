@@ -101,7 +101,7 @@ pub struct CacheBuilder<T> {
     log_file: Option<PathBuf>,
     max_log_bytes: u64,
     max_tracked_paths: Option<usize>,
-    queue_depth: u32,
+    queue_depth: Option<u32>,
     direct_io: bool,
     placement: Option<PlacementMaker>,
     bypass_below: u64,
@@ -135,7 +135,7 @@ impl<T> CacheBuilder<T> {
             log_file: None,
             max_log_bytes: Self::DEFAULT_MAX_LOG_BYTES,
             max_tracked_paths: None,
-            queue_depth: 64,
+            queue_depth: None,
             direct_io: true,
             placement: None,
             bypass_below: 0,
@@ -321,9 +321,10 @@ impl<T> CacheBuilder<T> {
         self
     }
 
-    /// Sets the maximum concurrent I/Os across all cache files. Defaults to 64.
+    /// This limit sets the maximum number of concurrent I/O operations across all cache files.
+    /// The default is `(drives * 32).clamp(64, 256)`, with one cache file per drive.
     pub fn with_queue_depth(mut self, queue_depth: u32) -> Self {
-        self.queue_depth = queue_depth;
+        self.queue_depth = Some(queue_depth);
         self
     }
 
@@ -538,7 +539,7 @@ impl<T> CacheBuilder<T> {
             )?),
             None => None,
         };
-        let queue_depth = NonZeroU32::new(self.queue_depth)
+        let queue_depth = NonZeroU32::new(self.resolved_queue_depth())
             .ok_or(crate::Error::InvalidArgument("queue depth must be > 0"))?;
         if let Some(timeout) = self.in_flight_wait_timeout {
             if timeout.is_zero() {
@@ -619,6 +620,15 @@ impl<T> CacheBuilder<T> {
         }))
     }
 
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "The default is at most 256."
+    )]
+    fn resolved_queue_depth(&self) -> u32 {
+        self.queue_depth
+            .unwrap_or_else(|| self.disk_files.len().saturating_mul(32).clamp(64, 256) as u32)
+    }
+
     fn memory_chunks(&self) -> crate::Result<u32> {
         match self.memory_capacity {
             0 if self.disk_files.is_empty() => Err(crate::Error::InvalidArgument(
@@ -644,7 +654,7 @@ impl<T> fmt::Debug for CacheBuilder<T> {
             .field("log_file", &self.log_file)
             .field("max_log_bytes", &self.max_log_bytes)
             .field("max_tracked_paths", &self.max_tracked_paths)
-            .field("queue_depth", &self.queue_depth)
+            .field("queue_depth", &self.resolved_queue_depth())
             .field("direct_io", &self.direct_io)
             .field("bypass_below", &self.bypass_below)
             .field("in_flight_wait_timeout", &self.in_flight_wait_timeout)
@@ -1006,6 +1016,48 @@ pub use shared_scenario::SharedScenario;
     t4_simulated
 ))]
 pub use shared_scenario::SharedSettings;
+
+#[cfg(test)]
+mod queue_depth_tests {
+    use super::*;
+    use crate::io::test_schedule::TestSchedule;
+
+    #[test]
+    fn default_scales_with_drive_count_and_preserves_overrides() {
+        TestSchedule::once(|| {
+            for (drives, expected) in [
+                (0, 64),
+                (1, 64),
+                (2, 64),
+                (3, 96),
+                (4, 128),
+                (8, 256),
+                (9, 256),
+            ] {
+                let mut builder = CacheBuilder::new("Cache", |resources| resources.cache);
+                for drive in 0..drives {
+                    builder = builder.with_disk_file(drive.to_string(), BLOCK_SIZE_U64);
+                }
+                assert_eq!(builder.resolved_queue_depth(), expected);
+                assert!(format!("{builder:?}").contains(&format!("queue_depth: {expected},")));
+                assert_eq!(builder.with_queue_depth(17).resolved_queue_depth(), 17);
+            }
+        });
+    }
+
+    #[test]
+    fn explicit_zero_is_invalid() {
+        TestSchedule::once(|| {
+            let builder = CacheBuilder::new("Cache", |resources| resources.cache)
+                .with_memory_capacity(BLOCK_SIZE_U64)
+                .with_queue_depth(0);
+            assert!(matches!(
+                builder.build(),
+                Err(crate::Error::InvalidArgument("queue depth must be > 0"))
+            ));
+        });
+    }
+}
 
 #[cfg(all(
     test,

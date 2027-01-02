@@ -210,8 +210,7 @@ fn mixed_writes_retire_the_missing_pin_before_the_next_head() {
 #[test]
 fn t4_caching_deterministic_seeds() {
     let mut completed = 0usize;
-    let mut saw_memory_only = false;
-    let mut saw_disk_requested = false;
+    let mut default_depth_by_drives = [false; 4];
     let mut saw_small_log = false;
     let mut saw_bounded_paths = false;
     let mut saw_write_through = false;
@@ -225,6 +224,8 @@ fn t4_caching_deterministic_seeds() {
         .map(|seed| (seed, 24))
         // Preserve the operation count so the write identities use the same input bytes.
         .chain([
+            (0x0000_0009_0000_0400, 16), // Default queue depth on two drives.
+            (0x0000_0022_0000_0400, 16), // Default queue depth on three drives.
             (0xe5b9_3fbf_0000_0400, 16), // Untagged LIST during a rewrite of A.
             (0x6846_723a_0000_009c, 16), // Bytes-only read after LIST in a later second.
         ]);
@@ -233,8 +234,14 @@ fn t4_caching_deterministic_seeds() {
         arbtest(|u| {
             let scenario = Scenario::arbitrary_bounded(u, 2, max_operations, true)?;
             let config = scenario.config();
-            saw_memory_only |= config.is_memory_only();
-            saw_disk_requested |= !config.is_memory_only();
+            if config.use_default_queue_depth() {
+                let drives = if config.is_memory_only() {
+                    0
+                } else {
+                    config.disk_files().indices().len()
+                };
+                default_depth_by_drives[drives] = true;
+            }
             saw_small_log |= config.max_log_bytes().is_some();
             saw_bounded_paths |= config.max_tracked_paths().is_some();
             saw_write_through |= config.write_through_limit().is_some();
@@ -250,11 +257,8 @@ fn t4_caching_deterministic_seeds() {
         .seed(seed)
         .run();
     }
-    assert_eq!(completed, 15);
-    assert!(
-        saw_memory_only && saw_disk_requested,
-        "deterministic T4Caching seeds must include both memory-only and disk-backed scenarios"
-    );
+    assert_eq!(completed, 17);
+    assert_eq!(default_depth_by_drives, [true; 4]);
     assert!(
         saw_small_log && saw_bounded_paths && saw_write_through && saw_no_write_through,
         "deterministic T4Caching seeds must exercise small max_log_bytes, max_tracked_paths, and write-through on/off"
@@ -375,6 +379,7 @@ fn disk_only_fuzz_scripts_cover_every_queue_depth() {
             let input = [0, 3, 0, 0, queue, 1, 1, 0, 0, 0, 0, 0, 0, 2, 1, tail, 0];
             let scenario =
                 Scenario::arbitrary_bounded(&mut Unstructured::new(&input), 2, 1, false).unwrap();
+            assert!(!scenario.config().use_default_queue_depth());
             assert_eq!(scenario.config().queue_depth(), u32::from(queue) + 1);
             let mut harness = EquivalenceHarness::<ActiveInspector>::new(&scenario);
             let memory = if tail == 0 { BLOCK_SIZE } else { 0 };
