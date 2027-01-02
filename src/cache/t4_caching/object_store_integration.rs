@@ -796,7 +796,16 @@ impl T4Caching {
                 let extensions = Extensions::new();
                 let reader = ObjectRead::new(&self.backend, &file, &extensions, None)
                     .with_clamped_eof(known.end < range.end);
-                match reader.read_pinned(known, checked && !refresh).await {
+                let result = if checked && !refresh {
+                    match reader.read_through_checked(known.clone()).await {
+                        Ok(Some(bytes)) => Ok(bytes),
+                        Ok(None) => reader.fetch_direct(known).await,
+                        Err(error) => Err(error),
+                    }
+                } else {
+                    reader.read_pinned(known).await
+                };
+                match result {
                     Ok(bytes) => return Ok(bytes),
                     Err(object_store::Error::Precondition { .. }) => {}
                     Err(error) => return Err(error),
@@ -858,7 +867,7 @@ impl T4Caching {
                 .min(remaining.start.saturating_add(Self::WINDOW));
             store.backend.sync_retirement(&file).await;
             let reader = ObjectRead::new(&store.backend, &file, &extensions, None);
-            let bytes = reader.read_pinned(remaining.start..end, false).await?;
+            let bytes = reader.read_pinned(remaining.start..end).await?;
             Ok(Some((bytes, (store, file, extensions, end..remaining.end))))
         });
         GetResult {
@@ -1151,7 +1160,7 @@ impl ObjectStore for T4Caching {
                 let reader = ObjectRead::new(&self.backend, &file, &extensions, None);
                 coalesce_ranges(
                     &clamped,
-                    |merged| reader.read_pinned(record_span(merged), false),
+                    |merged| reader.read_pinned(record_span(merged)),
                     OBJECT_STORE_COALESCE_DEFAULT,
                 )
                 .await
@@ -1567,17 +1576,8 @@ impl<'a> ObjectRead<'a> {
         self
     }
 
-    async fn read_pinned(
-        &self,
-        range: Range<u64>,
-        resident_checked: bool,
-    ) -> object_store::Result<Bytes> {
-        let cached = if resident_checked {
-            self.read_through_checked(range.clone()).await?
-        } else {
-            self.read_cached(range.clone()).await?
-        };
-        if let Some(bytes) = cached {
+    async fn read_pinned(&self, range: Range<u64>) -> object_store::Result<Bytes> {
+        if let Some(bytes) = self.read_cached(range.clone()).await? {
             return Ok(bytes);
         }
         self.fetch_direct(range).await
@@ -1593,10 +1593,12 @@ impl<'a> ObjectRead<'a> {
             .store
             .cached_block(self.file, range.clone(), self.intent)
         {
-            CachedBlock::Hit(bytes) => Ok(Some(bytes)),
-            CachedBlock::Uncacheable | CachedBlock::Superseded => Ok(None),
-            CachedBlock::Miss => self.read_through_checked_miss(range).await,
+            CachedBlock::Hit(bytes) => return Ok(Some(bytes)),
+            CachedBlock::Uncacheable | CachedBlock::Superseded => return Ok(None),
+            CachedBlock::Miss => {}
         }
+        // Keep the CachedBlock out of the future across the await.
+        self.read_through_checked_miss(range).await
     }
 
     #[cold]
@@ -1625,8 +1627,11 @@ impl<'a> ObjectRead<'a> {
     }
 
     #[cold]
-    pub(super) async fn fetch_direct(&self, range: Range<u64>) -> object_store::Result<Bytes> {
-        self.store.cache.fetch_direct(self, range).await
+    pub(super) fn fetch_direct(
+        &self,
+        range: Range<u64>,
+    ) -> BoxFuture<'_, object_store::Result<Bytes>> {
+        self.store.cache.fetch_direct(self, range)
     }
 }
 
@@ -1720,5 +1725,36 @@ impl RangeReader for ObjectRead<'_> {
             store: "t4",
             source: message.into(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use object_store::memory::InMemory;
+
+    use super::*;
+    use crate::io::test_schedule::TestSchedule;
+
+    #[test]
+    fn read_pinned_future_stays_small() {
+        TestSchedule::once(|| {
+            let store = T4Caching::builder(Arc::new(InMemory::new()))
+                .with_memory_capacity(BLOCK_SIZE_U64)
+                .build()
+                .unwrap();
+            let file = store.remember_listed(ObjectMeta {
+                location: Path::from("pinned"),
+                size: 1,
+                e_tag: Some("v1".into()),
+                last_modified: std::time::UNIX_EPOCH.into(),
+                version: None,
+            });
+            let extensions = Extensions::new();
+            let reader = ObjectRead::new(&store.backend, &file, &extensions, None);
+
+            // Each coalesced span and stream window carries this future, even on a cache hit.
+            let size = size_of_val(&reader.read_pinned(0..1));
+            assert!(size <= 128, "read_pinned future occupies {size} bytes");
+        });
     }
 }
