@@ -25,6 +25,7 @@ use std::time::Instant;
 
 use clap::Parser;
 use t4_bench::Error;
+use t4_bench::block_store::BlockStore;
 use t4_bench::disk_caches::Blocks;
 use t4_bench::disk_caches::DiskCache;
 use t4_bench::disk_caches::DiskCacheKind;
@@ -391,7 +392,7 @@ impl ColdReads {
     ) -> Result<PassReport, Error> {
         let read_bytes = self.read_bytes;
         if let Some(gap) = gap {
-            let store = self.cache.open_sparse_store(&self.blocks).await?;
+            let store = BlockStore::open(&self.cache, &self.blocks).await?;
             self.measure_pass(
                 pass,
                 order,
