@@ -120,7 +120,7 @@ impl RemoteHandleSpec {
 
 /// The cacheable versions that the log can name. A read that can cache a block adds its
 /// version, and so does a commit that leaves its version known. A commit removes every other
-/// version of its path. No operation of the harness clears the log.
+/// version of its path. Invalidation removes all versions in its scope.
 #[derive(Default)]
 struct LoggedVersions {
     versions: HashSet<(String, ObjectVersion, u64)>,
@@ -205,6 +205,13 @@ enum RemoteOp {
         shape: PieceShape,
         pieces: u8,
         split_seed: u8,
+    },
+    Invalidate {
+        actor: usize,
+        handle: usize,
+        all: bool,
+        regionless: bool,
+        cancel_after: Option<u8>,
     },
     CancelRead {
         request: RemoteRequest,
@@ -486,7 +493,8 @@ impl<'a> Arbitrary<'a> for RemoteScenario {
             ops.push(op);
         }
 
-        Ok(Self {
+        // Draw the original scenario first so new operations cannot change its configuration.
+        let mut scenario = Self {
             zero_copy_min_bytes,
             shared,
             bypass_below,
@@ -503,7 +511,26 @@ impl<'a> Arbitrary<'a> for RemoteScenario {
             alpha_v3_content,
             beta_v3_content,
             ops,
-        })
+        };
+        // Slot 5 preserves the original 12 histories on Unix and non-Unix targets.
+        // A second invalidation can follow a refill.
+        if u.choose_index(8)? == 5 {
+            for _ in 0..u.int_in_range(1..=2)? {
+                let at = u.int_in_range(0..=scenario.ops.len())?;
+                let actor = actor(u)?;
+                scenario.ops.insert(
+                    at,
+                    RemoteOp::Invalidate {
+                        actor,
+                        handle: u.choose_index(scenario.handles.len())?,
+                        all: u.arbitrary()?,
+                        regionless: actor == 1 && u.arbitrary()?,
+                        cancel_after: u.arbitrary::<bool>()?.then_some(u.int_in_range(1..=3)?),
+                    },
+                );
+            }
+        }
+        Ok(scenario)
     }
 }
 
@@ -544,14 +571,8 @@ impl VersionedRemoteSource {
     }
 
     fn register(&self, path: String, version: &ObjectVersion, content: RemoteContent) {
-        let mut entries = self.entries.lock().unwrap();
-        for ((key, _), entry) in entries.iter_mut() {
-            if *key == path {
-                entry.retired = true;
-                entry.superseded = true;
-            }
-        }
-        entries.insert(
+        self.invalidate(Some(&path));
+        self.entries.lock().unwrap().insert(
             (path, version.as_tag().map(str::to_owned)),
             RemoteVersion {
                 content,
@@ -561,6 +582,15 @@ impl VersionedRemoteSource {
                 superseded: !version.is_cached(),
             },
         );
+    }
+
+    fn invalidate(&self, path: Option<&str>) {
+        for ((key, _), entry) in self.entries.lock().unwrap().iter_mut() {
+            if path.is_none_or(|path| path == key) {
+                entry.retired = true;
+                entry.superseded = true;
+            }
+        }
     }
 
     #[cfg(unix)]
@@ -597,7 +627,7 @@ impl VersionedRemoteSource {
         self.get_count.load(Ordering::Relaxed)
     }
 
-    /// Reports whether a later commit to the path of `file` replaced its key.
+    /// Reports whether a commit or an invalidation retired the key of `file`.
     fn is_superseded(&self, file: &RemoteFile) -> bool {
         let key = (file.path().to_owned(), file.version().map(str::to_owned));
         self.entries.lock().unwrap()[&key].superseded
@@ -987,6 +1017,77 @@ impl RemoteHarness {
         assert_eq!(source.get_count(), before);
     }
 
+    fn poll_before_cancel<F: Future>(future: F, polls: u8) -> Option<F::Output> {
+        let mut future = pin!(future);
+        let mut cx = Context::from_waker(Waker::noop());
+        for _ in 0..polls {
+            if let Poll::Ready(out) = future.as_mut().poll(&mut cx) {
+                return Some(out);
+            }
+        }
+        None
+    }
+
+    async fn invalidate(
+        owner: &RemoteActor,
+        source: &VersionedRemoteSource,
+        logged: &mut LoggedVersions,
+        cache: &RemoteCache,
+        path: Option<&str>,
+        cancel_after: Option<u8>,
+        settled: bool,
+    ) {
+        let before = owner.known_sizes().await;
+        let stats = owner.cache.stats();
+        let gets = source.get_count();
+        let invalidate = async {
+            if let Some(path) = path {
+                cache.invalidate(path).await;
+            } else {
+                cache.invalidate_all().await;
+            }
+        };
+        if let Some(polls) = cancel_after {
+            if Self::poll_before_cancel(invalidate, polls).is_none() {
+                // A live client orders its next lookup after both keys. A closed client
+                // waits for the private handoff worker on the next shutdown.
+                if cache.stats().mode() == t4::CacheMode::SharedDisconnected {
+                    cache.shutdown().await.unwrap();
+                } else {
+                    let tag = ObjectVersion::Tag(String::new());
+                    assert_eq!(cache.known_size(path.unwrap_or("alpha"), &tag).await, None);
+                }
+            }
+        } else {
+            invalidate.await;
+        }
+        // A closed client cannot send either key until reconnect. With one slot, the
+        // second key overflows its queue and the client must replay a whole-cache reset.
+        let path = path.filter(|key| {
+            key.len() >= 1024
+                || cache.stats().mode() != t4::CacheMode::SharedDisconnected
+                || stats.tracked_paths_capacity() != 1
+        });
+        source.invalidate(path);
+        logged
+            .versions
+            .retain(|(key, ..)| path.is_some_and(|p| p != key));
+        // Only cancellation permits a second client request before the owner check.
+        for ((file, _), known) in owner.files.iter().chain(&owner.superseded).zip(before) {
+            if path.is_none_or(|path| file.path() == path) {
+                assert_eq!(owner.known(file).await, None, "{file:?}");
+                assert!(file.try_read_memory(0..1).is_none(), "{file:?}");
+            } else {
+                assert_eq!(owner.known(file).await, known, "{file:?}");
+            }
+        }
+        assert_eq!(source.get_count(), gets);
+        // A disk worker can finish an earlier demotion during the barrier.
+        if settled || stats.disk_capacity_bytes() == 0 {
+            assert_eq!(owner.cache.stats().evicted_blocks(), stats.evicted_blocks());
+        }
+    }
+
     async fn shutdown(actors: &[RemoteActor]) {
         for actor in actors.iter().rev() {
             actor.cache.shutdown().await.unwrap();
@@ -1314,24 +1415,64 @@ impl RemoteHarness {
                         }
                         active_specs[slot] = spec;
                     }
+                    RemoteOp::Invalidate {
+                        actor,
+                        handle,
+                        all,
+                        regionless,
+                        cancel_after,
+                    } => {
+                        let spec = &active_specs[*handle];
+                        let path = (!all).then_some(spec.path.as_str());
+                        // After shutdown a client delivers retirements on a regionless connection.
+                        let closed;
+                        let cache = if *regionless {
+                            closed = build(&active_specs);
+                            closed.cache.shutdown().await.unwrap();
+                            &closed.cache
+                        } else {
+                            &actors[*actor].cache
+                        };
+                        // A first operation can warm one block without any eviction pressure.
+                        // Later, the at-rest check drains disk work if no caller holds a pin.
+                        if step == 0 && spec.content.size() > 0 {
+                            let file = &actors[0].files[*handle].0;
+                            let bytes = file.read(0..1, Some(ReadIntent::Warm)).await.unwrap();
+                            assert_eq!(bytes.as_ref(), spec.content.bytes(0..1));
+                            if !scripted && spec.is_cacheable() {
+                                assert_eq!(actors[0].known(file).await, Some(file.size()));
+                            }
+                        }
+                        let settled =
+                            step == 0 || (cfg!(feature = "__fuzz") && held.retained.is_empty());
+                        Self::invalidate(
+                            &actors[0],
+                            &source,
+                            &mut logged,
+                            cache,
+                            path,
+                            *cancel_after,
+                            settled,
+                        )
+                        .await;
+                        Self::verify_known_sizes(&actors, &source).await;
+                        let (file, content) = &actors[*actor].files[*handle];
+                        if file.size() > 0 {
+                            let before = source.get_count();
+                            let bytes = file.read(0..1, None).await.unwrap();
+                            assert_eq!(bytes.as_ref(), content.bytes(0..1));
+                            assert!(source.get_count() > before, "retired hit for {file:?}");
+                            logged.add(spec);
+                        }
+                    }
                     RemoteOp::CancelRead { request, polls } => {
                         // The fetch of a canceled read can still cache its block.
                         logged.add(&active_specs[request.handle]);
                         let (file, content) = &actors[request.actor].files[request.handle];
                         let range = &request.range;
                         let expected = ByteRange::Bounded(range.clone()).resolve(content.size());
-                        let completed = {
-                            let mut fut = pin!(file.read(range.clone(), None));
-                            let mut cx = Context::from_waker(Waker::noop());
-                            let mut ready = None;
-                            for _ in 0..*polls {
-                                if let Poll::Ready(out) = fut.as_mut().poll(&mut cx) {
-                                    ready = Some(out);
-                                    break;
-                                }
-                            }
-                            ready
-                        };
+                        let completed =
+                            Self::poll_before_cancel(file.read(range.clone(), None), *polls);
                         if let Some(actual) = completed
                             && let Some(slice) = Self::verify_read_outcome(
                                 actual,
@@ -1359,6 +1500,7 @@ impl RemoteHarness {
                                     .known_size("alpha", &ObjectVersion::Immutable)
                                     .await;
                             }
+                            assert_eq!(actors[0].cache.stats().mode(), t4::CacheMode::SharedOwner);
                         } else {
                             Self::shutdown(&actors).await;
                             actors.clear();
@@ -1443,6 +1585,8 @@ fn remote_cache_deterministic_seeds() {
     let mut saw_admit_committed = false;
     let mut saw_cancel_read = false;
     #[cfg(unix)]
+    let mut canceled_scopes = [[false; 2]; 2];
+    #[cfg(unix)]
     let mut saw_takeover = false;
     let mut shared_scripted_bypasses = 0usize;
     #[cfg(unix)]
@@ -1456,7 +1600,31 @@ fn remote_cache_deterministic_seeds() {
     #[cfg(unix)]
     let mut saw_disk_backed = false;
     for seed in [
-        // Low 32 bits of an arbtest seed encode the entropy buffer length (512 bytes).
+        // The low 32 bits select a 512-byte entropy buffer.
+        // Each pair starts with a warm block and tests both scopes on a logged cache.
+        // The shared owner retires the block.
+        0x0000_081f_0000_0200u64,
+        0x0000_4b00_0000_0200u64,
+        // A connected client retires the block.
+        0x0000_54fa_0000_0200u64,
+        0x0000_22d7_0000_0200u64,
+        // A regionless client retires the block.
+        0x0000_6f26_0000_0200u64,
+        0x0000_4fac_0000_0200u64,
+        // Poll both scopes on a connected client and then on a regionless client.
+        0x0000_2f00_0000_0200u64,
+        0x0000_aa91_0000_0200u64,
+        0x0000_d9a3_0000_0200u64,
+        0x0000_a344_0000_0200u64,
+        // Two keys overflow a regionless client's one-slot queue before cancellation.
+        0x0000_0a93_0000_0200u64,
+        // A local cache can finish before cancellation.
+        0x0000_07d8_0000_0200u64,
+        // After takeover, the new owner and its client each get a poll limit.
+        0x0000_05e9_0000_0200u64,
+        0x0000_10f9_0000_0200u64,
+        // The client invalidates all paths after takeover.
+        0x0000_2906_0000_0200u64,
         // Shared client writes precede takeover, with and without a bypass threshold.
         0x0000_0078_0000_0200u64,
         0x0000_0059_0000_0200u64,
@@ -1486,6 +1654,18 @@ fn remote_cache_deterministic_seeds() {
                 .any(|op| matches!(op, RemoteOp::CancelRead { .. }));
             #[cfg(unix)]
             {
+                for op in &scenario.ops {
+                    if let RemoteOp::Invalidate {
+                        actor: 1,
+                        all,
+                        regionless,
+                        cancel_after: Some(_),
+                        ..
+                    } = op
+                    {
+                        canceled_scopes[usize::from(*regionless)][usize::from(*all)] = true;
+                    }
+                }
                 saw_takeover |= scenario.shared
                     && scenario.bypass_below > 0
                     && scenario.zero_copy_min_bytes > 0
@@ -1519,7 +1699,12 @@ fn remote_cache_deterministic_seeds() {
         .seed(seed)
         .run();
     }
-    assert_eq!(completed, 12);
+    assert_eq!(completed, 27);
+    #[cfg(unix)]
+    assert_eq!(
+        canceled_scopes, [[true; 2]; 2],
+        "both scopes on both client types"
+    );
     assert!(
         saw_admit_committed && saw_cancel_read,
         "deterministic RemoteCache seeds must exercise AdmitCommitted and CancelRead"

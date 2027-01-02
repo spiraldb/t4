@@ -30,10 +30,19 @@ use crate::io::io_worker::IoWorker;
 use crate::io::sync::Arc;
 use crate::io::sync::Barrier;
 use crate::io::sync::Mutex;
+#[cfg(unix)]
+use crate::io::sync::MutexGuard;
 use crate::io::sync::cooperative_yield;
 use crate::io::sync::mpsc;
 use crate::io::sync::thread;
 use crate::io::test_schedule::TestSchedule;
+
+#[cfg(unix)]
+impl ObjectCache {
+    pub(in crate::cache) fn hold_unlogged_retirements(&self) -> MutexGuard<'_, ()> {
+        self.tiers.retire_lock.lock().unwrap()
+    }
+}
 
 /// Enough to tell files apart, little to copy.
 const FILE_SIZE: u64 = 64;

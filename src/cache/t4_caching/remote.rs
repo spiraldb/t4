@@ -137,6 +137,50 @@ impl RemoteCache {
         self.inner.known_size(key, e_tag).await
     }
 
+    /// After an external write or delete, call this method to retire the tagged and immutable
+    /// entries for `path`.
+    ///
+    /// The cache ignores paths longer than 1,024 bytes. Remote storage does not change.
+    /// Open files keep their original metadata and can fetch the bytes again.
+    ///
+    /// A connected shared client waits for the owner to retire both entries.
+    /// If the owner is unavailable, the client retains the request for retry.
+    /// If the client queue overflows, the owner can retire all paths on replay.
+    ///
+    /// If `invalidate` or [`Self::invalidate_all`] retires a persisted path after
+    /// [`Self::shutdown`], [`persistence_healthy()`](crate::CacheStats::persistence_healthy)
+    /// returns `false`.
+    /// The next reopen discards all persisted entries.
+    pub async fn invalidate(&self, path: &str) {
+        let path = path.as_bytes();
+        if let Some(cache) = self.inner.local_cache() {
+            cache.forget_committed(path);
+        } else {
+            #[cfg(unix)]
+            self.retire_on_owner(path, PathRetirement::All).await;
+        }
+    }
+
+    /// Applies [`Self::invalidate`] to all paths in the cache.
+    pub async fn invalidate_all(&self) {
+        let store = &self.inner.cache_store;
+        store.forget_all_paths();
+        #[cfg(unix)]
+        store.sync_forgets().await;
+    }
+
+    #[cfg(unix)]
+    async fn retire_on_owner(&self, path: &[u8], scope: PathRetirement<'_>) {
+        let store = &self.inner.cache_store;
+        if path.len() <= PathTable::MAX_PATH_LEN {
+            if let Some(immutable) = CachePath::opposite_key(path) {
+                store.forget_path(&immutable, PathRetirement::All);
+            }
+            store.forget_path(path, scope);
+        }
+        store.sync_forgets().await;
+    }
+
     /// Drains pending disk writes, closes disk allocation, and flushes the persistence log.
     ///
     /// In simulation mode, this performs a clean shutdown, unlike `Drop` or
@@ -209,20 +253,13 @@ impl RemoteCache {
             file.size = AdmittedPieces::sum_remaining(0, pieces.into_iter());
             #[cfg(unix)]
             {
-                let store = &self.inner.cache_store;
                 let path = file.path.as_bytes();
-                if path.len() <= PathTable::MAX_PATH_LEN {
-                    if let Some(immutable) = CachePath::opposite_key(path) {
-                        store.forget_path(&immutable, PathRetirement::All);
-                    }
-                    let size = file.size;
-                    let scope = PathTable::cacheable(path, file.version.as_tag(), size).map_or(
-                        PathRetirement::All,
-                        |e_tag| PathRetirement::ExceptVersion { e_tag, size },
-                    );
-                    store.forget_path(path, scope);
-                }
-                store.sync_forgets().await;
+                let size = file.size;
+                let scope = PathTable::cacheable(path, file.version.as_tag(), size).map_or(
+                    PathRetirement::All,
+                    |e_tag| PathRetirement::ExceptVersion { e_tag, size },
+                );
+                self.retire_on_owner(path, scope).await;
             }
             return file;
         };
@@ -512,7 +549,7 @@ impl RangeReader for RemoteFile {
 
 #[cfg(test)]
 #[path = "remote_tests/mod.rs"]
-mod tests;
+mod remote_tests;
 
 #[cfg(test)]
 #[cfg(all(unix, not(feature = "shuttle")))]

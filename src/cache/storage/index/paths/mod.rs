@@ -496,7 +496,6 @@ impl ProvisionalVersions {
         self.admissions.note_mutation(path);
     }
 
-    #[cfg(any(unix, test, feature = "object-store"))]
     fn note_clear_all(&mut self) {
         #[cfg(feature = "object-store")]
         self.admissions.note_clear_all();
@@ -626,7 +625,6 @@ impl ProvisionalVersions {
         self.retire_matching(path, |entry| entry.id < newer_id, on_retired);
     }
 
-    #[cfg(any(unix, test, feature = "object-store"))]
     fn clear(&mut self, retired: &mut Vec<FileVersionId>) {
         self.note_clear_all();
         for (_, entries) in self.entries.drain() {
@@ -1201,7 +1199,6 @@ impl PathTable {
     }
 
     /// Retires every committed and provisional path mapping, returning all retired `FileVersionId`s.
-    #[cfg(any(unix, test, feature = "object-store"))]
     pub(in crate::cache::storage) fn clear(&self) -> Vec<FileVersionId> {
         let mut retired = Vec::new();
         let mut provisional = self.lock_provisional();
