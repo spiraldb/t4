@@ -353,7 +353,7 @@ mod shuttle_tests {
             &FileSystem::default(),
             &[DiskFile::new("cache".into(), 2 * BLOCK_SIZE_U64)],
             Some(Path::new("cache.log")),
-            NonZeroU32::new(4).unwrap(),
+            NonZeroU32::new(4),
             true,
         )
         .unwrap()

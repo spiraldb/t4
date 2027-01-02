@@ -305,7 +305,7 @@ fn dropping_final_cache_from_io_worker_waker_with_queued_write_batch_releases_fl
         &fs,
         &[DiskFile::new(cache_path.clone(), 4 * mib)],
         Some(&log_path),
-        NonZeroU32::MIN,
+        Some(NonZeroU32::MIN),
         false,
     )
     .unwrap();
@@ -479,7 +479,7 @@ fn dropping_final_cache_on_io_worker_thread_fails_files_without_deadlocking_writ
         &fs,
         &[DiskFile::new(cache_path.clone(), 4 * mib)],
         Some(&log_path),
-        NonZeroU32::MIN,
+        Some(NonZeroU32::MIN),
         false,
     )
     .unwrap();
@@ -587,7 +587,7 @@ fn dropping_final_cache_on_io_worker_thread_fails_files_without_deadlocking_writ
         &fs,
         &[DiskFile::new(cache_path, 4 * mib)],
         Some(&log_path),
-        NonZeroU32::MIN,
+        Some(NonZeroU32::MIN),
         false,
     );
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -600,7 +600,7 @@ fn dropping_final_cache_on_io_worker_thread_fails_files_without_deadlocking_writ
                 4 * mib,
             )],
             Some(&log_path),
-            NonZeroU32::MIN,
+            Some(NonZeroU32::MIN),
             false,
         );
     }
@@ -634,7 +634,7 @@ fn invalid_policy_victims_do_not_stop_disk_replacement() {
             &FileSystem::default(),
             &[DiskFile::new("cache".into(), 2 * BLOCK_SIZE_U64)],
             None,
-            NonZeroU32::MIN,
+            Some(NonZeroU32::MIN),
             false,
         )
         .unwrap();

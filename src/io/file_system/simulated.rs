@@ -314,6 +314,15 @@ impl FileSystem {
         !self.disk().free_space_overrides.is_empty()
     }
 
+    #[cfg(test)]
+    pub(crate) fn create_file_on_device(&self, path: &Path, device: u64) {
+        let now = self.now();
+        let mut disk = self.disk();
+        assert!(!disk.names.contains_key(path));
+        let inode = disk.named_or_made(path, now);
+        disk.inode_mut(inode).device = device;
+    }
+
     pub(crate) fn set_free_bytes(&self, bytes: Option<u64>) {
         self.disk().set_free_space_override(bytes);
     }

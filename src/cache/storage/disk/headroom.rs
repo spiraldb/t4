@@ -214,6 +214,10 @@ impl DriveHeadroom {
     /// Kismet's rule: 64 MiB free, and twice the block a write may take.
     const KEEP_FREE: u64 = (64 << 20) + 2 * BLOCK_SIZE_U64;
 
+    pub(super) fn drive_count(&self) -> usize {
+        self.drives.len()
+    }
+
     pub(super) fn of(
         opened: &[OpenFile],
         chunks_per_file: u32,

@@ -49,12 +49,35 @@ impl T4CachingRunner {
                 writes.push(*u.choose(&WriteIdentity::ALL)?);
             }
         }
-        let mut harness =
-            EquivalenceHarness::<ActiveInspector>::with_memory(scenario, writes, memory_blocks);
-        if u.arbitrary()? {
-            harness.omit_list_tag();
+        let omit_list_tag = u.arbitrary()?;
+        let run = |mut harness: EquivalenceHarness<ActiveInspector>| {
+            if omit_list_tag {
+                harness.omit_list_tag();
+            }
+            block_on(harness.run(scenario.operations()));
+        };
+        #[cfg(all(unix, feature = "simulation"))]
+        if !scenario.config().is_memory_only()
+            && scenario.config().disk_files().indices().len() >= 2
+        {
+            let sim = t4::sim::Simulation::new(1);
+            run(EquivalenceHarness::with_memory(
+                scenario,
+                writes.clone(),
+                memory_blocks,
+                Some(Box::new(move |builder, path, file| {
+                    // A file keeps its device when a restart changes the stripe order.
+                    sim.set_path_device(path, file);
+                    builder.with_simulation(&sim)
+                })),
+            ));
         }
-        block_on(harness.run(scenario.operations()));
+        run(EquivalenceHarness::with_memory(
+            scenario,
+            writes,
+            memory_blocks,
+            None,
+        ));
         Ok(())
     }
 }

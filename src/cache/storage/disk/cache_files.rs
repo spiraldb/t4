@@ -173,6 +173,17 @@ impl CacheFiles {
         Ok((count, chunks_per_file, striping))
     }
 
+    #[expect(clippy::expect_used, reason = "The lower bound is positive.")]
+    fn default_queue_depth(devices: usize) -> NonZeroU32 {
+        NonZeroU32::new(
+            u32::try_from(devices)
+                .unwrap_or(u32::MAX)
+                .saturating_mul(32)
+                .clamp(64, 256),
+        )
+        .expect("clamped default queue depth is non-zero")
+    }
+
     /// No `O_DSYNC`: a kill loses no write already done, and a log of another boot is never
     /// taken back (`doc/13-persistence.md`). Each build claims the files after replay.
     /// Only the new base can name their chunks after reuse.
@@ -184,7 +195,7 @@ impl CacheFiles {
         file_system: &FileSystem,
         files: &[DiskFile],
         log_file: Option<&Path>,
-        queue_depth: NonZeroU32,
+        queue_depth: Option<NonZeroU32>,
         direct_io: bool,
     ) -> Result<Self> {
         let (count, chunks_per_file, striping) = Self::striping(files)?;
@@ -235,6 +246,8 @@ impl CacheFiles {
             None => opened[0].identity()?,
         };
         let headroom = DriveHeadroom::of(&opened, chunks_per_file, striping)?;
+        let queue_depth =
+            queue_depth.unwrap_or_else(|| Self::default_queue_depth(headroom.drive_count()));
         let mut files = Self::on(IoWorker::new(queue_depth, opened)?, count, chunks_per_file)?;
         if let Some(base) = &kept {
             // Only replay proves that a prefix has data. File length includes sparse holes.
@@ -852,6 +865,20 @@ impl CacheFiles {
 }
 
 #[cfg(test)]
+mod queue_depth_tests {
+    use super::CacheFiles;
+
+    #[test]
+    fn default_queue_depth_scales_with_devices_and_clamps() {
+        let expected = [64, 64, 64, 96, 128, 160, 192, 224, 256, 256];
+        for (devices, depth) in expected.into_iter().enumerate() {
+            assert_eq!(CacheFiles::default_queue_depth(devices).get(), depth);
+        }
+        assert_eq!(CacheFiles::default_queue_depth(usize::MAX).get(), 256);
+    }
+}
+
+#[cfg(test)]
 #[cfg(all(unix, not(feature = "shuttle")))]
 mod tests {
     use std::os::unix::fs::symlink;
@@ -903,7 +930,7 @@ mod tests {
                 .map(|i| DiskFile::new(dir.path().join(i.to_string()), capacity))
                 .collect();
             assert!(matches!(
-                CacheFiles::open(&FileSystem::default(), &files, None, NonZeroU32::MIN, false),
+                CacheFiles::open(&FileSystem::default(), &files, None, None, false),
                 Err(Error::InvalidArgument(_))
             ));
             assert!(files.iter().all(|file| !file.path.exists()));
@@ -918,7 +945,7 @@ mod tests {
             DiskFile::new(dir.path().join("b"), 2 * BLOCK_SIZE_U64),
         ];
         assert!(matches!(
-            CacheFiles::open(&FileSystem::default(), &files, None, NonZeroU32::MIN, false),
+            CacheFiles::open(&FileSystem::default(), &files, None, None, false),
             Err(Error::InvalidArgument(
                 "all disk files in a cache must have the same block capacity"
             ))
@@ -930,7 +957,7 @@ mod tests {
     fn open_rejects_sub_block_capacities_and_log_or_temp_log_collisions() {
         let dir = tempfile::tempdir().unwrap();
         let fs = FileSystem::default();
-        let qd = NonZeroU32::new(4).unwrap();
+        let qd = NonZeroU32::new(4);
 
         // 1. Capacities smaller than 1 MiB (0 usable chunks) fail with InvalidArgument without
         //    creating files on disk.
