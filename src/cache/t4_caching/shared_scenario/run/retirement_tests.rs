@@ -330,8 +330,80 @@ fn adapter_reads_confirm_the_snapshot_before_return() {
         assert!(block_on(client.get_ranges(&path, &[0..0, 1..2])).is_err());
         assert_eq!(store.unconfirmed_retirements(), 0);
         assert_eq!(remote.observations(), before);
+
+        // An empty range reaches the origin. Its range error cannot flush a retirement.
+        answer.meta.e_tag = None;
+        client.remember_without_sync(&path, &answer);
+        assert_eq!(store.unconfirmed_retirements(), 1);
+        assert!(block_on(client.get_range(&path, 0..0)).is_err());
+        assert_eq!(store.unconfirmed_retirements(), 0);
+        assert_eq!(remote.observations(), before + 1);
         assert!(store.shared_role().unwrap().client_closed());
         run.finish(3);
+    });
+}
+
+#[test]
+fn a_cold_range_confirms_a_replacement_after_the_head_barrier() {
+    TestSchedule::once(|| {
+        let settings = SharedSettings::new(2);
+        let mut run = ScenarioRun::start(&settings);
+        run.apply(
+            1,
+            &SharedOperation::WriteBehind {
+                file: 0,
+                size: Some(5),
+            },
+        );
+        let client = &run.process(1).unwrap().cache;
+        let store = client.cache_store();
+        let path = Remote::path(0);
+        let mut answer = block_on(run.slots[1].store.get(&path)).unwrap();
+        let mut read = Box::pin(client.get_range(&path, 0..0));
+        assert!(
+            read.as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
+        assert!(client.verified_file(&path).is_some());
+        block_on(store.sync_forgets());
+        answer.meta.e_tag = None;
+        client.remember_without_sync(&path, &answer);
+        assert_eq!(store.unconfirmed_retirements(), 1);
+        assert!(block_on(read).is_err());
+        assert_eq!(store.unconfirmed_retirements(), 0);
+        run.finish(2);
+    });
+}
+
+#[test]
+fn a_cold_open_uses_newer_metadata_for_the_same_bytes() {
+    TestSchedule::once(|| {
+        let settings = SharedSettings::new(2);
+        let mut run = ScenarioRun::start(&settings);
+        run.apply(
+            1,
+            &SharedOperation::WriteBehind {
+                file: 0,
+                size: Some(5),
+            },
+        );
+        let client = &run.process(1).unwrap().cache;
+        let path = Remote::path(0);
+        let mut answer = block_on(run.slots[1].store.get(&path)).unwrap();
+        let mut open = Box::pin(client.open(&path));
+        assert!(
+            open.as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
+        let first = client.verified_file(&path).unwrap();
+        answer.meta.version = Some("newer".into());
+        client.remember_without_sync(&path, &answer);
+        assert!(first.is_live_verified());
+        assert_eq!(client.verified_file(&path).unwrap().meta(), &answer.meta);
+        assert_eq!(block_on(open).unwrap().meta(), &answer.meta);
+        run.finish(2);
     });
 }
 

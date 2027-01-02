@@ -5,7 +5,6 @@ use std::sync::OnceLock;
 use std::sync::PoisonError;
 use std::task::Context;
 use std::task::Poll;
-use std::task::Wake;
 use std::task::Waker;
 
 use async_trait::async_trait;
@@ -15,6 +14,8 @@ use futures_util::future::ready;
 use futures_util::stream::BoxStream;
 use futures_util::stream::StreamExt;
 use futures_util::stream::{self};
+use futures_util::task::ArcWake;
+use futures_util::task::waker_ref;
 use object_store::CopyOptions;
 use object_store::Extensions;
 use object_store::GetOptions;
@@ -80,6 +81,12 @@ pub(super) struct ObjectBackend {
     cache: Cache,
 }
 
+enum KnownProbe {
+    Cold,
+    NeedsSync(Arc<KnownFile>),
+    Ready(Arc<KnownFile>),
+}
+
 type HeadResult = object_store::Result<Arc<KnownFile>>;
 type HeadRequest = BoxFuture<'static, object_store::Result<GetResult>>;
 type HeadStripe = Mutex<Vec<Arc<HeadFlight>>>;
@@ -134,14 +141,10 @@ impl HeadFlight {
     }
 }
 
-impl Wake for HeadFlight {
-    fn wake(self: Arc<Self>) {
-        self.wake_by_ref();
-    }
-
-    fn wake_by_ref(self: &Arc<Self>) {
+impl ArcWake for HeadFlight {
+    fn wake_by_ref(flight: &Arc<Self>) {
         let waiters = {
-            let mut state = self.lock();
+            let mut state = flight.lock();
             state.notified = true;
             state.ready_waiters()
         };
@@ -247,7 +250,7 @@ impl HeadWaiter<'_> {
             request
         };
 
-        let waker = Waker::from(Arc::clone(&self.flight));
+        let waker = waker_ref(&self.flight);
         match request.as_mut().poll(&mut Context::from_waker(&waker)) {
             Poll::Pending => self.park(cx, Some(request)),
             Poll::Ready(result) => {
@@ -486,8 +489,8 @@ impl T4Caching {
         location: &Path,
         range: Range<u64>,
     ) -> object_store::Result<Bytes> {
-        let ready = self.cached_ready_known_file(location);
-        if let Some(file) = &ready
+        let probe = self.probe_known_file(location);
+        if let KnownProbe::Ready(file) = &probe
             && range.start < range.end
             && !Self::bounded_crosses_eof(&range, file.meta().size)
         {
@@ -497,7 +500,7 @@ impl T4Caching {
                 CachedBlock::Bypass => return Box::pin(self.forward_bytes(location, range)).await,
             }
         }
-        self.read_bytes_miss(location, range, ready).await
+        self.read_bytes_miss(location, range, probe).await
     }
 
     /// Returns the size of `location` from the block-cache path index and sends no request to the
@@ -665,11 +668,12 @@ impl T4Caching {
 
     // Keep the HEAD and shared barrier futures out of warm adapter reads.
     #[inline]
-    fn cached_ready_known_file(&self, location: &Path) -> Option<Arc<KnownFile>> {
-        self.backend
-            .known
-            .get(location)
-            .filter(|file| !self.backend.needs_retirement_sync(file))
+    fn probe_known_file(&self, location: &Path) -> KnownProbe {
+        match self.backend.known.get(location) {
+            None => KnownProbe::Cold,
+            Some(file) if self.backend.needs_retirement_sync(&file) => KnownProbe::NeedsSync(file),
+            Some(file) => KnownProbe::Ready(file),
+        }
     }
 
     #[inline]
@@ -678,33 +682,26 @@ impl T4Caching {
         location: &Path,
         extensions: &Extensions,
     ) -> object_store::Result<(Arc<KnownFile>, bool)> {
-        if let Some(file) = self.cached_ready_known_file(location) {
-            return Ok((file, true));
+        match self.probe_known_file(location) {
+            KnownProbe::Ready(file) => Ok((file, true)),
+            probe => Box::pin(self.resolve_known_file(location, probe, extensions)).await,
         }
-        self.known_file_miss(location, extensions).await
     }
 
     /// A canceled probe can publish metadata before the owner acknowledges its retirement.
     #[cold]
-    fn known_file_miss<'a>(
-        &'a self,
-        location: &'a Path,
-        extensions: &'a Extensions,
-    ) -> BoxFuture<'a, object_store::Result<(Arc<KnownFile>, bool)>> {
-        Box::pin(self.resolve_known_file(location, extensions))
-    }
-
     async fn resolve_known_file(
         &self,
         location: &Path,
+        probe: KnownProbe,
         extensions: &Extensions,
     ) -> object_store::Result<(Arc<KnownFile>, bool)> {
-        let known = &self.backend.known;
-        let (file, cached) = match known.get(location) {
-            Some(file) => (file, true),
-            None => {
+        let (file, cached) = match probe {
+            KnownProbe::Ready(file) => return Ok((file, true)),
+            KnownProbe::NeedsSync(file) => (file, true),
+            KnownProbe::Cold => {
                 let told = self.ask_store(location, extensions).await?;
-                (known.get(location).unwrap_or(told), false)
+                (self.backend.known.get(location).unwrap_or(told), false)
             }
         };
         self.backend.sync_retirement(&file).await;
@@ -775,19 +772,13 @@ impl T4Caching {
         &'a self,
         location: &'a Path,
         range: Range<u64>,
-        ready: Option<Arc<KnownFile>>,
+        probe: KnownProbe,
     ) -> BoxFuture<'a, object_store::Result<Bytes>> {
         Box::pin(async move {
-            // For a valid range, get_range already checked the ready snapshot for
-            // resident bytes. A new snapshot needs its own cache check.
-            let checked = ready.is_some();
-            let (mut file, cached) = match ready {
-                Some(file) => (file, true),
-                None => {
-                    self.resolve_known_file(location, &Extensions::default())
-                        .await?
-                }
-            };
+            let checked = matches!(probe, KnownProbe::Ready(_));
+            let (mut file, cached) = self
+                .resolve_known_file(location, probe, &Extensions::default())
+                .await?;
             let refresh = cached && Self::bounded_crosses_eof(&range, file.meta().size);
             if refresh {
                 file = self.ask_store(location, &Extensions::default()).await?;
