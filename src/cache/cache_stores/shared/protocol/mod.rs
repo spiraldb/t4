@@ -12,6 +12,7 @@ pub(super) use address::OwnerAddress;
 pub(super) use frame_socket::FrameReceiver;
 pub(super) use frame_socket::FrameSender;
 pub(super) use frame_socket::FrameSocket;
+pub(super) use frame_socket::Outbound;
 #[cfg(all(feature = "shuttle", any(test, t4_simulated)))]
 pub(in crate::cache) use frame_socket::Transport;
 #[cfg(all(feature = "shuttle", any(test, t4_simulated)))]

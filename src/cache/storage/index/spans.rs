@@ -24,7 +24,7 @@ impl<T> ReadSpans<T> {
         }
     }
 
-    pub(super) fn spans_mut(&mut self) -> &mut [T] {
+    pub(in crate::cache::storage) fn spans_mut(&mut self) -> &mut [T] {
         match self {
             Self::Single(span) => std::slice::from_mut(span),
             Self::Batch { spans, .. } => spans,
@@ -57,16 +57,17 @@ impl ReadSpans {
         let ranges: Vec<_> = ranges.iter().map(clamp).collect();
         let mut spans: Vec<_> = ranges.iter().filter(|r| !r.is_empty()).cloned().collect();
         spans.sort_unstable_by_key(|r| r.start);
-        spans.dedup_by(|next, prev| {
-            // Before path resolution, an uncacheable size can reach u64::MAX.
-            // A page past that limit overlaps every later range.
-            if PageAlign::up(prev.end).is_some_and(|end| end < PageAlign::down(next.start)) {
-                return false;
-            }
-            prev.end = prev.end.max(next.end);
-            true
-        });
+        spans.dedup_by(Self::merge_adjacent_pages);
         Self::Batch { spans, ranges }
+    }
+
+    fn merge_adjacent_pages(next: &mut Range<u64>, prev: &mut Range<u64>) -> bool {
+        // A page past u64::MAX overlaps every later range.
+        if PageAlign::up(prev.end).is_some_and(|end| end < PageAlign::down(next.start)) {
+            return false;
+        }
+        prev.end = prev.end.max(next.end);
+        true
     }
 
     /// Placement uses the total span length. The read policy sees actual block positions.

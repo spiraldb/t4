@@ -490,12 +490,45 @@ fn outbound_parts_keep_the_payload_and_match_the_wire_format() {
             (land.encode(), land.into_parts()),
             (served.encode(), served.into_parts()),
         ] {
-            assert_eq!(parts.payload.as_ptr(), payload.as_ptr());
             assert_eq!(parts.len(), expected.len());
             assert_eq!(parts.header.as_slice(), &expected[..expected.len() - len]);
-            assert_eq!(parts.payload, expected[expected.len() - len..]);
+            let bytes = parts.parts().nth(1);
+            if len == 0 {
+                assert!(bytes.is_none());
+            } else {
+                let bytes = bytes.unwrap();
+                assert_eq!(bytes.as_ptr(), payload.as_ptr());
+                assert_eq!(bytes, &expected[expected.len() - len..]);
+            }
         }
     }
+}
+
+#[test]
+fn served_spans_keep_the_original_slices_and_guard_on_the_wire() {
+    use std::sync::Arc;
+
+    let guard: Arc<dyn Send + Sync> = Arc::new(());
+    let first = Bytes::from_static(b"first");
+    let last = Bytes::from_static(b"last");
+    let wire = OwnerFrame::Served {
+        call: 42,
+        bytes: Some(Bytes::from_static(b"firstlast")),
+    }
+    .encode();
+    let frame = OwnerFrame::served_spans(
+        42,
+        9,
+        vec![first.clone(), Bytes::new(), last.clone()],
+        Arc::clone(&guard),
+    );
+    assert_eq!(Arc::strong_count(&guard), 2);
+    assert_eq!(frame.len(), wire.len());
+    assert!(frame.parts().flatten().eq(&wire));
+    assert_eq!(frame.parts().nth(1).unwrap().as_ptr(), first.as_ptr());
+    assert_eq!(frame.parts().nth(2).unwrap().as_ptr(), last.as_ptr());
+    drop(frame);
+    assert_eq!(Arc::strong_count(&guard), 1);
 }
 
 #[test]

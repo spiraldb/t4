@@ -397,11 +397,7 @@ impl ClientSession {
             if self.stopping.load(Ordering::Acquire) {
                 break;
             }
-            let outgoing: Vec<_> = reads
-                .take_outgoing()?
-                .into_iter()
-                .map(OwnerFrame::into_parts)
-                .collect();
+            let outgoing = reads.take_outbound()?;
             if !outgoing.is_empty()
                 && let Err(error) = self.socket.send_parts(&outgoing, 0)
             {
@@ -409,6 +405,7 @@ impl ClientSession {
                 drop(Self::drain_closing_retirements(frames, &mut reads));
                 return Err(error.into());
             }
+            drop(outgoing);
             let accept_incoming = !reads.is_inbox_backpressured();
             if accept_incoming && frames.has_ready_frame(Self::MOST_CLIENT_FRAME_BYTES) {
                 continue;

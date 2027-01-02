@@ -22,6 +22,99 @@ use crate::io::sync::thread;
 use crate::io::test_schedule::TestSchedule;
 use crate::io::time::Clock;
 
+impl super::ClientReads<'_> {
+    pub(in super::super) fn take_outgoing(&self) -> crate::Result<Vec<super::OwnerFrame>> {
+        self.take_outbound()?
+            .into_iter()
+            .map(|frame| {
+                let wire: Vec<_> = frame.parts().flatten().copied().collect();
+                super::OwnerFrame::decode(bytes::Bytes::from(wire).slice(8..))
+            })
+            .collect()
+    }
+}
+
+#[test]
+fn multi_span_heap_reply_holds_one_padded_reservation_until_drop() {
+    use std::task::Context;
+    use std::task::Waker;
+
+    use bytes::Bytes;
+    #[cfg(not(feature = "shuttle"))]
+    use pollster::block_on;
+    #[cfg(feature = "shuttle")]
+    use shuttle::future::block_on;
+
+    use super::ClientReads;
+    use crate::cache::policy::ClockPolicy;
+    use crate::cache::storage::ObjectCache;
+
+    TestSchedule::once(|| {
+        const MIB: u64 = 1 << 20;
+        let cache = ObjectCache::open(
+            21,
+            None,
+            Arc::new(ClockPolicy::new(21, None)),
+            None,
+            Clock::default(),
+            #[cfg(feature = "simulation")]
+            None,
+        )
+        .unwrap();
+        let blocks: Vec<_> = (0..21)
+            .map(|i| Bytes::from(vec![i; MIB as usize]))
+            .collect();
+        let size = 21 * MIB;
+        block_on(cache.admit_written(b"large", "v1", size, &blocks)).unwrap();
+        let mut reads = ClientReads::new(
+            &cache,
+            Some(OwnerRegion::test_page()),
+            Arc::new(SessionWaker::new().unwrap()),
+        );
+        // The first span starts one byte into a page and ends one byte into the gap.
+        let reserved = 20 * MIB + crate::PAGE_SIZE_U64;
+        assert!(reserved > ClientReads::MAX_HEAP_OUTPUT_BYTES / 2);
+        reads
+            .take(ClientFrame::StartRead {
+                call: 1,
+                read: 1,
+                path: Bytes::from_static(b"large"),
+                e_tag: "v1".into(),
+                size,
+                spans: vec![1..19 * MIB + 1, 20 * MIB..21 * MIB],
+                intent: None,
+                output: None,
+            })
+            .unwrap();
+        assert_eq!(reads.heap_output_bytes(), reserved);
+        reads
+            .take(ClientFrame::Finish { call: 2, read: 1 })
+            .unwrap();
+        reads.run(&mut Context::from_waker(Waker::noop()));
+        assert_eq!(reads.heap_output_bytes(), reserved);
+        let mut frames = reads.take_outbound().unwrap();
+        let reply = frames.pop().unwrap();
+        drop(frames);
+        reads.take(ClientFrame::EndRead { read: 1 }).unwrap();
+        assert_eq!(reads.heap_output_bytes(), reserved);
+        let parts: Vec<_> = reply.parts().collect();
+        let [header, first, last] = parts.as_slice() else {
+            panic!("the owner must send two separate spans");
+        };
+        assert_eq!(reply.len(), 26 + 20 * MIB as usize);
+        assert_eq!(&header[..8], &(18 + 20 * MIB).to_le_bytes());
+        assert_eq!(header[8], 7);
+        assert_eq!(&header[9..17], &2u64.to_le_bytes());
+        assert_eq!(header[17], 1);
+        assert_eq!(&header[18..], &(20 * MIB).to_le_bytes());
+        let expected = blocks.iter().flatten().skip(1).take(19 * MIB as usize);
+        assert!(first.iter().eq(expected));
+        assert_eq!(*last, blocks[20].as_ref());
+        drop(reply);
+        assert_eq!(reads.heap_output_bytes(), 0);
+    });
+}
+
 #[cfg(feature = "object-store")]
 #[test]
 fn batched_starts_resolve_after_retirement_without_republishing_the_old_version() {

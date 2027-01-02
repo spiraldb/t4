@@ -3,6 +3,7 @@
 use std::time::Duration;
 
 use super::*;
+use crate::cache::cache_stores::RoundFetches;
 use crate::cache::cache_stores::TestTransport;
 use crate::cache::policy::FixedPlacementPolicy;
 use crate::io::sync::mpsc;

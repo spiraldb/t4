@@ -30,6 +30,7 @@ use crate::cache::cache_stores::shared::protocol::FetchSpec;
 use crate::cache::cache_stores::shared::protocol::FrameReader;
 use crate::cache::cache_stores::shared::protocol::MAX_OPEN_READS;
 use crate::cache::cache_stores::shared::protocol::NextStep;
+use crate::cache::cache_stores::shared::protocol::Outbound;
 use crate::cache::cache_stores::shared::protocol::OwnerFrame;
 use crate::cache::cache_stores::shared::protocol::OwnerRegion;
 use crate::cache::cache_stores::shared::protocol::SpanName;
@@ -280,7 +281,7 @@ impl<'c> ClientReads<'c> {
         self.cache.next_wait_timeout(self.wait_deadlines())
     }
 
-    pub(super) fn take_outgoing(&self) -> Result<Vec<OwnerFrame>> {
+    pub(super) fn take_outbound(&self) -> Result<Vec<Outbound>> {
         self.outbox.take()
     }
 
@@ -299,22 +300,11 @@ impl<'c> ClientReads<'c> {
     }
 }
 
-/// Each heap output and the packed reply share one reservation for the padded outputs.
+/// The heap outputs and the outbound frame share one reservation for the padded outputs.
 /// A disk read can retain the reservation after the owner cancels the task.
 struct HeapOutputGuard {
     used: std::sync::Arc<AtomicU64>,
     bytes: u64,
-}
-
-struct PackedReply {
-    bytes: Vec<u8>,
-    _guard: std::sync::Arc<HeapOutputGuard>,
-}
-
-impl AsRef<[u8]> for PackedReply {
-    fn as_ref(&self) -> &[u8] {
-        &self.bytes
-    }
 }
 
 impl HeapOutputGuard {
@@ -527,7 +517,7 @@ struct Outbox {
 
 #[derive(Default)]
 struct OutboxFrames {
-    frames: Vec<OwnerFrame>,
+    frames: Vec<Outbound>,
     broken: Option<&'static str>,
 }
 
@@ -540,6 +530,10 @@ impl Outbox {
     }
 
     fn send(&self, frame: OwnerFrame) {
+        self.send_parts(frame.into_parts());
+    }
+
+    fn send_parts(&self, frame: Outbound) {
         self.frames().frames.push(frame);
     }
 
@@ -552,7 +546,7 @@ impl Outbox {
         self.frames().broken.get_or_insert(frame);
     }
 
-    fn take(&self) -> Result<Vec<OwnerFrame>> {
+    fn take(&self) -> Result<Vec<Outbound>> {
         let mut frames = self.frames();
         match frames.broken {
             Some(frame) => Err(FrameReader::malformed(frame)),
@@ -763,22 +757,22 @@ impl<'c> ServedRead<'c> {
             let call = finish.expect("a landed round includes Finish");
             match end {
                 RoundEnd::Served(read) => {
-                    let served = if let Some(guard) = self.heap_guard.take() {
-                        let bytes = if single {
-                            read.into_bytes()
-                        } else {
-                            read.into_packed().map(|bytes| {
-                                Bytes::from_owner(PackedReply {
-                                    bytes,
-                                    _guard: guard,
-                                })
-                            })
-                        };
-                        OwnerFrame::Served { call, bytes }
-                    } else if read.filled_in_place() {
-                        OwnerFrame::ServedInSpan { call }
-                    } else {
-                        OwnerFrame::Served { call, bytes: None }
+                    let served = match self.heap_guard.take() {
+                        Some(_) if single => OwnerFrame::Served {
+                            call,
+                            bytes: read.into_bytes(),
+                        },
+                        Some(guard) => {
+                            if let Some((total, spans)) = read.into_span_bytes() {
+                                self.outbox.send_parts(OwnerFrame::served_spans(
+                                    call, total, spans, guard,
+                                ));
+                                return;
+                            }
+                            OwnerFrame::Served { call, bytes: None }
+                        }
+                        None if read.filled_in_place() => OwnerFrame::ServedInSpan { call },
+                        None => OwnerFrame::Served { call, bytes: None },
                     };
                     self.outbox.send(served);
                     return;
