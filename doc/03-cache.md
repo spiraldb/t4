@@ -32,7 +32,7 @@ machine crash or reboot starts the cache cold (decision 9, `13-persistence.md`).
 | **File version** | A file at one `e_tag` (or immutable path) and size | Any up to 16 TiB minus 1 MiB | `FileVersionId` | `FileVersion`, `PathTable` |
 | **Block** | Aligned slice of a file version: block `k` is `[k MiB, (k+1) MiB)` | 1 MiB (last block may be shorter) | `(FileVersionId, block_index)` | `BlockKey`, `BlockTable` |
 | **Chunk** | Storage slot that holds one block | 1 MiB | `(Tier, ChunkId)` | `ChunkId`, `Location` |
-| **Page** | Alignment unit for `O_DIRECT` reads and writes | 4 KiB | Offset | `PAGE_SIZE`, `PageWindow`, `BlockWindow` |
+| **Page** | Alignment unit for `O_DIRECT` reads and writes | 4 KiB | Offset | `PageWindow`, `BlockWindow` (`__internal::PAGE_SIZE`) |
 | **Tier** | Fixed-size array of chunks in memory or on disk | Configured budget | — | `MemoryPool`, `DiskChunks` |
 | **Cache file** | Optional Unix file that stores disk chunks | Disk budget | File path | `CacheFiles`, `DiskChunks` |
 
@@ -53,10 +53,11 @@ table.
    dominates cloud object-store latency, so a 1 MiB `GET` costs nearly the same
    as a small `GET`.
 
-   For sparse cold point reads where widening hurts latency or bandwidth, a
-   `PlacementPolicy` can return `Admit::Bypass`. That option fetches only the
-   requested bytes without caching them. Blocks never overlap, so the cache
-   never merges cached byte ranges.
+   For sparse cold point reads where widening hurts latency or bandwidth, callers
+   can pass `ReadIntent::Bypass` or configure `CacheBuilder::with_bypass_below`.
+   A custom `PlacementPolicy` (`unstable-placement-policy`) can also return
+   `Admit::Bypass`. Bypass fetches only the requested bytes and caches no blocks.
+   Blocks never overlap, so the cache never merges cached byte ranges.
 
 2. **Memory and disk are both fixed arrays of 1 MiB chunks.** Each block occupies
    one chunk. A 1 MiB I/O already saturates local NVMe bandwidth, so contiguity
@@ -68,15 +69,18 @@ table.
    The disk writer writes only that prefix. Zeroes fill the unused bytes
    on the last 4 KiB page.
 
-   `t4` maps the memory pool once at startup and keeps it until drop. For the
+   When `memory_capacity` is positive, `t4` maps the memory pool once at startup
+   and keeps it until drop. When `memory_capacity` is `0` or omitted with at
+   least one disk file, `t4` creates a disk-only cache with no memory pool. For
+   the
    optional Unix disk tier, `CacheFiles` requires the same number of whole
    1 MiB blocks in each file. The cache stripes chunks across drives
    (`04-multi-device.md`). The OS allocates disk blocks on demand as
    `t4` writes chunks
    (`archive/10-spiral-integration.md`, decision 9).
 
-3. **Reads can be partial, and single-block memory hits are zero-copy.** A read
-   within a block touches only the required bytes or `4 KiB` pages.
+3. **Reads can be partial, sparse multi-range, and zero-copy on single-block
+   memory hits.** A read touches only the required bytes or `4 KiB` pages.
    - **In-process memory hits:** A single-block hit returns a zero-copy
      `Bytes::from_owner(PinnedMemorySlice)` slice into `MemoryPool`, aligned to
      the file offset modulo `4 KiB`. That path applies when
@@ -90,24 +94,39 @@ table.
      writes them into a tight page-aligned `ReadOutput`
      (`ptr % 4096 == offset % 4096`) and releases the chunk pin immediately.
    - **Zero-copy copy-out threshold (`CacheBuilder::with_zero_copy_min_bytes`):**
-     This setting defaults to `CacheBuilder::DEFAULT_ZERO_COPY_MIN_BYTES` (`0`)
-     and keeps single-block hits zero-copy while the pin reserve permits.
-     Thresholds such as `16 KiB` or `32 KiB` copy small slices (like Parquet or
-     Vortex footers), while `usize::MAX` copies every hit. Short-slice copy-out
-     does not pin seven-eighths of `MemoryPool` or fragment the 1 GiB
-     shared-client region. It also does not hold the `MemoryPool` `mmap` alive
-     past cache `Drop`.
+     This setting defaults to `0` and keeps single-block hits zero-copy while
+     the pin reserve permits. Thresholds such as `16 KiB` or `32 KiB` copy
+     small slices (like Parquet or Vortex footers), while `usize::MAX` copies
+     every hit. Short-slice copy-out does not pin seven-eighths of `MemoryPool`
+     or fragment the 1 GiB shared-client region. It also does not hold the
+     `MemoryPool` `mmap` alive past cache `Drop`.
 
-     The threshold applies to single-block memory hits across
-     `try_read_memory`, `FileHandle::read`, `RemoteFile::read`,
-     `T4Caching::get_range`, `ObjectStore::get_opts`, and
-     `ObjectStore::get_ranges`. In `ObjectStore::get_ranges`, a nonzero
-     threshold also copies split coalesced sub-slices shorter than `min_bytes`
-     via `ReadOutput::copy_slice` into compact page-offset-aligned buffers.
-     Uncoalesced single ranges and exact-span duplicates avoid a second copy.
-     On shared clients, the threshold also applies to `ServedInSpan` results
-     via `RegionSpan::into_output_bytes`. Both copy-out paths keep the
-     original buffer if allocation fails.
+     The threshold applies to memory hits and shared client spans across
+     `try_read_memory`, `FileHandle::{read, read_ranges}`,
+     `RemoteFile::{read, read_ranges}`, `T4Caching::get_range`,
+     `ObjectStore::get_opts`, and `ObjectStore::get_ranges`. For cold-landed
+     blocks larger than 64 KiB (`PartialRead::SMALL_COLD_COPY_MAX`), sub-slices
+     up to 64 KiB always copy into tight page-aligned buffers even when
+     `zero_copy_min_bytes <= 64 KiB`. That floor ensures a small slice does not
+     pin a full landed block. After `ReadSpans` merges ranges, the threshold
+     applies to each returned slice via `ReadOutput::copy_slice`. On shared
+     clients, the threshold applies to `ServedInSpan` spans via
+     `RegionSpan::output_bytes` and `RegionSpan::copy_below`. Both copy-out
+     paths keep the original buffer if allocation fails.
+   - **Engine-native sparse multi-range reads:** `RemoteFile::read_ranges`,
+     `FileHandle::read_ranges`, and strong-ETag `ObjectStore::get_ranges` build
+     a `ReadSpans` batch. `ReadSpans` sorts non-empty clamped ranges and merges
+     ranges whose 4 KiB page windows overlap or touch
+     (`PageAlign::up(prev.end) >= PageAlign::down(next.start)`). Each merged
+     span keeps its exact outer caller byte boundaries (`start..end`).
+     `ReadPlan::sparse` scans `BlockTable` in `O(touched blocks)` time across
+     only the blocks those spans intersect. Resident memory hits serve in one
+     pass. Unpromoted disk hits (`DiskHit::Stay` or no memory room) round each
+     span's I/O window to 4 KiB page boundaries and read without gap DMA. A
+     successful promotion into memory reads the entire block, up to 1 MiB. Cold
+     misses coalesce into shared GETs across spans.
+     `ReadSpans::into_ranges` slices each caller range in original order with
+     4 KiB page-offset alignment (`ptr % 4096 == start % 4096`).
    - **Synchronous memory probe:** `FileHandle::try_read_memory` and
      `RemoteFile::try_read_memory` check local memory synchronously with zero
      disk or network I/O. They return zero-copy `Bytes` for single-block memory
@@ -115,10 +134,11 @@ table.
      assembled `Bytes` for multi-block memory hits. They return `None` on any
      cache miss, disk-only block, invalid or empty range, `ObjectVersion::Uncached`,
      or shared-mode client without local memory.
-   - **Disk hits:** Non-promoted disk hits read the aligned `4 KiB` pages for
-     the requested range into `ReadOutput`, while promoted hits read the full
-     block into memory. Linux uses `O_DIRECT` by default, while disabled direct
-     I/O and non-Linux targets use positional file reads.
+   - **Disk hits:** Unpromoted disk hits (`DiskHit::Stay`, or when memory
+     allocation finds no room for promotion) read only the touched `4 KiB` page
+     spans into `ReadOutput`. A successful promotion into memory reads the
+     entire block, up to 1 MiB. Linux uses `O_DIRECT` by default, while disabled
+     direct I/O and non-Linux targets use positional file reads.
 
 ### Index
 
@@ -160,7 +180,7 @@ table.
      `Some(size)` only when its tag matches `tag`. It checks the
      `0xff`-prefixed entry for `ObjectVersion::Immutable` and always returns
      `None` for `ObjectVersion::Uncached`. Shared clients query the owner with
-     the optional ETag field added in protocol version 10.
+     the optional ETag field.
 
    `PathTable` uses second-chance FIFO. The path and ID indexes share one
    buffer for the path and ETag and one `referenced` bit per entry.
@@ -197,17 +217,23 @@ table.
    (`src/cache/object_version.rs`):
    - `ObjectVersion::Tag(String)` (with `From<String>` and `From<&str>`
      conversions): caches under `path` (`1,024`-byte path and tag limits).
-     `RemoteStorage::get` receives `Some(tag)` and must validate it.
+     `RemoteStorage::get` receives `Some(tag)` and must validate it. The tag
+     must be a strong validator (HTTP RFC 9110, Section 8.8.1). The cache
+     compares tags as exact strings and does not reject weak tags. While an
+     entry stays cached, including across log replay, the same
+     `(path, tag, size)` must always identify identical bytes. Weak validators
+     require `ObjectVersion::Uncached`.
    - `ObjectVersion::Immutable`: caches under `0xff || path` (`1,023`-byte path
      limit) because the caller guarantees the path always names identical
      bytes. `RemoteStorage::get` receives `None`.
    - `ObjectVersion::Uncached`: bypasses the cache (`try_read_memory` returns
-     `None` and `read` calls `RemoteStorage::get` directly with `None`).
+     `None`, and `read` or `read_ranges` calls `RemoteStorage::get` directly
+     with `None`).
 
    `ObjectVersion` intentionally omits `From<Option<_>>`, so callers without a
    tag choose explicitly between `Immutable` and `Uncached`.
-   `RemoteFile` exposes `object_version(&self) -> &ObjectVersion` and
-   `version(&self) -> Option<&str>`.
+   `RemoteFile` exposes `object_version(&self) -> &ObjectVersion`, and
+   `ObjectVersion::as_tag(&self) -> Option<&str>` returns the wire tag.
 
 6. **Index memory sits outside the chunk budget.** Index nodes come from the
    global allocator. Their size stays bounded. `BlockTable` holds at most one
@@ -217,10 +243,16 @@ table.
 
 ### Eviction
 
-7. **A user-supplied `PlacementPolicy` controls both tiers**
-   (`src/cache/policy/`). Every hook takes `&self` and keeps whatever
-   concurrency-safe state the policy needs. `TierSizes` reports
-   `memory_chunks() -> NonZeroU32` and `disk_chunks() -> Option<NonZeroU32>`.
+7. **`PlacementPolicy` controls both tiers (`src/cache/policy/`).**
+   The SemVer-exempt `unstable-placement-policy` feature (off by default)
+   exposes `t4::policy` and `CacheBuilder::with_placement_policy`. It exports
+   `Admit`, `BlockKey`, `BlockRead`, `BlockWrite`, `ChunkId`, `ClockPolicy`,
+   `DiskHit`, `FileVersionId`, `MemoryVictim`, `PlacementPolicy`, `Tier`,
+   `TierSizes`, and `VictimAction`. Every hook takes `&self` and keeps
+   whatever concurrency-safe state the policy needs. `TierSizes` reports
+   `memory_chunks() -> u32` (zero for disk-only caches) and
+   `disk_chunks() -> Option<NonZeroU32>`. `FixedPlacementPolicy` is
+   workspace-internal behind `__internal`.
    The trait hooks are:
    - `on_memory_hit(chunk, read)` records a memory hit.
    - `on_disk_hit(chunk, read) -> DiskHit` chooses `Stay` or `Promote`. The
@@ -230,10 +262,10 @@ table.
      `on_remote_read` decides per block. `ClockPolicy` and
      `FixedPlacementPolicy` implement it to report when a cold read bypasses
      admission without per-block state. When it returns `true`,
-     `ObjectCache::resolve_for_read` skips `PersistenceLog::changes` before any
-     path eviction (`!has_evicted()`). After a path eviction, it still restores
-     an evicted persisted version from the log via `adopt_matching` before it
-     bypasses. If no live, persisted, or active fill matches, it skips
+     `ObjectCache::resolve_for_ranges` skips `PersistenceLog::changes` before
+     any path eviction (`!has_evicted()`). After a path eviction, it still
+     restores an evicted persisted version from the log via `adopt_matching`
+     before it bypasses. If no live, persisted, or active fill matches, it skips
      `PathTable::provisional` staging, mints zero `FileVersionId`s, and routes
      through `Cache::fetch_direct`. `PathTable::join_provisional` still joins
      any matching active fill (`ProvisionalGuard` and `provisional_paths`).
@@ -241,7 +273,10 @@ table.
      `Bypass` while planning fetches. The policy observes every remote block
      read, including widened blocks (`BlockRead::asked() == false`).
    - `on_write(write: &BlockWrite<'_>) -> Admit` chooses where a newly written
-     write-through block lands. It defaults to `Admit::Memory`.
+     write-through block lands. It defaults to `Admit::Memory`. On a disk-only
+     cache (`memory_chunks() == 0`), `Admit::Memory` stores nothing unless
+     `spill_to_disk_when_memory_full()` returns `true`. Custom policies that
+     want direct disk admission must return `Admit::Disk` as `ClockPolicy` does.
    - `on_admit(tier, chunk, block)` notifies the policy that a chunk now holds
      a block.
    - `pick_memory_victims(count) -> Vec<MemoryVictim>` selects memory chunks
@@ -266,21 +301,30 @@ table.
    - If the writer panics, `t4` evicts victims still in the queue. If an active
      batch unwinds or is canceled, `t4` returns its unresolved victims under
      `catch_foreign_unwind`. If the policy panics, `t4` evicts the block
-     with `drop_memory_block`.
+     with `MemoryPlacement::remove`.
 
    In memory-only mode (`disk_chunks() == None`), `Admit::Disk` degrades to
    `Admit::Discard` and `VictimAction::ToDisk` degrades to `VictimAction::Drop`.
    A memory-admitted fill that finds memory full falls back to
    `Landing::Passing` and delivers bytes to waiting reads without caching.
 
-   The default policy is `ClockPolicy`, a lock-free CLOCK per tier. Remote
-   blocks go to memory, and memory victims move to disk (or drop in memory-only
-   mode). A disk block promotes to memory on its second hit after a clock-hand
-   sweep. `CacheBuilder::with_bypass_below(bytes)` configures the default
-   `ClockPolicy` to return `Admit::Bypass` for asked cold misses below
-   `bytes`, except `ReadIntent::Warm`. If a caller combines a nonzero threshold
-   with a custom `with_placement_policy`, `build()` fails with
-   `Error::InvalidArgument`. Custom `ClockPolicy` builders can still call
+   The default policy is `ClockPolicy`, a lock-free CLOCK per tier. On two-tier
+   caches, remote blocks go to memory, and memory victims move to disk (or drop
+   in memory-only mode). On disk-only caches (`memory_chunks == 0`), reads and
+   writes admit directly to disk (`Admit::Disk`) and disk hits stay on disk.
+   With both tiers, a disk block promotes to memory on its second hit after a
+   clock-hand sweep.
+
+   Under `ReadIntent::Bypass`, `ClockPolicy` serves warm memory hits,
+   unpromoted disk hits (`DiskHit::Stay`), log-restored disk versions, and
+   matching in-flight fills. It leaves CLOCK reference bits unchanged. It
+   returns `Admit::Bypass` for cold misses of any size regardless of
+   `with_bypass_below`. A custom `PlacementPolicy`
+   (`unstable-placement-policy`) receives `ReadIntent::Bypass` and chooses
+   admission and promotion. For other intents, `CacheBuilder::with_bypass_below`
+   bypasses cold asked misses below `bytes`, except `ReadIntent::Warm`.
+   If a caller combines a nonzero `with_bypass_below` with
+   `with_placement_policy`, `build()` fails with `Error::InvalidArgument`. Custom `ClockPolicy` builders can still call
    `ClockPolicy::with_bypass_below(bytes)`.
 
 8. **Tiers are exclusive, eviction runs at insertion, and disk writes run
@@ -326,10 +370,11 @@ table.
 
    Callers can invoke `T4Caching::shutdown().await` or
    `RemoteCache::shutdown().await` to drain pending `DiskWriter` batches, close
-   disk allocation, and seal the log within the boot. While running,
+   disk allocation, and seal the log within the boot. At runtime,
    `DiskWriter` compacts the log online between batches once appended records
-   reach `with_max_log_bytes` (64 MiB default) or metadata bounds trigger
-   (`13-persistence.md`, decision 8).
+   reach the compaction threshold or metadata bounds trigger (`13-persistence.md`,
+   decision 8). That threshold defaults to 64 MiB and is configurable internally
+   via `__internal` `with_max_log_bytes`.
 
    At open, `CacheFiles` checks that each path still names its locked file.
    A path change during open causes `build` to fail.
@@ -344,43 +389,65 @@ table.
 10. **Two front ends fetch from the remote store.**
     - **`T4Caching`** (`src/cache/t4_caching/object_store_integration.rs`,
       behind the default `object-store` feature) wraps an
-      `object_store::ObjectStore` (0.14, the version in DataFusion 56). It exposes
+      `object_store::ObjectStore`. It exposes
       `FileHandle` via `open` and `open_listed`, along with `get_range`,
       `known_size`, `invalidate`, `invalidate_all`, and `stats`.
     - **`RemoteCache`** (`src/cache/t4_caching/remote.rs`, also available with
       `default-features = false`) wraps a user-supplied `RemoteStorage` trait.
       It returns `RemoteFile` handles via `open(path, version, size)` with an
-      explicit `ObjectVersion` and no `HEAD` requests, and exposes `known_size`,
-      `admit_committed`, and `stats`.
+      explicit `ObjectVersion` and no `HEAD` requests. `RemoteFile` supports
+      `read`, `read_ranges`, and `try_read_memory`. `RemoteCache` exposes
+      `known_size`, `admit_committed`, `invalidate`, `invalidate_all`, and
+      `stats`.
 
-    `CacheBuilder::with_memory_capacity` requires at least 1 MiB.
-    Each optional Unix disk file also requires at least 1 MiB.
-    The cache stripes blocks equally across files, and every file must
-    configure the same number of whole 1 MiB blocks. The cache can use memory alone
-    on Linux, macOS, and Windows. Queue depth, direct I/O, log file,
-    tracked-path limit, `with_zero_copy_min_bytes`, `with_bypass_below`,
-    `PlacementPolicy`, and `ReadPolicy` are all optional. In simulation mode
-    (`with_simulation`), the default `ReadPolicy` remains `FetchRuns` unless
-    the builder sets `with_sleep` or `with_read_policy`.
+    Both front ends share one unified `CacheBuilder<T>`. When `memory_capacity`
+    is `0` or omitted with at least one disk file, `CacheBuilder::build`
+    creates a disk-only cache on Unix or with simulation. Any positive
+    `with_memory_capacity` requires at least 1 MiB. Each optional Unix disk
+    file also requires at least 1 MiB. The cache stripes blocks equally across
+    files, and every file must configure the same number of whole 1 MiB blocks.
+    The cache can use memory alone on Linux, macOS, and Windows.
 
-    `t4` plans and issues remote `GET` requests itself. Doing so lets `t4`
+    `with_disk_queue_depth(u32)` overrides the automatic
+    `(devices * 32).clamp(64, 256)` disk queue depth computed from distinct
+    `st_dev` devices across disk files, excluding the log file.
+    `with_network_bytes_in_flight(u64)` sets the in-flight GET cap (default
+    200 MB). `with_straggler_quantile(Option<f64>)` and
+    `with_footer_racing(bool)` provide declarative tail-latency controls on
+    `CacheBuilder<T>`. `with_straggler_quantile(Some(q))` requires `with_sleep`
+    or `with_simulation`, while `None` disables late racing without a timer.
+    `with_sleep` defaults to `Some(0.9)`, while `with_simulation` alone
+    defaults to `None`. Direct I/O, log file, tracked-path limit,
+    `with_zero_copy_min_bytes`, `with_bypass_below`, and
+    `with_placement_policy` (`unstable-placement-policy`) are all optional.
+    `ReadPolicy`, `with_read_policy`, `with_waiting_gets_merged`, and
+    `with_max_log_bytes` are workspace-internal behind `__internal`.
+
+    `t4` plans and issues remote `GET` requests itself. This design lets `t4`
     split, merge, coalesce, and race requests to saturate the NIC (network
     interface card) (`06-read-modes.md`). `InFlight` deduplicates cached and
     discarded blocks: concurrent readers of an active fetch wait on it unless
-    `ReadPolicy` adds a racer. Cold misses returning `Admit::Bypass` still hit
-    resident tiers and join any active fetch. Otherwise they issue an
-    exact-range `GET` without claiming an in-flight block slot.
+    a racing plan adds a racer. Cold misses returning `Admit::Bypass`
+    (including `ReadIntent::Bypass` under `ClockPolicy`) still hit resident
+    tiers, log-restored disk versions,
+    and active fetches. Otherwise they issue an exact-range `GET` and claim no
+    in-flight block slot.
 
     **Writes, invalidation, and mutations.** Copies, renames, deletes, and
     listings forward to the inner store. Callers can also invalidate cached
-    state explicitly after external changes:
+    state explicitly after external changes on either front end:
     - `T4Caching::invalidate(&self, location: &Path)` drops the `KnownFiles`
       entry, bumps the stripe epoch, and retires `PathTable` versions for that
-      path. On shared clients, it queues `ForgetPath` and runs best-effort
-      owner confirmation.
+      path. On shared clients, it queues `ForgetPath` and awaits owner
+      confirmation when reachable.
     - `T4Caching::invalidate_all(&self)` clears all `KnownFiles` entries under
       ordered stripe locks, bumps every stripe epoch, retires all `PathTable`
       versions, and awaits shared-owner confirmation.
+    - `RemoteCache::invalidate(&self, path: &str)` and
+      `RemoteCache::invalidate_all(&self)` retire both tagged and immutable
+      entries for the path (or all paths) locally or on the shared owner.
+      If a caller retires a persisted path after `shutdown()`,
+      `persistence_healthy()` becomes false and `disk_healthy()` stays true.
 
     By default, mutating operations retire cached `KnownFiles` metadata and
     `PathTable` mappings for affected paths and do not cache newly written bytes:
@@ -394,8 +461,9 @@ table.
       for the affected path(s) (`PathRetirement::All`) alongside `KnownFiles`
       metadata.
 
-    Opt-in write-through (`T4CachingBuilder::with_write_through` for 64 MiB, or
-    `with_write_through_limit(bytes)`) stages `put`, `put_opts`,
+    Opt-in write-through (`CacheBuilder::<T4Caching>::with_write_through(max_staged_bytes)`)
+    takes an explicit byte budget (`0` disables write-through by default). With
+    a positive budget such as `64 << 20`, it stages `put`, `put_opts`,
     `put_multipart`, and `put_multipart_opts` payloads locally or on the shared
     owner. Shared clients skip local staging and queue path retirement on the
     owner. Clones share both the byte staging budget and a 16,384-piece staging
@@ -473,26 +541,46 @@ table.
     `HEAD` and serves cached bytes when the strong ETag matches. It requests
     attributes only if the cache lacks them (decision 11).
 
-    The adapter forwards these requests to the inner store.
+    The adapter forwards these requests directly to the inner store without
+    `GetQueue` or its telemetry.
 
     - A GET with a different `If-Match` tag or an `If-None-Match` condition
     - A GET with an `If-Modified-Since` or `If-Unmodified-Since` condition
     - A conditional or ranged `HEAD`
     - A request for a named `version`
+    - An untagged `get_opts` request (no strong ETag)
 
     Plain `HEAD` requests report `range = 0..size`. `get_ranges` rejects empty
     or inverted ranges (`start >= end`) and ranges that start at or past EOF
     (`start >= size`). For ranges that start before EOF and cross it
-    (`start < size < end`), `get_ranges` clamps the end to `size`. It passes
-    `OBJECT_STORE_COALESCE_DEFAULT` (`1 MiB`) to `coalesce_ranges` for both
-    tagged and untagged objects. `get_ranges` permits up to `MAX_ATTEMPTS = 3`
-    total attempts (two retries) on version or precondition changes.
+    (`start < size < end`), `get_ranges` clamps the end to `size`. With a
+    strong ETag, `get_ranges` uses `ReadSpans` and `O(touched blocks)`
+    planning, like `FileHandle::read_ranges` and `RemoteFile::read_ranges`.
+    `ReadSpans` merges ranges whose 4 KiB page windows overlap or touch and
+    keeps exact outer caller byte boundaries. Without a cacheable strong ETag,
+    `get_ranges`
+    (`UntaggedSpans`) coalesces gaps up to `OBJECT_STORE_COALESCE_DEFAULT`
+    (`1 MiB`), fetches through `Network::fetch_direct`, and caches no blocks.
+    `get_ranges` permits up to `MAX_ATTEMPTS = 3` total attempts (two retries)
+    on version or precondition changes.
 
-    When `with_zero_copy_min_bytes` is nonzero, `get_ranges` records each merged
-    span that `coalesce_ranges` requests. It copies any split sub-slice shorter
-    than `zero_copy_min_bytes` via `ReadOutput::copy_slice` into a compact
-    4 KiB page-offset-aligned buffer. Uncoalesced and exact-span reads avoid a
-    second copy, and allocation failures keep the original slice.
+    `T4Caching::get_range` without a cacheable strong ETag (and `Ok(None)`
+    fallbacks) also routes through `Network::fetch_direct` and caches no
+    blocks. That path uses `GetQueue`, reports `Io::Get` events, increments
+    `CacheStats::{remote_gets, remote_bytes_read}`, and returns 4 KiB
+    page-offset-aligned buffers. Untagged `get_opts` forwards directly to the
+    inner store without `GetQueue` or its telemetry, along with `get_opts`
+    `Ok(None)` and `Precondition` retries. For `get_range`, only invalid or
+    out-of-bounds calls and `Precondition` retries forward directly to the
+    inner store.
+
+    When `with_zero_copy_min_bytes` is nonzero, `get_ranges` and `read_ranges`
+    copy any split sub-slice shorter than `zero_copy_min_bytes` via
+    `ReadOutput::copy_slice` into a compact 4 KiB page-offset-aligned buffer.
+    Uncoalesced and exact-span reads avoid a second copy, and allocation
+    failures keep the original slice. For cold-landed blocks larger than
+    64 KiB, sub-slices up to 64 KiB also copy out when
+    `zero_copy_min_bytes <= 64 KiB`.
 
     `delete_stream` caps in-flight path tracking at
     `InFlightDeletes::MAX_IN_FLIGHT = 32_768`. It pauses input-stream polling
@@ -526,7 +614,7 @@ table.
     with the cached ETag. A failed precondition can invalidate that version.
 
     Store listings supply verified metadata without attributes. The same
-    rules apply to all three methods.
+    rules apply to these methods.
 
     - `list`
     - `list_with_offset`
@@ -657,7 +745,8 @@ table.
     32 MiB per window. This includes partial ranges and `Listed` entries
     with a matching `If-Match`. The cache checks the first window before
     it returns the headers. Each later poll reads at most one more window
-    with the same ETag and size.
+    with the same ETag, size, and `GetOptions::extensions` (including any
+    `ReadIntent` such as `ReadIntent::Bypass`).
 
     `open_listed` reuses a verified entry only when the caller supplies
     a matching ETag and size. A conflicting hint stays on the handle
@@ -669,15 +758,16 @@ table.
     For a `Listed` entry, a matching `If-Match` request can skip the
     `HEAD` for attributes. It returns empty attributes if no store
     response supplied them.
-    `FileHandle::read`, `FileHandle::try_read_memory`, and `get_ranges` return
-    bytes only and never issue a `HEAD` for attributes.
+    `FileHandle::read`, `FileHandle::read_ranges`, `FileHandle::try_read_memory`,
+    and `get_ranges` return bytes only and never issue a `HEAD` for attributes.
 
 ### Observability
 
 12. **`T4Caching::stats()` and `RemoteCache::stats()` return a lock-free
-    `CacheStats` snapshot.** `CacheStats` and `CacheMode` (`src/cache/stats.rs`)
-    are both `#[non_exhaustive]`. `CacheMode` reports the local process role:
-    `InProcess`, `SharedOwner`, `SharedClient`, or `SharedDisconnected`.
+    `CacheStats` snapshot.** `CacheStats` and `CacheMode`
+    (`src/cache/stats.rs`) are both `#[non_exhaustive]` and implement
+    `Clone, Copy, Debug, PartialEq, Eq`. `CacheMode` reports the local process
+    role: `InProcess`, `SharedOwner`, `SharedClient`, or `SharedDisconnected`.
 
     Snapshots take no locks, perform no I/O, and never issue IPC to another
     process. Passive gauges use standard atomics with zero Shuttle schedule
@@ -686,22 +776,21 @@ table.
     snapshot creation scales with memory chunk count. `memory_pinned_bytes()`
     multiplies that stored chunk count by the block size. The scan
     short-circuits each chunk via `UNSTRIPED_OWNER` (pinned) and
-    `STRIPED_OWNER` (unpinned when clear) before it scans the 61 stripes.
+    `STRIPED_OWNER` (unpinned when clear) before it scans the pin stripes.
 
     Shared clients (`SharedClient` and `SharedDisconnected`) report `0` for
-    local tier, path-index (`tracked_paths`, `tracked_paths_capacity`),
-    in-flight, and eviction fields. They report their own `network_*` and
-    `remote_*` counters and, on `T4Caching`, their own `metadata_entries()`
-    and `metadata_capacity()`. `RemoteCache` always reports `0` for
-    `metadata_entries()` and `metadata_capacity()`.
+    local tier, `tracked_paths`, and `evicted_blocks` fields, and report
+    their own `remote_gets` and `remote_bytes_read`.
 
-    `CacheStats` exposes 19 getters: `mode`, `disk_healthy`,
-    `persistence_healthy`, `persistence_throttled`, `memory_capacity_bytes`,
-    `memory_used_bytes`, `memory_pinned_bytes`, `disk_capacity_bytes`,
-    `disk_used_bytes`, `tracked_paths`, `tracked_paths_capacity`,
-    `metadata_entries`, `metadata_capacity`, `in_flight_blocks`,
-    `network_bytes_in_flight`, `network_gets_waiting`, `remote_gets`,
-    `remote_bytes_read`, and `evicted_blocks`.
+    `CacheStats` exposes getters for role and health (`mode`, `disk_healthy`,
+    `persistence_healthy`), memory (`memory_capacity_bytes`,
+    `memory_used_bytes`, `memory_pinned_bytes`), and disk
+    (`disk_capacity_bytes`, `disk_used_bytes`).
+    Additional getters report `tracked_paths`, `remote_gets`,
+    `remote_bytes_read`, and `evicted_blocks`. `evicted_blocks` counts live
+    block evictions across memory and disk tiers (including demotions) and
+    excludes explicit path retirement. `disk_healthy` stays `true` after clean
+    `shutdown()` and post-shutdown invalidations (`AppendState::Invalidated`).
 
 ## Rejected
 
@@ -755,13 +844,13 @@ table.
 | `src/cache/object_version.rs` | `ObjectVersion` (`Tag`, `Immutable`, `Uncached`) | 4, 5, 10 |
 | `src/cache/stats.rs` | `CacheStats` and `CacheMode` lock-free snapshots | 12 |
 | `src/cache/io_report.rs` | `IoReport` unwind-safe I/O lifecycle reporting | 10 |
-| `src/cache/cache_stores/` | `CacheStore` enum, `CacheStoreFetch` trait, `InProcessCacheStore`, and multiprocess `SharedCacheStore` (`11-shared-mode.md`) | 3, 10 |
+| `src/cache/cache_stores/` | `CacheStore` enum, `StoreRound` (`drive`, `wait_for_fetches`), `CacheStoreFetch` trait, `InProcessCacheStore`, and multiprocess `SharedCacheStore` (`11-shared-mode.md`) | 3, 10 |
 | `src/cache/network/` | `Network`, `RangeReader`, racing and streaming `GET` execution (`get.rs`), and `GetQueue` (`get_queue/`) | 10 |
 | `src/cache/storage/cache_store/` | `ObjectCache` reads, fills (`FetchedBlocks`), promotions, evictions (`publication.rs`), `write_through.rs`, and `disk_writer/` (`DiskWriter`, `PendingDisk`, `batch.rs`) | 3, 7, 8, 9 |
 | `src/cache/storage/in_flight/` | `InFlight` fetch deduplication and wait timeouts | 4, 10 |
 | `src/cache/storage/persistence/` | Disk-tier persistence log, strict replay, and online compaction | 9 |
 | `src/cache/policy/` | `PlacementPolicy` (`bypasses_cold_read`), `ClockPolicy`, `FixedPlacementPolicy`, `ReadPolicy`, `FetchRuns`, and `RaceStragglers` | 7 |
-| `src/cache/storage/index/` | `PathTable` (`paths/mod.rs`), `BlockTable`, `FileVersion`, `PageWindow`, and `ReadPlan` | 1, 4, 5, 6 |
+| `src/cache/storage/index/` | `PathTable` (`paths/mod.rs`), `BlockTable`, `FileVersion`, `PageWindow`, `ReadPlan`, and `ReadSpans` (`spans.rs`) | 1, 3, 4, 5, 6 |
 | `src/cache/bounded_path_map.rs` | Bounded path map shared by `PathTable` and `KnownFiles` | 4, 11 |
 | `src/cache/read_output/`, `src/cache/page_align.rs` | Page-aligned output buffers and Verus-verified alignment/layout arithmetic | 3 |
 | `src/cache/storage/chunks/`, `src/cache/storage/memory/`, `src/cache/storage/disk/`, `src/cache/storage/cache_file_owner.rs`, `src/cache/storage/write_admission.rs` | Free-chunk bitmap, `ChunkTable`, `MemoryPool` + `caller_pins/`, `DiskChunks`, `CacheFiles`, `DriveHeadroom`, `CacheFileOwner`, `AdmissionGate`, and `AdmissionTickets` / `AdmissionTrack` (`ConcurrentObservation`) | 2, 3, 8, 9, 10, 11 |
@@ -774,6 +863,7 @@ Unit tests sit beside each module. Seeded concurrency tests
 interleavings (`12-seeded-concurrency-tests.md`). Deterministic simulation
 tests, Verus proofs, and fuzz targets (`fuzz/README.md`) check invariants
 across crash, fault, and concurrent-mutation scenarios
-(`14-simulation-and-verification.md`). Unit, Shuttle, and fuzz suites share
-`ObjectCache::check_at_rest`, which asserts that `BlockTable` and both tiers
-agree and no chunk leaks.
+(`14-simulation-and-verification.md`). Unit and Shuttle suites call
+`ObjectCache::check_at_rest`. Integration, property, and fuzz suites call
+`t4::__internal::CacheVerifier` (`__verify`) to verify that `BlockTable` and
+both tiers agree with no leaked chunks.

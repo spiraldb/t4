@@ -112,13 +112,17 @@ If the write to `<log>.tmp` fails before the rename, the previous owner stamps a
 
    Retirement flushes all pending `Free` records for a known ID to the OS
    page cache before it returns. That flush covers earlier frees from promotion
-   or eviction. Compaction-retry metadata caps and the `Add` byte cap
-   (decision 8) never block `Free` records. Retired or overwritten disk chunks
-   therefore flush before reuse or retirement return and cannot resurrect on
-   same-boot crash replay. On an already `Sealed` log (decision 6),
-   `retire_versions` calls `mark_failed()` only when it retires a version still
-   in `known_versions`. If the path has no logged disk version, the sealed log
-   stays intact.
+   or eviction. Both `T4Caching::{invalidate, invalidate_all}` and
+   `RemoteCache::{invalidate, invalidate_all}` follow this path, including on
+   disk-only caches (`memory_capacity = 0`). Compaction-retry metadata caps and
+   the `Add` byte cap (decision 8) never block `Free` records. Retired or
+   overwritten disk chunks therefore flush before reuse or retirement return
+   and cannot resurrect on same-boot crash replay. On an already `Sealed` log
+   (decision 6), `retire_versions` truncates the log into
+   `AppendState::Invalidated` only when it retires a version still in
+   `known_versions`. That keeps `CacheStats::disk_healthy()` `true` and marks
+   `CacheStats::persistence_healthy()` `false`. If the path has no
+   logged disk version, the sealed log stays intact.
 
 4. **Appends never call `fsync`.** After a process dies, the OS page cache
    retains appended log bytes, and completed direct-I/O chunk writes are
@@ -156,8 +160,11 @@ If the write to `<log>.tmp` fails before the rename, the previous owner stamps a
    - **`shutdown().await`** drains `DiskWriter` and closes disk allocation.
      It flushes and seals `PersistenceLog` (`AppendState::Sealed`).
      Later reads append no records. A subsequent `Drop` leaves the log intact.
-     If a path retirement removes a live version after shutdown, `mark_failed()`
-     invalidates the sealed log. This prevents replay of retired blocks.
+     If a path retirement removes a persisted version after shutdown, the log
+     truncates into `AppendState::Invalidated` (or `AppendState::Failed` if
+     invalidation I/O fails). `AppendState::Invalidated` prevents replay of
+     retired blocks, causes repeated `shutdown()` calls to return `Err`, sets
+     `persistence_healthy()` to `false`, and leaves `disk_healthy()` `true`.
 
      If the writer panics, `FinishGuard::drop` calls `Tiers::writer_panicked`
      before `PendingDisk::finish_writer` wakes the `shutdown()` callers.
@@ -222,8 +229,9 @@ If the write to `<log>.tmp` fails before the rename, the previous owner stamps a
    Any of these conditions triggers compaction.
 
    - `appended_bytes >= max_log_bytes.max(base_bytes)` (`max_log_bytes`
-     defaults to `64 MiB`, `CacheBuilder::DEFAULT_MAX_LOG_BYTES`). Taking
-     `max(base_bytes)` amortizes base rewrites against appended records.
+     defaults to `64 MiB`, overridable internally via `__internal`
+     `with_max_log_bytes`). The `max(base_bytes)` floor amortizes base rewrites
+     against appended records.
    - `registered_versions >= registered_version_threshold` bounds accumulated
      post-base version metadata.
    - `logged_paths.len() > logged_paths_limit` bounds `logged_paths` memory
@@ -254,11 +262,9 @@ If the write to `<log>.tmp` fails before the rename, the previous owner stamps a
    or `max(64, max_tracked_paths / 8)` registration attempts.
    A retirement flush can trigger one early retry per base.
 
-   On a compaction deferral (`append.retry.is_some()`),
-   `PersistenceLog::retry_pending` publishes that state lock-free for
-   `CacheStats::persistence_throttled()`. The separate
-   `PersistenceLog::throttled` flag also covers sealed and failed logs. Two
-   separate ceilings bound log growth:
+   `LogAppend::retry` stores active compaction-deferral retry state in
+   production, while `PersistenceLog::throttled` also covers sealed and failed
+   logs. Two separate ceilings bound log growth:
    - **Metadata caps (stop new path and version registrations only):**
      Registrations stop when `logged_paths` hits `2 * logged_paths_limit` or
      `registered_versions` hits `2 * registered_version_threshold`
@@ -349,17 +355,17 @@ If the write to `<log>.tmp` fails before the rename, the previous owner stamps a
     deletes any stale log and runs without persistence. Legacy `.snapshot`
     files from Stage 1 are ignored.
 
-    Callers inspect degradation and compaction-retry throttling lock-free via
+    Callers inspect disk and persistence health lock-free via
     `T4Caching::stats()` or `RemoteCache::stats()` (`src/cache/stats.rs`):
     - `CacheStats::persistence_healthy() -> bool`: returns `false` once
-      `PersistenceLog::failed` latches (on `AppendState::Failed`, `Abandoned`,
-      or simulated `abandon_unflushed`). It returns `true` when the cache
-      configures no persistence log or holds a clean `Sealed` log.
-    - `CacheStats::persistence_throttled() -> bool`: returns `true` while
-      compaction retry deferral (`retry.is_some()`) limits new disk admissions.
+      `PersistenceLog` leaves healthy states (`AppendState::Failed`,
+      `AppendState::Invalidated`, `AppendState::Abandoned`, or simulated
+      `abandon_unflushed`). It returns `true` when the cache configures no
+      persistence log or holds an `Active` or cleanly `Sealed` log.
     - `CacheStats::disk_healthy() -> bool`: returns `false` once a fatal error
-      closes `CacheFiles` disk allocation (`CacheFiles::fail`). It returns
-      `true` for memory-only caches and after clean `shutdown().await`.
+      closes `CacheFiles` disk allocation (`CacheFiles::fail_closed`). It stays
+      `true` for memory-only caches, after clean `shutdown().await`, and after
+      post-`shutdown()` invalidations (`AppendState::Invalidated`).
 
 13. **Owner pages and file lengths identify stale logs and short files at open.**
     A cache file can be shared across different file sets in the same boot. For
@@ -391,9 +397,12 @@ If the write to `<log>.tmp` fails before the rename, the previous owner stamps a
       `UnexpectedEof`) evicts only the failed chunk (`evict_disk_reader`), so
       the read falls back to the remote store while the disk tier stays open.
     - **Free space.** Before a new allocation, `DriveHeadroom` requires at least
-      66 MiB free on the target device. Files on that device share a budget
-      within one cache. At 66 MiB, one 1 MiB reservation leaves 65 MiB and
-      blocks the next allocation on that device. Other writers can still consume that space.
+      66 MiB free on the target device. Multiple cache files on one physical
+      `st_dev` device share one budget inside one cache instance. Separate
+      unshared `t4` instances on the same filesystem check headroom
+      independently (`04-multi-device.md`). At 66 MiB, one 1 MiB reservation
+      leaves 65 MiB and blocks the next allocation on that device. Other writers
+      can still consume that space.
 
       A low estimate or a failed probe restricts only that device to writes
       that fit existing in-place extents. Larger writes need a full reservation.
@@ -403,12 +412,12 @@ If the write to `<log>.tmp` fails before the rename, the previous owner stamps a
       On copy-on-write (CoW) or unknown filesystems, each overwrite needs
       a full reservation, even for a chunk that already holds data.
 
-      Simulated devices use in-place writes by default.
-      `Simulation::set_device_overwrites_allocate_blocks(device, true)` selects CoW for one device.
-      `Simulation::set_overwrites_allocate_blocks(true)` selects CoW for device 0.
-      Both methods panic if a file is open on the target device.
-      A CoW write needs temporary space for every page that it touches.
-      Only new pages reduce free space after the write.
+      Simulated devices use in-place writes by default. Under `unstable-sim`,
+      `Simulation::set_device_overwrites_allocate_blocks(device, true)` selects
+      CoW for one device, and `Simulation::set_overwrites_allocate_blocks(true)`
+      selects CoW for device 0. Both methods panic if a file is open on the
+      target device. A CoW write needs temporary space for every page that it
+      touches. Only new pages reduce free space after the write.
 
       For in-place files, the cache records the longest prefix of each chunk after successful writes.
       Replay restores the lengths of retained blocks. The writer can reuse
@@ -515,7 +524,7 @@ files. Stage 2 removed those syncs.
 | `src/cache/storage/persistence/mod.rs` | `LogBase` format 2 encoding and strict decoding | 2, 7 |
 | `src/cache/storage/persistence/log/` | `DiskLog` format 2 framing, `BootId`, record replay, Verus-verified `ReplayChunks` | 5, 7, 11 |
 | `src/cache/storage/persistence/log_file/` | `PersistenceLog` (`mod.rs`, `tests.rs`), `BasePaths`, disk path registration, online compaction, hard `Add` byte-cap deferral, `finish_and_seal`, `mark_failed` | 6, 8, 12 |
-| `src/cache/stats.rs` | `CacheStats::disk_healthy`, `persistence_healthy`, and `persistence_throttled` | 8, 12 |
+| `src/cache/stats.rs` | `CacheStats::disk_healthy` and `persistence_healthy` | 6, 12 |
 | `src/cache/storage/persistence/replay_oracle.rs` | `CommittedLogPrefixes` and mutation oracle for fuzzing and unit tests | 7 |
 | `src/cache/storage/cache_file_owner.rs` | Leading 4 KiB owner-page stamp (`CacheFileOwner`) | 13 |
 | `src/cache/storage/disk/headroom.rs` | `DriveHeadroom` amortized `fstatvfs` checks and atomic batch space reservations | 13 |
@@ -524,5 +533,5 @@ files. Stage 2 removed those syncs.
 | `src/cache/storage/cache_store/disk_writer/` | `PendingDisk`, `t4-disk-writer`, lazy `t4-disk-waker`, `LandedBlock`, `write_disk_batch` (`batch.rs`), and `Drop` drain | 3, 6, 9, 12, 13 |
 | `src/cache/storage/cache_store/publication.rs` | Unified block publication and per-chunk eviction (`evict_disk_reader`) | 3, 12 |
 | `src/cache/t4_caching/shutdown_tests.rs` | Multi-waker and writer-panic teardown tests for `shutdown().await` and `Drop` | 6, 9, 12 |
-| `tests/simulation_dst.rs`, `tests/simulation_dst/` | Seeded deterministic crash, torn-write, compaction-fault, headroom, and reboot tests (`seeded_replay.rs`, `crash_recovery.rs`, `disk_faults.rs`, `headroom.rs`, etc., `14-simulation-and-verification.md`) | 5, 7, 8, 13 |
+| `tests/simulation_dst.rs`, `tests/simulation_dst/` | Seeded deterministic crash, torn-write, disk-only invalidation, compaction-fault, headroom, and reboot tests (`seeded_replay.rs`, `disk_only_invalidation.rs`, `crash_recovery.rs`, `disk_faults.rs`, `headroom.rs`, etc., `14-simulation-and-verification.md`) | 5, 7, 8, 13 |
 | `bench/src/bin/disk_restart.rs`, `bench/disk_restart/` | Restart and log-replay benchmark | Measurements |

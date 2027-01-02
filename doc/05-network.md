@@ -149,8 +149,26 @@ incomplete blocks stay uncached (`13-persistence.md`, decision 9).
 block (`Memory`, `Disk`, or `Passing`) settles, so bypassed fetches commit no
 empty `PathTable` entry. If an oversized trailing chunk arrives after earlier
 blocks settle, `FetchedBlocks::abort_oversized` retires that settled prefix and
-revokes any shared uncommitted provisional version. Two cache-hot copies
+revokes any shared uncommitted provisional version. For sparse multi-range
+reads (`ReadSpans`), cold remote blocks coalesce into shared GETs. On landed
+cold blocks larger than 64 KiB, sub-slices up to 64 KiB copy into tight
+page-aligned buffers when `zero_copy_min_bytes <= 64 KiB`. Two cache-hot copies
 replace three cold memory copies.
+
+**Direct range reads and `ReadIntent::Bypass` flow through `Network`.**
+
+`T4Caching::get_range` and `T4Caching::get_ranges` without a cacheable strong
+ETag (and `Ok(None)` fallbacks) route through `Network::fetch_direct`. They do
+not bypass `Network` via `forward_bytes`. That path obeys
+`CacheBuilder::with_network_bytes_in_flight(u64)` (default 200 MB), reports
+`Io::Get` events, increments `CacheStats::{remote_gets, remote_bytes_read}`,
+and returns 4 KiB page-offset-aligned buffers. For `ReadIntent::Bypass`, the
+32 MiB GET maximum (with no footer or late straggler racing) applies only to
+planned GETs. A cold bypass instead fetches the requested range directly
+through `Network::fetch_direct`, even when that range exceeds 32 MiB. Untagged
+`get_opts` forwards directly to the inner store without `GetQueue` or its
+telemetry, along with `get_opts` `Ok(None)` and `Precondition` retries.
+`get_range` forwards directly only on invalid ranges or `Precondition` retries.
 
 | Through `t4` | Before | With huge pages | With huge pages + streaming |
 |---|---|---|---|
@@ -278,8 +296,8 @@ learning and cross-links the transport-level items below:
 |---|---|
 | `src/cache/network/mod.rs` | `Network` (`Network::stats`), `RangeReader`, and `RangeCollector::collect` (`PageAlign::down` rebase near `u64::MAX`). `BodyBounds`/`BodyError` check exact length, accept up to 64 consecutive empty pieces, and reject the 65th |
 | `src/cache/network/get.rs` | `BodyLanding`: `BodyBounds` validation, parallel and late-raced `GET` execution, and post-commit `JoinedParts::hand_all()` handoff. Handles active `late` fallback on recoverable primary errors or short EOF with `Either::Right` duration resets |
-| `src/cache/network/get_queue/mod.rs` | `GetQueue`: bytes-in-flight cap, waiting `GET` merging with deferred post-commit `JoinedParts` handoff, stall recovery (`06-read-modes.md`), and lock-free remote GET/byte telemetry (`NetworkStats`) |
-| `src/cache/stats.rs` | `CacheStats`, `CacheMode`, and `NetworkStats` (`network_bytes_in_flight()`, `network_gets_waiting()`, `remote_gets()`, `remote_bytes_read()`) |
+| `src/cache/network/get_queue/mod.rs` | `GetQueue`: `with_network_bytes_in_flight` cap (200 MB default), waiting `GET` merging with deferred post-commit `JoinedParts` handoff, stall recovery (`06-read-modes.md`), and lock-free remote GET/byte telemetry (`NetworkStats`) |
+| `src/cache/stats.rs` | `CacheStats`, `CacheMode`, and `NetworkStats` (`remote_gets()`, `remote_bytes_read()`) |
 | `src/cache/io_report.rs` | `IoReport` lifecycle reporting (`Started`/`Answered`/`Finished`/`Landed`/`Failed`/`Cancelled`) with unwind-safe `Drop` |
 | `src/cache/storage/cache_store/fill.rs` | `FetchedBlocks`: streams response pieces into `ReadOutput` and cache chunks as they arrive |
 | `src/cache/storage/memory/mod.rs` | `MemoryPool` aligned to `2 MiB` with `MADV_HUGEPAGE` on Linux |

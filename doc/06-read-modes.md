@@ -3,19 +3,31 @@
 Status: built with default policies and bounded GET admission. Per-block drive
 mirroring and drive-level racing remain future work (see [Later](#later)).
 
-A read optimizes for one of three goals (`archive/99-brainstorm.md`):
+A read declares an intent via crate-root `t4::ReadIntent` (`#[non_exhaustive]`):
 
-- **Cost:** A cost-focused read minimizes the number of requests, such as when
-  warming the cache. Within a region, cloud object stores charge per request
-  rather than per byte.
-- **Throughput:** A throughput-focused read maximizes bytes per second during
-  bulk scans.
-- **Latency:** A latency-focused read minimizes time to answer for metadata
-  such as a Parquet footer, a Vortex footer, or a HEAD request.
+- **Cost (`ReadIntent::Warm`):** Populates the cache with 32 MiB planned GETs
+  to minimize request count and ignores `with_bypass_below`. Within a region,
+  cloud object stores charge per request rather than per byte.
+- **Throughput (`ReadIntent::Throughput`):** Maximizes bytes per second during
+  bulk scans with 32 MiB planned GETs and no backup requests.
+- **Latency (`ReadIntent::Latency`):** Minimizes time to answer for metadata
+  such as Parquet footers, Vortex footers, or HEAD requests. Planned GETs use a
+  4 MiB limit with configured racing.
+- **Bypass (`ReadIntent::Bypass`):** Reuses resident memory hits, disk hits,
+  log-restored disk versions, and in-flight fills, and uses bulk 32 MiB
+  planning with no backup requests. Default `ClockPolicy` leaves CLOCK
+  reference bits unchanged, keeps warm disk hits unpromoted, and bypasses cold
+  blocks regardless of `with_bypass_below`. A custom `PlacementPolicy`
+  (`unstable-placement-policy`) receives `ReadIntent::Bypass` and chooses
+  admission and promotion.
 
 Each goal requires different fetching, reading, and placement choices. `t4`
-separates mechanism (what the cache guarantees) from policy (what a user can
-replace). Eviction uses the same boundary (`03-cache.md`, decision 7).
+separates mechanism (what the cache guarantees) from policy. Public callers
+configure tail latency declaratively on `CacheBuilder<T>` via
+`with_straggler_quantile(Option<f64>)` and `with_footer_racing(bool)`. Custom
+`PlacementPolicy` implementations sit behind `unstable-placement-policy`
+(`03-cache.md`, decision 7), while `ReadPolicy` is workspace-internal behind
+`__internal`.
 
 ## What shapes the design
 
@@ -54,21 +66,25 @@ PVLDB 16(11), 2023) establish five constraints:
 
 | Mode | Remote store | Drives | Memory |
 |---|---|---|---|
-| Cost | Few large GETs, widened past the requested range | — | — |
-| Throughput | Runs split into GETs of at most 32 MiB (`FetchRuns::BULK_GET_MOST`) while the NIC has headroom. Once saturated, queued GETs merge only when their combined span fits `with_waiting_gets_merged` (`4 MiB` default). Full `32 MiB` bulk GETs require a higher merge limit to merge | Striped | Read waits for its slowest block |
-| Latency | Multiple concurrent GETs, taking the first response | Copies on separate drives read concurrently (future) | Kept resident |
+| Cost (`Warm`) | Planned GETs up to 32 MiB, no backup requests, ignores `with_bypass_below` | Striped | Admits cold blocks |
+| Throughput (`Throughput`) | Planned GETs up to 32 MiB (`FetchRuns::BULK_GET_MOST`), no backup requests. Queued GETs merge up to 4 MiB by default (internal `__internal` `with_waiting_gets_merged`) | Striped | Read waits for its slowest block |
+| Latency (`Latency` / `None`) | Planned GETs up to 4 MiB, with configured `with_straggler_quantile` and `with_footer_racing` | Copies on separate drives read concurrently (future) | Kept resident |
+| Bypass (`Bypass`) | Bulk 32 MiB planning, no backup requests. Default `ClockPolicy` fetches cold misses via `fetch_direct` | Default `ClockPolicy` returns `DiskHit::Stay` without promotion, reference bits untouched | The cache serves warm hits. Default `ClockPolicy` leaves reference bits untouched |
 
 ## Decisions
 
-1. **Separate `PlacementPolicy` and `ReadPolicy`.** `PlacementPolicy`
-   controls where blocks live: admission tier on remote reads and writes,
-   memory spillover to disk, drive promotion, and eviction. `ReadPolicy`
-   controls how a read fetches missing blocks: GET splitting, merging,
-   widening, initial racing, and late straggler racing. Replacing one policy
-   leaves the other unchanged.
+1. **Separate placement and read scheduling.** `PlacementPolicy` (behind
+   `unstable-placement-policy`) controls where blocks live: admission tier,
+   memory spillover, drive promotion, and eviction. `ReadPolicy`
+   (workspace-internal behind `__internal`) controls how a read fetches missing
+   blocks: GET splitting, merging, widening, initial racing, and late straggler
+   racing. On the public API, `CacheBuilder<T>` exposes declarative controls
+   (`with_straggler_quantile`, `with_footer_racing`,
+   `with_network_bytes_in_flight`, and `with_bypass_below`). It hides internal
+   read-policy types.
 
 2. **Mechanism enforces invariants, and policy makes all decisions.** The
-   cache enforces six invariants:
+   cache enforces these invariants:
    - Cached blocks align to fixed 1 MiB boundaries, except under
      `Admit::Bypass`.
    - Memory and disk tiers stay exclusive.
@@ -81,10 +97,11 @@ PVLDB 16(11), 2023) establish five constraints:
    - Cache-scheduled GETs and drive reads report `IoEvent` notifications, while
      requests forwarded directly to the inner `ObjectStore` bypass `IoReport`.
 
-   The front end starts network GETs before awaiting drive I/O. Page reads,
+   `StoreRound::drive` (`src/cache/cache_stores/mod.rs`) polls active network
+   GETs before it awaits drive I/O (`StoreRound::wait_for_fetches`). Page reads,
    promotions, and evictions therefore overlap network latency.
-   `ObjectCache::start_read` returns a `PartialRead` and `TierWork`, and the
-   front end awaits `TierWork` alongside GETs.
+   `ObjectCache::start_read_ranges` (and `start_read`) returns a `PartialRead`
+   and `TierWork`, and the round awaits `TierWork` alongside GETs.
 
    Each `TierWork` runs up to 16 promotions at once.
    It places each completed block into the read and releases the temporary pin.
@@ -119,23 +136,32 @@ PVLDB 16(11), 2023) establish five constraints:
      slices (up to 256 pieces). It coalesces into a contiguous `Vec<u8>` only
      if a stream fragments past 256 pieces. Waiters copy their requested bytes
      from those slices when the block settles, and no tier stores the block.
-   - **`Admit::Bypass`:** On a cold miss, `Admit::Bypass` fetches only the
-     exact requested byte range. It skips block widening, `InFlight` claims,
-     and caching. It still serves hits already resident in memory or on disk
-     and coalesces with existing `InFlight` fetches.
+   - **`Admit::Bypass` and `ReadIntent::Bypass`:** On a cold miss,
+     `Admit::Bypass` fetches only the exact requested byte range. It skips
+     block widening, `InFlight` claims, and caching. It still serves hits
+     already resident in memory or on disk, restores logged disk versions, and
+     coalesces with existing `InFlight` fetches.
+
+     Under default `ClockPolicy`, `ReadIntent::Bypass` bypasses cold misses of
+     any size regardless of `with_bypass_below`. Memory and disk hits leave
+     CLOCK reference bits unchanged, and warm disk hits return `DiskHit::Stay`
+     without promotion. A custom `PlacementPolicy`
+     (`unstable-placement-policy`) receives `ReadIntent::Bypass` and chooses
+     admission and promotion. Planned GETs under `ReadIntent::Bypass` use bulk
+     limits (32 MiB max GET, no footer or late straggler racing).
 
      `ClockPolicy` and `FixedPlacementPolicy` implement
      `PlacementPolicy::bypasses_cold_read` (default `false`) to signal when a
      whole cold read bypasses admission. When it returns `true`,
-     `ObjectCache::resolve_for_read` skips `PersistenceLog::changes` before any
-     path eviction (`!has_evicted()`). After a path eviction, it still restores
-     an evicted persisted version from the log via `adopt_matching` before it
-     bypasses. If no live, persisted, or active fill matches, it skips
+     `ObjectCache::resolve_for_ranges` skips `PersistenceLog::changes` before
+     any path eviction (`!has_evicted()`). After a path eviction, it still
+     restores an evicted persisted version from the log via `adopt_matching`
+     before it bypasses. If no live, persisted, or active fill matches, it skips
      `PathTable::provisional` staging and mints zero `FileVersionId`s.
      `PathTable::join_provisional` (`ProvisionalGuard` and `provisional_paths`)
      still joins any matching active fill.
 
-     In-process caches and shared clients route `ReadFallback::Bypass(range)`
+     In-process caches and shared clients route `ReadFallback::Bypass(spans)`
      through `Cache::fetch_direct`. That path preserves version checks
      (`T4Caching` `If-Match` and `Precondition` retries, or
      `RemoteStorage::get` `version: Option<&str>`), metadata capture, and 4 KiB
@@ -149,9 +175,23 @@ PVLDB 16(11), 2023) establish five constraints:
      `CacheBuilder::with_bypass_below(bytes)` (default
      `0`, off) configures the default `ClockPolicy` so cold asked reads smaller
      than `bytes` (except `ReadIntent::Warm`, widened blocks, and write-through
-     `on_write`) return `Admit::Bypass`. If a caller combines a nonzero
-     `with_bypass_below` with a custom `CacheBuilder::with_placement_policy`,
+     `on_write`) return `Admit::Bypass`. Under `ClockPolicy`,
+     `ReadIntent::Bypass` bypasses cold reads even when `with_bypass_below` is
+     `0`. If a caller combines a nonzero `with_bypass_below` with a custom
+     `CacheBuilder::with_placement_policy` (`unstable-placement-policy`),
      `build()` fails with `Error::InvalidArgument`.
+   - **Sparse multi-range reads (`ReadSpans`):** `RemoteFile::read_ranges`,
+     `FileHandle::read_ranges`, and strong-ETag `T4Caching::get_ranges` merge
+     ranges whose 4 KiB page windows overlap or touch in `ReadSpans`. Each
+     merged span keeps its exact outer caller byte boundaries (`start..end`).
+     `ReadPlan::sparse` plans each touched block once in `O(touched blocks)`
+     time. Unpromoted disk hits (`DiskHit::Stay` or no memory room) round their
+     I/O windows to 4 KiB page boundaries and read without gap DMA. A
+     successful promotion into memory
+     reads the entire block, up to 1 MiB, and cold misses coalesce into shared
+     GETs. Every returned slice preserves `ptr % 4096 == start % 4096`. For
+     cold-landed blocks larger than 64 KiB, sub-slices up to 64 KiB copy into
+     tight page-aligned buffers when `zero_copy_min_bytes <= 64 KiB`.
    - **Bounded waits:** `CacheBuilder::with_in_flight_wait_timeout` bounds
      how long a reader waits on stalled `InFlight` claims. `WaitBatch` awaits
      all of a read's in-flight blocks under a single timer and resets that
@@ -181,14 +221,17 @@ PVLDB 16(11), 2023) establish five constraints:
    round. The cache reports requested bypass blocks as `Memory` and reserves
    their exact byte ranges across retries. It splits each valid GET around
    those blocks and preserves the policy order, `race`, and `late_race`.
+   Unrequested sparse gaps inside a `LocatedRun` also appear as
+   `BlockSource::Memory`.
 
-   `PartialRead::plan_get` resolves in-run blocks before outer widened blocks.
-   Suppose a GET covers a target in the run (`run.has_target(part)`), but no
-   in-run block remains `BlockFate::Asked(_)`. For example, a raced `InFlight`
-   target can settle or reach its join threshold. The cache then skips the
-   entire GET before it claims outer widened blocks or calls
-   `PlacementPolicy::on_remote_read` for them. The cache still permits
-   standalone targetless policy GETs.
+   `PartialRead::plan_get` resolves requested in-run blocks before widened
+   blocks. Widened blocks include both outer blocks and unrequested interior
+   gap blocks. A targeted GET covers a run target (`run.has_target(part)`) or
+   comes from a split or clamped GET (`part != blocks`). When no requested
+   block remains `BlockFate::Asked(_)`, the cache skips that targeted GET
+   before it claims widened blocks or calls `PlacementPolicy::on_remote_read`
+   for them. For example, a raced `InFlight` target can settle or reach its
+   join threshold. The cache still permits standalone targetless policy GETs.
 
    In both modes, one round can cover multiple runs. A shared owner can
    request successive plans from the client before it returns the GETs for
@@ -211,27 +254,28 @@ PVLDB 16(11), 2023) establish five constraints:
    copies together. This mechanism is not yet built.
 
 6. **Callers declare intent, and the default policy does not guess.** Callers
-   attach a `ReadIntent` (`Latency`, `Throughput`, or `Warm`) through
-   `GetOptions::extensions`, `FileHandle::read`, or `RemoteFile` read methods.
-   Both `PlacementPolicy` and `ReadPolicy` receive `Option<ReadIntent>`.
-   `FetchRuns::default()` performs no inference and no speculative footer
-   racing.
+   pass crate-root `t4::ReadIntent` (`Latency`, `Throughput`, `Warm`, or
+   `Bypass`) to `RemoteFile::{read, read_ranges}` and
+   `FileHandle::{read, read_ranges}`. `<T4Caching as ObjectStore>::get_opts`
+   reads the intent from `GetOptions::extensions` across every 32 MiB stream
+   window. Both `PlacementPolicy` and `ReadPolicy` receive
+   `Option<ReadIntent>`. `FetchRuns::default()` performs no inference and no
+   speculative footer racing.
 
    It splits `None` and `ReadIntent::Latency` runs into GETs of at most 4 MiB
    (`FetchRuns::NORMAL_GET_MOST`) and sends each GET once. Bulk intents
-   (`ReadIntent::Throughput` and `ReadIntent::Warm`) split contiguous remote
-   runs into GETs of at most 32 MiB (`FetchRuns::BULK_GET_MOST`, 32 blocks).
-   This chunking lets bulk scans share the default 200 MB (`~191 MiB`)
-   `GetQueue` byte budget with concurrent `Latency` reads and sibling bulk
-   GETs. Bulk intents still disable initial footer racing and `RaceStragglers`
-   late racing.
+   (`ReadIntent::Throughput`, `ReadIntent::Warm`, and `ReadIntent::Bypass`)
+   split contiguous remote runs into GETs of at most 32 MiB
+   (`FetchRuns::BULK_GET_MOST`, 32 blocks). This chunking lets bulk scans share
+   the default 200 MB (`~191 MiB`) `GetQueue` byte budget with concurrent
+   `Latency` reads and sibling bulk GETs. Bulk intents disable initial footer
+   racing and `RaceStragglers` late racing.
 
-   Callers that want speculative footer racing opt in with
-   `FetchRuns::racing_footers(race)`, typically using
-   `FetchRuns::FOOTER_RACE` (2 requests). It races only `.parquet` and
-   `.vortex` paths for blocks in the last 2 MiB (`FetchRuns::FOOTER_BYTES`)
-   when intent is `None` or `ReadIntent::Latency`. Application-specific
-   heuristics belong in custom `ReadPolicy` implementations.
+   Callers that want speculative footer racing opt in on `CacheBuilder<T>` via
+   `with_footer_racing(true)` (internally
+   `FetchRuns::racing_footers(FetchRuns::FOOTER_RACE)` with 2 requests). It
+   races only `.parquet` and `.vortex` paths for blocks in the last 2 MiB
+   (`FetchRuns::FOOTER_BYTES`) when intent is `None` or `ReadIntent::Latency`.
 
 7. **`t4` has no built-in async runtime.** A read awaits its entire plan.
    Widening delays completion by the extra bytes, which the policy must weigh.
@@ -241,14 +285,16 @@ PVLDB 16(11), 2023) establish five constraints:
    Timer-driven features—late straggler racing and
    `CacheBuilder::with_in_flight_wait_timeout`—need a timer source. Callers
    supply a sleep closure via `CacheBuilder::with_sleep`, or use the virtual
-   timer from `CacheBuilder::with_simulation`. Without either
-   `with_sleep` or `with_simulation`, late races never fire and
-   `with_in_flight_wait_timeout` fails at build time. `with_simulation`
-   alone supplies the virtual timer for timeouts and explicit `with_read_policy`
-   late races and keeps `FetchRuns::default()` as the default read policy.
-   `with_sleep` overrides the simulation timer and selects
-   `RaceStragglers::default()`. If future work adds asynchronous background
-   widening, `t4` accepts a caller-supplied spawner and owns no executor.
+   timer from `CacheBuilder::with_simulation`. `with_straggler_quantile(Some(q))`
+   and `with_in_flight_wait_timeout` fail at build time without `with_sleep` or
+   `with_simulation`. `with_simulation` alone supplies the virtual timer for
+   timeouts and explicit `with_straggler_quantile(Some(q))` late races, and
+   leaves late racing off by default. `with_sleep` overrides the simulation
+   timer and defaults to `with_straggler_quantile(Some(0.9))`.
+   `with_straggler_quantile(None)` requires no timer, disables late races, and
+   keeps any configured timer for timeouts. If future work
+   adds asynchronous background widening, `t4` accepts a caller-supplied
+   spawner and owns no executor.
 
 8. **A slow GET can trigger one late race.** The delay in
    `PlannedGet::with_late_race(after)` starts at dispatch. The first poll
@@ -339,22 +385,26 @@ PVLDB 16(11), 2023) establish five constraints:
    `IoReport::start` and reports synchronous `read_pages` errors via
    `IoPhase::Failed` rather than `IoPhase::Cancelled`.
 
-10. **`with_sleep` selects the default straggler policy.** `CacheBuilder::build`
-    picks the default `ReadPolicy` before it installs the simulation timer.
-    Without `with_sleep`, the cache uses `FetchRuns::default()` and collects no
-    latency samples, even when `with_simulation` supplies a virtual timer.
-    With `with_sleep`, it uses `RaceStragglers::default()` over
-    `FetchRuns::default()`. An explicit `with_read_policy` takes precedence in
-    all cases.
+10. **`CacheBuilder<T>` exposes declarative straggler and footer-racing
+    controls.** `CacheBuilder::build` checks whether the caller supplied a
+    `with_sleep` timer, installs the simulation timer otherwise, and resolves
+    the read policy. Without `with_sleep`, late racing defaults to
+    `None` (`FetchRuns::default()`), even when `with_simulation` supplies a
+    virtual timer. With `with_sleep`, late racing defaults to `Some(0.9)`
+    (`RaceStragglers::at(0.9)`). `with_straggler_quantile(None)` requires no
+    timer, disables late racing, and keeps any configured timer for timeouts.
+    Workspace-internal tests can override the policy via `__internal`
+    `with_read_policy`, which cannot combine with an explicit quantile or
+    enabled footer racing.
 
     - Normal and `ReadIntent::Latency` reads split runs at 4 MiB and send each
-      GET once initially. `with_sleep` selects `RaceStragglers::default()`,
-      which races stragglers late at p90. An explicit
-      `with_read_policy(RaceStragglers::at(quantile))` races at its configured
-      quantile, even under `with_simulation`.
-    - `ReadIntent::Throughput` and `ReadIntent::Warm` reads split runs into
-      GETs of at most 32 MiB (`FetchRuns::BULK_GET_MOST`) with no racing.
-    - Footer racing stays opt-in (`FetchRuns::racing_footers`) so workloads
+      GET once initially. `with_straggler_quantile(Some(q))` (strictly between
+      `0.0` and `1.0`) requires `with_sleep` or `with_simulation` and races
+      stragglers late at quantile `q`.
+    - `ReadIntent::Throughput`, `ReadIntent::Warm`, and `ReadIntent::Bypass`
+      reads split planned runs into GETs of at most 32 MiB
+      (`FetchRuns::BULK_GET_MOST`) with no racing.
+    - Footer racing stays opt-in (`with_footer_racing(true)`) so workloads
       that already cache footers or read small files avoid duplicate GETs and
       extra request cost.
 
@@ -372,32 +422,29 @@ PVLDB 16(11), 2023) establish five constraints:
 
 11. **A byte-in-flight cap bounds concurrency, merges queued GETs, and
     freezes stalls.**
-    `CacheBuilder::with_network_rate(bytes_per_second, unloaded_get_time)`
-    sets the in-flight byte budget to their product
-    (`src/cache/network/get_queue/`). By default, `t4` assumes 50 Gbit/s
-    (`CacheBuilder::DEFAULT_NETWORK_RATE`) and 32 ms
-    (`CacheBuilder::DEFAULT_UNLOADED_GET_TIME`). That product sets a cap of
-    200,000,000 bytes (~191 MiB). Faster NICs should configure their actual
-    link rate.
+    `CacheBuilder::with_network_bytes_in_flight(u64)` sets the positive soft
+    in-flight GET byte cap (`src/cache/network/get_queue/`). It defaults to
+    200,000,000 bytes (200 MB, matching 50 Gbit/s for 32 ms). Faster NICs
+    require a higher byte budget.
 
-    `GetQueue` counts each racer's bytes against the cap from
-    `CacheBuilder::with_network_rate`. Requests beyond the cap wait in FIFO
+    `GetQueue` counts each primary and parallel racer's bytes against the cap
+    from `with_network_bytes_in_flight`. Requests beyond the cap wait in FIFO
     order and report queue delay in `IoPhase::Landed::waited`.
     `QueueState::has_room` admits an oversized GET whenever unfrozen in-flight
     bytes are zero, even if frozen GETs stay open. Late racers bypass the cap
     so queuing does not delay straggler recovery.
 
-    `CacheBuilder::with_waiting_gets_merged(up_to)` defaults to 4 MiB
-    (`CacheBuilder::DEFAULT_MERGED_UP_TO`). This limit equals
-    `FetchRuns::NORMAL_GET_MOST`. The queue can merge adjacent single-request
-    GETs for the same file version up to `min(up_to, cap)`. The queue keeps
-    GETs with a late race separate from GETs without one. Without
-    `with_sleep` or `with_simulation`, the queue treats every `late_race` as
-    `None`. `with_waiting_gets_merged(0)` disables merges.
+    Queued single-request GETs for adjacent bytes of the same file version
+    merge up to `min(4 MiB, cap)` by default. Workspace-internal `__internal`
+    `with_waiting_gets_merged(up_to)` overrides this limit, and `0` disables
+    merges. The queue keeps GETs with a late race separate from GETs without
+    one. Without `with_sleep` or `with_simulation`, the queue treats every
+    `late_race` as `None`.
 
-    The queue waits until the full span fits. The merged GET uses the
-    shortest late race delay, even if `RaceStragglers` changes its trigger
-    between plans. The waiter with the highest byte range sends the GET, while
+    The queue waits until the full span fits. For merged GETs,
+    `ReadPolicy::merged_late_race` lets `RaceStragglers` recompute the delay
+    for the merged byte span, while the default keeps the earliest member
+    delay. The waiter with the highest byte range sends the GET, while
     `JoinedParts` buffers up to 256 zero-copy `Bytes` slices per peer before it
     coalesces. `JoinedParts::hand_all()` defers handoff until the merged fetch
     completes (with active `late` suffix recovery), passes `BodyBounds`, and
@@ -406,7 +453,7 @@ PVLDB 16(11), 2023) establish five constraints:
     (`JoinedOutcome::Abandoned`). Joined peers therefore never receive
     unvalidated partial slices and instead re-enter the queue.
 
-    **Direct-read rebasing, `get_ranges` coalescing, and telemetry:**
+    **Direct-read rebasing, multi-range coalescing, and telemetry:**
     - **Direct `ReadOutput` rebasing near `u64::MAX`:** `RangeCollector::collect`
       (`src/cache/network/mod.rs`) rebases `ReadOutput` by
       `base = PageAlign::down(range.start)` and allocates
@@ -414,24 +461,34 @@ PVLDB 16(11), 2023) establish five constraints:
       bypass, and late reads near `u64::MAX` therefore preserve
       `ptr % 4096 == range.start % 4096` and never overflow `u64` page-end
       alignment.
-    - **`T4Caching::get_ranges` coalescing and copy-out:** `T4Caching::get_ranges`
-      passes `OBJECT_STORE_COALESCE_DEFAULT` (`1 MiB`) to `coalesce_ranges` for
-      both tagged and untagged objects. When `with_zero_copy_min_bytes` is
-      nonzero, `get_ranges` records each merged span that `coalesce_ranges`
-      requests. It copies any split sub-slice shorter than
-      `zero_copy_min_bytes` via `ReadOutput::copy_slice` into a compact 4 KiB
-      page-offset-aligned buffer. Split slices then release any 1 MiB pool
-      chunk, shared span, or large heap gap buffer. Uncoalesced single ranges
-      and exact-span duplicates avoid a second copy. If allocation fails,
-      `get_ranges` keeps the original slice.
+    - **Multi-range coalescing and copy-out:** `RemoteFile::read_ranges`,
+      `FileHandle::read_ranges`, and strong-ETag `T4Caching::get_ranges` use
+      engine-native `ReadSpans` batches and `O(touched blocks)` planning.
+      `ReadSpans` merges ranges whose 4 KiB page windows overlap or touch and
+      keeps exact outer caller byte boundaries. Untagged and weak-ETag
+      `T4Caching::get_ranges` (`UntaggedSpans`) coalesce gaps up to
+      `OBJECT_STORE_COALESCE_DEFAULT` (`1 MiB`) and route through
+      `Network::fetch_direct`. `T4Caching::get_range` without a cacheable strong
+      ETag (and `Ok(None)` fallbacks) also routes through
+      `Network::fetch_direct`. Untagged `get_opts` forwards directly to the
+      inner store without `GetQueue` or its telemetry, along with `get_opts`
+      `Ok(None)` and `Precondition` retries. `get_range` forwards directly only
+      on invalid ranges or `Precondition` retries. When
+      `with_zero_copy_min_bytes` is nonzero, `read_ranges` and `get_ranges` copy
+      split sub-slices shorter than `zero_copy_min_bytes` via
+      `ReadOutput::copy_slice` into compact 4 KiB page-offset-aligned buffers.
+      For cold-landed blocks larger than 64 KiB, sub-slices up to 64 KiB always
+      copy out when `zero_copy_min_bytes <= 64 KiB`. Uncoalesced single ranges
+      and exact-span duplicates avoid a second copy. If allocation fails, the
+      cache keeps the original slice.
     - **Remote network telemetry (`CacheStats`):** `GetQueue` maintains
-      lock-free atomic counters (`active_bytes`, `queued`, `remote_gets` per
-      started racer, and `remote_bytes` flushed once on `ReceivedBytes::drop`).
+      lock-free atomic counters (`remote_gets` per started racer, and
+      `remote_bytes` flushed once on `ReceivedBytes::drop`).
       `RemoteCache::stats()` and `T4Caching::stats()` expose them as
-      `network_bytes_in_flight`, `network_gets_waiting`, `remote_gets`, and
-      `remote_bytes_read`. `network_bytes_in_flight` excludes stalled permits
-      and late racers. `remote_gets` and `remote_bytes_read` include racers and
-      exclude direct uncached adapter forwards.
+      `remote_gets()` and `remote_bytes_read()`. Both counters include bypass
+      reads, racers, and untagged or uncacheable `get_range`/`get_ranges`
+      fetches routed through `Network::fetch_direct`. They exclude requests
+      that `T4Caching` forwards directly to the inner store.
 
     **Stall recovery (`CacheBuilder::with_in_flight_wait_timeout`):**
     - `GetQueue` tracks per-`ActiveGet` progress counters. `note_progress`
@@ -492,10 +549,24 @@ PVLDB 16(11), 2023) establish five constraints:
 
 ## The interfaces
 
-Shipped policy and plan interfaces (`src/cache/policy/mod.rs` and
+Crate-root `t4::ReadIntent` (`#[non_exhaustive]`) is stable public API.
+The `unstable-placement-policy` feature exposes `t4::policy`
+(`PlacementPolicy`, `Admit`, and related types). `ReadPolicy`,
+`LocatedRead`, `BlockSource`, `ReadPlan`, and `PlannedGet` are
+workspace-internal behind `__internal` (`src/cache/policy/mod.rs` and
 `src/cache/policy/read.rs`):
 
 ```rust
+// Public at crate root (`t4::ReadIntent`):
+#[non_exhaustive]
+pub enum ReadIntent {
+    Latency,
+    Throughput,
+    Warm,
+    Bypass,
+}
+
+// Public behind `unstable-placement-policy` (`t4::policy`):
 pub trait PlacementPolicy: Send + Sync {
     fn on_memory_hit(&self, chunk: ChunkId, read: &BlockRead<'_>);
     fn on_disk_hit(&self, chunk: ChunkId, read: &BlockRead<'_>) -> DiskHit;
@@ -523,8 +594,13 @@ pub enum Admit {
     Bypass,
 }
 
+// Workspace-internal (`__internal`):
 pub trait ReadPolicy: Send + Sync {
     fn plan(&self, read: &LocatedRead<'_>) -> ReadPlan;
+    fn merged_late_race(&self, merged_bytes: u64, earliest: Duration) -> Duration {
+        let _ = merged_bytes;
+        earliest
+    }
     fn on_io(&self, event: &IoEvent<'_>);
 }
 
@@ -553,12 +629,6 @@ pub struct PlannedGet {
     race: NonZeroU8,
     late: Option<Duration>,
 }
-
-pub enum ReadIntent {
-    Latency,
-    Throughput,
-    Warm,
-}
 ```
 
 `BlockRead` exposes `intent()`, `asked()` (`false` for blocks fetched by a
@@ -575,12 +645,13 @@ exposes `path()`, `file_size()`, `asked()`, `intent()`, `blocks()`,
 ## Later
 
 - **Connection-time-weighted admission cap:** `GetQueue` sizes its byte cap
-  from `link_rate * unloaded_block_time`. Large GETs (such as 4 MiB Parquet
-  requests) hold connections longer than 1 MiB GETs. A pure byte cap can
-  therefore under-fill the NIC and queue large GETs unnecessarily.
-- **Online network estimation:** `GetQueue` currently takes link rate and
-  unloaded GET latency from `CacheBuilder::with_network_rate` (defaulting to
-  50 Gbit/s and 32 ms). An adaptive estimator could learn both from `IoEvent`
+  from a fixed in-flight byte budget (`with_network_bytes_in_flight`, 200 MB
+  default). Large GETs (such as 4 MiB Parquet requests) hold connections longer
+  than 1 MiB GETs. A pure byte cap can therefore under-fill the NIC and queue
+  large GETs unnecessarily.
+- **Online network estimation:** `GetQueue` currently takes a static byte cap
+  from `CacheBuilder::with_network_bytes_in_flight` (200 MB default). An
+  adaptive estimator can learn link rate and unloaded latency from `IoEvent`
   observations (similar to BBR) without burst amplification during
   compute-bound gaps. Host ENA bandwidth-allowance counters
   (`bench/src/host_counters.rs`) can validate cap tuning.
@@ -599,15 +670,16 @@ exposes `path()`, `file_size()`, `asked()`, `intent()`, `blocks()`,
 
 | Path | Responsibility | Built |
 |---|---|---|
-| `src/cache/policy/mod.rs` | `PlacementPolicy` (`bypasses_cold_read`), `BlockRead`, `BlockWrite`, `Admit`, `TierSizes`, `FixedPlacementPolicy` | yes |
-| `src/cache/policy/read.rs` | `ReadPolicy`, `LocatedRead`, `ValidatedReadPlan`, `ReadPlan`, `PlannedGet`, `ReadIntent`, `IoEvent`, `FetchRuns` (`NORMAL_GET_MOST = 4 MiB`, `BULK_GET_MOST = 32 MiB`) | yes |
-| `src/cache/policy/stragglers.rs` | `RaceStragglers` adaptive quantile late-race policy | yes |
+| `src/cache/policy/mod.rs` | `PlacementPolicy` (`bypasses_cold_read`), `BlockRead`, `BlockWrite`, `Admit`, `TierSizes` (`unstable-placement-policy`), and internal `FixedPlacementPolicy` | yes |
+| `src/cache/policy/read.rs` | Public crate-root `ReadIntent` (`Latency`, `Throughput`, `Warm`, `Bypass`), plus internal `ReadPolicy`, `LocatedRead`, `ValidatedReadPlan`, `ReadPlan`, `PlannedGet`, `IoEvent`, `FetchRuns` (`NORMAL_GET_MOST = 4 MiB`, `BULK_GET_MOST = 32 MiB`) | yes |
+| `src/cache/policy/stragglers.rs` | Internal `RaceStragglers` adaptive quantile late-race policy | yes |
 | `src/cache/io_report.rs` | `IoReport` lifecycle reporting to `ReadPolicy::on_io` with unwind-safe `Drop` | yes |
 | `src/cache/network/mod.rs` | `Network`, `BodyBounds`, `RangeCollector::collect` (`u64::MAX` rebasing) | yes |
 | `src/cache/network/get.rs` | `BodyLanding`, `BodyBounds` validation, immediate racing (`first_answer`), late straggler racing (`late_answer`), active `late` fallback, and `Either::Right` duration reset | yes |
 | `src/cache/network/get_queue/` | `GetQueue` byte-in-flight cap, FIFO admission, adjacent GET merging with post-commit `JoinedParts` handoff, per-`ActiveGet` stall freezing, and `remote_gets`/`remote_bytes` counters | yes |
-| `src/cache/stats.rs` | `CacheStats` lock-free network telemetry (`network_bytes_in_flight`, `network_gets_waiting`, `remote_gets`, `remote_bytes_read`) | yes |
-| `src/cache/t4_caching/` | `CacheBuilder` (`with_bypass_below`, `with_simulation` policy default), `T4Caching` (`GetOptions::extensions` intent, `get_ranges` `zero_copy_min_bytes` split copy-out), `Cache::fetch_direct` bypass fallback, `FileHandle::read` intent, `RemoteCache`, read orchestration | yes |
+| `src/cache/stats.rs` | `CacheStats` lock-free network telemetry (`remote_gets`, `remote_bytes_read`) | yes |
+| `src/cache/t4_caching/` | `CacheBuilder` (`with_straggler_quantile`, `with_footer_racing`, `with_network_bytes_in_flight`, `with_bypass_below`), `T4Caching` (`GetOptions::extensions` intent, strong-ETag `get_ranges`, `Cache::fetch_direct`), `FileHandle::{read, read_ranges}`, `RemoteCache`, `RemoteFile::{read, read_ranges}` | yes |
+| `src/cache/cache_stores/mod.rs` | `CacheStore::start_read_ranges`, `StoreRound::drive`, `StoreRound::plan_gets`, and `StoreRound::wait_for_fetches` fetch-round coordination | yes |
 | `src/cache/storage/cache_store/` | `LocatedRead` construction, `TierWork` overlap, stale widened race-join GET skips, `Admit::Bypass` exact-range runs, `Admit::Discard` zero-copy pass-through, `retry` | yes |
 | `src/cache/storage/in_flight/mod.rs` | `InFlight`, `FetchClaim`, `BlockFetch::try_join` join-threshold guard, and `WaitBatch` timeout recovery | yes |
-| `src/cache/storage/index/` | Multi-chunk index entries for mirrored disk blocks | future |
+| `src/cache/storage/index/` | `ReadSpans` (`spans.rs`) and `ReadPlan::sparse` (`O(touched blocks)` planning). Multi-chunk index entries for mirrored disk blocks remain future work | partial |

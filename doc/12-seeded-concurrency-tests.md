@@ -22,7 +22,8 @@ primitives.
 ## Schedules and replay
 
 `src/io/test_schedule/mod.rs` defines the checked-in schedule corpus.
-`Cargo.lock` pins Shuttle to version `0.9.12`. Standard concurrent runs
+`Cargo.toml` and `Cargo.lock` pin the Shuttle version so checked-in seeds
+replay identically. Standard concurrent runs
 (`TestSchedule::check` and `TestSchedule::iterations`) use
 `PctScheduler::new_from_seed` at depth 3 (`PCT_DEPTH = 3`) with seeds
 `0x57bf0283` (derived from regression commit `57bf283`) and `0x0dc82a31`.
@@ -37,39 +38,57 @@ Iteration budgets per seed across `src/`:
 
 | Helper | Budget per seed | Scope |
 |---|---|---|
-| `TestSchedule::check` | 16 iterations | Default for concurrent integration, shared-mode, restart, and multi-block `DiskWriter` batching tests |
+| `TestSchedule::check` | Default count | Concurrent integration, shared-mode, restart, and multi-block `DiskWriter` batching tests |
 | `TestSchedule::check_with_default_seeds` | Configured count | Concurrent tests that preserve checked-in random regression seeds |
-| `TestSchedule::iterations(1, ...)` | 1 iteration | Large scripted shared-mode scenarios (`shared_scenario/tests/mod.rs`, `lifecycle.rs`) |
-| `TestSchedule::iterations(4, ...)` | 4 iterations | Shared-scenario oracle unit checks (`shared_scenario/oracle_tests/mod.rs`) |
-| `TestSchedule::iterations(16, ...)` | 16 iterations | Focused owner-shutdown and shared-mode regressions |
-| `TestSchedule::iterations(32, ...)` | 32 iterations | `InFlight` `WaitBatch` race checks |
-| `TestSchedule::iterations(64, ...)` | 64 iterations | `RemoteCache` and write-through integration concurrency tests |
-| `TestSchedule::iterations(128, ...)` | 128 iterations | `cache_store/fill.rs` and `cache_store/shuttle_tests.rs` concurrency checks |
-| `TestSchedule::iterations(200, ...)` | 200 iterations | `cache_store::write_through` unit races |
-| `TestSchedule::iterations(256, ...)` | 256 iterations | `shared/client/connection/tests.rs`, `cache_store/tests/reads.rs`, and `chunks/chunk_table.rs` race checks |
-| `TestSchedule::iterations(500, ...)` | 500 iterations | Focused `get_queue`, `cache_store`, `memory` / `caller_pins`, and `clock` race suites |
-| `TestSchedule::iterations(2_000, ...)` | 2,000 iterations | `known_files/shuttle_unit_tests.rs` high-budget interleavings |
-| `TestSchedule::dfs` | Exhaustive DFS | Small state-space exhaustive checks (`known_files/shuttle_unit_tests.rs`, `shared_scenario/remote.rs`) |
+| `TestSchedule::iterations(count, ...)` | Custom count | This helper scales from small budgets for large scripted shared-mode scenarios to high-budget schedules for focused unit races. |
+| `TestSchedule::dfs` | Exhaustive DFS | Small state-space exhaustive checks (`known_files`, `shared_scenario`) |
 | `TestSchedule::once` / `TestSchedule::once_panics` | 1 run | Non-concurrent, panic-catching, or single-threaded tests (PCT rejects repeated runs with no concurrency) |
 
-When a test fails, it prints the seed, iteration budget, and Shuttle's
-encoded schedule. `T4_SHUTTLE_SEED` (hex) replaces the default seeds with one
-seed, and `T4_SHUTTLE_BUDGET` scales `TestSchedule::run_seeded` runs (`check`,
-`iterations`, and `check_with_default_seeds`). `T4_SHUTTLE_CONCURRENT_ONLY=1`
-skips single-threaded `once`/`once_panics` and exhaustive `dfs` tests so
-extra-seed passes run only concurrent PCT and random schedules.
-`TestSchedule::run_seeded` corpus tests use fixed seeds, so the same command
+Each non-replay `TestSchedule::run_seeded` pass prints its scheduler seed and
+iteration count, and Shuttle prints the encoded schedule on failure. In
+`TestSchedule::run_seeded` (`check`, `iterations`, and
+`check_with_default_seeds`), hex `T4_SHUTTLE_SEED` sets an XOR mask for every
+default seed. Each non-replay pass runs the scheduler with
+`default_seed ^ mask`, so `T4_SHUTTLE_SEED` shifts every default seed and keeps
+the full seed list. `T4_SHUTTLE_BUDGET` multiplies the per-seed iteration count.
+
+`T4_SHUTTLE_CONCURRENT_ONLY=1` skips single-threaded `once`/`once_panics` and
+exhaustive `dfs` tests so masked-seed passes run only concurrent PCT and random
+schedules. When `T4_SHUTTLE_CONCURRENT_ONLY` is unset, `TestSchedule::once`
+uses `T4_SHUTTLE_SEED` directly as its single seed. Default
+`TestSchedule::run_seeded` corpus runs use fixed seeds, so the same command
 reproduces any corpus failure. `arbtest_shared_owner_fuzzed_session_replay`
 draws `arbtest` seeds unless `ARBTEST_SEED` pins the case.
 
-To replay an exact `TestSchedule::run_seeded` schedule on the target revision:
+Replay an exact `TestSchedule::run_seeded` schedule for a single-schedule test
+on the target revision:
 1. Join the printed schedule lines into one string.
-2. Run the test with `T4_SHUTTLE_REPLAY`:
+2. Run the single-schedule test with `T4_SHUTTLE_REPLAY`:
 
 ```sh
 T4_SHUTTLE_REPLAY='<encoded schedule>' cargo test --locked --features shuttle \
   --lib 'full::test::path' -- --exact --nocapture
 ```
+
+`T4_SHUTTLE_REPLAY` applies only to single-schedule tests because every
+`TestSchedule::run_seeded` call in the test process uses the same schedule. In
+a multi-scenario test, an earlier scenario rejects an incompatible schedule
+before the test reaches a later scenario. For example,
+`arbtest_general_shared_scenarios` runs two fixed scenarios before its loop of
+`arbtest` scenarios. That loop also mixes `T4_SHUTTLE_SEED` into each scenario
+seed. Multi-scenario tests such as `arbtest_general_shared_scenarios` reproduce
+failures with the `T4_SHUTTLE_SEED=<mask>` and `T4_SHUTTLE_BUDGET=<budget>`
+values from the log:
+
+```sh
+T4_SHUTTLE_SEED=<mask> T4_SHUTTLE_BUDGET=<budget> cargo test --locked \
+  --features shuttle --lib 'full::test::path' -- --exact --nocapture
+```
+
+To rerun a masked pass from CI logs, pass the logged `T4_SHUTTLE_SEED` XOR mask
+and `T4_SHUTTLE_BUDGET`. Do not pass a printed `shuttle: pct seed=...` or
+`shuttle: random seed=...` value to `T4_SHUTTLE_SEED`. Each printed value is a
+scheduler seed (`default_seed ^ mask`) that already includes the XOR mask.
 
 Replay uses the same 512 KiB task stack size as the corpus, while
 `TestSchedule::fuzzed` takes its input seed directly. Shared read tables use
@@ -115,9 +134,9 @@ run production code under Shuttle. Only the OS boundaries are substituted:
     durability. Targeted hooks (`fail_writes_to`, `fail_data_writes_to`, and
     `OpenFile::pausing_next_write`) let tests inject specific failures or
     write stalls.
-  - Full drive fault injection, torn writes, process crash and reboot
-    recovery, and virtual `SimClock` scheduling run in
-    `tests/simulation_dst.rs` under `--features simulation` (see
+  - Full drive fault injection, torn writes, crash and reboot recovery, and
+    virtual `SimClock` scheduling run in `tests/simulation_dst.rs`. Enable
+    `--features simulation,__verify` or `--features simulation,__fuzz` (see
     [doc/14](14-simulation-and-verification.md)).
 - **Controlled time (`io::time::Clock`):** Production clones share a
   monotonic clock, while Shuttle clones share manual time owned by the test.
@@ -147,11 +166,11 @@ in one process over the modeled transport and clock. Scripts cover four groups
 of operations:
 
 - **Reads and metadata:** Inline, concurrent, spawned, and canceled reads,
-  `ConditionalRead`, `List`, `KnownSize`, and
-  `Retain` / `ReadRetained` / `ReadListed`. `ReadListed` exercises invalid,
-  empty, inverted, and past-EOF `FileHandle::read` ranges from `listed_range`
-  (`0..0`, `u64::MAX..u64::MAX`, `start..start.saturating_sub(1)`, and past-EOF
-  ranges).
+  `ConditionalRead`, `List`, `KnownSize`, multi-range reads (`read_ranges` and
+  `get_ranges`), `ReadIntent::Bypass`, and `Retain` / `ReadRetained` /
+  `ReadListed`. `ReadListed` exercises invalid, empty, inverted, and past-EOF
+  `FileHandle::read` ranges from `listed_range` (`0..0`,
+  `u64::MAX..u64::MAX`, `start..start.saturating_sub(1)`, and past-EOF ranges).
 - **Writes and invalidation:** Remote and local writes,
   `Invalidate` / `InvalidateAll`, and `Forget` / `ForgetUnsynced`.
 - **Lifecycle and faults:** `Shutdown` / `CancelShutdown` (with
@@ -191,7 +210,7 @@ idle tick and advances virtual time by `1 s` (`TICK`) when virtual timers wait
 idle ticks so hangs surface as a Shuttle deadlock.
 
 `src/cache/t4_caching/shared_scenario/tests/` (`mod.rs`, `coherence.rs`,
-`lifecycle.rs`) defines 47 scripted and multi-scenario `arbtest` test functions
+`lifecycle.rs`) defines scripted and multi-scenario `arbtest` tests
 under the Shuttle corpus. Oracle and retirement suites live in `oracle_tests/` (`mod.rs`,
 `fetch_counts.rs`, `schedules.rs`, `snapshots.rs`) and
 `run/retirement_tests.rs`. The scenarios include regressions for past bugs:
@@ -203,7 +222,7 @@ under the Shuttle corpus. Oracle and retirement suites live in `oracle_tests/` (
 | `57bf283`, stopping owner hands claim to waiting client | Block fetched 3 times | ~1 in 220 |
 | `#56`, stale log beside files rewritten by another build | Logged chunk holds wrong bytes | First schedule |
 
-Because 32 corpus schedules (16 per seed) do not reliably hit the 1-in-220
+Because the default corpus budget does not reliably hit the 1-in-220
 window for `57bf283`, a focused regression test covers that race.
 
 ## Real-OS coverage retained
@@ -222,10 +241,10 @@ acknowledgements rather than wall-clock delays:
 | `io::io_worker::test::{basic_io_worker_test, one_worker_reads_and_writes_several_files}` | Smoke tests of real `io_uring` (Linux) and blocking drivers. Concurrent pool and drain tests run under Shuttle. |
 
 `src/cache/cache_stores/shared/protocol/region/tests.rs` also stays outside
-Shuttle. Its 19 tests (21 on Linux) are single-threaded checks of real `mmap`
-mappings, span allocation, volatile staging copies, and active-span
-exclusivity. They also verify rejection of shrinkable or unsealed memory.
-Pure frame-format and synchronous log tests also remain in the default suite.
+Shuttle. Its single-threaded tests check real `mmap` mappings, span
+allocation, volatile staging copies, and active-span exclusivity. They also
+verify rejection of shrinkable or unsealed memory. Pure frame-format and
+synchronous log tests also remain in the default suite.
 
 Shuttle models atomics as sequentially consistent and explores bounded PCT
 schedules. Loom checks weak-memory atomic orderings separately, and Miri checks
@@ -248,34 +267,38 @@ via `T4_SHUTTLE_REPLAY`.
 `.github/workflows/rust-ci.yml`, `flake.nix`, and `.github/workflows/fuzz.yml`
 cover the Shuttle build across these CI workflows:
 
-- **`shuttle` job (Linux and macOS):** Runs `nix build -L .#shuttle`
+- **`shuttle` job (Linux and macOS):** This job runs `nix build -L .#shuttle`
   independently of lint and proof jobs with a 25-minute step timeout.
   `.#shuttle` tests both default `--features shuttle` and standalone
   `--no-default-features --features shuttle --lib`. Both Linux and macOS run on
   `pull_request` and `push` to `main`, while `merge_group` runs Linux only.
 - **`windows` job (`pull_request`, `merge_group`, `push` to `main`, and
-  `workflow_dispatch`):** Runs as a `suite: [tests, shuttle]` matrix on pinned
-  stable Rust `1.100.1`. It runs standalone
-  `--no-default-features --features shuttle --lib` and default
-  `--features shuttle --tests` Clippy legs, plus
-  `cargo test --locked -p t4 --features shuttle --lib`.
+  `workflow_dispatch`):** This job runs a `suite: [tests, shuttle]` matrix on
+  the pinned stable toolchain in `.github/workflows/rust-ci.yml`. Its `tests`
+  suite runs Clippy on `shuttle` `--tests` targets with and without default
+  features. Its `shuttle` suite runs `shuttle` `--lib` unit tests with and
+  without default features.
 - **`workspace`, `ci` (Linux), and `macos` jobs:** `.#clippy` checks `--all-features`,
-  default, `--no-default-features`, `--no-default-features --features simulation`,
-  `--no-default-features --features shuttle`, and Linux
-  `--no-default-features --features io-uring`. `.#workspace` runs
-  `RUSTFLAGS="--cfg t4_simulated" cargo clippy --package t4-fuzz --all-targets -- -D warnings`.
+  default, `--no-default-features`, `simulation`,
+  `unstable-placement-policy,unstable-sim`, `shuttle`, and `object-store`. It
+  also checks `__verify` test targets, rustdoc (`RUSTDOCFLAGS="-D warnings"`),
+  and Linux `--no-default-features --features io-uring`. Linux `ci` also runs
+  Clippy for `x86_64-unknown-freebsd` and `x86_64-unknown-netbsd`. `.#workspace`
+  runs `RUSTFLAGS="--cfg t4_simulated" cargo clippy --package t4-fuzz --all-targets -- -D warnings`.
 - **`mq-deep-verify` job (`merge_group`, `workflow_dispatch`, and internal PRs
-  that change `fuzz/` or `.github/workflows/rust-ci.yml`):** Replays simulated
-  `shared_owner` and `shared_mode` fuzz corpora (`RUSTFLAGS="--cfg t4_simulated"`).
-  It also runs concurrent Shuttle tests with `T4_SHUTTLE_SEED=0x5eed130a`,
-  `T4_SHUTTLE_BUDGET=2`, and `T4_SHUTTLE_CONCURRENT_ONLY=1` under `--release`
-  with debug assertions and overflow checks.
-- **Nightly `shuttle-fresh-seeds` (`.github/workflows/fuzz.yml`):** Runs
-  `T4_SHUTTLE_BUDGET=8` on fresh seeds for 25 minutes under `--release` with
-  debug assertions and overflow checks. It sets `T4_SHUTTLE_CONCURRENT_ONLY=1`
-  after the first pass. The nightly workflow also runs 25-minute `shared_owner`
-  and `shared_mode` fuzz jobs plus `dst-and-chaos-sweep`. `shared_mode` uses a
-  75-minute job timeout, while the other five fuzz targets use 45 minutes.
+  that change `fuzz/` or `.github/workflows/rust-ci.yml`):** This job replays
+  simulated `shared_owner` and `shared_mode` fuzz corpora
+  (`RUSTFLAGS="--cfg t4_simulated"`). It also runs concurrent Shuttle tests with
+  a `T4_SHUTTLE_SEED` XOR mask, a raised `T4_SHUTTLE_BUDGET`, and
+  `T4_SHUTTLE_CONCURRENT_ONLY=1`. That pass compiles under `--release` with
+  debug assertions and overflow checks.
+- **Nightly `shuttle-fresh-seeds` (`.github/workflows/fuzz.yml`):** This job
+  runs a raised `T4_SHUTTLE_BUDGET` with random `T4_SHUTTLE_SEED` XOR masks for
+  25 minutes. It compiles under `--release` with debug assertions and overflow
+  checks. It sets `T4_SHUTTLE_CONCURRENT_ONLY=1` after the first pass. The
+  nightly workflow also runs 25-minute `shared_owner` and `shared_mode` fuzz
+  jobs plus `dst-and-chaos-sweep`. `shared_mode` uses a 75-minute job timeout,
+  while the other fuzz targets use 45 minutes.
 
 For the full verification and CI matrix (Verus, Loom, Miri, `t4::sim`,
 `t4-models`, `t4-ephyra`, and fuzzing), see

@@ -1,6 +1,8 @@
 # t4 fuzzing
 
-Six libFuzzer targets run nightly for 25 minutes in `.github/workflows/fuzz.yml`. `shared_mode` gets a 75-minute job timeout (versus 45 minutes for the other five targets) so `cargo fuzz cmin` finishes after build and fuzzing. The workflow restores, minimizes (`cargo fuzz cmin`), and saves each target's corpus across runs through `actions/cache/restore` and `actions/cache/save`. It also runs nightly release-with-debug-assertions DST/property/chaos sweeps (`dst-and-chaos-sweep`), seeded Shuttle tests on fresh seeds (`shuttle-fresh-seeds`), and ephyra tests on a fresh seed (`ephyra-fresh-seed`). See [ephyra/README.md](../ephyra/README.md) for ephyra details.
+The libFuzzer targets run nightly for 25 minutes in `.github/workflows/fuzz.yml`. `shared_mode` gets a 75-minute job timeout (versus 45 minutes for the other targets) so `cargo fuzz cmin` finishes after the build and fuzz run. The workflow restores, minimizes (`cargo fuzz cmin`), and saves each target's corpus across runs through `actions/cache/restore` and `actions/cache/save`. It also runs nightly release-with-debug-assertions DST/property/chaos sweeps (`dst-and-chaos-sweep`), seeded Shuttle tests on fresh seeds (`shuttle-fresh-seeds`), and ephyra tests on a fresh seed (`ephyra-fresh-seed`). See [ephyra/README.md](../ephyra/README.md) for ephyra details.
+
+`t4-fuzz` enables `t4`'s `__fuzz` and `shuttle` features (`__fuzz` implies `object-store`, `unstable-sim`, `__verify`, and `arbitrary`). On Unix, `t4::__fuzz` exports `FuzzedFrame`, `FuzzedLogBase`, `FuzzedLogRecords`, and (under `--cfg t4_simulated`) `FuzzedSession` and `SharedScenario`. In `cache_equivalence`, at-rest and kill-replay checks use `t4::__internal::CacheVerifier`, while `shared_mode` and `shared_owner` verify internal `ObjectCache` state directly.
 
 | Target | Scope | Extra flags |
 | --- | --- | --- |
@@ -13,7 +15,7 @@ Six libFuzzer targets run nightly for 25 minutes in `.github/workflows/fuzz.yml`
 
 ## `cache_equivalence`
 
-`cache_equivalence` runs random sequences of operations on `T4Caching` over an in-memory `object_store`. It shares its harness (`tests/support/equivalence/mod.rs`, with submodules `race_store.rs`, `races.rs`, `script.rs`, and `scripted_policies.rs`) and `t4-models::Scenario` generator with the PR-gated property suite in `tests/properties.rs`. Scenarios vary `max_log_bytes`, `max_tracked_paths`, `write_through_limit`, and `with_zero_copy_min_bytes` (`0`, `16 KiB`, `64 KiB`, `usize::MAX`). They also vary `with_waiting_gets_merged` (`4 MiB`, `0`, `128 KiB`, `1 MiB`) and `with_bypass_below` (`0`, `8 KiB`, `64 KiB` on `ClockPolicy`). Scenarios retain short slices until rest and cover weak or repeated content tags. Each scenario uses `3` active files by default, or `3..=5` when `max_tracked_paths` is `1..=3` (out of `FileName::COUNT = 8`).
+`cache_equivalence` runs random sequences of operations on `T4Caching` over an in-memory `object_store`. It shares its harness (`tests/support/equivalence/mod.rs`, with submodules `race_store.rs`, `races.rs`, `script.rs`, and `scripted_policies.rs`) and `t4-models::Scenario` generator with the PR-gated property suite in `tests/properties.rs`. Scenarios vary `max_log_bytes` (`__internal`), `max_tracked_paths`, `with_write_through(limit)`, and `with_zero_copy_min_bytes` (`0`, `16 KiB`, `64 KiB`, `usize::MAX`). They also vary `with_waiting_gets_merged` (`__internal`: `4 MiB`, `0`, `128 KiB`, `1 MiB`), `with_bypass_below` (`0`, `8 KiB`, `64 KiB` on `ClockPolicy`), and `ReadIntent` (including `ReadIntent::Bypass`). Scenarios retain short slices until rest and cover weak or repeated content tags. Each scenario uses `3` active files by default, or `3..=5` when `max_tracked_paths` is `1..=3` (out of `FileName::COUNT = 8`).
 
 Each scenario exercises:
 
@@ -27,10 +29,10 @@ Tiers hold 1, 2, 15, 16, or 17 blocks in memory and 1 to 6 blocks per disk cache
 The harness verifies these invariants:
 
 - Every response returns valid bytes (`doc/03-cache.md`, decision 11). That means the current version in the store, or an older version the cache may still serve after a direct store write.
-- After every operation and any in-flight I/O from a canceled read completes, the cache's index and tiers agree (`T4Caching::check_at_rest`, behind the `__fuzz` feature). Each index entry names a chunk holding its block, each occupied chunk has an index entry, and every other chunk is free.
+- After every operation and any in-flight I/O from a canceled read completes, the cache's index and tiers agree (`CacheVerifier::wait_until_at_rest`, behind `__verify`). Each index entry names a chunk holding its block, each occupied chunk has an index entry, and every other chunk is free.
 - The scripted placement policy can still pick every occupied chunk: the cache either frees each victim or returns it.
 - The cache never passes an out-of-range chunk index to the placement policy.
-- After every operation, a restart following an abrupt kill would serve valid bytes from disk (`T4Caching::check_what_a_kill_keeps`). The on-disk log replays without error, and every chunk it names holds the exact bytes of a version the store previously held. The harness checks this invariant at every step, not only on explicit kill operations.
+- After every operation, a restart after an abrupt kill serves valid bytes from disk (`CacheVerifier::check_what_a_kill_keeps`, behind `__fuzz`). The on-disk log replays without error, and every chunk it names holds the exact bytes of a version the store previously held. The harness checks this invariant at every step, not only on explicit kill operations.
 
 The kernel can reject a cache build due to temporary thread or `io_uring` ring exhaustion (`EAGAIN`, `ENOMEM`, `EMFILE`, `ENFILE`). In that case, the harness retries with backoff for roughly one second while the kernel reclaims resources from recently dropped caches. If the host disallows `io_uring` (`EPERM` or `ENOSYS`), `t4` uses the blocking thread pool and the target runs the scenario on it.
 
@@ -42,7 +44,7 @@ The kernel can reject a cache build due to temporary thread or `io_uring` ring e
 
 Each script step targets any process and exercises:
 
-- Reads of every shape run on the script thread, join concurrently to interleave, or spawn on separate threads to complete later. Some reads cancel after a few polls. Scripts also run `ConditionalRead`, `List`, `KnownSize`, and `Retain`/`ReadRetained`/`ReadListed`. `ReadListed` tests invalid, empty, inverted, and past-EOF `FileHandle::read` ranges from `listed_range` (`0..0`, `u64::MAX..u64::MAX`, `start..start.saturating_sub(1)`, and past-EOF ranges).
+- Reads of every shape run on the script thread, join concurrently to interleave, or spawn on separate threads to complete later. Some reads cancel after a few polls. Scripts also run `ConditionalRead`, `List`, `KnownSize`, multi-range reads (`read_ranges` and `get_ranges`), `ReadIntent::Bypass`, and `Retain`/`ReadRetained`/`ReadListed`. `ReadListed` tests invalid, empty, inverted, and past-EOF `FileHandle::read` ranges from `listed_range` (`0..0`, `u64::MAX..u64::MAX`, `start..start.saturating_sub(1)`, and past-EOF ranges).
 - Direct writes to the underlying store that bypass every cache.
 - Local writes, deletes, `Invalidate`/`InvalidateAll`, and `Forget`/`ForgetUnsynced` through a process.
 - Process lifecycle and fault events cover `Shutdown`/`CancelShutdown` (via `HostileExecutor`), `RebootHost`, and `DiskFault` (`Read`, `Write`, `Log`, `LowSpace`, `RestoreSpace`). They also drop, drop mid-read, kill, and rebuild processes on the same files. When an owner drops, its files pass to the next process that opens them. On a simulated kill, a process abandons unflushed persistence records while already-flushed log bytes remain on disk.
@@ -68,7 +70,7 @@ The harness verifies these invariants:
   - Another path shares the same content (for example via `copy` or `rename`), so `single_write_file` excludes that content.
   - Fetched blocks plus blocks held by canceled reads exceed the single-tier capacity (`disk_blocks.min(memory_blocks)` in disk-only mode, `memory_blocks` under `ClockPolicy`).
   - The number of paths exceeds the path table limit.
-- Once no read is in flight, a restart after a kill would serve only valid bytes (`check_what_a_kill_keeps`). Every chunk named in the owner's on-disk log holds its block's bytes.
+- Once no read is in flight, a restart after a kill serves only valid bytes (`owner.check_what_a_kill_keeps`). Every chunk named in the owner's on-disk log holds its block's bytes.
 - No thread remains blocked after all processes drop. Shuttle reports any deadlock.
 
 In production `t4`, disk-bound blocks stage in dedicated pages outside the memory tier until the next write batch (`doc/13-persistence.md`, decision 9). Background disk writes for canceled reads hold their chunks until completion.
@@ -112,7 +114,7 @@ The harness verifies these invariants:
 
 - The owner never panics and never hangs. After the script finishes, it either answers two probes in turn or closes the connection (unless the script ended mid-frame).
 - The well-behaved client reads the exact bytes of every file during and after the misbehaving client's session.
-- Once the misbehaving client terminates and activity drains, the owner holds no active session and retains none of the client's region. It still reads every file accurately and passes `T4Caching::check_at_rest`.
+- Once the misbehaving client terminates and activity drains, the owner holds no active session and retains none of the client's region. It still reads every file accurately and passes `owner_cache.yield_until_at_rest`.
 
 The shared-mode protocol trusts a client's committed bytes (`doc/11-shared-mode.md`, decision 8). Accordingly, the misbehaving client lands valid deterministic bytes for files shared with the well-behaved client, and only after the owner assigns a fetch. For a third file and non-existent paths, it lands arbitrary bytes anywhere. It stages shared-file bytes in fresh spans at the start of its region and directs corrupt spans and writes past the region's midpoint.
 
@@ -162,17 +164,21 @@ cargo fuzz run <target> fuzz/artifacts/<target>/<file>
 
 The second command prints the decoded input, and the third replays it. For `shared_owner` and `shared_mode`, prefix both commands with `RUSTFLAGS="--cfg t4_simulated"` so the input's seed replays the exact same Shuttle schedule.
 
-The nightly Shuttle job prints each seed before running the suite and repeats the failing seed in its error message. Replay a failure with the same seed and budget:
+The nightly Shuttle job prints each `T4_SHUTTLE_SEED` XOR mask before each pass and repeats both `T4_SHUTTLE_SEED` and `T4_SHUTTLE_BUDGET` on failure. Replay a failure with that logged XOR mask and the CI job's `T4_SHUTTLE_BUDGET` value (or a local budget multiplier):
 
 ```bash
-T4_SHUTTLE_SEED=<seed> T4_SHUTTLE_BUDGET=8 cargo test --locked --features shuttle --lib <test>
+T4_SHUTTLE_SEED=<mask> T4_SHUTTLE_BUDGET=<budget> cargo test --locked --features shuttle --lib <test>
 ```
 
-`T4_SHUTTLE_REPLAY` replays both the schedule and the derived chaos workload seed; pass the printed `T4_CHAOS_WORKLOAD_SEEDS=<seed>` to explore that workload across other schedules.
+Only non-replay `TestSchedule::run_seeded` passes (`check`, `iterations`, and `check_with_default_seeds`) print `shuttle: pct seed=...` or `shuttle: random seed=...` lines. Each printed value is the masked scheduler seed (`default_seed ^ mask`), not the `T4_SHUTTLE_SEED` XOR mask. `TestSchedule::once`, `TestSchedule::once_panics`, `TestSchedule::dfs`, and `TestSchedule::fuzzed` do not print those lines.
+
+`T4_SHUTTLE_REPLAY` applies only to single-schedule `TestSchedule::run_seeded` tests. For chaos tests, it replays both the schedule and the chaos workload seed. Pass `T4_CHAOS_WORKLOAD_SEEDS=<seed>` from the log to explore that workload across other schedules. Run a single-schedule replay with `-- --exact`:
 
 ```sh
-T4_SHUTTLE_REPLAY=<schedule> cargo test --locked --features shuttle --lib <test>
+T4_SHUTTLE_REPLAY='<schedule>' cargo test --locked --features shuttle --lib <test> -- --exact
 ```
+
+Every `TestSchedule::run_seeded` call in the test process uses the same `T4_SHUTTLE_REPLAY` schedule. Multi-scenario tests such as `arbtest_general_shared_scenarios` call `TestSchedule::run_seeded` more than once, so an earlier scenario rejects an incompatible schedule. Those tests reproduce failures with the `T4_SHUTTLE_SEED=<mask>` and `T4_SHUTTLE_BUDGET=<budget>` command above.
 
 ## What these targets leave to others
 
