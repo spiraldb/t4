@@ -994,6 +994,14 @@ impl CacheRole {
         ret.unconfirmed()
     }
 
+    #[cfg(all(test, feature = "shuttle", feature = "object-store"))]
+    pub(in crate::cache) fn retirement_capacity(&self) -> usize {
+        self.retirements
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .capacity
+    }
+
     #[cfg(all(any(test, t4_simulated), feature = "shuttle", feature = "object-store"))]
     pub(in crate::cache) fn client_closed(&self) -> bool {
         self.is_closed() && self.local_store().is_none()
@@ -1033,6 +1041,54 @@ mod retirement_unit_tests {
     use super::*;
     use crate::cache::storage::PathRetirement;
     use crate::io::test_schedule::TestSchedule;
+
+    #[cfg(feature = "object-store")]
+    #[test]
+    fn shared_client_scales_retirements_and_metadata_with_both_tiers() {
+        use object_store::memory::InMemory;
+
+        use crate::T4Caching;
+        use crate::cache::BLOCK_SIZE_U64;
+        #[cfg(feature = "shuttle")]
+        use crate::io::file_system::FileSystem;
+
+        TestSchedule::check(|| {
+            let dir = tempfile::tempdir().unwrap();
+            #[cfg(feature = "shuttle")]
+            let files = FileSystem::default();
+            #[cfg(feature = "shuttle")]
+            let transport = TestTransport::default();
+            let build = || {
+                let builder = T4Caching::builder(Arc::new(InMemory::new()))
+                    .with_memory_capacity(2 * BLOCK_SIZE_U64)
+                    .with_disk_file(dir.path().join("cache"), 16_384 * BLOCK_SIZE_U64)
+                    .with_direct_io(false)
+                    .with_multiprocess_sharing();
+                #[cfg(feature = "shuttle")]
+                let builder = builder
+                    .with_test_file_system(files.clone())
+                    .with_test_transport(transport.clone());
+                builder.build().unwrap()
+            };
+            let _owner = build();
+            let client = build();
+            assert_eq!(client.stats().mode(), crate::CacheMode::SharedClient);
+            let expected = 4 * (16_384 + 2);
+            assert_eq!(client.stats().metadata_capacity(), expected);
+            let store = client.cache_store();
+            let mut pending = store.shared_role().unwrap().retirements.lock().unwrap();
+            assert_eq!(pending.capacity, expected);
+            for path in 0..expected {
+                pending
+                    .record_path(&path.to_le_bytes(), PathRetirement::All)
+                    .unwrap();
+            }
+            assert_eq!(pending.paths.len(), expected);
+            assert!(pending.overflowed_at_gen.is_none());
+            pending.record_path(b"extra", PathRetirement::All).unwrap();
+            assert!(pending.overflowed_at_gen.is_some());
+        });
+    }
 
     #[test]
     fn failed_eager_flush_prevents_later_eager_flush_from_skipping_unsent_generation() {

@@ -197,6 +197,7 @@ impl<T> CacheBuilder<T> {
     pub const OWNER_WAIT: Duration = Duration::from_secs(10);
 
     /// The cache uses whole 1 MiB blocks. A positive capacity must hold at least one block.
+    /// The memory tier holds at most `2^32 - 1` blocks.
     /// The default of zero disables the memory tier and requires a disk file.
     pub fn with_memory_capacity(mut self, bytes: u64) -> Self {
         self.memory_capacity = bytes;
@@ -313,9 +314,8 @@ impl<T> CacheBuilder<T> {
     /// When unset, each capacity defaults to `max(65_536, 4 * total_chunks)`
     /// ([`Self::DEFAULT_MIN_TRACKED_PATHS`]), where `total_chunks` sums this builder's memory
     /// capacity and disk files.
-    /// Local caches and shared owners apply this default to the path index when they open tiers.
-    /// With `object-store`, [`Self::build`] also computes this default upfront for `T4Caching`
-    /// metadata across local caches, shared owners, and shared clients.
+    /// [`Self::build`] applies the same limit to the path index and to path retirements
+    /// that await confirmation on a shared client.
     pub fn with_max_tracked_paths(mut self, max_paths: usize) -> Self {
         self.max_tracked_paths = Some(max_paths);
         self
@@ -558,12 +558,9 @@ impl<T> CacheBuilder<T> {
         let bytes_in_flight = NonZeroU64::new(u64::try_from(bytes).unwrap_or(u64::MAX)).ok_or(
             crate::Error::InvalidArgument("the network's bytes in flight must be > 0"),
         )?;
-        #[cfg(feature = "object-store")]
-        let known_files_capacity = {
-            let disk_chunks = CacheFiles::disk_chunks(&self.disk_files)?;
-            max_tracked_paths
-                .unwrap_or_else(|| ObjectCache::default_tracked_paths(memory_chunks, disk_chunks))
-        };
+        let disk_chunks = CacheFiles::disk_chunks(&self.disk_files)?;
+        let tracked_paths_capacity = max_tracked_paths
+            .unwrap_or_else(|| ObjectCache::default_tracked_paths(memory_chunks, disk_chunks));
         let clock = self.clock.unwrap_or_default();
         let mut tiers = TierSettings::new(
             self.file_system,
@@ -572,7 +569,7 @@ impl<T> CacheBuilder<T> {
             self.disk_files,
             self.log_file,
             max_log_bytes,
-            max_tracked_paths,
+            tracked_paths_capacity,
             queue_depth,
             self.direct_io,
             self.placement,
@@ -614,7 +611,7 @@ impl<T> CacheBuilder<T> {
                 reads,
             },
             #[cfg(feature = "object-store")]
-            known_files_capacity,
+            known_files_capacity: tracked_paths_capacity,
             #[cfg(feature = "object-store")]
             zero_copy_min_bytes: self.zero_copy_min_bytes,
             #[cfg(feature = "object-store")]
@@ -631,7 +628,9 @@ impl<T> CacheBuilder<T> {
             bytes if bytes < BLOCK_SIZE_U64 => Err(crate::Error::InvalidArgument(
                 "a positive memory capacity must be at least 1 MiB",
             )),
-            bytes => Ok(u32::try_from(bytes / BLOCK_SIZE_U64).unwrap_or(u32::MAX)),
+            bytes => u32::try_from(bytes / BLOCK_SIZE_U64).map_err(|_| {
+                crate::Error::InvalidArgument("a memory tier holds at most 2^32 - 1 chunks")
+            }),
         }
     }
 }
@@ -1091,6 +1090,163 @@ mod test_support {
         fn wake_by_ref(self: &std::sync::Arc<Self>) {
             self.0.fetch_add(1, Ordering::AcqRel);
         }
+    }
+}
+
+#[cfg(test)]
+mod builder_tests {
+    use super::*;
+    use crate::io::test_schedule::TestSchedule;
+
+    fn builder() -> CacheBuilder<Cache> {
+        CacheBuilder::new("Cache", |resources| resources.cache)
+    }
+
+    #[test]
+    fn default_path_limit_counts_whole_chunks_across_both_tiers() {
+        TestSchedule::once(|| {
+            arbtest::arbtest(|u| {
+                let small = u.int_in_range(1..=16_383u32)?;
+                let tail = u.int_in_range(0..=BLOCK_SIZE_U64 - 1)?;
+                // Check the counts before build allocates a pool or opens a file.
+                for (memory, disk) in [
+                    (0, small),
+                    (small, 0),
+                    (small, 16_384 - small),
+                    (small, 16_385 - small),
+                    (u.arbitrary()?, u.int_in_range(1..=u32::MAX)?),
+                    (u32::MAX, u32::MAX),
+                ] {
+                    let mut cache = builder();
+                    if memory != 0 {
+                        cache =
+                            cache.with_memory_capacity(u64::from(memory) * BLOCK_SIZE_U64 + tail);
+                    }
+                    if disk != 0 {
+                        cache =
+                            cache.with_disk_file("disk", u64::from(disk) * BLOCK_SIZE_U64 + tail);
+                    }
+                    let memory_chunks = cache.memory_chunks().unwrap();
+                    let disk_chunks = CacheFiles::disk_chunks(&cache.disk_files).unwrap();
+                    assert_eq!(memory_chunks, memory);
+                    assert_eq!(disk_chunks, disk as usize);
+                    let paths = 4 * (u64::from(memory) + u64::from(disk));
+                    assert_eq!(
+                        ObjectCache::default_tracked_paths(memory_chunks, disk_chunks).get(),
+                        usize::try_from(paths.max(65_536)).unwrap_or(usize::MAX)
+                    );
+                }
+                Ok(())
+            })
+            .budget_ms(50)
+            .run();
+        });
+    }
+
+    #[test]
+    fn tier_limits_reject_invalid_sizes_before_open() {
+        TestSchedule::once(|| {
+            arbtest::arbtest(|u| {
+                let block = BLOCK_SIZE_U64;
+                let overflow = (u64::from(u32::MAX) + 1) * block;
+                let short = u.int_in_range(1..=block - 1)?;
+                for bytes in [0, short, overflow, u64::MAX] {
+                    assert!(
+                        builder()
+                            .with_memory_capacity(bytes)
+                            .memory_chunks()
+                            .is_err()
+                    );
+                    let cache = builder().with_disk_file("disk", bytes);
+                    assert!(CacheFiles::disk_chunks(&cache.disk_files).is_err());
+                }
+
+                let chunks = u.int_in_range(1..=u32::MAX / 2)?;
+                let bytes = u64::from(chunks) * block;
+                let disks = |second| {
+                    let cache = builder()
+                        .with_disk_file("first", bytes)
+                        .with_disk_file("second", second);
+                    CacheFiles::disk_chunks(&cache.disk_files)
+                };
+                assert_eq!(disks(bytes + short).unwrap(), 2 * chunks as usize);
+                assert!(disks(bytes + block).is_err());
+                Ok(())
+            })
+            .budget_ms(50)
+            .run();
+        });
+    }
+
+    #[test]
+    fn memory_capacity_counts_whole_blocks_without_truncation() {
+        TestSchedule::once(|| {
+            let overflow = (u64::from(u32::MAX) + 1) * BLOCK_SIZE_U64;
+            let largest = builder().with_memory_capacity(overflow - 1);
+            assert_eq!(largest.memory_chunks().unwrap(), u32::MAX);
+            for bytes in [overflow, u64::MAX] {
+                assert!(matches!(
+                    builder().with_memory_capacity(bytes).build(),
+                    Err(crate::Error::InvalidArgument(
+                        "a memory tier holds at most 2^32 - 1 chunks"
+                    ))
+                ));
+            }
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn invalid_disk_capacities_fail_even_with_a_shared_owner() {
+        TestSchedule::check(|| {
+            let dir = tempfile::tempdir().unwrap();
+            let first = dir.path().join("first");
+            let second = dir.path().join("second");
+            #[cfg(feature = "shuttle")]
+            let files = FileSystem::default();
+            #[cfg(feature = "shuttle")]
+            let transport = TestTransport::default();
+            let disks = |a, b| {
+                let cache = builder()
+                    .with_disk_file(&first, a)
+                    .with_disk_file(&second, b)
+                    .with_direct_io(false);
+                #[cfg(feature = "shuttle")]
+                let cache = cache
+                    .with_test_file_system(files.clone())
+                    .with_test_transport(transport.clone());
+                cache
+            };
+
+            let block = BLOCK_SIZE_U64;
+            let half = (1_u64 << 31) * block;
+            for shared in [false, true] {
+                let _owner = shared.then(|| {
+                    disks(block, block)
+                        .with_multiprocess_sharing()
+                        .build()
+                        .unwrap()
+                });
+                for (a, b) in [
+                    (0, 0),
+                    (block - 1, block - 1),
+                    (block, 2 * block),
+                    (half, half),
+                    (u64::MAX, u64::MAX),
+                ] {
+                    let cache = disks(a, b).with_max_tracked_paths(1);
+                    let cache = if shared {
+                        cache.with_multiprocess_sharing()
+                    } else {
+                        cache
+                    };
+                    assert!(matches!(
+                        cache.build(),
+                        Err(crate::Error::InvalidArgument(_))
+                    ));
+                }
+            }
+        });
     }
 }
 
