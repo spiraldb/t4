@@ -143,6 +143,7 @@ fn disk_and_log_configuration() {
     let result = RemoteCache::builder(Arc::new(Source))
         .with_memory_capacity(0)
         .with_disk_file(directory.path().join("data"), 2 * BLOCK)
+        .with_disk_queue_depth(64)
         .with_log_file(directory.path().join("log"))
         .with_direct_io(false)
         .build();
