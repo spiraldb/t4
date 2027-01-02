@@ -14,7 +14,7 @@ fn the_default_policy_streams_blocks_through_both_tiers() {
         let disk =
             CacheFiles::open(&FileSystem::default(), &files, log, queue_depth, true).unwrap();
         let (memory, disk_chunks) = (NonZeroU32::new(2).unwrap(), NonZeroU32::new(3).unwrap());
-        let policy = Arc::new(ClockPolicy::new(memory, disk_chunks));
+        let policy = Arc::new(ClockPolicy::new(memory.get(), disk_chunks));
         let cache = ObjectCache::new(memory, disk, policy).unwrap();
         let size = 10 * MIB;
         let data = file_bytes(size);

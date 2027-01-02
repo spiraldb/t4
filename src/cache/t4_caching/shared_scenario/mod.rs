@@ -71,6 +71,8 @@ pub struct SharedSettings {
     processes: usize,
     max_tracked_paths: Option<usize>,
     memory_blocks: u64,
+    /// With fixed disk placement, each bit disables memory for one process.
+    disk_only_slots: u8,
     zero_copy_min_bytes: usize,
     disk_blocks: u64,
     /// The GETs' bytes in flight, so that more wait in the queue.
@@ -353,6 +355,7 @@ impl SharedSettings {
             processes: processes.clamp(1, 4),
             max_tracked_paths: None,
             memory_blocks: 1,
+            disk_only_slots: 0,
             zero_copy_min_bytes: 0,
             disk_blocks: 1,
             network_blocks: 1,
@@ -377,7 +380,7 @@ impl SharedSettings {
     }
 
     pub fn with_tiers(mut self, memory_blocks: u64, disk_blocks: u64) -> Self {
-        self.memory_blocks = memory_blocks.max(1);
+        self.memory_blocks = memory_blocks;
         self.disk_blocks = disk_blocks.max(1);
         self
     }
@@ -475,13 +478,24 @@ impl SharedSettings {
             .min(limit / crate::cache::BLOCK_SIZE_U64)
     }
 
-    /// Blocks the placement policy keeps in one tier: fetched no more than that, none was evicted
-    /// or found no room. A block bound for disk waits in memory till written, and goes uncached
-    /// if memory has no free chunk (`doc/13-persistence.md`, decision 9).
+    fn memory_blocks(&self, slot: usize) -> u64 {
+        if self.on_disk && self.disk_only_slots & (1 << slot) != 0 {
+            0
+        } else {
+            self.memory_blocks
+        }
+    }
+
+    fn admits_only_to_disk(&self) -> bool {
+        self.on_disk || self.memory_blocks == 0
+    }
+
+    /// Disk fills use separate pages. Only the destination tier limits the resident set.
     fn tier_blocks(&self) -> u64 {
-        match self.on_disk {
-            true => self.disk_blocks.min(self.memory_blocks),
-            false => self.memory_blocks,
+        if self.admits_only_to_disk() {
+            self.disk_blocks
+        } else {
+            self.memory_blocks
         }
     }
 }

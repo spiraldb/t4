@@ -358,7 +358,7 @@ impl ScriptedPolicy {
 
     fn chunk_count(&self, tier: Tier) -> u32 {
         match tier {
-            Tier::Memory => self.sizes.memory_chunks().get(),
+            Tier::Memory => self.sizes.memory_chunks(),
             Tier::Disk => self.sizes.disk_chunks().map_or(0, |n| n.get()),
         }
     }
@@ -432,6 +432,7 @@ impl PlacementPolicy for ScriptedPolicy {
     }
 
     fn pick_memory_victims(&self, count: usize) -> Vec<MemoryVictim> {
+        assert_ne!(self.sizes.memory_chunks(), 0);
         self.pick(Tier::Memory, count)
             .into_iter()
             .map(|chunk| {

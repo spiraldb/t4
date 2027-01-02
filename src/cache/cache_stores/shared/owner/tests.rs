@@ -164,11 +164,10 @@ mod acceptor_and_session_tests {
     use crate::io::time::Clock;
 
     fn test_cache() -> Arc<ObjectCache> {
-        let policy: Arc<dyn PlacementPolicy> =
-            Arc::new(ClockPolicy::new(NonZeroU32::MIN, NonZeroU32::MIN));
+        let policy: Arc<dyn PlacementPolicy> = Arc::new(ClockPolicy::new(1, NonZeroU32::MIN));
         Arc::new(
             ObjectCache::open(
-                NonZeroU32::MIN,
+                1,
                 None,
                 policy,
                 None,
@@ -784,7 +783,6 @@ mod acceptor_and_session_tests {
 
 #[test]
 fn a_session_can_drop_the_owner_while_a_sibling_needs_its_policy_lock() {
-    use std::num::NonZeroU32;
     #[cfg(not(feature = "shuttle"))]
     use std::sync::Barrier;
 
@@ -857,7 +855,7 @@ fn a_session_can_drop_the_owner_while_a_sibling_needs_its_policy_lock() {
         });
         let cache = Arc::new(
             ObjectCache::open(
-                NonZeroU32::MIN,
+                1,
                 None,
                 Arc::clone(&policy) as Arc<dyn PlacementPolicy>,
                 None,
@@ -922,16 +920,13 @@ fn a_session_can_drop_the_owner_while_a_sibling_needs_its_policy_lock() {
 }
 
 pub(super) fn cache_with_two_paths() -> ObjectCache {
-    use std::num::NonZeroU32;
-
     use crate::cache::policy::ClockPolicy;
     use crate::cache::policy::PlacementPolicy;
     use crate::cache::storage::ObjectCache;
 
-    let policy: Arc<dyn PlacementPolicy> =
-        Arc::new(ClockPolicy::new(NonZeroU32::new(2).unwrap(), None));
+    let policy: Arc<dyn PlacementPolicy> = Arc::new(ClockPolicy::new(2, None));
     let cache = ObjectCache::open(
-        NonZeroU32::new(2).unwrap(),
+        2,
         None,
         policy,
         None,

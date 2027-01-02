@@ -276,7 +276,7 @@ fn retire_racing_old_read_keeps_index_consistent() {
     explore(|| {
         // A refill of v1 must reuse the same memory chunk that retirement saw.
         let memory = NonZeroU32::MIN;
-        let policy = Arc::new(ClockPolicy::new(memory, None));
+        let policy = Arc::new(ClockPolicy::new(memory.get(), None));
         let cache = Arc::new(ObjectCache::new(memory, None, policy).unwrap());
         let old = resolve(&cache, b"a");
         read(&cache, &old, true);
@@ -628,7 +628,7 @@ fn a_full_queue_returns_only_the_unqueued_victim_to_clock() {
     TestSchedule::check(|| {
         let (disk, pause) = paused_disk(1, 3);
         let chunks = NonZeroU32::new(3).unwrap();
-        let policy = Arc::new(ClockPolicy::new(chunks, chunks));
+        let policy = Arc::new(ClockPolicy::new(chunks.get(), chunks));
         let cache = ObjectCache::new(chunks, disk, Arc::<ClockPolicy>::clone(&policy)).unwrap();
         for path in [b"a", b"b", b"c"] {
             read(&cache, &resolve(&cache, path), true);
@@ -1107,7 +1107,7 @@ fn concurrent_memory_fills_fall_back_to_disk_without_dropping_blocks() {
         let disk =
             CacheFiles::in_memory(NonZeroU32::new(4).unwrap(), NonZeroU32::new(2).unwrap(), 4)
                 .unwrap();
-        let policy = Arc::new(ClockPolicy::new(memory_chunks, disk_chunks));
+        let policy = Arc::new(ClockPolicy::new(memory_chunks.get(), disk_chunks));
         let cache = Arc::new(ObjectCache::new(memory_chunks, disk, policy).unwrap());
 
         let files = [b"a", b"b", b"c", b"d", b"e", b"f"].map(|path| resolve(&cache, path));
@@ -1128,10 +1128,7 @@ fn concurrent_memory_fills_fall_back_to_disk_without_dropping_blocks() {
 fn concurrent_same_block_fills_racing_memory_eviction_cache_once() {
     explore(|| {
         let (disk, pause) = paused_disk(4, 4);
-        let policy = Arc::new(ClockPolicy::new(
-            NonZeroU32::MIN,
-            NonZeroU32::new(4).unwrap(),
-        ));
+        let policy = Arc::new(ClockPolicy::new(1, NonZeroU32::new(4).unwrap()));
         let cache = Arc::new(ObjectCache::new(NonZeroU32::MIN, disk, policy).unwrap());
 
         let (a, b) = (resolve(&cache, b"a"), resolve(&cache, b"b"));
@@ -1192,10 +1189,7 @@ fn concurrent_same_block_fills_racing_memory_eviction_cache_once() {
 fn a_cancelled_disk_fallback_fill_leaves_no_leak() {
     explore(|| {
         let (disk, pause) = paused_disk(16, 32);
-        let policy = Arc::new(ClockPolicy::new(
-            NonZeroU32::MIN,
-            NonZeroU32::new(32).unwrap(),
-        ));
+        let policy = Arc::new(ClockPolicy::new(1, NonZeroU32::new(32).unwrap()));
         let cache = ObjectCache::new(NonZeroU32::MIN, disk, policy).unwrap();
 
         let paths: Vec<String> = (0..19_u8).map(|index| format!("f-{index}")).collect();
@@ -1256,10 +1250,7 @@ fn a_cancelled_disk_fallback_fill_leaves_no_leak() {
 fn memory_fallback_to_disk_serves_reads_while_queued_and_caches_once() {
     explore(|| {
         let (disk, pause) = paused_disk(4, 4);
-        let policy = Arc::new(ClockPolicy::new(
-            NonZeroU32::MIN,
-            NonZeroU32::new(4).unwrap(),
-        ));
+        let policy = Arc::new(ClockPolicy::new(1, NonZeroU32::new(4).unwrap()));
         let cache = ObjectCache::new(NonZeroU32::MIN, disk, policy).unwrap();
         let (a, b) = (resolve(&cache, b"a"), resolve(&cache, b"b"));
         read(&cache, &a, true);

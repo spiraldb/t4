@@ -304,12 +304,19 @@ impl<'a> Arbitrary<'a> for RemoteScenario {
         // The high bits select the shared mode and the CLOCK bypass threshold. A shared owner
         // runs either policy.
         let memory = u.arbitrary::<u8>()?;
-        let memory_blocks = 1 + u64::from(memory % 2);
         let zero_copy_min_bytes = TierConfig::ZERO_COPY_THRESHOLDS[usize::from((memory >> 1) % 8)];
-        let disk_blocks = if u.arbitrary()? {
+        // Keep the disk flag in bit zero. The high bit selects disk-only caches
+        // without a change to the operation stream.
+        let disk = u.arbitrary::<u8>()?;
+        let disk_blocks = if disk & 1 != 0 {
             Some(u.int_in_range(2u64..=4)?)
         } else {
             None
+        };
+        let memory_blocks = if cfg!(unix) && disk_blocks.is_some() && disk & 0x80 != 0 {
+            0
+        } else {
+            1 + u64::from(memory % 2)
         };
         let policy = if u.arbitrary()? {
             RemotePolicyMode::Clock
@@ -903,8 +910,10 @@ impl RemoteHarness {
         if let RemotePolicyMode::SpilloverScripted { script, spill } = &scenario.policy {
             let script = script.clone();
             let spill = *spill;
+            let memory_blocks = scenario.memory_blocks;
             let pickable = Arc::clone(pickable);
             builder = builder.with_placement_policy(move |sizes| {
+                assert_eq!(u64::from(sizes.memory_chunks()), memory_blocks);
                 ScriptedPolicy::new(sizes, script, pickable, spill)
             });
         }
@@ -1212,6 +1221,7 @@ impl RemoteHarness {
                         let (file, content) = &actors[request.actor].files[request.handle];
                         let range = &request.range;
                         if let Some(bytes) = file.try_read_memory(range.clone()) {
+                            assert_ne!(scenario.memory_blocks, 0);
                             assert!(file.object_version().is_cached());
                             let expected =
                                 ByteRange::Bounded(range.clone()).resolve(content.size());
@@ -1519,6 +1529,12 @@ impl RemoteHarness {
                 Self::verify_known_sizes(&actors, &source).await;
                 #[cfg(feature = "__fuzz")]
                 held.check_actors(&actors);
+                if scenario.memory_blocks == 0 {
+                    let stats = actors[0].cache.stats();
+                    assert_eq!(stats.memory_capacity_bytes(), 0);
+                    assert_eq!(stats.memory_used_bytes(), 0);
+                    assert_eq!(stats.memory_pinned_bytes(), 0);
+                }
                 for actor in &actors {
                     actor.check_counters(scripted);
                 }
@@ -1577,6 +1593,52 @@ fn remote_cache_matches_reference_model() {
     .size_max(1024)
     .run();
     assert!(completed > 0, "expected at least one completed scenario");
+}
+
+#[cfg(unix)]
+#[test]
+fn remote_cache_disk_only_seeds() {
+    let mut saw_in_process = false;
+    let mut saw_takeover = false;
+    for seed in [
+        0x0000_0078_0000_0200u64,
+        0x0000_0059_0000_0200u64,
+        0x0000_0105_0000_0200u64,
+        0x0000_0189_0000_0200u64,
+        0x0000_00d4_0000_0200u64,
+        0x0000_009b_0000_0200u64,
+        0x1111_2222_0000_0200u64,
+        0x5555_6666_0000_0200u64,
+        0x9999_AAAA_0000_0200u64,
+        0x1234_5678_0000_0200u64,
+        0xABCD_EF01_0000_0200u64,
+        0x2468_ACE0_0000_0200u64,
+    ] {
+        arbtest(|u| {
+            let scenario: RemoteScenario = u.arbitrary()?;
+            if scenario.memory_blocks == 0 {
+                let takeover = scenario.shared
+                    && scenario
+                        .ops
+                        .iter()
+                        .any(|op| matches!(op, RemoteOp::ShutdownOwnerAndTakeover));
+                if takeover {
+                    saw_takeover = true;
+                    RemoteHarness::run(&scenario);
+                } else if !scenario.shared {
+                    saw_in_process = true;
+                    RemoteHarness::run(&scenario);
+                }
+            }
+            Ok(())
+        })
+        .seed(seed)
+        .run();
+    }
+    assert!(
+        saw_in_process && saw_takeover,
+        "deterministic seeds must cover disk-only caches in process and across takeover"
+    );
 }
 
 #[test]

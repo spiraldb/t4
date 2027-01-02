@@ -1069,9 +1069,9 @@ fn arbtest_wait_batch_deadlines_and_streaming_rearm() {
 
             let cache = {
                 let chunks = std::num::NonZeroU32::MIN;
-                let policy = ClockPolicy::new(chunks, None);
+                let policy = ClockPolicy::new(chunks.get(), None);
                 ObjectCache::open(
-                    chunks,
+                    chunks.get(),
                     None,
                     Arc::new(policy),
                     None,

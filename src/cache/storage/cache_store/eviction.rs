@@ -84,6 +84,9 @@ impl Tiers {
     }
 
     pub(super) fn allocate_memory(&self) -> Option<MemoryChunkWriter<'_>> {
+        if self.memory.chunk_count() == 0 {
+            return None;
+        }
         let mut queued_or_full = false;
         for _ in 0..Self::EVICTION_ROUNDS {
             if let Some(writer) = self.memory.allocate() {
@@ -216,7 +219,7 @@ mod tests {
     impl CountingToDiskPolicy {
         fn new(memory: NonZeroU32, disk: impl Into<Option<NonZeroU32>>, panic_at: usize) -> Self {
             Self {
-                inner: ClockPolicy::new(memory, disk),
+                inner: ClockPolicy::new(memory.get(), disk),
                 picks: AtomicUsize::new(0),
                 admits: AtomicUsize::new(0),
                 panic_at: AtomicUsize::new(panic_at),
@@ -297,7 +300,7 @@ mod tests {
             let disk = open_test_disk(&fs, &cache_path, disk_chunks.get());
             let policy = Arc::new(CountingToDiskPolicy::new(mem_chunks, disk_chunks, 0));
             let cache = ObjectCache::open(
-                mem_chunks,
+                mem_chunks.get(),
                 Some(disk),
                 Arc::clone(&policy) as Arc<dyn PlacementPolicy>,
                 None,
@@ -368,13 +371,10 @@ mod tests {
             let cache_path = std::path::PathBuf::from("a1-passing.cache");
 
             let disk = open_test_disk(&fs, &cache_path, 2);
-            let policy = Arc::new(ClockPolicy::new(
-                NonZeroU32::MIN,
-                NonZeroU32::new(2).unwrap(),
-            ));
+            let policy = Arc::new(ClockPolicy::new(1, NonZeroU32::new(2).unwrap()));
             let cache = Arc::new(
                 ObjectCache::open(
-                    NonZeroU32::MIN,
+                    1,
                     Some(disk),
                     policy,
                     None,
@@ -474,7 +474,7 @@ mod tests {
                 let count = NonZeroU32::new(16).unwrap();
                 let io = IoWorker::new(count, vec![file]).unwrap();
                 let disk = CacheFiles::on(io, NonZeroU32::MIN, count.get()).unwrap();
-                let policy = Arc::new(ClockPolicy::new(count, Some(count)));
+                let policy = Arc::new(ClockPolicy::new(count.get(), Some(count)));
                 let cache =
                     ObjectCache::new(count, disk, Arc::<ClockPolicy>::clone(&policy)).unwrap();
                 let tiers = &cache.tiers;
@@ -531,10 +531,10 @@ mod tests {
             let disk_file = DiskFile::new("partial.cache".into(), 16 * BLOCK_SIZE_U64);
             let disk =
                 CacheFiles::open(&sim.file_system(), &[disk_file], None, count, false).unwrap();
-            let policy = Arc::new(ClockPolicy::new(count, Some(count)));
+            let policy = Arc::new(ClockPolicy::new(count.get(), Some(count)));
             let epoch = sim.core().process_epoch();
             let cache = ObjectCache::open(
-                count,
+                count.get(),
                 Some(disk),
                 policy,
                 None,
@@ -639,10 +639,10 @@ mod tests {
             let pause = file.pausing_next_write();
             let io = IoWorker::new(NonZeroU32::new(2).unwrap(), vec![file]).unwrap();
             let disk = CacheFiles::on(io, NonZeroU32::MIN, 2).unwrap();
-            let policy = Arc::new(ClockPolicy::new(NonZeroU32::MIN, NonZeroU32::new(2)));
+            let policy = Arc::new(ClockPolicy::new(1, NonZeroU32::new(2)));
             let cache = Arc::new(
                 ObjectCache::open(
-                    NonZeroU32::MIN,
+                    1,
                     Some(disk),
                     Arc::<ClockPolicy>::clone(&policy),
                     Some(NonZeroUsize::MIN),
@@ -753,7 +753,7 @@ mod tests {
                 1,
             ));
             let cache = ObjectCache::open(
-                NonZeroU32::MIN,
+                1,
                 None,
                 Arc::clone(&policy) as Arc<dyn PlacementPolicy>,
                 None,

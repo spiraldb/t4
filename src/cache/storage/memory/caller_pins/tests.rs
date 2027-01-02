@@ -137,13 +137,12 @@ fn release_for_test(pins: &CallerPins, stripe: u8, chunk: ChunkId, table_holds: 
 #[cfg(not(feature = "shuttle"))]
 #[test]
 fn striped_slice_drops_race_pool_teardown_and_the_last_drain() {
-    use std::num::NonZeroU32;
     use std::sync::Arc;
     use std::sync::Barrier;
 
     use crate::cache::storage::memory::MemoryPool;
 
-    let pool = MemoryPool::new(NonZeroU32::new(2).unwrap()).unwrap();
+    let pool = MemoryPool::new(2).unwrap();
     let mut writer = pool.allocate().unwrap();
     writer.bytes_mut()[0] = 77;
     let key = block(1);

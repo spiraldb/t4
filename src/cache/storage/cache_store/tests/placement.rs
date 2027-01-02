@@ -49,7 +49,7 @@ fn arbtest_tail_reads_clamp_before_block_placement() {
         TestSchedule::once(move || {
             let chunks = NonZeroU32::new(2).unwrap();
             let placement = TailPlacement {
-                clock: ClockPolicy::new(chunks, None).with_bypass_below(threshold),
+                clock: ClockPolicy::new(chunks.get(), None).with_bypass_below(threshold),
                 expected: start..size,
             };
             let cache = ObjectCache::new(chunks, None, Arc::new(placement)).unwrap();
@@ -467,7 +467,7 @@ fn a_scan_larger_than_memory_lands_overflow_on_disk_for_zero_refetches() {
         )
         .unwrap();
         let (memory, disk_chunks) = (NonZeroU32::new(4).unwrap(), NonZeroU32::new(16).unwrap());
-        let policy = Arc::new(ClockPolicy::new(memory, disk_chunks));
+        let policy = Arc::new(ClockPolicy::new(memory.get(), disk_chunks));
         let cache = ObjectCache::new(memory, disk, policy).unwrap();
 
         let size = 10 * MIB;
@@ -505,7 +505,7 @@ fn a_batched_memory_tier_scan_lands_overflow_on_disk_without_dropping() {
         let disk =
             CacheFiles::in_memory(NonZeroU32::new(16).unwrap(), NonZeroU32::MIN, 32).unwrap();
         let (memory, disk_chunks) = (NonZeroU32::new(16).unwrap(), NonZeroU32::new(32).unwrap());
-        let policy = Arc::new(ClockPolicy::new(memory, disk_chunks));
+        let policy = Arc::new(ClockPolicy::new(memory.get(), disk_chunks));
         let cache = ObjectCache::new(memory, disk, policy).unwrap();
 
         const BLOCK_LEN: u64 = 64;
@@ -612,7 +612,7 @@ fn a_short_move_reuses_the_chunk_that_a_full_move_skipped_in_the_same_batch() {
         )
         .unwrap()
         .keeping_free(u64::MAX);
-        let clock = Arc::new(ClockPolicy::new(NonZeroU32::MIN, NonZeroU32::new(2)));
+        let clock = Arc::new(ClockPolicy::new(1, NonZeroU32::new(2)));
         let warm = ObjectCache::new(NonZeroU32::MIN, disk, clock).unwrap();
         assert!(warm.tiers.evict_from_disk(short));
         let allocated = fs.allocated(Path::new("cache")).unwrap();
@@ -660,7 +660,7 @@ fn short_disk_extent_below_reserve_keeps_full_ram_admission_rate() {
         )
         .unwrap()
         .keeping_free(u64::MAX);
-        let clock = Arc::new(ClockPolicy::new(NonZeroU32::MIN, NonZeroU32::new(2)));
+        let clock = Arc::new(ClockPolicy::new(1, NonZeroU32::new(2)));
         let warm = ObjectCache::new(NonZeroU32::MIN, disk, clock).unwrap();
         let allocated = fs.allocated(Path::new("cache")).unwrap();
 
@@ -708,10 +708,7 @@ fn pinned_full_extent_below_reserve_discards_ram_victims_without_scanning_sparse
         )
         .unwrap()
         .keeping_free(u64::MAX);
-        let clock = Arc::new(ClockPolicy::new(
-            NonZeroU32::MIN,
-            NonZeroU32::new(sparse_chunks),
-        ));
+        let clock = Arc::new(ClockPolicy::new(1, NonZeroU32::new(sparse_chunks)));
         let warm = ObjectCache::new(NonZeroU32::MIN, disk, clock).unwrap();
         let seed = warm.resolve(b"seed", Some("v1"), MIB).unwrap();
         let seed_chunk = disk_chunk(&warm, &seed, 0);

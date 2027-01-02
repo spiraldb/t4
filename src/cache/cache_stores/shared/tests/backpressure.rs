@@ -182,7 +182,7 @@ fn tiny_staged_pieces_preserve_sibling_reads_while_disk_landing_stalls() {
         let pause = file.pausing_next_write();
         let worker = IoWorker::new(NonZeroU32::MIN, vec![file]).unwrap();
         let disk = CacheFiles::on(worker, NonZeroU32::MIN, 8).unwrap();
-        let sizes = TierSizes::new(NonZeroU32::MIN, NonZeroU32::new(8));
+        let sizes = TierSizes::new(1, NonZeroU32::new(8));
         let placement = Arc::new(FixedPlacementPolicy::new(sizes, Admit::Disk));
         let cache = ObjectCache::new(NonZeroU32::MIN, disk, placement).unwrap();
         let _owner = OwnerListener::listen(Arc::new(cache), identity, &dir.transport)

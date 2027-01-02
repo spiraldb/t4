@@ -3,7 +3,7 @@ use crate::io::test_schedule::TestSchedule;
 
 #[cfg(feature = "shuttle")]
 #[test]
-fn a_builder_needs_memory_and_valid_tier_settings() {
+fn a_builder_needs_at_least_one_tier_and_valid_settings() {
     TestSchedule::check(|| {
         let dir = CacheDirectory::new();
         let inner = Arc::new(CountingStore::default());
@@ -14,7 +14,8 @@ fn a_builder_needs_memory_and_valid_tier_settings() {
         };
         let path = dir.path().join("cache");
         let incomplete = [
-            store().with_disk_file(&path, MIB),
+            store(),
+            store().with_memory_capacity(0),
             store()
                 .with_memory_capacity(MIB)
                 .with_multiprocess_sharing(),
@@ -27,7 +28,7 @@ fn a_builder_needs_memory_and_valid_tier_settings() {
             let error = builder.build().unwrap_err();
             assert!(matches!(error, crate::Error::InvalidArgument(_)), "{error}");
         }
-        for bytes in [0, 1, 512, MIB - 1] {
+        for bytes in [1, 512, MIB - 1] {
             let error = dir
                 .builder(&inner)
                 .with_memory_capacity(bytes)
@@ -39,6 +40,132 @@ fn a_builder_needs_memory_and_valid_tier_settings() {
             .with_memory_capacity(MIB)
             .build()
             .unwrap();
+    });
+}
+
+#[test]
+fn disk_only_cache_replays_cold_reads_and_write_through() {
+    let data = file_bytes(MIB + 37, 17);
+    TestSchedule::check(move || {
+        let dir = CacheDirectory::new();
+        let inner = Arc::new(CountingStore::default());
+        let builder = || {
+            dir.holding(T4Caching::builder(
+                Arc::clone(&inner) as Arc<dyn ObjectStore>
+            ))
+            .with_disk_file(dir.path().join("cache"), 5 * MIB)
+            .with_log_file(dir.log())
+            .with_direct_io(false)
+            .with_write_through()
+        };
+        let cold = Path::from("cold");
+        let single = Path::from("single");
+        let multi = Path::from("multi");
+        put(inner.as_ref(), &cold, &data);
+        let store = builder().build().unwrap();
+        assert_eq!(get_range(&store, &cold, 0..MIB + 37), data);
+        inner.take_asked();
+        put(&store, &single, &data.slice(..37));
+        put(&store, &multi, &data);
+        let check = |store: &T4Caching| {
+            for (path, size) in [(&cold, MIB + 37), (&single, 37), (&multi, MIB + 37)] {
+                let handle = block_on(store.open(path)).unwrap();
+                assert!(handle.try_read_memory(0..37).is_none());
+                assert_eq!(get_range(store, path, 0..size), data.slice(..size as usize));
+            }
+            assert!(
+                inner
+                    .take_asked()
+                    .iter()
+                    .all(|request| *request == Asked::Head)
+            );
+            let stats = store.stats();
+            assert_eq!(stats.disk_used_bytes(), 5 * MIB);
+            assert_eq!(stats.memory_capacity_bytes(), 0);
+            assert_eq!(stats.memory_used_bytes(), 0);
+            assert_eq!(stats.memory_pinned_bytes(), 0);
+        };
+        check(&store);
+        block_on(store.shutdown()).unwrap();
+        drop(store);
+        check(&builder().with_memory_capacity(0).build().unwrap());
+    });
+}
+
+#[test]
+fn disk_only_memory_admission_requires_spill_permission() {
+    struct Spill;
+
+    impl PlacementPolicy for Spill {
+        fn on_memory_hit(&self, _: ChunkId, _: &BlockRead<'_>) {
+            unreachable!()
+        }
+
+        fn on_disk_hit(&self, _: ChunkId, _: &BlockRead<'_>) -> DiskHit {
+            DiskHit::Stay
+        }
+
+        fn on_remote_read(&self, _: &BlockRead<'_>) -> Admit {
+            Admit::Memory
+        }
+
+        fn on_admit(&self, tier: Tier, _: ChunkId, _: BlockKey) {
+            assert_eq!(tier, Tier::Disk);
+        }
+
+        fn pick_memory_victims(&self, _: usize) -> Vec<MemoryVictim> {
+            Vec::new()
+        }
+
+        fn pick_disk_victims(&self, _: usize) -> Vec<ChunkId> {
+            Vec::new()
+        }
+
+        fn spill_to_disk_when_memory_full(&self) -> bool {
+            true
+        }
+    }
+
+    TestSchedule::check(|| {
+        for spill in [false, true] {
+            let dir = CacheDirectory::new();
+            let inner = Arc::new(CountingStore::default());
+            let builder = dir
+                .builder(&inner)
+                .with_memory_capacity(0)
+                .with_direct_io(false)
+                .with_write_through();
+            let store = if spill {
+                builder.with_placement_policy(|_| Spill)
+            } else {
+                builder
+                    .with_placement_policy(|tiers| ScriptedPlacement::new(tiers, |_| Admit::Memory))
+            }
+            .build()
+            .unwrap();
+
+            let cold = Path::from("cold");
+            let written = Path::from("written");
+            let data = Bytes::from_static(b"test");
+            put(inner.as_ref(), &cold, &data);
+            assert_eq!(get_range(&store, &cold, 0..4), data);
+            assert_eq!(store.stats().disk_used_bytes(), u64::from(spill) * MIB);
+            put(&store, &written, &data);
+            store
+                .cache_store()
+                .local_cache()
+                .unwrap()
+                .wait_for_disk_writes();
+            assert_eq!(store.stats().disk_used_bytes(), u64::from(spill) * 2 * MIB);
+            let before = store.stats().remote_gets();
+            for path in [&cold, &written] {
+                assert_eq!(get_range(&store, path, 0..4), data);
+            }
+            assert_eq!(
+                store.stats().remote_gets() - before,
+                if spill { 0 } else { 2 }
+            );
+        }
     });
 }
 
@@ -233,10 +360,7 @@ fn a_custom_policy_is_built_for_the_tiers() {
             .unwrap();
         let tiers = sizes.lock().unwrap().expect("build made the policy");
         assert_eq!(
-            (
-                tiers.memory_chunks().get(),
-                tiers.disk_chunks().unwrap().get()
-            ),
+            (tiers.memory_chunks(), tiers.disk_chunks().unwrap().get()),
             (4, 8)
         );
 

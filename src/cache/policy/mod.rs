@@ -61,8 +61,10 @@ pub trait PlacementPolicy: Send + Sync {
     /// ([`BlockRead::asked`]).
     fn on_remote_read(&self, read: &BlockRead<'_>) -> Admit;
 
-    /// Where a newly written block goes when write-through admission caches it.
-    /// Defaults to [`Admit::Memory`] so recent writes stay hot in RAM.
+    /// Selects the tier for a write-through block.
+    /// On a disk-only cache, the default [`Admit::Memory`] stores nothing unless
+    /// [`Self::spill_to_disk_when_memory_full`] returns `true`.
+    /// For direct disk admission, a policy must return [`Admit::Disk`] as [`ClockPolicy`] does.
     fn on_write(&self, write: &BlockWrite<'_>) -> Admit {
         let _ = write;
         Admit::Memory
@@ -94,23 +96,26 @@ pub trait PlacementPolicy: Send + Sync {
 /// Every chunk a policy hears of or picks is below its tier's count.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TierSizes {
-    memory_chunks: NonZeroU32,
+    memory_chunks: u32,
     disk_chunks: Option<NonZeroU32>,
 }
 
 impl TierSizes {
-    pub(in crate::cache) fn new(
-        memory_chunks: NonZeroU32,
-        disk_chunks: Option<NonZeroU32>,
-    ) -> Self {
+    pub(in crate::cache) fn new(memory_chunks: u32, disk_chunks: Option<NonZeroU32>) -> Self {
         Self {
             memory_chunks,
             disk_chunks,
         }
     }
 
-    /// Returns the number of 1 MiB chunks in the memory tier.
-    pub fn memory_chunks(&self) -> NonZeroU32 {
+    /// Returns the number of 1 MiB memory chunks, or zero for a disk-only cache.
+    ///
+    /// At zero, [`Admit::Memory`] stores nothing unless
+    /// [`PlacementPolicy::spill_to_disk_when_memory_full`] returns `true`.
+    /// For direct disk admission, custom policies must return [`Admit::Disk`] from
+    /// [`PlacementPolicy::on_remote_read`] and [`PlacementPolicy::on_write`].
+    /// [`ClockPolicy`] uses this rule.
+    pub fn memory_chunks(&self) -> u32 {
         self.memory_chunks
     }
 
@@ -253,8 +258,9 @@ pub enum DiskHit {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Admit {
     /// Requests admission into the memory tier.
-    /// If memory allocation fails, the cache spills to disk when the policy allows it or passes
-    /// the bytes and stores nothing.
+    /// If memory allocation fails or [`TierSizes::memory_chunks`] returns zero, the cache
+    /// stores nothing unless [`PlacementPolicy::spill_to_disk_when_memory_full`] returns `true`.
+    /// With that option, the cache tries disk admission.
     Memory,
     /// Requests admission into the disk tier and claims an in-flight block slot on reads and
     /// write-through.
