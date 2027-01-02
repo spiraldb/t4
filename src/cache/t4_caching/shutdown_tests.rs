@@ -16,7 +16,7 @@ use std::time::Duration;
 
 use pollster::block_on;
 
-use super::tests::TestStorage;
+use super::remote_tests::TestStorage;
 use super::*;
 use crate::cache::ChunkId;
 use crate::cache::policy::Admit;

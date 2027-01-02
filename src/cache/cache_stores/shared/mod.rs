@@ -702,7 +702,10 @@ struct ClientRetirements {
 }
 
 impl ClientRetirements {
-    #[cfg(all(feature = "object-store", feature = "shuttle", any(test, t4_simulated)))]
+    #[cfg(all(
+        feature = "shuttle",
+        any(test, all(feature = "object-store", t4_simulated))
+    ))]
     fn unconfirmed(&self) -> usize {
         self.paths.len() + usize::from(self.overflowed_at_gen.is_some())
     }
@@ -740,7 +743,6 @@ impl ClientRetirements {
         self.paths.clear();
     }
 
-    #[cfg(feature = "object-store")]
     fn record_all(&mut self) -> Option<protocol::ClientFrame> {
         self.generation += 1;
         self.overflowed_at_gen = Some(self.generation);
@@ -948,7 +950,6 @@ impl SharedCacheStore {
         )
     }
 
-    #[cfg(feature = "object-store")]
     pub(super) fn forget_all_paths(&self) -> u64 {
         self.role.record_retirement(
             |store| store.local_cache().forget_all_paths(),
@@ -998,17 +999,17 @@ impl SharedCacheStore {
         self.role.shutdown().await
     }
 
-    #[cfg(all(
-        any(test, all(feature = "shuttle", t4_simulated)),
-        any(feature = "object-store", not(feature = "shuttle"))
-    ))]
+    #[cfg(any(test, all(feature = "object-store", feature = "shuttle", t4_simulated)))]
     pub(super) fn role(&self) -> &CacheRole {
         &self.role
     }
 }
 
 impl CacheRole {
-    #[cfg(all(any(test, t4_simulated), feature = "shuttle", feature = "object-store"))]
+    #[cfg(all(
+        feature = "shuttle",
+        any(test, all(feature = "object-store", t4_simulated))
+    ))]
     pub(in crate::cache) fn unconfirmed_retirements(&self) -> usize {
         let ret = self
             .retirements
@@ -1036,13 +1037,7 @@ impl CacheRole {
         listener.map_or(0, OwnerListener::live_sessions)
     }
 
-    #[cfg(any(
-        all(test, not(feature = "shuttle")),
-        all(
-            feature = "object-store",
-            any(test, all(feature = "shuttle", t4_simulated))
-        )
-    ))]
+    #[cfg(any(test, all(feature = "object-store", feature = "shuttle", t4_simulated)))]
     pub(super) fn owner_connection(&self) -> Option<Arc<OwnerConnection>> {
         let client = self.client.read().unwrap_or_else(PoisonError::into_inner);
         client.as_ref().map(Arc::clone)

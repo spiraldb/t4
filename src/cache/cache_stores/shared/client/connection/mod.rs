@@ -443,7 +443,7 @@ impl OwnerConnection {
         self.calls.owner_gone()
     }
 
-    pub(in crate::cache::cache_stores::shared) fn has_region(&self) -> bool {
+    pub(in crate::cache) fn has_region(&self) -> bool {
         self.region.is_some()
     }
 

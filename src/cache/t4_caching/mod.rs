@@ -158,8 +158,7 @@ impl<T> CacheBuilder<T> {
     #[cfg(all(
         unix,
         feature = "shuttle",
-        feature = "object-store",
-        any(test, t4_simulated)
+        any(test, all(feature = "object-store", t4_simulated))
     ))]
     pub(in crate::cache) fn with_test_transport(mut self, transport: TestTransport) -> Self {
         self.clock = Some(transport.clock().clone());
@@ -172,8 +171,7 @@ impl<T> CacheBuilder<T> {
     #[cfg(all(
         unix,
         feature = "shuttle",
-        feature = "object-store",
-        any(test, t4_simulated)
+        any(test, all(feature = "object-store", t4_simulated))
     ))]
     pub(in crate::cache) fn with_test_file_system(mut self, file_system: FileSystem) -> Self {
         self.file_system = file_system;

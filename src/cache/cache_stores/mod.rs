@@ -28,13 +28,7 @@ pub(super) use in_process::TierSettings;
 pub use shared::FuzzedFrame;
 #[cfg(all(
     unix,
-    any(
-        all(test, not(feature = "shuttle")),
-        all(
-            feature = "object-store",
-            any(test, all(feature = "shuttle", t4_simulated))
-        )
-    )
+    any(test, all(feature = "object-store", feature = "shuttle", t4_simulated))
 ))]
 use shared::OwnerConnection;
 #[cfg(unix)]
@@ -129,7 +123,6 @@ impl CacheStore {
         }
     }
 
-    #[cfg(feature = "object-store")]
     pub(super) fn forget_all_paths(&self) -> u64 {
         match self {
             Self::InProcess(store) => {
@@ -161,8 +154,7 @@ impl CacheStore {
 
     #[cfg(all(
         unix,
-        any(test, all(feature = "shuttle", t4_simulated)),
-        any(feature = "object-store", not(feature = "shuttle"))
+        any(test, all(feature = "object-store", feature = "shuttle", t4_simulated))
     ))]
     pub(super) fn shared_role(&self) -> Option<&shared::CacheRole> {
         match self {
@@ -181,7 +173,7 @@ impl CacheStore {
         }
     }
 
-    #[cfg(all(unix, test, feature = "shuttle", feature = "object-store"))]
+    #[cfg(all(unix, test, feature = "shuttle"))]
     pub(super) fn unconfirmed_retirements(&self) -> usize {
         self.shared_role()
             .map_or(0, shared::CacheRole::unconfirmed_retirements)
@@ -200,8 +192,7 @@ impl CacheStore {
 
     #[cfg(all(
         unix,
-        any(test, all(feature = "shuttle", t4_simulated)),
-        any(feature = "object-store", not(feature = "shuttle"))
+        any(test, all(feature = "object-store", feature = "shuttle", t4_simulated))
     ))]
     pub(super) fn owner_connection(&self) -> Option<Arc<OwnerConnection>> {
         self.shared_role()?.owner_connection()

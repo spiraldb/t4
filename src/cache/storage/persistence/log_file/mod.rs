@@ -835,7 +835,6 @@ impl LogChanges<'_> {
         }
     }
 
-    #[cfg(any(unix, feature = "object-store", all(test, feature = "shuttle")))]
     pub(in crate::cache::storage) fn collect_all(&self, retired: &mut Vec<FileVersionId>) {
         if let Some(append) = self.append.as_ref() {
             retired.extend(

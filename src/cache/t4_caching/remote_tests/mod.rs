@@ -52,6 +52,8 @@ use crate::io::sync::Mutex;
 
 #[cfg(feature = "shuttle")]
 mod bypass;
+#[cfg(unix)]
+mod invalidate;
 #[cfg(not(feature = "shuttle"))]
 mod reads;
 #[cfg(not(feature = "shuttle"))]
