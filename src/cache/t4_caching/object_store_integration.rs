@@ -489,31 +489,27 @@ impl T4Caching {
         location: &Path,
         range: Range<u64>,
     ) -> object_store::Result<Bytes> {
-        match self.probe_known_file(location) {
-            KnownProbe::Ready(file) => self.read_ready_range(location, range, file).await,
-            probe => self.read_bytes_miss(location, range, probe).await,
-        }
-    }
-
-    #[inline]
-    pub(super) async fn read_ready_range(
-        &self,
-        location: &Path,
-        range: Range<u64>,
-        file: Arc<KnownFile>,
-    ) -> object_store::Result<Bytes> {
-        if range.start < range.end && !Self::bounded_crosses_eof(&range, file.meta().size) {
-            match self.backend.cached_block(&file, range.clone(), None) {
+        let mut probe = self.probe_known_file(location);
+        let mut checked = false;
+        // Bound retries under repeated writes. Only a miss checks the final snapshot.
+        for _ in 0..2 {
+            let KnownProbe::Ready(file) = &probe else {
+                break;
+            };
+            if range.start >= range.end || Self::bounded_crosses_eof(&range, file.meta().size) {
+                break;
+            }
+            match self.backend.cached_block(file, range.clone(), None) {
                 CachedBlock::Hit(bytes) => return Ok(bytes),
-                // A newer version superseded this strong ETag. Do not send the old If-Match.
-                CachedBlock::Bypass if file.strong_etag().is_some() => {
-                    return Box::pin(self.forward_bytes(location, range)).await;
+                CachedBlock::Miss => {
+                    checked = true;
+                    break;
                 }
-                CachedBlock::Miss | CachedBlock::Bypass => {}
+                CachedBlock::Uncacheable => break,
+                CachedBlock::Superseded => probe = self.probe_known_file(location),
             }
         }
-        self.read_bytes_miss(location, range, KnownProbe::Ready(file))
-            .await
+        self.read_bytes_miss(location, range, probe, checked).await
     }
 
     /// Returns the size of `location` from the block-cache path index and sends no request to the
@@ -786,9 +782,9 @@ impl T4Caching {
         location: &'a Path,
         range: Range<u64>,
         probe: KnownProbe,
+        checked: bool,
     ) -> BoxFuture<'a, object_store::Result<Bytes>> {
         Box::pin(async move {
-            let checked = matches!(probe, KnownProbe::Ready(_));
             let (mut file, cached) = self
                 .resolve_known_file(location, probe, &Extensions::default())
                 .await?;
@@ -1335,7 +1331,8 @@ impl MultipartUpload for ForgettingUpload {
 enum CachedBlock {
     Hit(Bytes),
     Miss,
-    Bypass,
+    Uncacheable,
+    Superseded,
 }
 
 impl ObjectBackend {
@@ -1353,10 +1350,10 @@ impl ObjectBackend {
     ) -> CachedBlock {
         let meta = file.meta();
         let Some((e_tag, hint)) = file.cache_identity() else {
-            return CachedBlock::Bypass;
+            return CachedBlock::Uncacheable;
         };
         if !file.is_live_verified() && !self.can_read_cache(meta) {
-            return CachedBlock::Bypass;
+            return CachedBlock::Superseded;
         }
         let Some(cache) = self.local_cache() else {
             return CachedBlock::Miss;
@@ -1597,7 +1594,7 @@ impl<'a> ObjectRead<'a> {
             .cached_block(self.file, range.clone(), self.intent)
         {
             CachedBlock::Hit(bytes) => Ok(Some(bytes)),
-            CachedBlock::Bypass => Ok(None),
+            CachedBlock::Uncacheable | CachedBlock::Superseded => Ok(None),
             CachedBlock::Miss => self.read_through_checked_miss(range).await,
         }
     }

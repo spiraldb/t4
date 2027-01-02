@@ -3,6 +3,18 @@ use crate::cache::storage::AtRestError;
 use crate::io::test_schedule::TestSchedule;
 
 impl CountingStore {
+    fn record_get_conditions(&self) -> Arc<Mutex<Vec<Option<String>>>> {
+        let conditions = Arc::new(Mutex::new(Vec::new()));
+        let observed = Arc::clone(&conditions);
+        self.on_get(move |mem, path, options| {
+            if !options.head {
+                observed.lock().unwrap().push(options.if_match.clone());
+            }
+            mem.get_opts(path, options)
+        });
+        conditions
+    }
+
     fn serve_without_strong_etag(&self, tag: Option<&'static str>) {
         self.on_get(move |mem, path, options| {
             Box::pin(async move {
@@ -158,45 +170,64 @@ fn uncacheable_strong_etag_queues_get_range_and_retries_only_after_precondition(
         let data = file_bytes(64, 1);
         put(inner.as_ref(), &path, &data);
         let tag = block_on(inner.store.head(&path)).unwrap().e_tag.unwrap();
-        let conditions = Arc::new(Mutex::new(Vec::new()));
-        let observed = Arc::clone(&conditions);
-        inner.on_get(move |mem, path, options| {
-            if !options.head {
-                observed.lock().unwrap().push(options.if_match.clone());
-            }
-            mem.get_opts(path, options)
-        });
+        let conditions = inner.record_get_conditions();
 
+        let cold = get_range(&store, &path, 3..19);
+        assert_eq!(cold, data.slice(3..19));
+        assert!(agrees_with_its_offset(&cold, 3));
+        assert_eq!(store.stats().remote_gets(), 1);
+        let file = store.verified_file(&path).unwrap();
+        assert_eq!(file.strong_etag(), Some(tag.as_str()));
+        assert!(file.cache_identity().is_none());
+        let warm = get_range(&store, &path, 19..35);
+        assert_eq!(warm, data.slice(19..35));
+        assert!(agrees_with_its_offset(&warm, 19));
+        assert_eq!(store.stats().remote_gets(), 2);
+        assert_eq!(
+            inner.take_asked(),
+            [Asked::Head, bounded(3..19), bounded(19..35)]
+        );
+
+        // Cancel the partial body after an external write. The queued GET still pins the old tag.
         inner.stall_next_body(4);
-        let mut first = Box::pin(store.get_range(&path, 0..16));
-        assert!(first.as_mut().now_or_never().is_none());
-        let mut queued = Box::pin(store.get_range(&path, 19..35));
+        let mut partial = Box::pin(store.get_range(&path, 0..16));
+        assert!(partial.as_mut().now_or_never().is_none());
+        let mut queued = Box::pin(store.get_range(&path, 6..22));
         assert!(queued.as_mut().now_or_never().is_none());
-        assert_eq!(inner.take_asked(), [Asked::Head, bounded(0..16)]);
+        assert_eq!(inner.take_asked(), [bounded(0..16)]);
         assert_eq!(store.stats().network_bytes_in_flight(), 16);
         assert_eq!(store.stats().network_gets_waiting(), 1);
-        drop(first);
-        let bytes = block_on(queued).unwrap();
-        assert_eq!(bytes, data.slice(19..35));
-        assert!(agrees_with_its_offset(&bytes, 19));
-        assert_eq!(inner.take_asked(), [bounded(19..35)]);
-        assert_eq!(store.stats().network_bytes_in_flight(), 0);
-        assert_eq!(store.stats().network_gets_waiting(), 0);
 
         let new = file_bytes(64, 2);
         put(inner.as_ref(), &path, &new);
-        assert_eq!(get_range(&store, &path, 6..22), new.slice(6..22));
+        drop(partial);
+        assert_eq!(block_on(queued).unwrap(), new.slice(6..22));
         assert_eq!(inner.take_asked(), [bounded(6..22), bounded(6..22)]);
         assert_eq!(
             *conditions.lock().unwrap(),
-            [Some(tag.clone()), Some(tag.clone()), Some(tag), None]
+            [
+                Some(tag.clone()),
+                Some(tag.clone()),
+                Some(tag.clone()),
+                Some(tag),
+                None
+            ]
         );
-        assert_eq!(store.stats().remote_gets(), 3);
-        assert_eq!(store.stats().remote_bytes_read(), 4 + 16);
-        let mut events = Heard::get_phases(0..16, ["started", "answered", "cancelled"]).to_vec();
+        let stats = store.stats();
+        assert_eq!(stats.network_bytes_in_flight(), 0);
+        assert_eq!(stats.network_gets_waiting(), 0);
+        assert_eq!(stats.remote_gets(), 4);
+        assert_eq!(stats.remote_bytes_read(), 32 + 4);
+        let mut events = Vec::new();
+        for range in [3..19, 19..35] {
+            events.extend(Heard::get_phases(
+                range,
+                ["started", "answered", "finished", "landed"],
+            ));
+        }
         events.extend(Heard::get_phases(
-            19..35,
-            ["started", "answered", "finished", "landed"],
+            0..16,
+            ["started", "answered", "cancelled"],
         ));
         events.extend(Heard::get_phases(6..22, ["started", "failed"]));
         assert_eq!(reads.heard(), events);
@@ -311,32 +342,83 @@ fn cold_untagged_range_reads_use_the_new_eof_after_growth() {
     .run();
 }
 
-#[test]
-fn a_superseded_strong_etag_forwards_the_warm_range_once_without_if_match() {
-    TestSchedule::check(|| {
-        let (_dir, store, inner) = t4_caching();
-        let path = Path::from("superseded");
-        put(inner.as_ref(), &path, &file_bytes(16, 1));
-        block_on(store.head(&path)).unwrap();
-        let (old, cached) = block_on(store.known_file(&path, &Extensions::new())).unwrap();
-        assert!(cached && old.strong_etag().is_some());
+#[derive(Clone, Copy)]
+enum Replacement {
+    WriteThrough,
+    External,
+}
 
-        // Replace the snapshot between the warm probe and the block lookup.
+impl Replacement {
+    fn race(self, expect_superseded: bool) {
+        let dir = CacheDirectory::new();
+        let inner = Arc::new(CountingStore::default());
+        let store = dir.builder(&inner).with_write_through().build().unwrap();
+        let path = Path::from("superseded");
+        let old = file_bytes(16, 1);
         let new = file_bytes(16, 2);
-        put(&store, &path, &new);
-        let current = block_on(store.head(&path)).unwrap();
-        assert_ne!(current.e_tag, old.meta().e_tag);
-        assert!(!old.is_live_verified());
-        inner.take_asked();
-        inner.on_get(|mem, path, options| {
-            assert_eq!(options.if_match, None);
-            mem.get_opts(path, options)
+        put(inner.as_ref(), &path, &old);
+        let original = block_on(store.head(&path)).unwrap().e_tag.unwrap();
+        let snapshot = store.verified_file(&path).unwrap();
+        let owners = Arc::strong_count(&snapshot);
+        let conditions = inner.record_get_conditions();
+
+        let (start, ready) = mpsc::channel();
+        let (bytes, current) = thread::scope(|scope| {
+            let reader = scope.spawn(|| {
+                start.send(()).unwrap();
+                block_on(store.get_range(&path, 2..6)).unwrap()
+            });
+            ready.recv().unwrap();
+            if expect_superseded {
+                // The reader must already hold the old snapshot before the writer runs.
+                assert!(Arc::strong_count(&snapshot) > owners);
+            }
+            match self {
+                Self::WriteThrough => put(&store, &path, &new),
+                Self::External => {
+                    put(inner.as_ref(), &path, &new);
+                    // A plain HEAD can reuse the old metadata.
+                    block_on(store.invalidate(&path));
+                }
+            }
+            let current = block_on(store.head(&path)).unwrap().e_tag.unwrap();
+            (reader.join().unwrap(), current)
         });
-        let bytes = block_on(store.read_ready_range(&path, 2..6, old)).unwrap();
-        assert_eq!(bytes, new.slice(2..6));
-        assert_eq!(inner.take_asked(), [bounded(2..6)]);
-        assert_eq!(store.stats().remote_gets(), 0);
-    });
+        assert_ne!(current, original);
+        assert!(bytes == old.slice(2..6) || bytes == new.slice(2..6));
+        if expect_superseded {
+            assert_eq!(bytes, new.slice(2..6));
+            match self {
+                Self::WriteThrough => {
+                    assert!(conditions.lock().unwrap().is_empty());
+                    assert_eq!(store.stats().remote_gets(), 0);
+                }
+                Self::External => {
+                    assert_eq!(*conditions.lock().unwrap(), [Some(current)]);
+                    assert_eq!(store.stats().remote_gets(), 1);
+                }
+            }
+            inner.take_asked();
+            assert_eq!(get_range(&store, &path, 2..6), bytes);
+            assert!(inner.take_asked().is_empty());
+        }
+    }
+
+    fn check(self) {
+        // The first DFS schedule lets the writer finish before the reader checks the lease.
+        shuttle::check_dfs(move || self.race(true), Some(1));
+        TestSchedule::check(move || self.race(false));
+    }
+}
+
+#[test]
+fn superseded_get_range_hits_the_write_through_block() {
+    Replacement::WriteThrough.check();
+}
+
+#[test]
+fn superseded_get_range_fetches_and_caches_the_external_replacement() {
+    Replacement::External.check();
 }
 
 #[test]
