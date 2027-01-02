@@ -283,9 +283,16 @@ impl Drop for HeadWaiter<'_> {
     fn drop(&mut self) {
         // Join and last drop both lock the stripe first. A waiter cannot join a cancelled HEAD.
         let mut flights = self.stripe.lock().unwrap_or_else(PoisonError::into_inner);
+        if self.driving {
+            flights.retain(|flight| !Arc::ptr_eq(flight, &self.flight));
+            // Without peers or retained wakers, the last Arc drops the entire state.
+            if Arc::get_mut(&mut self.flight).is_some() {
+                return;
+            }
+        }
         let mut state = self.flight.lock();
         state.active -= 1;
-        if self.driving || state.active == 0 {
+        if !self.driving && state.active == 0 {
             flights.retain(|flight| !Arc::ptr_eq(flight, &self.flight));
         }
         drop(flights);
@@ -775,7 +782,7 @@ impl T4Caching {
             break backend.record_head(location, &before, head);
         };
         if result.is_ok() || matches!(result, Err(object_store::Error::NotFound { .. })) {
-            backend.known.sync_forgets().await;
+            backend.cache.cache_store.sync_forgets().await;
         }
         result
     }
@@ -820,7 +827,8 @@ impl T4Caching {
                 let reader = ObjectRead::new(&self.backend, &file, &extensions, None)
                     .with_clamped_eof(known.end < range.end);
                 let result = if checked && !refresh {
-                    match reader.read_through_checked(known.clone()).await {
+                    // Keep the network future out of the allocation for a cold HEAD and a RAM hit.
+                    match reader.read_through_checked_miss(known.clone()).await {
                         Ok(Some(bytes)) => Ok(bytes),
                         Ok(None) => reader.fetch_direct(known).await,
                         Err(error) => Err(error),
@@ -834,7 +842,7 @@ impl T4Caching {
                     Err(error) => return Err(error),
                 }
             }
-            self.forward_bytes(location, range).await
+            Box::pin(self.forward_bytes(location, range)).await
         })
     }
 
@@ -845,7 +853,7 @@ impl T4Caching {
         range: Range<u64>,
     ) -> object_store::Result<Bytes> {
         let options = GetOptions::new().with_range(Some(range));
-        self.forward(location, options).await?.bytes().await
+        self.forward_checked(location, options).await?.bytes().await
     }
 
     /// `If-Match` on a non-HEAD read is missing on purpose: `get_opts` checks it.
@@ -973,31 +981,35 @@ impl ObjectStore for T4Caching {
         payload: PutPayload,
         opts: PutOptions,
     ) -> object_store::Result<PutResult> {
-        let staged = self
-            .backend
-            .cache
-            .is_local_owner()
-            .then(|| {
-                self.backend
-                    .staging
-                    .stage_payload(location.as_ref().as_bytes(), &payload)
-            })
-            .flatten();
-        let reservation = self.backend.known.reserve_write(location, staged);
+        let backend = &self.backend;
+        let staged = if backend.cache.is_local_owner() {
+            backend
+                .staging
+                .stage_payload(location.as_ref().as_bytes(), &payload)
+        } else {
+            None
+        };
+        // Only a staged write can require a HEAD to confirm its admission.
+        let can_recheck = staged.is_some();
+        let reservation = backend.known.reserve_write(location, staged);
         let update_etag = match &opts.mode {
             // A shared owner can hold a stale version other than the rejected tag.
-            PutMode::Update(v) if v.version.is_none() && self.backend.cache.is_local_owner() => {
+            PutMode::Update(v) if v.version.is_none() && backend.cache.is_local_owner() => {
                 KnownFiles::single_etag(v.e_tag.as_deref()).map(str::to_owned)
             }
             _ => None,
         };
-        let extensions = opts.extensions.clone();
-        let result = self.backend.inner.put_opts(location, payload, opts).await;
+        let extensions = if can_recheck && !opts.extensions.is_empty() {
+            opts.extensions.clone()
+        } else {
+            Extensions::new()
+        };
+        let result = backend.inner.put_opts(location, payload, opts).await;
         reservation
             .complete(
                 result,
                 update_etag.as_deref(),
-                self.backend.inner.as_ref(),
+                backend.inner.as_ref(),
                 extensions,
             )
             .await
@@ -1789,6 +1801,9 @@ mod tests {
                 size <= 128,
                 "FileHandle::read_ranges future occupies {size} bytes"
             );
+            let miss = store.read_bytes_miss(&file.meta().location, 0..1, KnownProbe::Cold, false);
+            let size = size_of_val(&*miss);
+            assert!(size <= 1024, "read_bytes_miss future occupies {size} bytes");
             let size = size_of_val(&reader.read_pinned(0..1));
             assert!(size <= 128, "read_pinned future occupies {size} bytes");
         });
