@@ -1,6 +1,6 @@
 # 11 — Shared mode: one cache, several processes
 
-Status: built on Linux and macOS.
+Status: built on Linux, macOS, and FreeBSD (with `getpeereid` coordination on NetBSD and other BSD targets).
 
 Several processes on one machine can share a single cache—for example,
 Spiral's desktop Studio host and `spiral connect`
@@ -66,10 +66,20 @@ Spiral's `ManagedStore`), and an idle-exiting daemon drops warm cache state
    direct calls when it owns the cache or socket RPC while acting as a client.
 
    Core `CacheStore` read flow:
-   - **Start read (`start_read`):** Resolves the file version (minted once by
-     the owner so `GetQueue` merge keys agree across processes). It serves
-     resident memory and disk hits (zero-copy for owner single-block memory
-     hits, copied into the output span for clients) and returns a `StoreRound`.
+   - **Start read (`start_read_ranges`):** Resolves the file
+     version (minted once by the owner so `GetQueue` merge keys agree across
+     processes). One `StartRead` carries `ReadSpans` `spans` for single-range
+     reads and sparse multi-range batches (`RemoteFile::read_ranges`,
+     `FileHandle::read_ranges`, strong-ETag `get_ranges`). `ReadSpans` merges
+     ranges whose 4 KiB page windows overlap or touch and keeps exact outer
+     caller byte boundaries. It serves resident memory and disk hits (zero-copy for
+     owner single-block memory hits, packed into one output `RegionSpan` for
+     clients) and returns a `StoreRound`. `StoreRound::drive` then runs each
+     round (`plan_gets`), polls active fetches alongside `ended` via
+     `wait_for_fetches`, and loops on `RoundEnd::Retry`. When a client lacks a
+     shared region (`!owner.has_region()`), `ClientRead::start` short-circuits
+     locally without socket read IPC. `KnownSize` and retirement barriers stay
+     active.
    - **Plan and claim (`plan_gets`).** `TierWork::locate` gathers block
      sources into a `LocatedRun` that holds claims in `HeldRun`. The caller's
      fetch half runs `ReadPolicy::plan` locally (`LocatedRun::planned_by`)
@@ -145,13 +155,21 @@ Spiral's `ManagedStore`), and an idle-exiting daemon drops warm cache state
    - **`forget_path` and `forget_all_paths`:** The owner retires matching
      entries from its local `PathTable` directly. Connected clients send
      `ClientFrame::ForgetPath` (`All`, `OnlyETag`, `ExceptETag`, or
-     `ExceptVersion`) and `ClientFrame::ForgetAllPaths`. Writes, deletes, and
-     conditional invalidations therefore retire stale owner mappings in wire
-     order before later `KnownSize` or `StartRead` calls. Both `forget_path`
-     and `sync_forgets` work across all Unix builds (even
-     `--no-default-features`) and unify `RemoteCache` and `T4Caching`
+     `ExceptVersion`) and `ClientFrame::ForgetAllPaths`. Writes, deletes,
+     conditional invalidations, and `invalidate` / `invalidate_all` on both
+     front ends therefore retire owner mappings in wire order before later
+     reads. Both `forget_path` and `sync_forgets` work across all Unix builds
+     (even `--no-default-features`) and unify `RemoteCache` and `T4Caching`
      retirement flushes.
-   - **`Admit::Bypass`:** Shared mode supports `Admit::Bypass`. When
+   - **`Admit::Bypass` and `ReadIntent::Bypass`:** Shared mode supports both
+     `Admit::Bypass` and `ReadIntent::Bypass` (wire tag `4` in protocol
+     version 13). Under `ReadIntent::Bypass`, the owner serves resident memory
+     hits, disk hits, log-restored disk versions, and active fills. Default
+     `ClockPolicy` leaves CLOCK reference bits unchanged, keeps warm disk hits
+     unpromoted (`DiskHit::Stay`), and bypasses cold blocks. A custom
+     `PlacementPolicy` (`unstable-placement-policy`) receives
+     `ReadIntent::Bypass` on the owner and chooses admission and promotion.
+     When
      `PlacementPolicy::bypasses_cold_read` returns `true`, the owner skips
      `PersistenceLog::changes` before any path eviction (`!has_evicted()`).
      After a path eviction, it still restores any matching persisted version
@@ -159,13 +177,12 @@ Spiral's `ManagedStore`), and an idle-exiting daemon drops warm cache state
      owner skips `PathTable::provisional` staging, mints zero
      `FileVersionId`s, and replies `OwnerFrame::Bypass`.
 
-     The client routes `ReadFallback::Bypass(range)` through
+     The client routes `ReadFallback::Bypass(spans)` through
      `Cache::fetch_direct`. That path preserves version checks (`T4Caching`
      `If-Match` and `Precondition` retries, or `RemoteStorage::get`
      `version: Option<&str>`), metadata capture, and 4 KiB page-offset
-     alignment. Other cold
-     asked blocks with `Admit::Bypass` also issue exact-range GETs and claim no
-     shared `InFlight` slots.
+     alignment. Other cold asked blocks with `Admit::Bypass` also issue
+     exact-range GETs and claim no shared `InFlight` slots.
    - **`with_in_flight_wait_timeout`:** The active owner's configured timeout
      governs shared `InFlight` block waits. A client's timeout applies to
      shared waits only after it takes over ownership. Each process's own
@@ -225,10 +242,18 @@ Spiral's `ManagedStore`), and an idle-exiting daemon drops warm cache state
      (`30 s` of silence during an armed call). Its drop handler calls
      `calls.fail_all()` and `frames.shut_down()` unwind-safely.
    - **Read protocol:**
-     - `StartRead` names the path, tag, size, range, intent, and optional output span.
-       The owner returns one of four replies.
-       - `Started` supplies a file version and either `NextStep::Plan(LocatedRun)` or `NextStep::Fetch`. `ClientRead::start` verifies `version.size() == size`, and `ClientOutput::into_bytes` checks exact `asked` byte extent. On a truncated reply or failed owner round, `Cache::read_through_slow` returns `Ok(None)` so each adapter picks its fallback. `RemoteFile` and `FileHandle` use `fetch_direct`, while `T4Caching::get_range` uses `forward_bytes`.
-       - `Bypass` requests a direct GET for the exact range. The client routes it through `Cache::fetch_direct` and retains the version condition and page offset.
+     - `StartRead` carries the path, tag, size, canonical
+       `spans: Vec<Range<u64>>`, intent, and optional output span. Intent tags
+       map `None = 0`, `Latency = 1`, `Throughput = 2`, `Warm = 3`, and
+       `Bypass = 4`. `ReadSpans` merges ranges whose 4 KiB page windows overlap
+       or touch, and each merged span keeps its exact outer caller byte
+       boundaries. Both peers validate that strict 4 KiB page-window gap via
+       `ClientFrame::output_len` (non-empty, sorted,
+       `PageAlign::up(prev.end) < PageAlign::down(next.start)`). Total padded
+       output stays within `MOST_READ_BYTES` (`1 GiB`), and the frame body
+       stays within `4 MiB`. The owner returns one of four replies.
+       - `Started` supplies a file version and either `NextStep::Plan(LocatedRun)` or `NextStep::Fetch`. `ClientRead::start` verifies `version.size() == size`, and `ClientOutput::extract` checks exact byte extents across all spans. On a truncated reply or failed owner round, `Cache::read_through_slow` or `Cache::read_ranges_miss` falls back cleanly. `RemoteFile`, `FileHandle`, `T4Caching::get_range`, and `T4Caching::get_ranges` route `Ok(None)` fallbacks (and uncacheable or untagged range reads) through `Network::fetch_direct`. Untagged `get_opts` forwards directly to the inner store without `GetQueue` or its telemetry, along with `get_opts` `Ok(None)` and `Precondition` retries. `get_range` forwards directly only on invalid ranges or `Precondition` retries.
+       - `Bypass` requests direct GETs for the exact spans. The client routes them through `Cache::fetch_direct` and retains the version condition and page offset.
        - `Uncacheable` leaves the fallback to the adapter.
        - `Failed` reports a read error.
      - `TakeGets` sends the client's `ReadPlan` for one run. The owner
@@ -265,16 +290,26 @@ Spiral's `ManagedStore`), and an idle-exiting daemon drops warm cache state
        `frames.fill()`, it calls `drain_closing_retirements` directly. Those
        drains apply buffered `ForgetPath`, `ForgetAllPaths`, and `Oversized`
        frames in wire order before session exit or log persistence.
-     - `Finish` pipelines with `StartRead` (or follows `Retry`) and returns
-       once tier work and fetches settle: either `Retry` for the next round
-       or `Served` / `ServedInSpan`.
+     - `Finish` pipelines with `StartRead` (or follows `Retry`). Once tier work
+       and fetches settle, the owner replies with `Retry`,
+       `Served { call, bytes }`, `ServedInSpan { call }`, or `Failed`.
      - `EndRead` synchronously drops any still-live read task and its claims on
        the owner in wire order. Each session caps unshared heap outputs
        (`output: None`) at `ClientReads::MAX_HEAP_OUTPUT_BYTES = 32 MiB`.
-       `HeapOutputGuard` releases each reservation when the last
-       `Arc<OutputMemory>` drops, so an in-flight disk read can hold its
-       reservation past `Ended`. The owner returns `Ended` once all buffers
-       that reference the read's shared-region spans drop.
+       `HeapOutputGuard` reserves the page-rounded total across all spans from
+       `ClientFrame::output_len` and shares that reservation across every
+       `ReadOutput` and outbound frame. For multi-span heap replies,
+       `PartialRead::into_span_bytes` extracts the canonical span `Bytes` slices
+       with zero second packing allocation. `OwnerFrame::served_spans` builds
+       one `Outbound` `SERVED` wire frame (`Outbound::with_spans`) for
+       scatter-gather `IoSlice` writes. `ClientSession` drains outbound frames
+       with `ClientReads::take_outbound` and sends them through
+       `FrameSocket::send_parts`. That `Outbound` frame holds `HeapOutputGuard`
+       until `ClientSession` drops the sent batch. An in-flight disk read or
+       queued reply can hold its reservation past `Ended` until the last
+       `Arc<HeapOutputGuard>` drops.
+       The owner returns `Ended` once all buffers that reference the read's
+       shared-region spans drop.
      - `KnownSize` queries the owner's cached file size for a path with an
        optional `e_tag` (protocol version 10). When `e_tag` is present
        (`RemoteCache::known_size`), the owner returns a size only if the cached
@@ -309,12 +344,13 @@ Spiral's `ManagedStore`), and an idle-exiting daemon drops warm cache state
 
        Both `list` and `list_with_offset` synchronize retirements once per
        ready batch before they yield its items. The client synchronizes once per
-       `list_with_delimiter` result, and `T4Caching::invalidate`,
-       `T4Caching::invalidate_all`, and `delete_stream` synchronize via
-       `sync_forgets().await`. Whenever `FileHandle::read` misses the local
-       resident fast path (always on shared clients), `FileHandle::read_slow`
-       awaits `self.store.sync_retirement(&self.file)` before it validates or
-       clamps `range` via `ObjectRead::bounded_bytes_of`. Empty, invalid
+       `list_with_delimiter` result. `T4Caching::{invalidate, invalidate_all}`,
+       `RemoteCache::{invalidate, invalidate_all}`, and `delete_stream`
+       synchronize via `sync_forgets().await`. Whenever `FileHandle::read` or
+       `FileHandle::read_ranges` misses the local resident fast path, it awaits
+       `self.store.sync_retirement(&self.file)` first. That flush always runs
+       on shared clients and completes before the handle validates ranges or
+       returns an empty batch. Empty, invalid
        (`start >= end`), or past-EOF (`start >= size`) reads therefore
        synchronize cross-process retirements on that file before they return
        the error. If retirements remain, an empty-path `KnownSize` request acts
@@ -334,19 +370,24 @@ Spiral's `ManagedStore`), and an idle-exiting daemon drops warm cache state
    - **Shared region (1 GiB, `ClientRegion::BYTES`)**
      For reads, the client creates a shared memory object that cannot shrink.
      It passes the descriptor alongside the descriptor for the cache file.
-     - **Linux:** `memfd_create` seals the mapping with `F_SEAL_SHRINK`,
-       `F_SEAL_GROW`, and `F_SEAL_SEAL`. Before it reads the size, the owner
-       checks `F_SEAL_SHRINK` and requires `fstatfs` to report `TMPFS_MAGIC`.
-       This excludes `MFD_HUGETLB` descriptors. A page fault on hugetlbfs
-       without a reserved huge page can cause `SIGBUS`.
+     - **Linux and FreeBSD:** `memfd_create("t4-region", CLOEXEC | ALLOW_SEALING)`
+       seals the mapping with `F_SEAL_SHRINK`, `F_SEAL_GROW`, and
+       `F_SEAL_SEAL`. Before it reads the size, the owner checks `F_SEAL_SHRINK`
+       on both Linux and FreeBSD. On Linux, it also requires `fstatfs` to report
+       `TMPFS_MAGIC`. This excludes `MFD_HUGETLB` descriptors, where an
+       unreserved huge-page fault can raise `SIGBUS`.
      - **macOS:** Unlinked POSIX shared memory (`shm_open` + `shm_unlink` +
        `ftruncate`) fixes the size once, and XNU returns `EINVAL` on any
        later `ftruncate`. The owner probes `ftruncate` to the current size
        and rejects any descriptor that accepts it (such as a regular file).
-     - A region that cannot shrink cannot raise `SIGBUS` in the owner.
-       A session without a region accepts retirements and `KnownSize`.
-       The owner refuses `StartRead` with `Uncacheable` so the client can
-       read from the remote store. A span without a region closes the session.
+     - **Regionless clients (such as NetBSD and OpenBSD):** A region that
+       cannot shrink cannot raise `SIGBUS` in the owner. Where `shm_open`
+       accepts same-size `ftruncate`, the owner declines the region
+       (`Welcome { region: false }`). Regionless clients skip socket read IPC
+       locally (`!owner.has_region()`) and fetch directly. They still coordinate
+       `KnownSize` and path retirements over the socket. The owner still
+       refuses any unexpected `StartRead` without a region (`Uncacheable`) and
+       closes the session if a span arrives without a region.
    - **Span management and active-span exclusivity:** The client allocates
      page-aligned spans first-fit (`FreeSpans`) and merges adjacent freed
      spans. On Linux, the client leaves the first 8 MiB intact
@@ -356,22 +397,23 @@ Spiral's `ManagedStore`), and an idle-exiting daemon drops warm cache state
      in-use span in a `BTreeMap<u64, u64>` (`ActiveOwnerSpan` for read
      outputs, `BorrowedOwnerSpan` for staging copies). It rejects any
      overlapping span via `enter_span`.
-   - **Read outputs in spans:** `StartRead` names a page-aligned output span.
-     The owner fills the span via `OwnerRegion::output` and replies
-     `ServedInSpan`. In `RegionSpan::into_output_bytes`, empty slices
-     (`len == 0`) return `Bytes::new()` and pin no span. Otherwise, the
-     client returns zero-copy `Bytes` that own `Arc<RegionSpan>` only when
-     `len >= zero_copy_min_bytes` and `free_pages >= max(1, total_pages / 8)`.
-     `CacheBuilder::with_zero_copy_min_bytes` defaults to `0`, while thresholds
-     like `16 KiB` to `32 KiB` (or `usize::MAX` for all hits) copy eligible
-     slices out.
+   - **Read outputs in spans:** `StartRead` names one packed page-aligned
+     output `RegionSpan` that covers the sum of `ReadOutput::padded_len` across
+     all canonical spans. The owner carves sequential sub-spans with
+     `SpanName::take_output`, fills each via `OwnerRegion::output`, and replies
+     `OwnerFrame::ServedInSpan { call }`. In `ClientOutput::extract`,
+     `RegionSpan::copy_below()` returns `zero_copy_min_bytes` when
+     `free_pages >= max(1, total_pages / 8)`, or `usize::MAX` under SHM reserve
+     pressure. `RegionSpan::output_bytes` returns zero-copy `Bytes` that own
+     `Arc<RegionSpan>` when `len >= copy_below`.
 
-     Otherwise, the client copies the result into a page-aligned heap
-     `ReadOutput` with volatile reads. That copy triggers when
-     `len < zero_copy_min_bytes` or free pages fall below the
-     `max(1, total_pages / 8)` reserve. The copy preserves the file offset
-     modulo `4 KiB` and releases the caller's span reference immediately. If
-     allocation fails, the client returns the shared span instead.
+     Otherwise, `RegionSpan::output_bytes` copies each canonical span directly
+     into one page-aligned `ReadOutput` with volatile reads and zero
+     double-copy. `ReadSpans::into_ranges` then splits caller ranges and
+     applies `zero_copy_min_bytes` per caller slice. Each copy preserves the
+     file offset modulo `4 KiB` and releases the caller's span reference
+     immediately. If allocation fails, the client returns the shared span
+     instead.
 
      On drop, `ReadNumber` transfers its reference to `LentSpans`.
      `LentSpans` holds that reference until `OwnerFrame::Ended`.
@@ -412,15 +454,20 @@ Spiral's `ManagedStore`), and an idle-exiting daemon drops warm cache state
      `confstr(_CS_DARWIN_USER_TEMP_DIR)`. That `confstr` path ensures desktop
      apps and shells such as `nix` or `sudo` agree even when `$TMPDIR` differs.
      Only the user can write in this directory, and the path stays within the
-     104-byte Unix socket limit. Other non-Linux Unix targets fall back to
-     `std::env::temp_dir()` for socket placement and share the
-     `ftruncate -> EINVAL` region probe. Because the owner already holds the
-     file lock, it safely unlinks any stale socket file before it binds.
+     104-byte Unix socket limit. Other non-Linux Unix targets (FreeBSD, NetBSD,
+     OpenBSD, DragonFly) create a private `t4-<uid>` directory under
+     `std::env::temp_dir()` (for example `/tmp/t4-<uid>`) with mode `0o700`.
+     `OwnerAddress::ensure_private_dir` checks `symlink_metadata` to confirm
+     that the current effective UID owns the directory with zero group or
+     other permission bits. If the socket
+     directory or address is unavailable, the owner opens unshared local mode.
+     Because the owner already holds the file lock, it safely unlinks any stale
+     socket file before it binds.
    - **Connection retry loop:** A client that fails `flock` connects to the
-     owner. On transient refusal (owner starting or shutting down), it
-     retries `flock` and `connect` every `10 ms` up to `CacheBuilder::OWNER_WAIT`
-     (`10 s`) before returning `Error::Busy`.
-   - **Handshake (`PROTOCOL_VERSION = 11`):** Both sides apply a 5-second read
+     owner. On transient refusal (while an owner starts or shuts down), it
+     retries `flock` and `connect` every `10 ms` up to `10 s`. It then returns
+     `Error::Busy`.
+   - **Handshake (`PROTOCOL_VERSION = 13`):** Both sides apply a 5-second read
      timeout (`Hello::WAIT`) during the handshake. The client sends a
      fixed-size `Hello` frame (`Hello::FRAME_BYTES`) plus `SCM_RIGHTS`
      descriptors for its open read-write handle on the first cache file and
@@ -443,6 +490,16 @@ Spiral's `ManagedStore`), and an idle-exiting daemon drops warm cache state
      The `Hello` and `Welcome` formats stay stable across protocol versions.
      Peers with different versions fail with `Error::Busy` at the handshake.
 
+     Version 13 adds `ReadIntent::Bypass` (wire tag `4`).
+
+     Version 12 adds single-RTT multi-range `StartRead` with
+     `spans: Vec<Range<u64>>`. `ReadSpans` merges ranges whose 4 KiB page
+     windows overlap or touch and keeps exact outer caller byte boundaries.
+     Multi-span heap `SERVED` replies stream canonical span `Bytes` slices
+     directly via `Outbound` scatter-gather `IoSlice` writes
+     (`PartialRead::into_span_bytes`) with zero second packing allocation. Version 12 also packs SHM outputs into
+     one `RegionSpan` and drops `asked` from `OwnerFrame::ServedInSpan { call }`.
+
      Version 11 adds the `Bypass` reply. The owner sends it when
      `PlacementPolicy::bypasses_cold_read` returns `true` and no fill matches
      the cold read. The client fetches the bytes directly.
@@ -457,13 +514,14 @@ Spiral's `ManagedStore`), and an idle-exiting daemon drops warm cache state
      Version 7 introduced `ForgetPath` and `ForgetAllPaths`. Version 6 refined
      read limits. Version 5 fixed premature span release on disconnect.
 
-     The owner's storage-half tier capacities and placement policy govern the
-     shared tiers while it lives. A client's storage-tier capacities and
-     placement policy apply only if it later takes over ownership. Client
-     `with_zero_copy_min_bytes`, `with_max_tracked_paths` (local `KnownFiles`
-     and `ClientRetirements` bounds), and fetch-half settings (`ReadPolicy`,
-     `GetQueue`, and local stall timeouts) apply immediately on connected
-     clients.
+     The owner's storage-half tier capacities, disk queue depth, and placement
+     policy govern the shared tiers while it lives. A client's storage-tier
+     capacities, disk queue depth, and placement policy apply only if it later
+     takes over ownership. Client `with_zero_copy_min_bytes`,
+     `with_max_tracked_paths` (local `KnownFiles` and `ClientRetirements`
+     bounds), and fetch-half settings (`with_straggler_quantile`,
+     `with_footer_racing`, `with_network_bytes_in_flight`, and local stall
+     timeouts) apply immediately on connected clients.
 
 7. **Owner and session failures fall back to the remote store (except wrong-length `Commit` errors).**
    - **Owner exits or crashes:** In-flight client calls fail and their reads
@@ -502,7 +560,8 @@ Spiral's `ManagedStore`), and an idle-exiting daemon drops warm cache state
 8. **Processes share a same-user trust boundary and bounded sessions.**
    Processes running under the same user account trust each other, matching
    existing single-user cache file permissions. Both sides verify peer
-   effective UID (`SO_PEERCRED` on Linux, `getpeereid` on macOS):
+   effective UID (`SO_PEERCRED` on Linux, `getpeereid` on macOS, FreeBSD,
+   NetBSD, OpenBSD, and DragonFly):
    - Clients verify the owner's UID in `OwnerAddress::connect` and return
      `Error::Busy` on mismatch. A client therefore never sends its cache file
      descriptor to another user's abstract socket on Linux.
@@ -526,20 +585,18 @@ Spiral's `ManagedStore`), and an idle-exiting daemon drops warm cache state
      across failover takeover. An explicit `with_max_tracked_paths` fixes the
      limit across all roles.
    - **Lock-free `CacheStats` and `CacheMode`:** Both `RemoteCache::stats()`
-     and `T4Caching::stats()` return a lock-free `CacheStats` snapshot without
-     I/O or IPC. `SharedCacheStore::connected()` tracks connection state
-     lock-free for `CacheStats::mode()`, which returns `CacheMode::{InProcess,
-     SharedOwner, SharedClient, SharedDisconnected}`. On `SharedClient` and
-     `SharedDisconnected`, local tier, path-index, in-flight, and eviction
-     counters report `0`. Health flags report `disk_healthy() == true`,
-     `persistence_healthy() == true`, and `persistence_throttled() == false`.
-     Network counters (`network_bytes_in_flight()`, `network_gets_waiting()`,
-     `remote_gets()`, `remote_bytes_read()`) report that process's own remote
-     activity, and `T4Caching` reports that process's own `metadata_entries()`
-     and `metadata_capacity()` (`0` on `RemoteCache`). On `SharedOwner`,
-     `stats()` reports local tiers, path index, health flags, `T4Caching`
-     metadata counters (`0` on `RemoteCache`), and the owner's own remote
-     network activity.
+     and `T4Caching::stats()` return a 64-byte lock-free `CacheStats` snapshot
+     with 12 public getters and no I/O or IPC. `SharedCacheStore::connected()`
+     tracks connection state lock-free for `CacheStats::mode()`, which returns
+     `CacheMode::{InProcess, SharedOwner, SharedClient, SharedDisconnected}`.
+     On `SharedClient` and `SharedDisconnected`, local tier sizes
+     (`memory_*`, `disk_*`), `tracked_paths()`, and `evicted_blocks()` report
+     `0`. Health flags report `disk_healthy() == true` and
+     `persistence_healthy() == true`. Network counters (`remote_gets()` and
+     `remote_bytes_read()`) report that process's own remote activity. On
+     `SharedOwner`, `stats()` reports local tiers, `tracked_paths()`,
+     `evicted_blocks()`, health flags, and the owner's own `remote_gets()` and
+     `remote_bytes_read()`.
 
 ## Measurements
 
@@ -556,9 +613,10 @@ IPC overhead for its own reads.
 
 1. **Pipelined `Finish` with `StartRead`:** Pipelining cut hit reads from two
    round trips to one.
-2. **Batched socket I/O (`FrameSocket::send_all`, `FrameReceiver`):** The
-   transport sends queued frames in one syscall and reads up to 64 KiB per
-   `read`. That batching wakes the session once per batch.
+2. **Batched socket I/O (`FrameSocket::send_parts`, `FrameReceiver`):** Each
+   scatter-gather `sendmsg` call sends up to 1,024 `IoSlice`s (`MOST_SLICES`),
+   and `send_all_slices` loops across partial sends. `FrameReceiver` reads up
+   to 64 KiB per `read` and wakes the session once per batch.
 3. **Direct send and single-thread session loop (`FrameSender`,
    `SessionWaker`):** Callers write to the socket when it has room and fall
    back to `"t4-client-writer"` on backpressure. On macOS, the client sets
@@ -642,18 +700,18 @@ reachable `v*` tag (`bench/ci/workflow_policy.py`).
 | `src/cache/storage/` | Storage half: `ObjectCache`, index, `InFlight`, memory and disk tiers |
 | `src/cache/network/` | Fetch half: GET execution, `GetQueue`, racing, `ReadPolicy` |
 | `src/cache/t4_caching/` | `CacheBuilder::with_multiprocess_sharing`, `T4Caching`, `RemoteCache` |
-| `src/cache/cache_stores/mod.rs` | `CacheStore`, `StoreRound`, `CacheStoreFetch`, `FileVersionKey` |
+| `src/cache/cache_stores/mod.rs` | `CacheStore` (`start_read_ranges`), `StoreRound` (`drive`, `plan_gets`, `wait_for_fetches`), `StoreFetch`, `CacheStoreFetch`, `FileVersionKey` |
 | `src/cache/cache_stores/in_process.rs` | Unshared `InProcessCacheStore` |
 | `src/cache/cache_stores/shared/mod.rs` | `SharedCacheStore` ownership, client delegation, failover |
 | `src/cache/cache_stores/shared/spin_wait.rs` | `SpinWait::BEFORE_SLEEP` (100 µs spin before sleep) |
-| `src/cache/cache_stores/shared/owner/` | `OwnerListener`, `Acceptor` (peer UID check, `MAX_LIVE_SESSIONS`), `ClientSession`, `client_reads/` (`mod.rs`, `tests.rs`), `session_waker.rs`, `simulated_waker.rs` |
+| `src/cache/cache_stores/shared/owner/` | `OwnerListener`, `Acceptor` (peer UID check, `MAX_LIVE_SESSIONS`), `ClientSession`, `client_reads/` (`ClientReads::take_outbound`, `mod.rs`, `tests.rs`), `session_waker.rs`, `simulated_waker.rs` |
 | `src/cache/cache_stores/shared/client/` | `connection/` (`OwnerConnection`, `WaitingCall`, `LentSpans`, `OwnerFramesShutdown`), `read_number.rs` (`ReadNumber`), `read.rs`, `fetch.rs` |
-| `src/cache/cache_stores/shared/protocol/frames/` | Wire framing (`PROTOCOL_VERSION = 11`) and validation |
-| `src/cache/cache_stores/shared/protocol/frame_socket/` | `FrameSocket` (Unix and simulated), `FrameReceiver`, `FrameSender` |
+| `src/cache/cache_stores/shared/protocol/frames/` | Wire framing (`PROTOCOL_VERSION = 13`, `OwnerFrame::served_spans`) and validation |
+| `src/cache/cache_stores/shared/protocol/frame_socket/` | `FrameSocket` (`send_parts`, Unix and simulated), `Outbound`, `FrameReceiver`, `FrameSender` |
 | `src/cache/cache_stores/shared/protocol/shutdown_wake.rs` | `ShutdownWake` and `ShutdownBell` immediate shutdown wakeup alongside `poll` |
-| `src/cache/cache_stores/shared/protocol/address.rs`, `simulated_address.rs` | Owner socket addressing and peer UID verification (`admit_peer`) |
+| `src/cache/cache_stores/shared/protocol/address.rs`, `simulated_address.rs` | Owner socket addressing (private `t4-<uid>` dir in `std::env::temp_dir()` on BSDs) and peer UID verification (`SO_PEERCRED` / `getpeereid`) |
 | `src/cache/cache_stores/shared/protocol/handshake.rs` | `Hello`, `SCM_RIGHTS` descriptor passing, `CLOEXEC`, and admission checks |
-| `src/cache/cache_stores/shared/protocol/region/` | `ClientRegion`, `OwnerRegion`, `FreeSpans`, active-span exclusivity, volatile staging copy |
+| `src/cache/cache_stores/shared/protocol/region/` | `ClientRegion`, `OwnerRegion`, Linux/FreeBSD `memfd` seals, `FreeSpans`, active-span exclusivity, volatile staging copy |
 | `src/cache/stats.rs` | `CacheStats` and `CacheMode::{SharedOwner, SharedClient, SharedDisconnected}` |
 | `src/cache/cache_stores/shared/fuzzing/`, `src/cache/t4_caching/shared_fuzzing/` | `shared_owner` fuzz client/frame script (`u16` read IDs, `255–257` open-read batches, `~2,048`-frame post-round `Burst` floods) and end-to-end session runner |
 | `src/cache/t4_caching/tests/version_coherence/sharing.rs`, `src/cache/t4_caching/tests/sharing/`, `src/cache/t4_caching/tests/processes.rs` | Shared version coherence, in-process Shuttle tests, and OS tests across processes |

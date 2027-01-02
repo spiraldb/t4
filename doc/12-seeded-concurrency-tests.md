@@ -115,9 +115,9 @@ run production code under Shuttle. Only the OS boundaries are substituted:
     durability. Targeted hooks (`fail_writes_to`, `fail_data_writes_to`, and
     `OpenFile::pausing_next_write`) let tests inject specific failures or
     write stalls.
-  - Full drive fault injection, torn writes, process crash and reboot
-    recovery, and virtual `SimClock` scheduling run in
-    `tests/simulation_dst.rs` under `--features simulation` (see
+  - Full drive fault injection, torn writes, crash and reboot recovery, and
+    virtual `SimClock` scheduling run in `tests/simulation_dst.rs`. Enable
+    `--features simulation,__verify` or `--features simulation,__fuzz` (see
     [doc/14](14-simulation-and-verification.md)).
 - **Controlled time (`io::time::Clock`):** Production clones share a
   monotonic clock, while Shuttle clones share manual time owned by the test.
@@ -147,11 +147,11 @@ in one process over the modeled transport and clock. Scripts cover four groups
 of operations:
 
 - **Reads and metadata:** Inline, concurrent, spawned, and canceled reads,
-  `ConditionalRead`, `List`, `KnownSize`, and
-  `Retain` / `ReadRetained` / `ReadListed`. `ReadListed` exercises invalid,
-  empty, inverted, and past-EOF `FileHandle::read` ranges from `listed_range`
-  (`0..0`, `u64::MAX..u64::MAX`, `start..start.saturating_sub(1)`, and past-EOF
-  ranges).
+  `ConditionalRead`, `List`, `KnownSize`, multi-range reads (`read_ranges` and
+  `get_ranges`), `ReadIntent::Bypass`, and `Retain` / `ReadRetained` /
+  `ReadListed`. `ReadListed` exercises invalid, empty, inverted, and past-EOF
+  `FileHandle::read` ranges from `listed_range` (`0..0`,
+  `u64::MAX..u64::MAX`, `start..start.saturating_sub(1)`, and past-EOF ranges).
 - **Writes and invalidation:** Remote and local writes,
   `Invalidate` / `InvalidateAll`, and `Forget` / `ForgetUnsynced`.
 - **Lifecycle and faults:** `Shutdown` / `CancelShutdown` (with
@@ -260,10 +260,12 @@ cover the Shuttle build across these CI workflows:
   `--features shuttle --tests` Clippy legs, plus
   `cargo test --locked -p t4 --features shuttle --lib`.
 - **`workspace`, `ci` (Linux), and `macos` jobs:** `.#clippy` checks `--all-features`,
-  default, `--no-default-features`, `--no-default-features --features simulation`,
-  `--no-default-features --features shuttle`, and Linux
-  `--no-default-features --features io-uring`. `.#workspace` runs
-  `RUSTFLAGS="--cfg t4_simulated" cargo clippy --package t4-fuzz --all-targets -- -D warnings`.
+  default, `--no-default-features`, `simulation`,
+  `unstable-placement-policy,unstable-sim`, `shuttle`, and `object-store`. It
+  also checks `__verify` test targets, rustdoc (`RUSTDOCFLAGS="-D warnings"`),
+  and Linux `--no-default-features --features io-uring`. Linux `ci` also runs
+  Clippy for `x86_64-unknown-freebsd` and `x86_64-unknown-netbsd`. `.#workspace`
+  runs `RUSTFLAGS="--cfg t4_simulated" cargo clippy --package t4-fuzz --all-targets -- -D warnings`.
 - **`mq-deep-verify` job (`merge_group`, `workflow_dispatch`, and internal PRs
   that change `fuzz/` or `.github/workflows/rust-ci.yml`):** Replays simulated
   `shared_owner` and `shared_mode` fuzz corpora (`RUSTFLAGS="--cfg t4_simulated"`).

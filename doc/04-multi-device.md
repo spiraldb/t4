@@ -26,8 +26,10 @@ Array of Independent Disks).
 
 1. **The caller supplies one cache file and capacity per drive.** Each call to
    `CacheBuilder::with_disk_file(path, capacity)` registers a Unix cache file
-   without exposing stripe geometry. Omitting `with_disk_file` runs `t4` in
-   memory-only mode (`03-cache.md`, decision 10).
+   and hides stripe geometry. Without `with_disk_file`, `t4` runs in
+   memory-only mode (`03-cache.md`, decision 10). When `memory_capacity` is `0`
+   or omitted with one or more disk files, `t4` runs a disk-only cache without
+   a memory pool.
 
    ```rust
    let store = T4Caching::builder(gcs)
@@ -67,17 +69,27 @@ Array of Independent Disks).
    therefore spreads across drives, and subsequent multi-block reads issue I/O
    to all drives in parallel.
 
-3. **Each file must hold the same number of whole 1 MiB blocks.** The
-   configured capacity excludes the owner page. The builder rejects unequal
-   block counts before it opens any file. Total capacity is
-   `n * chunks_per_file` chunks.
+3. **Uniform file sizing and device-scaled queue depth.** Each file must hold
+   the same number of whole 1 MiB blocks. The configured capacity excludes the
+   owner page. The builder rejects unequal block counts before it opens any
+   file. Total capacity is `n * chunks_per_file` chunks.
 
-   `DriveHeadroom` requires 64 MiB plus two blocks free on the target device
-   before each new allocation (`13-persistence.md`, decision 13).
-   Files on the same device share this budget within one cache.
-   A low estimate or a failed probe restricts only that device to writes
-   that fit existing in-place extents.
-   Other devices can still allocate space.
+   `DriveHeadroom` deduplicates opened cache files by storage device ID
+   (`st_dev` on Unix, simulated device IDs under `Simulation`), excluding the
+   persistence log file. It requires 64 MiB plus two blocks (66 MiB) free on
+   the target device before each new allocation (`13-persistence.md`,
+   decision 13). Multiple cache files on one physical `st_dev` drive share one
+   device count and one headroom budget inside a cache instance. Separate
+   unshared `t4` instances on the same filesystem evaluate the 66 MiB
+   free-space headroom check independently (`CR-D-13`). A low estimate or a
+   failed probe restricts only that device to writes that fit existing in-place
+   extents. Other devices can still allocate space.
+
+   The automatic default disk queue depth uses the same deduplicated device
+   count: `(devices * 32).clamp(64, 256)`. Multiple cache files on one physical
+   `st_dev` drive therefore count as one device and do not inflate queue depth.
+   `CacheBuilder::with_disk_queue_depth(u32)` overrides this automatic default
+   (`0` returns `Error::InvalidArgument`).
 
 4. **One `IoWorker` drives all cache files.** A single thread (`t4-io-worker`,
    `src/io/io_worker.rs`) owns the I/O driver. `IoWorker::new` rejects empty
@@ -139,7 +151,11 @@ Array of Independent Disks).
        blocks submit `page_reads`, `TierWork::locate` clears queued fetches,
        advances the cursor, and records `locate_error`. `TierWork::finish` then
        awaits `page_reads_done` so failed or short disk chunks evict and every
-       `IoReport` finishes cleanly.
+       `IoReport` finishes cleanly. For sparse multi-range reads (`ReadSpans`),
+       unpromoted disk hits (`DiskHit::Stay` or no memory room) run through
+       `TierWork::queue_page_read`. That path submits exact 4 KiB page-aligned
+       reads per span window without gap DMA. A successful promotion into
+       memory (`Tiers::promote`) reads the entire block, up to 1 MiB.
      - Before it calls `DriveHeadroom` (`headroom.can_write(...)`),
        `Tiers::evict_for_write` deduplicates `pick_disk_victims` and pins each
        candidate upfront via `pin_chunk_for_eviction`. This keeps in-place
@@ -454,8 +470,8 @@ striping matters mainly for wide scans.
 | `src/io/` | Fallback thread-pool driver, simulated driver, `FilePosition`, and `AlignedBuf` | 4 |
 | `src/cache/io_report.rs` | `IoReport`: unwind-safe I/O lifecycle reporting | 4 |
 | `src/cache/storage/cache_store/tier_work.rs` | `TierWork`: page-read submission, `IoReport` failures, and mid-batch `locate_run` cleanup | 4 |
-| `src/cache/storage/disk/cache_files.rs` | `CacheFiles`: uniform file sizing, startup pathname/owner verification, and `IoWorker` ownership | 2, 3 |
+| `src/cache/storage/disk/cache_files.rs` | `CacheFiles`: uniform file sizing, startup pathname/owner verification, `(devices * 32).clamp(64, 256)` default queue depth, and `IoWorker` ownership | 2, 3 |
 | `src/cache/storage/disk/disk_chunks.rs` | `DiskChunks`: chunk striping (`c mod n`, offset `CacheFileOwner::PAGE + (c / n) MiB`) | 2 |
-| `src/cache/storage/disk/headroom.rs` | `DriveHeadroom`: deduplicated per-filesystem `64 MiB + 2 MiB` best-effort free-space reserve with amortized probes and atomic batch reservations | 2 |
+| `src/cache/storage/disk/headroom.rs` | `DriveHeadroom`: deduplicated per-filesystem `64 MiB + 2 MiB` best-effort free-space reserve with amortized probes and atomic batch reservations | 2, 3 |
 | `src/cache/storage/cache_file_owner.rs` | `CacheFileOwner`: leading 4 KiB owner page | 2 |
-| `src/cache/t4_caching/` | `CacheBuilder::with_disk_file` | 1 |
+| `src/cache/t4_caching/` | `CacheBuilder::with_disk_file` and `CacheBuilder::with_disk_queue_depth` | 1, 3 |

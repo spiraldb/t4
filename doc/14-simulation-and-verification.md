@@ -10,33 +10,42 @@
 | **Loom** | Weak-memory atomic orderings in `ChunkTable`, `CallerPins`, `MemoryPool`, `AdmissionGate`, `BellLatch`, `SubmissionBell`, `TaskCompletion` / `PendingCompletion`, and `WakerRelay` | `RUSTFLAGS="--cfg loom" cargo test --locked -p t4 --no-default-features --lib ::loom_` | PR, `merge_group`, push to `main` (`.#loom`, 33 tests) |
 | **Miri** | Undefined behavior, aliasing, and alignment in pure-Rust unit tests | CI-only (see [Miri](#undefined-behavior-checking-miri)) | PR, `merge_group`, push to `main` (`miri` job) |
 | **Shuttle** | Multi-threaded races and deadlocks under Probabilistic Concurrency Testing (PCT) schedules (`12-seeded-concurrency-tests.md`) | `cargo test --locked --features shuttle` | PR and push to `main` (Linux, macOS, Windows `suite: shuttle`). `merge_group` (Linux, Windows `suite: shuttle`, and `mq-deep-verify` extra-seed pass, without macOS Shuttle). Nightly fresh seeds |
-| **Deterministic simulation (`t4::sim`)** | Zero-thread virtual clock, I/O reordering, disk/log faults, crash, and reboot | `cargo test --locked --features simulation,__fuzz --test simulation_dst` | PR, `merge_group`, push to `main` (Linux, macOS, Windows). Nightly 4096-seed sweep |
-| **Properties (`t4-models` + `arbtest`)** | Reference-model equivalence, at-rest/kill invariants, compaction, write-through | `cargo test --locked --features __fuzz --lib --test properties` | PR, `merge_group`, push to `main` (Linux and macOS via `.#tests`, Windows via Cargo). Nightly 30 s budget + chaos sweep |
-| **Transparency (`t4-ephyra`)** | Shrunk `ObjectStore` transparency tests (conditional reads, `HEAD`, listings, `delete_stream`) | `cargo test --locked -p t4-ephyra` | Path-filtered PR and `merge_group`, push to `main` (`.#workspace`, fixed seed). Nightly fresh seed |
+| **Deterministic simulation (`t4::sim`)** | Zero-thread virtual clock, I/O reordering, disk/log faults, crash, and reboot | `cargo test --locked --features simulation,__verify --test simulation_dst` | PR, `merge_group`, push to `main` (Linux, macOS, Windows). Nightly 4096-seed sweep |
+| **Properties (`t4-models` + `arbtest`)** | Reference-model equivalence, `CacheVerifier` at-rest/kill invariants, compaction, write-through | `cargo test --locked --features __verify --test properties` | PR, `merge_group`, push to `main` (Linux and macOS via `.#tests`, Windows via Cargo). Nightly 30 s budget + chaos sweep |
+| **Transparency (`t4-ephyra`)** | Shrunk `ObjectStore` transparency tests (conditional reads, `HEAD`, listings, `read_ranges`, `delete_stream`) | `cargo test --locked -p t4-ephyra` | Path-filtered PR and `merge_group`, push to `main` (`.#workspace`, fixed seed). Nightly fresh seed |
 | **Fuzzing (`t4-fuzz`)** | Coverage-guided fuzzing across 6 targets (cache, log, frames, shared mode. `shared_owner` and `shared_mode` require `RUSTFLAGS="--cfg t4_simulated"`) | `TMPDIR=/dev/shm cargo fuzz run <target> -- -timeout=10` | Path-filtered PR and `merge_group`, push to `main` compile check (`.#workspace`). Nightly 25-minute run per target (75 m timeout for `shared_mode`, 45 m for others) |
 
 ## Deterministic simulation engine (`t4::sim`)
 
-Enabling `--features simulation` exposes `t4::sim` (`src/sim/`). Pass a `&Simulation` to `CacheBuilder::with_simulation` on `RemoteCache::builder` or `T4Caching::builder` to run the production cache engine with zero background OS threads and full deterministic control.
+Deterministic simulation splits into a stable core feature (`simulation`) and a SemVer-exempt extension (`unstable-sim = ["simulation"]`). Pass a `&Simulation` to `CacheBuilder::with_simulation` on `RemoteCache::builder` or `T4Caching::builder` to run the production cache engine with zero background OS threads.
+
+### Public API split (`simulation` vs. `unstable-sim`)
+
+- **`simulation` (stable, zero `FaultQueue` overhead):** Exports `IoCompletionOrder` (`Fifo`, `Lifo`, `SeededRandom`) and `t4::sim::Simulation` with 14 methods. Those methods cover construction (`new`, `manual`, `seed`), virtual time (`now`, `advance_time`, `next_timer_deadline`, `sleep`), stepping (`has_pending_work`, `step`, `run_until_idle`), ordering (`set_completion_order`, `completion_order`), and lifecycle (`crash_process`, `reboot_host`). Without `unstable-sim` or `__verify`, `SimIoState` compiles out `FaultQueue` completely.
+- **`unstable-sim` (SemVer-exempt, implies `simulation`):** Exports `SimIoStats` and 25 additional methods on `Simulation`:
+  - Manual-stepping controls and inspection (3): `set_manual_stepping`, `is_manual_stepping`, `pending_io_count`.
+  - Multi-device `st_dev`, copy-on-write, and free-space controls (11): `set_free_space`, `free_space`, `set_overwrites_allocate_blocks`, `overwrites_allocate_blocks`, `set_device_overwrites_allocate_blocks`, `device_overwrites_allocate_blocks`, `set_path_device`, `set_prefix_device`, `file_device`, `set_device_free_space`, `device_free_space`.
+  - Fault injection (6): `fail_next_chunk_read`, `short_read_next_chunk`, `fail_next_chunk_write`, `short_write_next_chunk`, `fail_next_log_append`, `tear_next_log_append`.
+  - Raw simulated file, boot ID, and I/O counter inspection (5): `truncate_file`, `file_size`, `read_file`, `boot_id`, `io_stats`.
 
 ### Architecture
 
 - Zero background OS threads: `SimDriver` (`src/sim/driver.rs`) replaces the OS I/O worker thread, and `SimWriterTask` replaces the background disk-writer thread. Both register in `SimCore` and execute cooperatively on the caller's thread.
 - Virtual clock and timer queue: `SimClock` (`src/io/time/virtual_clock.rs`) maintains a virtual `Duration` timestamp and a `BTreeMap<(Duration, u64), Option<Waker>>` timer queue. Callers query `now()` and `next_timer_deadline()`, create timers with `sleep(duration)`, and fire expired timers in deterministic `(deadline, id)` order via `advance_time(delta)`.
-- Seeded pseudorandom number generator (PRNG): `SimRng` (`src/sim/rng.rs`) implements `SplitMix64` with zero external dependencies. It generates deterministic virtual `boot_id` UUIDs and drives randomized I/O completion selection.
+- Seeded pseudorandom number generator (PRNG): `SimRng` (`src/sim/rng.rs`, `#[doc(hidden)]` behind `simulation` and `__verify`) implements `SplitMix64` with zero external dependencies. It generates deterministic virtual `boot_id` UUIDs and drives randomized I/O completion selection.
 - Cooperative and manual stepping:
   - `Simulation::new(seed)` starts in cooperative auto-stepping mode. Awaiting disk reads, disk writes, or `shutdown().await` advances simulated I/O and writer batches automatically so single-threaded `block_on` callers never deadlock.
-  - `Simulation::manual(seed)` (or `set_manual_stepping(true)`) queues disk I/Os and writer batches until the host calls `step()` or `run_until_idle()`. Hosts inspect pending state with `has_pending_work()` and `pending_io_count()`.
+  - `Simulation::manual(seed)` (or `unstable-sim` `set_manual_stepping(true)`) queues disk I/Os and writer batches until the host calls `step()` or `run_until_idle()`. Hosts inspect pending state with `has_pending_work()` (and `pending_io_count()` under `unstable-sim`).
 - Unified in-memory disk: `Simulation` shares `InMemoryDisk` (`src/io/file_system/simulated.rs`) with Shuttle. It models per-inode bytes, `flock` exclusion, 4 KiB direct-I/O alignment checks, allocated-page headroom accounting (1 TiB default virtual drive), and `boot_id`.
 - Cross-platform disk simulation: `InMemoryDisk` does not touch OS file descriptors, so simulation tests run on Linux, macOS, and Windows.
 - I/O completion ordering: `set_completion_order(IoCompletionOrder)` selects `Fifo` (default), `Lifo`, or `SeededRandom` across globally sequenced in-flight operations.
-- Fault injection and inspection:
-  - Chunk I/O fault injectors include `fail_next_chunk_read(kind)`, `short_read_next_chunk(max_bytes)`, and `fail_next_chunk_write(kind)`.
+- Fault injection and inspection (`unstable-sim`):
+  - Chunk I/O fault injectors include `fail_next_chunk_read(kind)`, `short_read_next_chunk(max_bytes)`, `fail_next_chunk_write(kind)`, and `short_write_next_chunk(max_bytes)`.
   - Log fault injectors include `fail_next_log_append(kind)` and `tear_next_log_append(keep_bytes)` (writes `keep_bytes`, then returns `WriteZero`).
-  - Space and file helpers include `set_free_space(Option<u64>)`, `truncate_file(path, size)`, `file_size(path)`, and `read_file(path)`.
+  - Space, multi-device, and file helpers include `set_free_space`, `set_device_free_space`, `set_path_device`, `set_prefix_device`, `file_device`, `truncate_file`, `file_size`, and `read_file`.
   - `set_device_overwrites_allocate_blocks(device, true)` models [copy-on-write allocation](13-persistence.md) on one device. Other devices retain their own modes.
-  - Inspection helpers expose `boot_id()` and `io_stats()`. `SimIoStats` tracks chunk reads, chunk writes, log appends, bytes read, and bytes written.
-- Default `ReadPolicy` preservation: `with_simulation` wires the virtual timer for timeouts and late races while `FetchRuns` stays the default `ReadPolicy`. When `with_sleep` overrides the simulation timer, `t4` selects `RaceStragglers::default()` to race at p90. An explicit `with_read_policy(RaceStragglers::at(quantile))` races at its configured quantile, even under `with_simulation`.
+  - Inspection helpers expose `boot_id()` and `io_stats()`. `SimIoStats` tracks chunk reads, chunk writes, failed chunk writes, log appends, bytes read, and bytes written.
+- Straggler racing under simulation: `with_simulation` wires the virtual timer for timeouts and late races, and leaves late racing off by default. Call `.with_straggler_quantile(Some(quantile))` to enable virtual-time late races without `.with_sleep(...)`. When `with_sleep` overrides the simulation timer, `t4` defaults to `Some(0.9)` unless `.with_straggler_quantile(None)` disables it.
 - Crash, clean drop, and reboot lifecycles:
   - Clean `IoWorker` drop: `SimIoWorkerRegistration::drop` calls `SimCore::unregister_io_worker`. While the process epoch is alive, it drains queued and in-flight ops via `BackendLoop::drain_worker` and does not abort them. By contrast, `unregister_writer` still aborts pending writer slots.
   - `crash_process()` simulates `SIGKILL`. It advances `process_epoch`, releases simulated `flock` locks, and aborts live workers and writers in that dead epoch. It also discards unlanded in-flight I/Os and unflushed log records and keeps `boot_id` plus landed disk and log bytes.
@@ -44,12 +53,13 @@ Enabling `--features simulation` exposes `t4::sim` (`src/sim/`). Pass a `&Simula
 
 ### Simulation coverage (`tests/simulation_dst.rs`, `tests/simulation_dst/`)
 
-`tests/simulation_dst.rs` delegates to submodules under `tests/simulation_dst/` (`crash_recovery.rs`, `disk_faults.rs`, `executor.rs`, `headroom.rs`, `object_store_dst.rs`, `panic_recovery.rs`, `seeded_replay.rs`, `tiny_clock.rs`, `wake_order.rs`) to test `RemoteCache` and `T4Caching` end to end under `t4::sim`:
+`tests/simulation_dst.rs` requires `--features simulation,__verify` (or `simulation,__fuzz`) and tests `RemoteCache` and `T4Caching` end to end under `t4::sim`. It delegates to submodules under `tests/simulation_dst/` (`crash_recovery.rs`, `disk_faults.rs`, `disk_only_invalidation.rs`, `executor.rs`, `headroom.rs`, `object_store_dst.rs`, `panic_recovery.rs`, `seeded_replay.rs`, `tiny_clock.rs`, `wake_order.rs`):
 
 - **Zero-thread execution and determinism:** Verifies zero spawned OS threads across read, spill, promotion, and `shutdown()`, and checks bit-for-bit deterministic replay across seeded workloads.
 - **Manual reordering:** Exercises `Lifo` and `SeededRandom` completion ordering, including global submission ordering across multiple caches.
-- **Virtual-clock timeouts:** Configures `RaceStragglers` explicitly with `with_read_policy` (because `with_simulation` keeps `FetchRuns` as the default) and drives late-racer starts via `advance_time()` without wall-clock waits.
+- **Virtual-clock timeouts:** Configures late racing via `with_straggler_quantile` (or internal `with_read_policy` tests) and drives late-racer starts via `advance_time()` without wall-clock waits.
 - **Disk and log fault recovery:** Injects chunk-read `EIO`, short reads (checking remote fallback and refill), and chunk-write `EIO`. Also tests low disk headroom, `ENOSPC` recovery after truncation or log removal, log-append `EIO`, and torn log tails with valid-prefix replay.
+- **Disk-only invalidation replay (`disk_only_invalidation.rs`):** Replays seeded disk-only (`memory_capacity = 0`) caches across invalidations, crashes, reboots, and post-shutdown retirements with and without cache churn. It compares survival traces and raw log bytes across runs.
 - **Seeded replay oracle (`seeded_replay.rs`):** `ReplayStore` and `FetchedVersion` track active `(version, size, blocks)` remote GETs per path across crash, reopen, and reboot boundaries. Resurrected blocks from retired versions or mismatched sizes cannot satisfy reads without a fresh remote fetch. Torn-tail tests capture `committed_base_len` immediately before `sim.step()` so truncation cuts only the pending writer append. The suite also rewrites paths under tagged and immutable versions with bypass enabled across clean restarts, crashes, and reboots, and feeds invalid ranges through replay. It further checks sustained compaction outages (`seeded_replay_sustained_compaction_outage_bounds_growth_and_recovers`).
 - **`ObjectStore` shutdown and drop lifecycles (`tests/simulation_dst/object_store_dst.rs`):** Checks single-threaded `T4Caching` shutdown persistence (`t4_caching_runs_single_threaded_with_zero_threads_and_persists_on_shutdown`), clean-drop committed-log preservation, and post-shutdown sealed-log invalidation (`post_shutdown_retirement_invalidates_sealed_log_and_simulated_drop_preserves_committed_log`).
 - **Crash, reboot, and eviction lifecycles:** Compares clean `shutdown().await`, abrupt `crash_process()`, and `reboot_host()` across live disk eviction, chunk reuse, and persistence log compaction churn.
@@ -107,7 +117,7 @@ Use the CI filter to select the Loom models.
 RUSTFLAGS="--cfg loom" cargo test --locked -p t4 --no-default-features --lib ::loom_
 ```
 
-CI runs `nix build -L .#loom` on every PR, merge group, and push to `main`. That check runs Clippy with `-D warnings` and requires all 30 Loom tests to pass.
+CI runs `nix build -L .#loom` on every PR, merge group, and push to `main`. That check runs Clippy with `-D warnings` and requires all 33 Loom tests to pass.
 
 ## Undefined behavior checking (Miri)
 
@@ -115,7 +125,7 @@ Miri runs in CI only. The Linux job uses `nix develop .#miri` to enter the shell
 This shell supplies the Miri toolchain and `cargo-nextest`.
 
 The workflow runs both nextest profiles from `.github/miri-nextest.toml`.
-Both profiles disable default features. The `default` profile uses 23 alternation-free filter clauses with no extra features. The `simulation` profile adds 2 clauses with `--features simulation`, for 25 alternation-free `test(/^.../)` clauses in total.
+Both profiles disable default features. The `default` profile uses 24 alternation-free filter clauses with no extra features. The `simulation` profile adds 3 clauses with `--features simulation`, for 27 alternation-free `test(/^.../)` clauses in total.
 
 The default profile runs `concurrent_pins_and_owned_holds_delay_reuse` directly on `ChunkTable`.
 Two readers pin the same block while the publisher removes it.
@@ -162,6 +172,14 @@ Workers treat sibling-path pressure under bounded `KnownFiles` capacity as conte
 
 See [`12-seeded-concurrency-tests.md`](12-seeded-concurrency-tests.md) for seed replay (`T4_SHUTTLE_REPLAY`), simulated OS boundaries, and real-OS test coverage. Nightly CI (`fuzz.yml`) runs `shuttle-fresh-seeds` for 25 minutes on fresh random seeds at `T4_SHUTTLE_BUDGET=8`.
 
+## Workspace-private verification features
+
+Three `#[doc(hidden)]` Cargo features isolate workspace test and fuzz hooks from the public API:
+
+- **`__internal`** (implies `unstable-placement-policy`): exposes `t4::__internal::{PAGE_SIZE, PAGE_SIZE_U64, policy}` (including `ReadPolicy`, `FetchRuns`, `RaceStragglers`, and `FixedPlacementPolicy`) plus hidden builder hooks (`with_read_policy`, `with_waiting_gets_merged`, `with_max_log_bytes`).
+- **`__verify`** (implies `__internal`): exposes `t4::__internal::CacheVerifier` (`check_remote_at_rest`, `wait_remote_until_at_rest`, and `remote_tracked_paths_capacity` on `RemoteCache`) plus internal simulation fault hooks. With `object-store`, `CacheVerifier` also exposes `check_at_rest`, `wait_until_at_rest`, and `abandon_persistence` for `T4Caching` only. With `simulation`, `__verify` also exposes `t4::sim::SimRng`.
+- **`__fuzz`** (implies `object-store`, `unstable-sim`, `__verify`, `dep:arbitrary`): exposes `CacheVerifier::check_what_a_kill_keeps` and five Unix types in `t4::__fuzz`. Those types are `FuzzedFrame`, `FuzzedLogBase`, `FuzzedLogRecords`, and (under `shuttle`, `object-store`, and `--cfg t4_simulated`) `FuzzedSession` and `SharedScenario`.
+
 ## Model-based equivalence, property testing, and fuzzing
 
 ### Reference models (`t4-models`) and equivalence runner
@@ -170,24 +188,26 @@ See [`12-seeded-concurrency-tests.md`](12-seeded-concurrency-tests.md) for seed 
 
 - `ReferenceStore` tracks every object version written to the underlying store or through `T4Caching`. It checks whether each read outcome is legal under `t4`'s version-trust rules (`03-cache.md`).
 - `ReadPlanOracle` provides an independent bitmap oracle that checks `ReadPlan` acceptance rules.
-- `Scenario` and `Op` define random workloads that cover reads, `List`, `OpenListedHint`, `ConditionalGet`, puts, multipart puts, deletes, copies, renames, `Invalidate`, `InvalidateAll`, restarts, and kills. They also cover multi-span `GetRanges` (`16 KiB`, `64 KiB`, `1 MiB` gaps and duplicates), `GiveUpWrite`, and `RaceWriteAndObserve` (`GetRanges` and untagged-`LIST` rewrite races). `TierConfig` varies `with_zero_copy_min_bytes`, `with_bypass_below`, and `with_waiting_gets_merged`, while `EquivalenceHarness` retains short slices until rest.
+- `Scenario` and `Op` define random workloads that cover reads, `List`, `OpenListedHint`, `ConditionalGet`, puts, multipart puts, deletes, copies, renames, `Invalidate`, `InvalidateAll`, restarts, and kills. They also cover multi-span `GetRanges` (`16 KiB`, `64 KiB`, `1 MiB` gaps and duplicates), `ReadIntent::Bypass`, `GiveUpWrite`, and `RaceWriteAndObserve` (`GetRanges` and untagged-`LIST` rewrite races). `TierConfig` varies `with_zero_copy_min_bytes`, `with_bypass_below`, and `__internal` `with_waiting_gets_merged`, while `EquivalenceHarness` retains short slices until rest.
 
-`tests/support/equivalence/mod.rs` (with submodules `race_store.rs`, `races.rs`, `script.rs`, and `scripted_policies.rs`) runs `Scenario`s against `T4Caching` and `ReferenceStore`. It invokes `__fuzz`-gated consistency hooks (`check_at_rest`, `check_what_a_kill_keeps`, and `abandon_persistence`).
+`tests/support/equivalence/mod.rs` (with submodules `race_store.rs`, `races.rs`, `script.rs`, and `scripted_policies.rs`) runs `Scenario`s against `T4Caching` and `ReferenceStore`. It invokes `CacheVerifier` hooks (`wait_until_at_rest` and `abandon_persistence` behind `__verify`, plus `check_what_a_kill_keeps` behind `__fuzz`).
 
 ### Property tests (`tests/properties.rs`, `tests/properties/`)
 
-`tests/properties.rs` delegates to submodules under `tests/properties/` with `arbtest`. CI runs both default builds and `cargo test --locked --features __fuzz --lib --test properties` on every PR:
+`tests/properties.rs` requires `--features __verify` and delegates to submodules under `tests/properties/` with `arbtest`. CI runs `--features __verify --test properties` (with and without default features) and `--features __fuzz --lib --test properties` on every PR:
 
 - `read_plan_properties.rs`: tests custom `ReadPolicy`, `ValidatedReadPlan` against `ReadPlanOracle`, and bypass carving and retry.
 - `io_lifecycle_properties.rs`: tests I/O callback unwind isolation, loser cancellation, disk-write preservation across abandoned reads, and single disk-failure reporting with exact refetch.
-- `remote_cache_properties.rs`: runs `RemoteHarness` in process, as a shared owner with a connected client, and through owner takeover. The owner uses `ClockPolicy` with random `with_bypass_below` or a scripted policy. Coverage spans `ObjectVersion::{Tag, Immutable, Uncached}`, length-limit keys, invalid/empty/past-EOF ranges, `admit_committed`, and `with_zero_copy_min_bytes`. It checks exact `known_size` matching, zero-commit bypass guarantees, 4 KiB pointer-offset alignment, and `AtRestError::ProvisionalRead` under `__fuzz`.
-- `stalled_peer_properties.rs`: tests stalled-peer recovery with `with_waiting_gets_merged`, shared admission at `MAX_OPEN_READS`, and mismatched-length or oversized responses across disk, memory, and bypass admissions. It also tests owner exits, dropped reads, and stalled fills raced with bypassed oversized responses that revoke uncommitted versions.
-- `t4_caching_properties.rs`: tests `T4Caching` against `ReferenceStore` across `with_zero_copy_min_bytes`, `with_bypass_below`, `with_waiting_gets_merged`, `invalidate`, `invalidate_all`, online compaction, bounded `max_tracked_paths`, and write-through. It also covers weak and repeated tags, untagged `LIST` whole-second timestamp checks, and coalesced `get_ranges` short-slice retention. Under `--features __fuzz`, it checks `check_at_rest` and `check_what_a_kill_keeps`.
+- `remote_cache_properties.rs` (with `ranges.rs` and `regressions.rs`): runs `RemoteHarness` in process, as a shared owner with a connected client, and through owner takeover. The owner uses `ClockPolicy` with random `with_bypass_below` or a scripted policy. Coverage spans `ObjectVersion::{Tag, Immutable, Uncached}`, length-limit keys, `read_ranges`, `ReadIntent::Bypass`, `invalidate` / `invalidate_all`, invalid/empty/past-EOF ranges, `admit_committed`, and `with_zero_copy_min_bytes`. It checks exact `known_size` matching, zero-commit bypass guarantees, 4 KiB pointer-offset alignment, and `CacheVerifier` at-rest invariants (`AtRestError::ProvisionalRead`).
+- `stalled_peer_properties.rs`: tests stalled-peer recovery with `__internal` `with_waiting_gets_merged`, shared admission at `MAX_OPEN_READS`, and mismatched-length or oversized responses across disk, memory, and bypass admissions. It also tests owner exits, dropped reads, and stalled fills raced with bypassed oversized responses that revoke uncommitted versions.
+- `t4_caching_properties.rs`: tests `T4Caching` against `ReferenceStore` across `with_zero_copy_min_bytes`, `with_bypass_below`, `__internal` `with_waiting_gets_merged`, `invalidate`, `invalidate_all`, online compaction, bounded `max_tracked_paths`, and `with_write_through(limit)`. It also covers weak and repeated tags, untagged `LIST` whole-second timestamp checks, and multi-range short-slice retention. It checks `CacheVerifier::wait_until_at_rest` under `__verify` and `CacheVerifier::check_what_a_kill_keeps` under `__fuzz`.
 - `regressions.rs`: covers corner-case regressions such as zero-byte objects, exact 1 MiB boundaries, caller-pin exhaustion, alternating version replacements, and repeated copies.
+
+`tests/public_api.rs` verifies the public API surface without internal hooks (`cargo test --locked --features unstable-placement-policy,unstable-sim --test public_api`).
 
 ### `ObjectStore` transparency (`t4-ephyra`)
 
-`ephyra/tests/store_transparency.rs` (`ephyra/README.md`, with submodules `deletes.rs`, `provenance.rs`, `requests.rs`, and `versioned_memory.rs`) tests `T4Caching` against the underlying store. Operations include `get`, `get_opts` conditional reads, `get_ranges`, `head`, `list`, `put`, `delete`, `copy`, `rename`, `open_listed`, `invalidate`, `invalidate_all`, and restarts. `delete_stream` checks cover input errors, per-key `NotFound`, lost `Batch` responses, partial drops, and `InFlightDeletes` overflow past `32,768` distinct paths. Scenarios also test `with_zero_copy_min_bytes`, request `Extensions`, quoted-comma strong ETags (`"v1,{seq}"`), weak ETags (`W/...`), and `VersionedMemory` timestamp progression. Every operation must return matching metadata, attributes, non-`HEAD` body bytes, and error variants. Cached `If-Match` hits on `open_listed` hints can omit store attributes and `version`.
+`ephyra/tests/store_transparency.rs` (`ephyra/README.md`, with submodules `deletes.rs`, `provenance.rs`, `requests.rs`, and `versioned_memory.rs`) enables `__verify` (`CacheVerifier`) and tests `T4Caching` against the underlying store. Operations include `get`, `get_opts` conditional reads, `get_ranges`, `FileHandle::read_ranges`, `head`, `list`, `put`, `delete`, `copy`, `rename`, `open_listed`, `invalidate`, `invalidate_all`, and restarts. `delete_stream` checks cover input errors, per-key `NotFound`, lost `Batch` responses, partial drops, and `InFlightDeletes` overflow past `32,768` distinct paths. Scenarios also test all four `ReadIntent` variants (including `ReadIntent::Bypass`), `with_zero_copy_min_bytes`, request `Extensions`, quoted-comma strong ETags (`"v1,{seq}"`), weak ETags (`W/...`), and `VersionedMemory` timestamp progression. Every operation must return matching metadata, attributes, non-`HEAD` body bytes, and error variants. Cached `If-Match` hits on `open_listed` hints can omit store attributes and `version`.
 
 The cancellation tests use the same checks as ordinary reads for each result or error that arrives within the poll budget.
 For a current or superseded hint, `open_listed` must preserve the location, size, and ETag.
@@ -211,16 +231,16 @@ PR CI compiles all `t4-fuzz` binaries with `RUSTFLAGS="--cfg t4_simulated"` in `
 ## CI and benchmark gates
 
 - `.github/workflows/rust-ci.yml` runs on PRs and merge groups. Pushes to `main` and manual dispatches also start the workflow.
-  - The Linux `ci` job builds `.#fmt` and `.#lint` alongside the Rust checks. It verifies Rust `1.95.0` MSRV (`cargo check --locked -p t4 --lib` across `--no-default-features`, default features, and `--no-default-features --features simulation`). It then runs pinned stable Rust `1.100.1` `cargo check --locked -p t4 --all-targets` and published-`.crate` test checks (with and without default features).
+  - The Linux `ci` job builds `.#fmt` and `.#lint` alongside the Rust checks. It verifies Rust `1.95.0` MSRV (`cargo check --locked -p t4 --lib` across `--no-default-features`, default, `simulation`, `object-store`, and `io-uring`). It then runs pinned stable Rust `1.100.1` `cargo check --locked -p t4 --all-targets`, FreeBSD and NetBSD Clippy cross-checks, and published-`.crate` test checks.
     - `.#fmt` checks Rust with `rustfmt` and TOML with `taplo`. It runs `yamllint` on the workflow configuration and `ruff format --check` on `bench/ci`.
     - `.#lint` runs `typos` and `ruff check`. Ruff checks the Python code in `bench/ci`.
-    - `.#clippy` checks `--all-features`, default, `--no-default-features`, `--no-default-features --features simulation`, `--features simulation`, `--no-default-features --features shuttle`, and Linux `--no-default-features --features io-uring`.
-    - `.#tests` runs `--features __fuzz`, `--no-default-features`, default `--test properties`, standalone `--no-default-features --features simulation` (`--lib` and `--test simulation_dst`), and `t4-models`. Linux also builds `.#loom` and `.#proofs`.
+    - `.#clippy` checks `--all-features`, default, `--no-default-features`, `simulation`, `unstable-placement-policy,unstable-sim`, `shuttle`, `object-store`, `__verify` test targets, rustdoc (`RUSTDOCFLAGS="-D warnings"`), and Linux `--no-default-features --features io-uring`.
+    - `.#tests` runs `--features __fuzz`, `--no-default-features`, `--features __verify --test properties` (with and without defaults), `--test public_api` (including `unstable-placement-policy,unstable-sim`), `--no-default-features --features simulation,__verify --test simulation_dst`, and `t4-models`. Linux also builds `.#loom` and `.#proofs`.
     - `.#deslop` runs `deslop-please` in eleven configurations. Each run uses `.deslop-please.allow`.
   - `macos` builds `.#clippy` and `.#tests`.
-  - `windows` runs on pinned stable Rust `1.100.1` in a `suite: [tests, shuttle]` matrix. Clippy checks default, `--no-default-features`, standalone `--no-default-features` `shuttle` and `simulation` legs, default `shuttle` and `simulation`, and `--features simulation,__fuzz --all-targets`. It tests `t4-models`, Shuttle (`--features shuttle --lib`), default and no-default tests, and simulation unit, `--test simulation_dst`, and `--test properties` suites under `--features simulation,__fuzz`.
+  - `windows` runs on pinned stable Rust `1.100.1` in a `suite: [tests, shuttle]` matrix. Clippy checks default, `--no-default-features`, `__internal`, `__verify`, `shuttle`, `simulation`, and `simulation,__fuzz`. It tests `t4-models`, Shuttle (`--features shuttle --lib` with and without defaults), and `--features __verify --test properties`. It also runs `--test public_api` (including `unstable-placement-policy,unstable-sim`) and `simulation_dst` under `simulation,__verify` and `simulation,__fuzz`.
   - `shuttle` builds `.#shuttle` (both `--features shuttle` and standalone `--no-default-features --features shuttle --lib`) on Linux and macOS. For merge groups, it runs only on Linux.
-  - `miri` runs the 25 alternation-free Linux Miri clauses with the per-clause zero-match guard.
+  - `miri` runs the 27 alternation-free Linux Miri clauses (24 default, 3 simulation) with the per-clause zero-match guard.
   - `workspace` uses path filters on PRs and merge groups. It always runs on pushes to `main` and manual dispatches.
     - `.#workspace` runs Clippy across the workspace and tests the `object-store` feature without defaults. It also tests `query-bench` and runs `t4-ephyra` with a fixed seed.
     - The same check runs Clippy with `--all-targets` on simulated `t4-fuzz` targets. It runs `cargo-deny` with the rules in `deny.toml` for bans, licenses, and sources.
@@ -249,16 +269,18 @@ PR CI compiles all `t4-fuzz` binaries with `RUSTFLAGS="--cfg t4_simulated"` in `
 
 ## Code map
 
-- `src/sim/` — `Simulation`, `SimDriver`, `FaultQueue`, `IoCompletionOrder`, `SimIoStats`, `SimRng`.
+- `src/sim/` — `Simulation` (14 stable methods + 25 `unstable-sim` methods), `SimDriver`, `FaultQueue`, `IoCompletionOrder`, `SimIoStats` (`unstable-sim`), `SimRng` (`simulation` + `__verify`).
 - `src/io/time/virtual_clock.rs` — deterministic virtual clock and timer queue (`SimClock`).
 - `src/io/file_system/simulated.rs` — unified `InMemoryDisk` shared by `t4::sim` and Shuttle.
 - `src/io/test_schedule/mod.rs` — Shuttle PCT corpus seeds, budgets, and `T4_SHUTTLE_REPLAY`.
 - `src/io/sync.rs` — `loom` / `shuttle` / `std` synchronization primitive dispatch.
+- `src/cache/t4_caching/mod.rs` — `t4::__internal::CacheVerifier` (`__verify`).
 - `src/cache/storage/cache_store/at_rest.rs` — `ObjectCache::check_at_rest`, `wait_until_at_rest`, `yield_until_at_rest`, and `AtRestError::ProvisionalRead`.
-- `tests/simulation_dst.rs`, `tests/simulation_dst/` — deterministic simulation integration and fault-injection suite (`seeded_replay.rs`, `crash_recovery.rs`, `disk_faults.rs`, `headroom.rs`, etc.).
+- `tests/public_api.rs` — public API contract tests across `simulation`, `unstable-placement-policy`, and `unstable-sim`.
+- `tests/simulation_dst.rs`, `tests/simulation_dst/` — deterministic simulation integration and fault-injection suite (`seeded_replay.rs`, `disk_only_invalidation.rs`, `crash_recovery.rs`, `disk_faults.rs`, `headroom.rs`, etc.).
 - `models/src/` — `t4-models` (`ReferenceStore`, `ReadPlanOracle`, `Scenario`, `Op`).
 - `tests/support/equivalence/` — shared `T4Caching` vs. `ReferenceStore` equivalence harness (`mod.rs`, `race_store.rs`, `races.rs`, `script.rs`, `scripted_policies.rs`).
-- `tests/properties.rs`, `tests/properties/` — `arbtest` property suites (`read_plan_properties.rs`, `io_lifecycle_properties.rs`, `remote_cache_properties.rs`, `stalled_peer_properties.rs`, `t4_caching_properties.rs`, `regressions.rs`).
+- `tests/properties.rs`, `tests/properties/` — `arbtest` property suites (`read_plan_properties.rs`, `io_lifecycle_properties.rs`, `remote_cache_properties.rs` + `remote_cache_properties/`, `stalled_peer_properties.rs`, `t4_caching_properties.rs`, `regressions.rs`).
 - `ephyra/tests/store_transparency.rs`, `ephyra/tests/store_transparency/` — `t4-ephyra` `ObjectStore` transparency suite (`deletes.rs`, `provenance.rs`, `requests.rs`, `versioned_memory.rs`).
 - `fuzz/fuzz_targets/` — libFuzzer targets (`cache_equivalence`, `frames`, `log_base`, `log_records`, `shared_owner`, `shared_mode`).
 - `.github/miri-nextest.toml` — Miri test filter list.
