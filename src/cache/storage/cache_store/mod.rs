@@ -114,6 +114,11 @@ struct Tiers {
 }
 
 impl ObjectCache {
+    #[cfg(all(test, any(unix, feature = "simulation")))]
+    pub(in crate::cache) fn disk_queue_depth(&self) -> u32 {
+        self.tiers.disk().files.queue_depth().get()
+    }
+
     #[cfg(any(
         all(unix, test),
         all(test, feature = "shuttle"),

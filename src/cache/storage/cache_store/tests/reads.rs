@@ -9,7 +9,7 @@ fn the_default_policy_streams_blocks_through_both_tiers() {
             .iter()
             .map(|name| DiskFile::new(name.into(), MIB))
             .collect();
-        let queue_depth = NonZeroU32::new(8).unwrap();
+        let queue_depth = NonZeroU32::new(8);
         let log = Some(Path::new("a.log"));
         let disk =
             CacheFiles::open(&FileSystem::default(), &files, log, queue_depth, true).unwrap();

@@ -322,7 +322,9 @@ impl<T> CacheBuilder<T> {
     }
 
     /// This limit sets the maximum number of concurrent I/O operations across all cache files.
-    /// The default is `(drives * 32).clamp(64, 256)`, with one cache file per drive.
+    /// The default is `(devices * 32).clamp(64, 256)`.
+    /// `devices` counts the distinct storage devices that hold the configured cache files.
+    /// An explicit limit must exceed zero.
     pub fn with_queue_depth(mut self, queue_depth: u32) -> Self {
         self.queue_depth = Some(queue_depth);
         self
@@ -539,8 +541,13 @@ impl<T> CacheBuilder<T> {
             )?),
             None => None,
         };
-        let queue_depth = NonZeroU32::new(self.resolved_queue_depth())
-            .ok_or(crate::Error::InvalidArgument("queue depth must be > 0"))?;
+        let queue_depth = match self.queue_depth {
+            Some(depth) => Some(
+                NonZeroU32::new(depth)
+                    .ok_or(crate::Error::InvalidArgument("queue depth must be > 0"))?,
+            ),
+            None => None,
+        };
         if let Some(timeout) = self.in_flight_wait_timeout {
             if timeout.is_zero() {
                 return Err(crate::Error::InvalidArgument(
@@ -620,15 +627,6 @@ impl<T> CacheBuilder<T> {
         }))
     }
 
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "The default is at most 256."
-    )]
-    fn resolved_queue_depth(&self) -> u32 {
-        self.queue_depth
-            .unwrap_or_else(|| self.disk_files.len().saturating_mul(32).clamp(64, 256) as u32)
-    }
-
     fn memory_chunks(&self) -> crate::Result<u32> {
         match self.memory_capacity {
             0 if self.disk_files.is_empty() => Err(crate::Error::InvalidArgument(
@@ -654,7 +652,7 @@ impl<T> fmt::Debug for CacheBuilder<T> {
             .field("log_file", &self.log_file)
             .field("max_log_bytes", &self.max_log_bytes)
             .field("max_tracked_paths", &self.max_tracked_paths)
-            .field("queue_depth", &self.resolved_queue_depth())
+            .field("queue_depth", &self.queue_depth)
             .field("direct_io", &self.direct_io)
             .field("bypass_below", &self.bypass_below)
             .field("in_flight_wait_timeout", &self.in_flight_wait_timeout)
@@ -1023,25 +1021,150 @@ mod queue_depth_tests {
     use crate::io::test_schedule::TestSchedule;
 
     #[test]
-    fn default_scales_with_drive_count_and_preserves_overrides() {
+    fn debug_shows_the_configured_depth() {
         TestSchedule::once(|| {
-            for (drives, expected) in [
-                (0, 64),
-                (1, 64),
-                (2, 64),
-                (3, 96),
-                (4, 128),
-                (8, 256),
-                (9, 256),
-            ] {
-                let mut builder = CacheBuilder::new("Cache", |resources| resources.cache);
-                for drive in 0..drives {
-                    builder = builder.with_disk_file(drive.to_string(), BLOCK_SIZE_U64);
+            let builder = CacheBuilder::new("Cache", |resources| resources.cache);
+            assert!(format!("{builder:?}").contains("queue_depth: None,"));
+            let builder = builder.with_queue_depth(17);
+            assert!(format!("{builder:?}").contains("queue_depth: Some(17),"));
+        });
+    }
+
+    #[cfg(any(unix, feature = "simulation"))]
+    fn disks(
+        paths: impl IntoIterator<Item = PathBuf>,
+        depth: Option<u32>,
+        depth_first: bool,
+    ) -> CacheBuilder<Cache> {
+        let mut builder =
+            CacheBuilder::new("Cache", |resources| resources.cache).with_direct_io(false);
+        if let Some(depth) = depth.filter(|_| depth_first) {
+            builder = builder.with_queue_depth(depth);
+        }
+        for path in paths {
+            builder = builder.with_disk_file(path, BLOCK_SIZE_U64);
+        }
+        if let Some(depth) = depth.filter(|_| !depth_first) {
+            builder = builder.with_queue_depth(depth);
+        }
+        builder
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn one_device_sets_the_worker_depth_across_ownership_changes() {
+        #[cfg(not(feature = "shuttle"))]
+        use pollster::block_on;
+        #[cfg(feature = "shuttle")]
+        use shuttle::future::block_on;
+
+        use crate::io::sync::thread;
+
+        // Give the client a different setting so that takeover must use its own builder.
+        for (depth, client_depth, first) in [
+            (None, Some(17), true),
+            (None, Some(17), false),
+            (Some(17), None, true),
+            (Some(17), None, false),
+        ] {
+            TestSchedule::check(move || {
+                let dir = tempfile::tempdir().unwrap();
+                #[cfg(feature = "shuttle")]
+                let files = FileSystem::default();
+                #[cfg(feature = "shuttle")]
+                let transport = TestTransport::default();
+                let builder = |depth| {
+                    let paths = (0..4).map(|i| dir.path().join(format!("cache{i}")));
+                    let builder = disks(paths, depth, first);
+                    #[cfg(feature = "shuttle")]
+                    let builder = builder
+                        .with_test_file_system(files.clone())
+                        .with_test_transport(transport.clone());
+                    builder
+                };
+                let expected = depth.unwrap_or(64);
+                let local = builder(depth).build().unwrap();
+                assert_eq!(local.local_cache().unwrap().disk_queue_depth(), expected);
+                drop(local);
+
+                let owner = builder(depth).with_multiprocess_sharing().build().unwrap();
+                assert_eq!(owner.local_cache().unwrap().disk_queue_depth(), expected);
+                let client = builder(client_depth)
+                    .with_multiprocess_sharing()
+                    .build()
+                    .unwrap();
+                assert!(client.local_cache().is_none());
+                drop(owner);
+                let store = &client.cache_store;
+                while !store.owner_connection().unwrap().owner_gone() {
+                    thread::yield_now();
                 }
-                assert_eq!(builder.resolved_queue_depth(), expected);
-                assert!(format!("{builder:?}").contains(&format!("queue_depth: {expected},")));
-                assert_eq!(builder.with_queue_depth(17).resolved_queue_depth(), 17);
+                store.forget_all_paths();
+                block_on(store.sync_forgets());
+                assert_eq!(
+                    client.local_cache().unwrap().disk_queue_depth(),
+                    client_depth.unwrap_or(64)
+                );
+            });
+        }
+    }
+
+    #[cfg(feature = "simulation")]
+    #[test]
+    fn worker_depth_counts_distinct_devices_unless_overridden() {
+        use std::collections::BTreeSet;
+
+        TestSchedule::once(|| {
+            let check = |devices: &[u64], depth, first| {
+                let sim = crate::sim::Simulation::new(1);
+                let paths = devices.iter().enumerate().map(|(file, &device)| {
+                    let path = PathBuf::from(format!("cache{file}"));
+                    sim.set_path_device(&path, device);
+                    path
+                });
+                let cache = disks(paths, depth, first)
+                    .with_simulation(&sim)
+                    .build()
+                    .unwrap();
+                let count = devices.iter().collect::<BTreeSet<_>>().len();
+                let expected =
+                    depth.unwrap_or_else(|| (32 * u32::try_from(count).unwrap()).clamp(64, 256));
+                assert_eq!(
+                    cache.local_cache().unwrap().disk_queue_depth(),
+                    expected,
+                    "{devices:?}"
+                );
+            };
+            check(&[1, 1, 1, 1], None, false);
+            check(&[1, 4, 9, 1, 4, 9], None, false);
+            check(&[0, 1, 2, 3, 4, 5, 6, 7, 8], None, false);
+            for first in [false, true] {
+                check(&[0, 1, 2, 3], Some(17), first);
             }
+            arbtest::arbtest(|u| {
+                let files = u.int_in_range(1..=10)?;
+                // The endpoints force one shared device or a fresh ID for every file.
+                let reuse = u.int_in_range(0..=4)?;
+                let mut devices = Vec::new();
+                for _ in 0..files {
+                    let device = if devices.is_empty() || u.int_in_range(0..=3)? >= reuse {
+                        u.arbitrary::<u64>()?
+                    } else {
+                        *u.choose(&devices)?
+                    };
+                    devices.push(device);
+                }
+                let depth = if u.arbitrary()? {
+                    Some(u.int_in_range(1..=300)?)
+                } else {
+                    None
+                };
+                check(&devices, depth, u.arbitrary()?);
+                Ok(())
+            })
+            .size_min(128)
+            .budget_ms(100)
+            .run();
         });
     }
 
@@ -1249,7 +1372,7 @@ mod builder_tests {
 
     #[cfg(unix)]
     #[test]
-    fn invalid_disk_capacities_fail_even_with_a_shared_owner() {
+    fn invalid_disk_settings_fail_even_with_a_shared_owner() {
         TestSchedule::check(|| {
             let dir = tempfile::tempdir().unwrap();
             let first = dir.path().join("first");
@@ -1279,6 +1402,15 @@ mod builder_tests {
                         .build()
                         .unwrap()
                 });
+                if shared {
+                    assert!(matches!(
+                        disks(block, block)
+                            .with_multiprocess_sharing()
+                            .with_queue_depth(0)
+                            .build(),
+                        Err(crate::Error::InvalidArgument("queue depth must be > 0"))
+                    ));
+                }
                 for (a, b) in [
                     (0, 0),
                     (block - 1, block - 1),
