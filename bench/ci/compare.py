@@ -13,9 +13,11 @@ from inventory import (
     DEFAULT_MIN_ABS_DELTA_MS,
     DEFAULT_MIN_ABS_DELTA_NS,
     DEFAULT_MIN_ABS_DELTA_S_PER_GB,
+    POOLED_WARM_DISK_SCHEMA,
     RETIRED_BENCHMARK_IDS,
     TOKIO_TIMER_MIN_ABS_DELTA_NS,
     VALID_SUITES,
+    WARM_DISK_IDS,
     WORKLOAD_SCHEMA_VERSION,
     is_informational_record,
     regression_threshold_pct,
@@ -61,10 +63,7 @@ def resolve_comparable_values(
         if base_val is None or head_val is None:
             continue
         paired_val = None
-        if paired is not None and all(
-            _same_measure(endpoint, paired) and not incompatible_workload_geometry(rec_id, endpoint, paired)
-            for endpoint in (base, head)
-        ):
+        if paired is not None and _same_measure(head, paired):
             paired_val = _value_for_statistic(paired, metric)
         return base_val, head_val, paired_val
     raise ValueError(f"cannot compare incompatible metrics for {rec_id}: base={base_metric}, head={head_metric}")
@@ -80,8 +79,21 @@ def _valid_restart_geometry(rec: dict[str, Any]) -> bool:
     return all(type(details.get(key)) is int for key in keys)
 
 
-def incompatible_workload_geometry(rec_id: str, base_rec: dict[str, Any], head_rec: dict[str, Any]) -> str | None:
-    """Report changes to the geometry of a restart measurement."""
+def _warm_disk_files(system: dict[str, Any]) -> int:
+    schema = system.get("workload_schema_version") or 1
+    return 4 if schema >= POOLED_WARM_DISK_SCHEMA else 1
+
+
+def incompatible_workload_geometry(
+    base_rec: dict[str, Any], head_rec: dict[str, Any], base_system: dict[str, Any], head_system: dict[str, Any]
+) -> str | None:
+    """Report changes to the disk workload under a common benchmark ID."""
+    rec_id = head_rec["id"]
+    if rec_id in WARM_DISK_IDS:
+        base_files, head_files = _warm_disk_files(base_system), _warm_disk_files(head_system)
+        if base_files != head_files:
+            return f"rescaled ({base_files}->{head_files} files of 24 MiB)"
+        return None
     if not rec_id.startswith("nvme/disk_restart/"):
         return None
     base, head = base_rec["details"], head_rec["details"]
@@ -251,9 +263,16 @@ def compare_payloads(
             continue
 
         informational = informational or is_informational_record(base_rec)
-        paired_rec = paired_base_map.get(rec_id) if paired_base_map is not None else None
+        paired_rec = None
+        if paired_base_map is not None and paired_base_system is not None:
+            paired_rec = paired_base_map.get(rec_id)
+            if paired_rec is not None and any(
+                incompatible_workload_geometry(endpoint, paired_rec, system, paired_base_system)
+                for endpoint, system in ((base_rec, base_system), (head_rec, head_system))
+            ):
+                paired_rec = None
         base_val, head_val, paired_val = resolve_comparable_values(base_rec, head_rec, paired_rec)
-        if (geometry_note := incompatible_workload_geometry(rec_id, base_rec, head_rec)) is not None:
+        if (geometry_note := incompatible_workload_geometry(base_rec, head_rec, base_system, head_system)) is not None:
             rescaled_benches += 1
             entry = {
                 "id": rec_id,

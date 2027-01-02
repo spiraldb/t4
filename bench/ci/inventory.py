@@ -127,7 +127,11 @@ SCHEMA_V2_RETIRED_IDS: frozenset[str] = frozenset(
 
 RETIRED_BENCHMARK_IDS: frozenset[str] = SCHEMA_V1_RETIRED_IDS | SCHEMA_V2_RETIRED_IDS
 
-SCHEMA_V2_ADDED_IDS: frozenset[str] = frozenset(
+WARM_DISK_IDS = frozenset(f"micro/shared_reads/client_reads_warm_disk/{size}" for size in (4096, 1048576))
+# Schema v4 (#323) replaced one 24 MiB file with a pool of four files under the same IDs.
+POOLED_WARM_DISK_SCHEMA = 4
+
+SCHEMA_V2_ADDED_IDS: frozenset[str] = WARM_DISK_IDS | frozenset(
     {
         "micro/cache_paths/distinct_try_read_memory_hit/4096/t=1",
         "micro/cache_paths/distinct_try_read_memory_hit/4096/t=16",
@@ -135,8 +139,6 @@ SCHEMA_V2_ADDED_IDS: frozenset[str] = frozenset(
         "micro/cache_paths/distinct_try_read_memory_hit/1048576/t=16",
         "micro/cache_paths/known_files_lookup_64k",
         "micro/cache_paths/object_store_get_ranges_warm",
-        "micro/shared_reads/client_reads_warm_disk/4096",
-        "micro/shared_reads/client_reads_warm_disk/1048576",
         "nvme/cold_reads/t4/cpu_s_per_gb",
         "nvme/cold_reads/t4-striped/cpu_s_per_gb",
         "nvme/cold_reads/t4-qd1-4k/p50_ns",
@@ -277,12 +279,12 @@ EXPECTED_MICRO_IDS_BY_BENCH: dict[str, frozenset[str]] = {
     ),
     "shared_reads": SCHEMA_V5_SHARED_READS
     | SCHEMA_V7_SHARED_READS
+    | WARM_DISK_IDS
     | frozenset(
         f"micro/shared_reads/{name}/{size}"
         for name in (
             "client_reads_hot",
             "client_reads_hot_contended",
-            "client_reads_warm_disk",
             "owner_reads_hot",
             "unshared_reads_hot",
         )
@@ -353,6 +355,9 @@ def validate_suite_completeness(
     ignore_allow_missing: bool = False,
 ) -> None:
     """Enforce expected benchmark record completeness for a declared suite."""
+    schema_raw = system.get("workload_schema_version")
+    if schema_raw is not None and (isinstance(schema_raw, bool) or not isinstance(schema_raw, int)):
+        raise ValueError(f"{label} payload system.workload_schema_version must be int, got {schema_raw!r}")
     suite = suite_override if suite_override is not None else system.get("suite")
     if suite is None:
         return
@@ -363,9 +368,6 @@ def validate_suite_completeness(
         flag_val = system.get(flag_name)
         if flag_val is not None and not isinstance(flag_val, bool):
             raise ValueError(f"{label} payload system.{flag_name} must be boolean, got {flag_val!r}")
-    schema_raw = system.get("workload_schema_version")
-    if schema_raw is not None and (isinstance(schema_raw, bool) or not isinstance(schema_raw, int)):
-        raise ValueError(f"{label} payload system.workload_schema_version must be int, got {schema_raw!r}")
 
     smoke = bool(system.get("smoke", False))
     include_competitors = bool(system.get("include_competitors", False))
@@ -435,7 +437,7 @@ def is_informational_record(rec: dict[str, Any]) -> bool:
         return False
     metric = rec.get("metric")
     key = metric if isinstance(metric, str) and metric else str(rec_id or "").rsplit("/", 1)[-1]
-    # At QD=1 the sparse pass requests only 1 MiB. CPU time per GB varies too much to gate.
+    # At QD=1 a full sparse pass requests 8 MiB. CPU time per GB varies too much to gate.
     if key == "cpu_s_per_gb" and isinstance(rec_id, str) and rec_id.startswith("nvme/cold_reads/"):
         return rec_id.startswith("nvme/cold_reads/t4-qd1-") or "-ranges-" in rec_id
     return key in INFORMATIONAL_METRICS
@@ -468,7 +470,7 @@ class ColdReadCase:
 
 
 def build_cold_read_cases(*, smoke: bool, include_competitors: bool) -> list[ColdReadCase]:
-    tp_blocks, tp_in_flight, passes, qd1_blocks = (8, 4, 1, 8) if smoke else (16384, 128, 2, 512)
+    tp_blocks, tp_in_flight, passes, qd1_blocks = (8, 4, 1, 8) if smoke else (16384, 128, 3, 512)
     cases = [ColdReadCase("t4", "t4", tp_blocks, tp_in_flight, passes)]
     if include_competitors:
         cases += [ColdReadCase(c, c, tp_blocks, tp_in_flight, passes) for c in ("foyer-tuned", "kismet")]
@@ -484,9 +486,9 @@ def build_cold_read_cases(*, smoke: bool, include_competitors: bool) -> list[Col
                 ColdReadCase(
                     "t4" if cache == "t4-striped" else cache,
                     f"{cache}-ranges-{gap}",
-                    blocks=8 if smoke else 256,
+                    blocks=8 if smoke else 2048,
                     in_flight=1,
-                    passes=1,
+                    passes=passes,
                     striped=cache == "t4-striped",
                     read_bytes=4096,
                     latency_primary=True,
