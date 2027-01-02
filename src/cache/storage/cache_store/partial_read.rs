@@ -374,20 +374,29 @@ impl PartialRead {
     }
 
     pub(in crate::cache) fn into_ranges(self) -> Option<Vec<Bytes>> {
-        self.destinations
-            .try_map(|destination| {
-                let copy_below = match destination {
-                    ReadDestination::Ready { copy_below, .. } => copy_below,
-                    _ => self.zero_copy_min_bytes,
+        let (mut spans, ranges) = match self.destinations {
+            ReadSpans::Single(span) => return Some(vec![span.into_bytes()?]),
+            ReadSpans::Batch { spans, ranges } => (spans, ranges),
+        };
+        // Finish each span in place. Several caller ranges can share its bytes.
+        for span in &mut spans {
+            if !matches!(span, ReadDestination::Ready { .. }) {
+                let destination = std::mem::replace(span, ReadDestination::Deferred(0..0));
+                *span = ReadDestination::Ready {
+                    asked: destination.asked(),
+                    bytes: destination.into_bytes()?,
+                    copy_below: self.zero_copy_min_bytes,
                 };
-                let asked = destination.asked();
-                destination
-                    .into_bytes()
-                    .map(|bytes| (asked, bytes, copy_below))
-                    .ok_or(())
-            })
-            .ok()
-            .map(ReadSpans::into_ranges)
+            }
+        }
+        Some(ReadSpans::batch_bytes(&spans, ranges, |span| match span {
+            ReadDestination::Ready {
+                asked,
+                bytes,
+                copy_below,
+            } => (asked, bytes, *copy_below),
+            _ => unreachable!("all destinations are ready"),
+        }))
     }
 
     /// The owner sends only the canonical bytes, without page margins or gap bytes.

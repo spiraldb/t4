@@ -55,7 +55,8 @@ impl ReadSpans {
             return Self::Single(clamp(range));
         }
         let ranges: Vec<_> = ranges.iter().map(clamp).collect();
-        let mut spans: Vec<_> = ranges.iter().filter(|r| !r.is_empty()).cloned().collect();
+        let mut spans = Vec::with_capacity(ranges.len());
+        spans.extend(ranges.iter().filter(|r| !r.is_empty()).cloned());
         spans.sort_unstable_by_key(|r| r.start);
         spans.dedup_by(Self::merge_adjacent_pages);
         Self::Batch { spans, ranges }
@@ -85,26 +86,42 @@ impl ReadSpans<(Range<u64>, Bytes, usize)> {
     pub(in crate::cache) fn into_ranges(self) -> Vec<Bytes> {
         match self {
             Self::Single((_, bytes, _)) => vec![bytes],
-            Self::Batch { spans, ranges } => ranges
-                .into_iter()
-                .map(|range| {
-                    if range.is_empty() {
-                        return Bytes::new();
-                    }
-                    let index = spans.partition_point(|(span, ..)| span.end <= range.start);
-                    let (span, bytes, copy_below) = &spans[index];
-                    let start = Self::offset(range.start - span.start);
-                    let end = Self::offset(range.end - span.start);
-                    if end - start < *copy_below
-                        && range != *span
-                        && let Ok(copy) = ReadOutput::copy_slice(range, &bytes[start..end])
-                    {
-                        return copy;
-                    }
-                    bytes.slice(start..end)
-                })
-                .collect(),
+            Self::Batch { spans, ranges } => {
+                Self::batch_bytes(&spans, ranges, |(span, bytes, min)| (span, bytes, *min))
+            }
         }
+    }
+}
+
+impl<T> ReadSpans<T> {
+    pub(in crate::cache::storage) fn batch_bytes(
+        spans: &[T],
+        ranges: Vec<Range<u64>>,
+        parts: impl Fn(&T) -> (&Range<u64>, &Bytes, usize),
+    ) -> Vec<Bytes> {
+        ranges
+            .into_iter()
+            .map(|range| {
+                if range.is_empty() {
+                    return Bytes::new();
+                }
+                let index = spans.partition_point(|span| parts(span).0.end <= range.start);
+                let (span, bytes, copy_below) = parts(&spans[index]);
+                Self::slice(range, span, bytes, copy_below)
+            })
+            .collect()
+    }
+
+    fn slice(range: Range<u64>, span: &Range<u64>, bytes: &Bytes, copy_below: usize) -> Bytes {
+        let start = Self::offset(range.start - span.start);
+        let end = Self::offset(range.end - span.start);
+        if end - start < copy_below
+            && range != *span
+            && let Ok(copy) = ReadOutput::copy_slice(range, &bytes[start..end])
+        {
+            return copy;
+        }
+        bytes.slice(start..end)
     }
 
     #[expect(clippy::expect_used, reason = "The span already fits in Bytes.")]

@@ -5,6 +5,8 @@ use bytes::Bytes;
 
 use super::ObjectCache;
 use super::PartialRead;
+use super::ReadDestination;
+use super::ReadPlan;
 use super::ReadSpans;
 use super::Tiers;
 use super::partial_read::BlockFate;
@@ -53,18 +55,16 @@ impl ObjectCache {
         if clamped.is_empty() {
             return Some(Bytes::new());
         }
+        if self.tiers.memory.chunk_count() == 0 {
+            return None;
+        }
         let first = clamped.start / BLOCK_SIZE_U64;
         if (clamped.end - 1) / BLOCK_SIZE_U64 == first {
             return self
                 .tiers
                 .try_read_single_memory_block(version, path, clamped, first, intent);
         }
-        // Avoid a large plan when the first block already misses.
-        let key = BlockKey::new(version.id(), u32::try_from(first).ok()?);
-        if !matches!(self.tiers.blocks.get(key), Some(Location::Memory(_))) {
-            return None;
-        }
-        self.try_read_pinned(version, path, ReadSpans::Single(clamped), intent)?
+        self.try_read_pinned(version, path, &[clamped], first, intent)?
             .into_bytes()
     }
 
@@ -84,21 +84,33 @@ impl ObjectCache {
         }
         let e_tag = PathTable::cacheable(path, Some(e_tag), size).ok()?;
         let version = self.tiers.paths.find_with_hint(path, e_tag, size, hint)?;
-        self.try_read_pinned(version, path, ReadSpans::new(size, ranges), intent)?
+        let Some(range) = ranges.iter().find(|r| r.start < r.end.min(size)) else {
+            return Some(vec![Bytes::new(); ranges.len()]);
+        };
+        if self.tiers.memory.chunk_count() == 0 {
+            return None;
+        }
+        let first = range.start / BLOCK_SIZE_U64;
+        self.try_read_pinned(version, path, ranges, first, intent)?
             .into_ranges()
     }
 
-    #[cold]
     fn try_read_pinned(
         &self,
         version: FileVersion,
         path: &[u8],
-        ranges: ReadSpans,
+        ranges: &[Range<u64>],
+        first: u64,
         intent: Option<ReadIntent>,
     ) -> Option<PartialRead> {
+        // Skip the sparse plan when the first requested block already misses.
+        let key = BlockKey::new(version.id(), u32::try_from(first).ok()?);
+        if !matches!(self.tiers.blocks.get(key), Some(Location::Memory(_))) {
+            return None;
+        }
         let size = version.size();
-        let summary = ranges.summary();
-        let (mut read, blocks) = self.plan_ranges(version, ranges);
+        let ranges = ReadSpans::new(size, ranges);
+        let blocks = ReadPlan::sparse(&self.tiers.blocks, version, ranges.spans());
         if !blocks
             .iter()
             .all(|block| matches!(block.location(), Some(Location::Memory(_))))
@@ -110,6 +122,15 @@ impl ObjectCache {
         for block in &blocks {
             readers.push(self.tiers.hold_memory(block.key(), block.location())?);
         }
+        let summary = ranges.summary();
+        let destinations = match ranges {
+            ReadSpans::Single(span) => ReadSpans::Single(ReadDestination::Deferred(span)),
+            ReadSpans::Batch { spans, ranges } => ReadSpans::Batch {
+                spans: spans.into_iter().map(ReadDestination::Deferred).collect(),
+                ranges,
+            },
+        };
+        let mut read = PartialRead::new(version, destinations, self.zero_copy_min_bytes);
         for (block, reader) in blocks.iter().zip(readers) {
             let context = BlockRead::new(block.key(), size, summary.clone(), path, intent, true);
             self.tiers.placement.on_memory_hit(reader.chunk(), &context);
@@ -320,5 +341,45 @@ impl Located<'_> {
             Some(bytes) => Self::Landed(bytes),
             None => Self::InFlight(fetch),
         }
+    }
+}
+
+#[cfg(test)]
+#[cfg(feature = "shuttle")]
+mod tests {
+    use std::num::NonZeroU32;
+
+    use super::*;
+    use crate::cache::policy::ClockPolicy;
+    use crate::cache::storage::disk::CacheFiles;
+    use crate::io::test_schedule::TestSchedule;
+    use crate::io::time::Clock;
+
+    #[test]
+    fn disk_only_multi_range_probe_preserves_empty_results() {
+        TestSchedule::once(|| {
+            let disk = CacheFiles::in_memory(NonZeroU32::MIN, NonZeroU32::MIN, 1).unwrap();
+            let cache = ObjectCache::open(
+                0,
+                Some(disk),
+                Arc::new(ClockPolicy::new(0, NonZeroU32::MIN)),
+                None,
+                Clock::default(),
+                #[cfg(feature = "simulation")]
+                None,
+            )
+            .unwrap();
+            let probe = |ranges: &[Range<u64>]| {
+                cache.try_read_resident_ranges(b"disk", "v", 8, ranges, None, None)
+            };
+            let empty = [0..0, 3..3, 8..u64::MAX];
+            assert_eq!(probe(&[]), None);
+            assert_eq!(probe(&empty), None);
+            cache.resolve(b"disk", Some("v"), 8).unwrap();
+            for count in 0..=empty.len() {
+                assert_eq!(probe(&empty[..count]), Some(vec![Bytes::new(); count]));
+            }
+            assert_eq!(probe(&[8..u64::MAX, 3..4]), None);
+        });
     }
 }
