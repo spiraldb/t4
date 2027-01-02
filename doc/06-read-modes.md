@@ -221,14 +221,17 @@ PVLDB 16(11), 2023) establish five constraints:
    round. The cache reports requested bypass blocks as `Memory` and reserves
    their exact byte ranges across retries. It splits each valid GET around
    those blocks and preserves the policy order, `race`, and `late_race`.
+   Unrequested sparse gaps inside a `LocatedRun` also appear as
+   `BlockSource::Memory`.
 
-   `PartialRead::plan_get` resolves in-run blocks before outer widened blocks.
-   Suppose a GET covers a target in the run (`run.has_target(part)`), but no
-   in-run block remains `BlockFate::Asked(_)`. For example, a raced `InFlight`
-   target can settle or reach its join threshold. The cache then skips the
-   entire GET before it claims outer widened blocks or calls
-   `PlacementPolicy::on_remote_read` for them. The cache still permits
-   standalone targetless policy GETs.
+   `PartialRead::plan_get` resolves requested in-run blocks before widened
+   blocks. Widened blocks include both outer blocks and unrequested interior
+   gap blocks. A targeted GET covers a run target (`run.has_target(part)`) or
+   comes from a split or clamped GET (`part != blocks`). When no requested
+   block remains `BlockFate::Asked(_)`, the cache skips that targeted GET
+   before it claims widened blocks or calls `PlacementPolicy::on_remote_read`
+   for them. For example, a raced `InFlight` target can settle or reach its
+   join threshold. The cache still permits standalone targetless policy GETs.
 
    In both modes, one round can cover multiple runs. A shared owner can
    request successive plans from the client before it returns the GETs for

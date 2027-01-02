@@ -191,7 +191,7 @@ idle tick and advances virtual time by `1 s` (`TICK`) when virtual timers wait
 idle ticks so hangs surface as a Shuttle deadlock.
 
 `src/cache/t4_caching/shared_scenario/tests/` (`mod.rs`, `coherence.rs`,
-`lifecycle.rs`) defines 47 scripted and multi-scenario `arbtest` test functions
+`lifecycle.rs`) defines 53 scripted and multi-scenario `arbtest` test functions
 under the Shuttle corpus. Oracle and retirement suites live in `oracle_tests/` (`mod.rs`,
 `fetch_counts.rs`, `schedules.rs`, `snapshots.rs`) and
 `run/retirement_tests.rs`. The scenarios include regressions for past bugs:
