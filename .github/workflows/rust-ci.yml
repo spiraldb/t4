@@ -196,6 +196,9 @@ jobs:
       - name: Run simulation public API tests with default features
         if: matrix.suite == 'tests'
         run: cargo test --locked -p t4 --features simulation --test public_api
+      - name: Run public API tests for unstable placement and simulation
+        if: matrix.suite == 'tests'
+        run: cargo test --locked -p t4 --features unstable-placement-policy,unstable-sim --test public_api
       - name: Run simulation DST tests without default features
         if: matrix.suite == 'tests'
         run: cargo test --locked -p t4 --no-default-features --features simulation,__verify --test simulation_dst

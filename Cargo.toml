@@ -40,13 +40,14 @@ verus = ["dep:vstd"]
 shuttle = ["dep:shuttle"]
 io-uring = ["dep:io-uring"]
 simulation = []
+unstable-sim = ["simulation"]
 unstable-placement-policy = []
 # Exposes the workspace test and benchmark API without extra dependencies.
 __internal = ["unstable-placement-policy"]
 # Exposes CacheVerifier and internal at-rest / simulation fault hooks for workspace verification suites.
 __verify = ["__internal"]
 # Adds generators and replay checks for the workspace fuzz targets.
-__fuzz = ["object-store", "simulation", "__verify", "dep:arbitrary"]
+__fuzz = ["object-store", "unstable-sim", "__verify", "dep:arbitrary"]
 
 [dependencies]
 arbitrary = { version = "1", optional = true }

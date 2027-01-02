@@ -1,11 +1,11 @@
 //! Defines fault injection policies, I/O completion ordering, and deterministic I/O counters.
 
-#[cfg(any(test, feature = "__verify"))]
+#[cfg(any(test, feature = "unstable-sim", feature = "__verify"))]
 use std::collections::VecDeque;
-#[cfg(any(test, feature = "__verify"))]
+#[cfg(any(test, feature = "unstable-sim", feature = "__verify"))]
 use std::io;
 
-#[cfg(any(test, feature = "__verify"))]
+#[cfg(any(test, feature = "unstable-sim", feature = "__verify"))]
 use super::LogAppendFault;
 
 /// Controls the order in which pending simulated async disk I/Os complete when stepped.
@@ -20,8 +20,11 @@ pub enum IoCompletionOrder {
     SeededRandom,
 }
 
-#[cfg(any(test, feature = "__verify"))]
-/// Holds deterministic I/O counters accumulated by a [`super::Simulation`].
+#[cfg(any(test, feature = "unstable-sim", feature = "__verify"))]
+/// This snapshot contains the cumulative I/O counters for a [`super::Simulation`].
+///
+/// The `unstable-sim` feature exposes this type.
+/// It can change in minor releases without SemVer guarantees.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SimIoStats {
     chunk_reads: u64,
@@ -32,54 +35,55 @@ pub struct SimIoStats {
     bytes_written: u64,
 }
 
-#[cfg(any(test, feature = "__verify"))]
+#[cfg(any(test, feature = "unstable-sim", feature = "__verify"))]
 impl SimIoStats {
-    /// Returns the number of simulated chunk reads completed or failed.
+    /// This count includes successful and failed chunk reads.
     pub fn chunk_reads(self) -> u64 {
         self.chunk_reads
     }
 
-    /// Returns the number of simulated chunk writes completed or failed.
+    /// This count includes successful and failed chunk writes.
     pub fn chunk_writes(self) -> u64 {
         self.chunk_writes
     }
 
-    /// Counts write errors and zero-byte completions. Positive short writes can resume.
+    /// This count includes write errors and zero-byte completions.
+    /// The writer can resume a short write if it transfers at least one byte.
     pub fn failed_chunk_writes(self) -> u64 {
         self.failed_chunk_writes
     }
 
-    /// Returns the number of simulated persistence log append attempts.
+    /// This count includes all attempts to append to the persistence log.
     pub fn log_appends(self) -> u64 {
         self.log_appends
     }
 
-    /// Returns the total bytes returned by simulated chunk reads.
+    /// This method returns the total number of bytes that chunk reads transferred.
     pub fn bytes_read(self) -> u64 {
         self.bytes_read
     }
 
-    /// Returns the total bytes written by simulated chunk writes.
+    /// This method returns the total number of bytes that chunk writes transferred.
     pub fn bytes_written(self) -> u64 {
         self.bytes_written
     }
 }
 
-#[cfg(any(test, feature = "__verify"))]
+#[cfg(any(test, feature = "unstable-sim", feature = "__verify"))]
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum ChunkReadFault {
     Error(io::ErrorKind),
     ShortRead(usize),
 }
 
-#[cfg(any(test, feature = "__verify"))]
+#[cfg(any(test, feature = "unstable-sim", feature = "__verify"))]
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum ChunkWriteFault {
     Error(io::ErrorKind),
     ShortWrite(usize),
 }
 
-#[cfg(any(test, feature = "__verify"))]
+#[cfg(any(test, feature = "unstable-sim", feature = "__verify"))]
 #[derive(Debug, Default)]
 pub(crate) struct FaultQueue {
     chunk_reads: VecDeque<ChunkReadFault>,
@@ -88,7 +92,7 @@ pub(crate) struct FaultQueue {
     stats: SimIoStats,
 }
 
-#[cfg(any(test, feature = "__verify"))]
+#[cfg(any(test, feature = "unstable-sim", feature = "__verify"))]
 impl FaultQueue {
     pub(crate) fn push_chunk_read(&mut self, fault: ChunkReadFault) {
         self.chunk_reads.push_back(fault);

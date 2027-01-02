@@ -374,6 +374,7 @@
                     cargoWithProfile clippy ${commonArgs.cargoExtraArgs} --no-default-features --all-targets -- -D warnings
                     cargoWithProfile clippy ${commonArgs.cargoExtraArgs} --no-default-features --features simulation --all-targets -- -D warnings
                     cargoWithProfile clippy ${commonArgs.cargoExtraArgs} --features simulation --all-targets -- -D warnings
+                    cargoWithProfile clippy ${commonArgs.cargoExtraArgs} --features unstable-placement-policy,unstable-sim --all-targets -- -D warnings
                     cargoWithProfile clippy ${commonArgs.cargoExtraArgs} --no-default-features --features shuttle --all-targets -- -D warnings
                     cargoWithProfile clippy ${commonArgs.cargoExtraArgs} --no-default-features --features object-store --all-targets -- -D warnings
                     cargoWithProfile clippy ${commonArgs.cargoExtraArgs} --features __verify --test properties -- -D warnings
@@ -381,6 +382,7 @@
                     cargoWithProfile clippy ${commonArgs.cargoExtraArgs} --no-default-features --features simulation,__verify --test simulation_dst -- -D warnings
                     RUSTDOCFLAGS="-D warnings" cargo doc --locked --offline --no-deps --package t4 --no-default-features
                     RUSTDOCFLAGS="-D warnings" cargo doc --locked --offline --no-deps --package t4 --features simulation
+                    RUSTDOCFLAGS="-D warnings" cargo doc --locked --offline --no-deps --package t4 --features unstable-placement-policy,unstable-sim
                   '' + pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
                     cargoWithProfile clippy ${commonArgs.cargoExtraArgs} --no-default-features --features io-uring --all-targets -- -D warnings
                   '';
@@ -397,6 +399,7 @@
                     cargoWithProfile test ${commonArgs.cargoExtraArgs} --features __verify --test properties
                     cargoWithProfile test ${commonArgs.cargoExtraArgs} --no-default-features --features simulation --lib --test public_api
                     cargoWithProfile test ${commonArgs.cargoExtraArgs} --features simulation --test public_api
+                    cargoWithProfile test ${commonArgs.cargoExtraArgs} --features unstable-placement-policy,unstable-sim --test public_api
                     cargoWithProfile test ${commonArgs.cargoExtraArgs} --no-default-features --features simulation,__verify --test simulation_dst
                     cargoWithProfile test --locked --offline --package t4-models
                   '';
