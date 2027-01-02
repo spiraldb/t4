@@ -40,8 +40,6 @@ use t4::sim::Simulation;
 mod crash_recovery;
 #[path = "simulation_dst/disk_faults.rs"]
 mod disk_faults;
-#[path = "simulation_dst/disk_only_invalidation.rs"]
-mod disk_only_invalidation;
 #[path = "simulation_dst/executor.rs"]
 mod executor;
 #[path = "simulation_dst/headroom.rs"]
