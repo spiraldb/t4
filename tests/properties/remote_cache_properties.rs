@@ -323,12 +323,12 @@ impl<'a> Arbitrary<'a> for RemoteScenario {
         // runs either policy.
         let memory = u.arbitrary::<u8>()?;
         let zero_copy_min_bytes = TierConfig::ZERO_COPY_THRESHOLDS[usize::from((memory >> 1) % 8)];
-        // Bit zero enables disk. Bits 1 and 2 select one to four drives.
+        // Bit zero enables disk. Bits 1 and 2 select one to four cache files.
         // The high bit selects disk-only caches without a change to the operation stream.
         let flags = u.arbitrary::<u8>()?;
         let disk = if flags & 1 != 0 {
             let drives = 1 + ((flags >> 1) & 3);
-            // Keep the disk tier small enough to force eviction even with four drives.
+            // Keep the disk tier small enough to force eviction even with four cache files.
             let blocks = u.int_in_range(2u64..=4)?;
             let per_drive = (blocks / u64::from(drives)).max(1);
             Some((drives, per_drive))
@@ -1692,7 +1692,7 @@ fn remote_cache_deterministic_seeds() {
     #[cfg(unix)]
     let mut saw_takeover = false;
     #[cfg(unix)]
-    let mut saw_scaled_takeover = false;
+    let mut saw_multi_file_takeover = false;
     let mut shared_scripted_bypasses = 0usize;
     #[cfg(unix)]
     let mut saw_client_resize = false;
@@ -1778,7 +1778,7 @@ fn remote_cache_deterministic_seeds() {
                         .any(|op| matches!(op, RemoteOp::ShutdownOwnerAndTakeover))
                 {
                     saw_takeover |= scenario.bypass_below > 0 && scenario.zero_copy_min_bytes > 0;
-                    saw_scaled_takeover |= matches!(scenario.disk, Some((3.., _)));
+                    saw_multi_file_takeover |= matches!(scenario.disk, Some((3.., _)));
                 }
                 saw_client_resize |=
                     scenario.resizes(1, |spec| matches!(spec.version, ObjectVersion::Immutable));
@@ -1822,7 +1822,10 @@ fn remote_cache_deterministic_seeds() {
         "deterministic seeds must cover memory, disk, reopen, and shared takeover with both thresholds"
     );
     #[cfg(unix)]
-    assert!(saw_scaled_takeover, "takeover with at least three drives");
+    assert!(
+        saw_multi_file_takeover,
+        "takeover with at least three cache files"
+    );
     // Only Unix shares a cache.
     assert!(
         cfg!(not(unix)) || shared_scripted_bypasses > 0,
