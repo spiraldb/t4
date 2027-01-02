@@ -310,7 +310,7 @@ impl InProcessCacheStore {
     }
 
     /// A cold bypass returns the canonical spans for direct GETs.
-    pub(in crate::cache) fn start_read_ranges<'s>(
+    pub(super) fn start_read_ranges<'s>(
         &'s self,
         path: &'s [u8],
         e_tag: &str,
@@ -415,7 +415,7 @@ impl<'s> InProcessRound<'s> {
         Ok((fetches, FetchingRound(self)))
     }
 
-    pub(in crate::cache) fn plan_gets_by_policy(
+    pub(super) fn plan_gets_by_policy(
         mut self,
     ) -> Result<(Vec<FetchedBlocks<'s>>, FetchingRound<'s>)> {
         while let Some(held) = self.locate()? {
@@ -427,11 +427,11 @@ impl<'s> InProcessRound<'s> {
 }
 
 /// A round whose fetches are out.
-pub(in crate::cache) struct FetchingRound<'s>(InProcessRound<'s>);
+pub(super) struct FetchingRound<'s>(InProcessRound<'s>);
 
 impl<'s> FetchingRound<'s> {
     /// Done once the round's fetches and its reads from the tiers are.
-    pub(in crate::cache) async fn ended(self) -> Result<RoundEnd<InProcessRound<'s>, PartialRead>> {
+    pub(super) async fn ended(self) -> Result<RoundEnd<InProcessRound<'s>, PartialRead>> {
         let timer = self.0.sleep.map(WaitTimer::sleep);
         self.ended_with(timer).await
     }

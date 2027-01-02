@@ -5,8 +5,8 @@ use std::time::Duration;
 use bytes::Bytes;
 
 use super::ProvisionalRead;
+use super::ReadSpans;
 use super::located_run::LocatedRun;
-use super::spans::ReadSpans;
 use crate::cache::policy::Admit;
 use crate::cache::policy::PlannedGet;
 use crate::cache::policy::ReadPlan;
@@ -383,24 +383,18 @@ impl PartialRead {
 
     /// The owner sends only the canonical bytes, without page margins or gap bytes.
     #[cfg(unix)]
-    pub(in crate::cache) fn into_packed(self) -> Option<Vec<u8>> {
-        let len = self
-            .destinations
-            .spans()
-            .iter()
-            .try_fold(0u64, |total, span| {
-                let asked = span.asked();
-                total.checked_add(asked.end - asked.start)
-            })?;
+    pub(in crate::cache) fn into_span_bytes(self) -> Option<(usize, Vec<Bytes>)> {
         let ReadSpans::Batch { spans, .. } = self.destinations else {
             return None;
         };
-        let mut bytes = Vec::new();
-        bytes.try_reserve_exact(usize::try_from(len).ok()?).ok()?;
+        let mut total = 0usize;
+        let mut bytes = Vec::with_capacity(spans.len());
         for span in spans {
-            bytes.extend_from_slice(&span.into_bytes()?);
+            let span = span.into_bytes()?;
+            total = total.checked_add(span.len())?;
+            bytes.push(span);
         }
-        Some(bytes)
+        Some((total, bytes))
     }
 
     #[cfg(unix)]

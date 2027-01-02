@@ -4,8 +4,6 @@ use std::num::NonZeroU64;
 use std::num::NonZeroUsize;
 use std::ops::Range;
 use std::path::PathBuf;
-use std::task::Context;
-use std::task::Poll;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -25,12 +23,9 @@ use super::cache_stores::CacheStore;
 use super::cache_stores::InProcessCacheStore;
 use super::cache_stores::PlacementMaker;
 use super::cache_stores::ReadFallback;
-use super::cache_stores::RoundEnd;
-use super::cache_stores::RoundFetches;
 #[cfg(unix)]
 use super::cache_stores::SharedCacheStore;
 use super::cache_stores::StoreOutput;
-use super::cache_stores::StoreRound;
 use super::cache_stores::TierSettings;
 use super::network::Network;
 use super::network::RangeReader;
@@ -783,17 +778,24 @@ impl Cache {
         async move {
             let started = self
                 .cache_store
-                .start_read(path, e_tag, size, range, intent, &*self.reads)
+                .start_read_ranges(
+                    path,
+                    e_tag,
+                    size,
+                    std::slice::from_ref(&range),
+                    intent,
+                    &*self.reads,
+                )
                 .await;
             let round = match started {
-                Ok(Err(ReadFallback::Bypass(range))) => {
+                Ok(Err(ReadFallback::Bypass(_))) => {
                     return self.fetch_direct(reader, range).await.map(Some);
                 }
                 Ok(Ok(round)) => round,
                 Ok(Err(ReadFallback::Uncacheable)) | Err(_) => return Ok(None),
             };
-            Ok(self
-                .drive_read(reader, round)
+            Ok(round
+                .drive(|blocks| self.network.fetch(reader, blocks))
                 .await?
                 .and_then(StoreOutput::into_bytes))
         }
@@ -818,8 +820,8 @@ impl Cache {
                     .await
                 {
                     Ok(Ok(round)) => {
-                        if let Some(bytes) = self
-                            .drive_read(reader, round)
+                        if let Some(bytes) = round
+                            .drive(|blocks| self.network.fetch(reader, blocks))
                             .await?
                             .and_then(StoreOutput::into_ranges)
                         {
@@ -852,93 +854,10 @@ impl Cache {
         })
     }
 
-    #[expect(
-        clippy::expect_used,
-        reason = "The branch checks for exactly one fetch."
-    )]
-    async fn drive_read<R: RangeReader>(
-        &self,
-        reader: &R,
-        mut round: StoreRound<'_>,
-    ) -> Result<Option<StoreOutput>, R::Error> {
-        loop {
-            let Ok(RoundFetches { fetches, ended }) = round.plan_gets().await else {
-                return Ok(None);
-            };
-            // The GETs are polled first, so they are sent before the tier work is waited on; each
-            // poll pass polls every remaining active fetch once so sibling invalidations in the
-            // same turn run before any fetch error short-circuits remaining stalled GETs.
-            let ended = match fetches.len() {
-                0 => ended.await,
-                1 => {
-                    let blocks = fetches.into_iter().next().expect("checked single fetch");
-                    let mut fetch = std::pin::pin!(self.network.fetch(reader, blocks));
-                    let mut done = false;
-                    Self::drive_round_fetches(ended, |cx| {
-                        if !done && let Poll::Ready(res) = fetch.as_mut().poll(cx) {
-                            res?;
-                            done = true;
-                        }
-                        Ok(done)
-                    })
-                    .await?
-                }
-                _ => {
-                    let mut fetches: Vec<_> = fetches
-                        .into_iter()
-                        .map(|blocks| Box::pin(self.network.fetch(reader, blocks)))
-                        .collect();
-                    Self::drive_round_fetches(ended, |cx| {
-                        let mut first_err = None;
-                        fetches.retain_mut(|fetch| match fetch.as_mut().poll(cx) {
-                            Poll::Ready(Ok(())) => false,
-                            Poll::Ready(Err(err)) => {
-                                first_err.get_or_insert(err);
-                                false
-                            }
-                            Poll::Pending => true,
-                        });
-                        first_err.map_or(Ok(fetches.is_empty()), Err)
-                    })
-                    .await?
-                }
-            };
-            match ended {
-                Ok(RoundEnd::Retry(next)) => round = next,
-                Ok(RoundEnd::Served(output)) => return Ok(Some(output)),
-                Err(_) => return Ok(None),
-            }
-        }
-    }
-
     #[cfg(feature = "object-store")]
     #[inline]
     fn is_local_owner(&self) -> bool {
         self.local_cache().is_some()
-    }
-
-    async fn drive_round_fetches<End, E>(
-        mut ended: BoxFuture<'_, crate::Result<End>>,
-        mut poll_fetches: impl FnMut(&mut Context<'_>) -> Result<bool, E>,
-    ) -> Result<crate::Result<End>, E> {
-        let mut ended_ok = None;
-        std::future::poll_fn(|cx| {
-            let fetches_done = poll_fetches(cx)?;
-            if ended_ok.is_none() {
-                match ended.as_mut().poll(cx) {
-                    Poll::Ready(Ok(end)) => ended_ok = Some(end),
-                    // Any `ended` error immediately aborts this read's in-flight GETs for the round.
-                    // A shared owner can disconnect, or an in-process disk page read can fail.
-                    Poll::Ready(Err(err)) => return Poll::Ready(Ok(Err(err))),
-                    Poll::Pending => {}
-                }
-            }
-            match ended_ok.take_if(|_| fetches_done) {
-                Some(end) => Poll::Ready(Ok(Ok(end))),
-                None => Poll::Pending,
-            }
-        })
-        .await
     }
 
     #[cfg(any(test, feature = "__verify"))]

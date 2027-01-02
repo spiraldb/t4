@@ -477,6 +477,93 @@ fn arbtest_sparse_reads_match_a_virtual_file_across_tiers() {
 }
 
 #[test]
+fn concurrent_sparse_reads_match_a_virtual_file_across_tiers() {
+    use shuttle::rand::Rng;
+
+    use crate::io::sync::Barrier;
+
+    fn choose<T: Copy>(values: &[T]) -> T {
+        values[shuttle::rand::thread_rng().gen_range(0..values.len())]
+    }
+
+    // Shuttle records the inputs with the schedule so that one replay reproduces both.
+    TestSchedule::check(|| {
+        let mut rng = shuttle::rand::thread_rng();
+        let (memory, disk) = choose(&[(3, 0), (0, 4), (2, 3)]);
+        let min = choose(&[0, 128, 4096, 65536, usize::MAX]);
+        let chunks = NonZeroU32::new(disk);
+        let files = chunks.map(|n| {
+            CacheFiles::in_memory(NonZeroU32::new(32).unwrap(), NonZeroU32::MIN, n.get()).unwrap()
+        });
+        let policy: Arc<dyn PlacementPolicy> = if disk != 0 && rng.gen_bool(0.5) {
+            let policy = TestPolicy::new();
+            policy.set_admit(Admit::Disk);
+            policy.set_disk_hit(DiskHit::Promote);
+            policy.set_victim_action(VictimAction::Drop);
+            Arc::new(policy)
+        } else {
+            let threshold = choose(&[0, PAGE, u64::MAX]);
+            Arc::new(ClockPolicy::new(memory, chunks).with_bypass_below(threshold))
+        };
+        let cache = Arc::new(
+            ObjectCache::open(
+                memory,
+                files,
+                policy,
+                None,
+                Clock::default(),
+                #[cfg(feature = "simulation")]
+                None,
+            )
+            .unwrap()
+            .with_zero_copy_min_bytes(min),
+        );
+
+        // Both readers hit the warm block and overlap in a distant cold block.
+        let cold = rng.gen_range(2..=260) * MIB;
+        let size = cold + rng.gen_range(2 * PAGE..=MIB);
+        let file = cache.resolve(b"sparse", Some("v"), size).unwrap();
+        let reads = FetchRuns::default();
+        drop(serve(
+            &cache,
+            &file,
+            &[0..PAGE],
+            Some(ReadIntent::Warm),
+            &reads,
+        ));
+        let start = Arc::new(Barrier::new(2));
+        let readers = [0, 1].map(|offset| {
+            let intent = choose(&[
+                None,
+                Some(ReadIntent::Latency),
+                Some(ReadIntent::Throughput),
+                Some(ReadIntent::Warm),
+            ]);
+            let warm = rng.gen_range(0..MIB - PAGE);
+            let ranges = [
+                cold + offset..cold + rng.gen_range(PAGE..=65537),
+                warm..warm + rng.gen_range(1..=PAGE),
+                cold + 3..cold + 7,
+                size - rng.gen_range(1..=127)..u64::MAX,
+            ];
+            let cache = Arc::clone(&cache);
+            let start = Arc::clone(&start);
+            thread::spawn(move || {
+                start.wait();
+                let reads = FetchRuns::default();
+                let mut output = serve(&cache, &file, &ranges, intent, &reads);
+                output.retain(|bytes| bytes.len() < min);
+                output
+            })
+        });
+        let retained = readers.map(|reader| reader.join().unwrap());
+        assert_eq!(cache.tiers.memory.caller_pinned_chunks(), 0);
+        cache.check_at_rest().unwrap();
+        drop(retained);
+    });
+}
+
+#[test]
 fn sparse_waiters_take_discarded_pieces_or_retry_after_a_cancelled_leader() {
     use crate::io::sync::Barrier;
 

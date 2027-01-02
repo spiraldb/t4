@@ -122,25 +122,69 @@ impl Header {
 /// A complete wire frame. The header length includes the separate payload.
 pub(in crate::cache::cache_stores::shared) struct Outbound {
     pub(super) header: Header,
-    pub(super) payload: Bytes,
+    payload: Payload,
+}
+
+enum Payload {
+    Single(Bytes),
+    Spans {
+        total: usize,
+        spans: Vec<Bytes>,
+        // A memory hit can supply bytes that do not own the heap reservation.
+        _guard: Arc<dyn Send + Sync>,
+    },
 }
 
 impl From<Vec<u8>> for Outbound {
     fn from(header: Vec<u8>) -> Self {
-        Self {
-            header: Header::Heap(header),
-            payload: Bytes::new(),
-        }
+        Self::new(Header::Heap(header), Bytes::new())
     }
 }
 
 impl Outbound {
-    pub(in crate::cache::cache_stores::shared) fn len(&self) -> usize {
-        self.header.as_slice().len() + self.payload.len()
+    pub(super) fn new(header: Header, bytes: Bytes) -> Self {
+        Self {
+            header,
+            payload: Payload::Single(bytes),
+        }
     }
 
-    fn parts(&self) -> [&[u8]; 2] {
-        [self.header.as_slice(), &self.payload]
+    pub(super) fn with_spans(
+        header: Header,
+        total: usize,
+        spans: Vec<Bytes>,
+        guard: Arc<dyn Send + Sync>,
+    ) -> Self {
+        debug_assert_eq!(total, spans.iter().map(Bytes::len).sum::<usize>());
+        Self {
+            header,
+            payload: Payload::Spans {
+                total,
+                spans,
+                _guard: guard,
+            },
+        }
+    }
+
+    pub(in crate::cache::cache_stores::shared) fn len(&self) -> usize {
+        self.header.as_slice().len()
+            + match &self.payload {
+                Payload::Single(bytes) => bytes.len(),
+                Payload::Spans { total, .. } => *total,
+            }
+    }
+
+    pub(in crate::cache::cache_stores::shared) fn parts(&self) -> impl Iterator<Item = &[u8]> {
+        let spans = match &self.payload {
+            Payload::Single(bytes) => std::slice::from_ref(bytes),
+            Payload::Spans { spans, .. } => spans.as_slice(),
+        };
+        std::iter::once(self.header.as_slice()).chain(
+            spans
+                .iter()
+                .filter(|span| !span.is_empty())
+                .map(Bytes::as_ref),
+        )
     }
 }
 
@@ -768,23 +812,25 @@ mod tests {
         use super::SenderState;
         use super::VecDeque;
 
-        for payloads in [5, 6] {
+        for split in [false, true] {
             let batch = || {
                 (0..11u8)
-                    .map(|id| Outbound {
-                        header: super::Header::Heap(vec![4 * id, 4 * id + 1]),
-                        payload: if id % 2 == 1 || (id == 10 && payloads == 6) {
-                            Bytes::from(vec![4 * id + 2, 4 * id + 3])
+                    .map(|id| {
+                        let header = super::Header::Heap(vec![4 * id, 4 * id + 1]);
+                        let bytes = Bytes::from(vec![4 * id + 2, 4 * id + 3]);
+                        if id == 9 && split {
+                            let spans = vec![bytes.slice(..1), Bytes::new(), bytes.slice(1..)];
+                            Outbound::with_spans(header, 2, spans, super::Arc::new(()))
+                        } else if id % 2 == 1 {
+                            Outbound::new(header, bytes)
                         } else {
-                            Bytes::new()
-                        },
+                            Outbound::new(header, Bytes::new())
+                        }
                     })
                     .collect::<VecDeque<_>>()
             };
-            let wire: Vec<_> = batch()
-                .iter()
-                .flat_map(|frame| frame.header.as_slice().iter().chain(&frame.payload))
-                .copied()
+            let wire: Vec<_> = (0..11u8)
+                .flat_map(|id| 4 * id..4 * id + if id % 2 == 1 { 4 } else { 2 })
                 .collect();
             for cut in 0..=wire.len() {
                 let mut frames = batch();
@@ -792,7 +838,7 @@ mod tests {
                     frames.iter().flat_map(Outbound::parts),
                     0,
                     |mut slices| {
-                        assert_eq!(slices.len(), 11 + payloads);
+                        assert_eq!(slices.len(), 16 + usize::from(split));
                         IoSlice::advance_slices(&mut slices, cut);
                         assert!(slices.iter().flat_map(|s| s.iter()).eq(&wire[cut..]));
                         Ok(())

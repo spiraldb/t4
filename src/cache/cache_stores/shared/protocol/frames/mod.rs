@@ -309,7 +309,7 @@ impl ClientFrame {
             Self::Land { bytes, .. } => bytes,
             _ => Bytes::new(),
         };
-        Outbound { header, payload }
+        Outbound::new(header, payload)
     }
 
     pub(in crate::cache::cache_stores::shared) fn encode(&self) -> Vec<u8> {
@@ -545,6 +545,27 @@ impl OwnerFrame {
     const KNOWN_SIZE: u8 = 12;
     const BYPASS: u8 = 13;
 
+    pub(in crate::cache::cache_stores::shared) fn served_spans(
+        call: u64,
+        total: usize,
+        spans: Vec<Bytes>,
+        guard: std::sync::Arc<dyn Send + Sync>,
+    ) -> Outbound {
+        Outbound::with_spans(Self::served_header(call, Some(total)), total, spans, guard)
+    }
+
+    fn served_header(call: u64, len: Option<usize>) -> Header {
+        let mut frame = FrameWriter::new(Self::SERVED);
+        frame.u64(call);
+        frame.flag(len.is_some());
+        if let Some(len) = len {
+            frame.u64(len as u64);
+            frame.finish_with(len)
+        } else {
+            frame.finish()
+        }
+    }
+
     pub(in crate::cache::cache_stores::shared) fn into_parts(self) -> Outbound {
         let header = self.header();
         let payload = match self {
@@ -553,7 +574,7 @@ impl OwnerFrame {
             } => bytes,
             _ => Bytes::new(),
         };
-        Outbound { header, payload }
+        Outbound::new(header, payload)
     }
 
     pub(in crate::cache::cache_stores::shared) fn encode(&self) -> Vec<u8> {
@@ -603,15 +624,7 @@ impl OwnerFrame {
                 frame.finish()
             }
             Self::Served { call, bytes } => {
-                let mut frame = FrameWriter::new(Self::SERVED);
-                frame.u64(*call);
-                frame.flag(bytes.is_some());
-                if let Some(bytes) = bytes {
-                    frame.u64(bytes.len() as u64);
-                    frame.finish_with(bytes.len())
-                } else {
-                    frame.finish()
-                }
+                Self::served_header(*call, bytes.as_ref().map(Bytes::len))
             }
             Self::Failed { call } => FrameWriter::numbered(Self::FAILED, *call),
             Self::ServedInSpan { call } => FrameWriter::numbered(Self::SERVED_IN_SPAN, *call),
