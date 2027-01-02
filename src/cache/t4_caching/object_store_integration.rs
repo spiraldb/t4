@@ -1593,7 +1593,7 @@ impl<'a> ObjectRead<'a> {
         let tag = self.file.strong_etag().filter(|_| cacheable);
         self.store
             .cache
-            .read_ranges_miss(
+            .read_ranges_slow(
                 self,
                 meta.location.as_ref().as_bytes(),
                 tag,

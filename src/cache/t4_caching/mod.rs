@@ -23,8 +23,10 @@ use super::cache_stores::CacheStore;
 use super::cache_stores::InProcessCacheStore;
 use super::cache_stores::PlacementMaker;
 use super::cache_stores::ReadFallback;
+use super::cache_stores::ReadStart;
 #[cfg(unix)]
 use super::cache_stores::SharedCacheStore;
+use super::cache_stores::StoreFetch;
 use super::cache_stores::StoreOutput;
 use super::cache_stores::TierSettings;
 use super::network::Network;
@@ -762,6 +764,42 @@ impl Cache {
         Box::pin(self.network.fetch_direct(reader, range))
     }
 
+    // StoreRound keeps the first GET inline. Disk hits never need its network state.
+    #[cold]
+    #[inline(never)]
+    fn fetch_blocks<'a, R: RangeReader>(
+        &'a self,
+        reader: &'a R,
+        blocks: StoreFetch<'a>,
+    ) -> BoxFuture<'a, Result<(), R::Error>> {
+        Box::pin(self.network.fetch(reader, blocks))
+    }
+
+    // Finish the start match before the next await so that the future stores the round once.
+    async fn read_from_store<R: RangeReader>(
+        &self,
+        reader: &R,
+        path: &[u8],
+        tag: &str,
+        size: u64,
+        ranges: &[Range<u64>],
+        intent: Option<ReadIntent>,
+    ) -> Result<ReadStart<StoreOutput, ReadSpans>, R::Error> {
+        let round = match self
+            .cache_store
+            .start_read_ranges(path, tag, size, ranges, intent, &*self.reads)
+            .await
+        {
+            Ok(Ok(round)) => round,
+            Ok(Err(fallback)) => return Ok(Err(fallback)),
+            Err(_) => return Ok(Err(ReadFallback::Uncacheable)),
+        };
+        Ok(round
+            .drive(|blocks| self.fetch_blocks(reader, blocks))
+            .await?
+            .ok_or(ReadFallback::Uncacheable))
+    }
+
     #[expect(
         clippy::manual_async_fn,
         reason = "explicit + Send bound avoids rustc higher-ranked Send inference failure across ObjectRead<'a>"
@@ -776,32 +814,25 @@ impl Cache {
         intent: Option<ReadIntent>,
     ) -> impl Future<Output = Result<Option<Bytes>, R::Error>> + Send + 'a {
         async move {
-            let started = self
-                .cache_store
-                .start_read_ranges(
+            match self
+                .read_from_store(
+                    reader,
                     path,
                     e_tag,
                     size,
                     std::slice::from_ref(&range),
                     intent,
-                    &*self.reads,
                 )
-                .await;
-            let round = match started {
-                Ok(Err(ReadFallback::Bypass(_))) => {
-                    return self.fetch_direct(reader, range).await.map(Some);
-                }
-                Ok(Ok(round)) => round,
-                Ok(Err(ReadFallback::Uncacheable)) | Err(_) => return Ok(None),
-            };
-            Ok(round
-                .drive(|blocks| self.network.fetch(reader, blocks))
                 .await?
-                .and_then(StoreOutput::into_bytes))
+            {
+                Ok(output) => Ok(output.into_bytes()),
+                Err(ReadFallback::Bypass(_)) => self.fetch_direct(reader, range).await.map(Some),
+                Err(ReadFallback::Uncacheable) => Ok(None),
+            }
         }
     }
 
-    /// A cold read uses the same rounds for a single span and a sparse batch.
+    // RemoteFile needs a box here. Both ObjectRead callers already box the miss.
     #[cold]
     fn read_ranges_miss<'a, R: RangeReader>(
         &'a self,
@@ -812,25 +843,36 @@ impl Cache {
         ranges: &'a [Range<u64>],
         intent: Option<ReadIntent>,
     ) -> BoxFuture<'a, Result<Vec<Bytes>, R::Error>> {
-        Box::pin(async move {
+        Box::pin(self.read_ranges_slow(reader, path, tag, size, ranges, intent))
+    }
+
+    #[expect(
+        clippy::manual_async_fn,
+        reason = "explicit + Send bound matches read_through_slow for ObjectRead<'a>"
+    )]
+    fn read_ranges_slow<'a, R: RangeReader>(
+        &'a self,
+        reader: &'a R,
+        path: &'a [u8],
+        tag: Option<&'a str>,
+        size: u64,
+        ranges: &'a [Range<u64>],
+        intent: Option<ReadIntent>,
+    ) -> impl Future<Output = Result<Vec<Bytes>, R::Error>> + Send + 'a {
+        async move {
             let direct = if let Some(tag) = tag {
                 match self
-                    .cache_store
-                    .start_read_ranges(path, tag, size, ranges, intent, &*self.reads)
-                    .await
+                    .read_from_store(reader, path, tag, size, ranges, intent)
+                    .await?
                 {
-                    Ok(Ok(round)) => {
-                        if let Some(bytes) = round
-                            .drive(|blocks| self.network.fetch(reader, blocks))
-                            .await?
-                            .and_then(StoreOutput::into_ranges)
-                        {
+                    Ok(output) => {
+                        if let Some(bytes) = output.into_ranges() {
                             return Ok(bytes);
                         }
                         ReadSpans::new(size, ranges)
                     }
-                    Ok(Err(ReadFallback::Bypass(spans))) => spans,
-                    Ok(Err(ReadFallback::Uncacheable)) | Err(_) => ReadSpans::new(size, ranges),
+                    Err(ReadFallback::Bypass(spans)) => spans,
+                    Err(ReadFallback::Uncacheable) => ReadSpans::new(size, ranges),
                 }
             } else {
                 ReadSpans::new(size, ranges)
@@ -851,7 +893,7 @@ impl Cache {
                 })
                 .map(ReadSpans::into_ranges)
                 .map_err(R::cache_error)
-        })
+        }
     }
 
     #[cfg(feature = "object-store")]

@@ -157,6 +157,10 @@ impl FileHandle {
         ranges: &[Range<u64>],
         intent: Option<ReadIntent>,
     ) -> object_store::Result<Vec<Bytes>> {
+        // A shared client can take ownership and still need a retirement check.
+        if ranges.is_empty() && self.direct_local_cache.is_some() {
+            return Ok(Vec::new());
+        }
         let meta = self.file.meta();
         if !ranges.is_empty()
             && ranges
@@ -246,5 +250,53 @@ impl FileHandle {
             return Ok(bytes);
         }
         reader.fetch_direct(range).await
+    }
+}
+
+#[cfg(test)]
+#[cfg(not(loom))]
+mod tests {
+    use object_store::memory::InMemory;
+
+    use super::*;
+    use crate::cache::BLOCK_SIZE_U64;
+    use crate::cache::t4_caching::CacheBuilder;
+    use crate::io::test_schedule::TestSchedule;
+
+    #[test]
+    fn disk_hit_futures_stay_small() {
+        TestSchedule::once(|| {
+            let store = T4Caching::builder(Arc::new(InMemory::new()))
+                .with_memory_capacity(BLOCK_SIZE_U64)
+                .build()
+                .unwrap();
+            let handle = store.open_listed(ObjectMeta {
+                location: Path::from("file"),
+                size: 4,
+                e_tag: Some("v1".into()),
+                last_modified: std::time::UNIX_EPOCH.into(),
+                version: None,
+            });
+            let cache = CacheBuilder::new(|resources| resources.cache)
+                .with_memory_capacity(BLOCK_SIZE_U64)
+                .build()
+                .unwrap();
+            let extensions = Extensions::new();
+            let reader = ObjectRead::new(&handle.store, &handle.file, &extensions, None);
+            let ranges = [0..1, 2..3];
+            let single = handle.read_miss(0..1, None);
+            let batch = cache.read_ranges_miss(&reader, b"file", Some("v1"), 4, &ranges, None);
+            let handle_batch = handle.read_ranges_miss(&ranges, None);
+            // The handle must contain the batch future inline.
+            assert!(size_of_val(&*handle_batch) >= size_of_val(&*batch));
+            // Leave room for the inline cache round, but exclude the network race.
+            for (name, size) in [
+                ("FileHandle::read_miss", size_of_val(&*single)),
+                ("FileHandle::read_ranges_miss", size_of_val(&*handle_batch)),
+                ("Cache::read_ranges_miss", size_of_val(&*batch)),
+            ] {
+                assert!(size <= 6144, "{name} occupies {size} bytes");
+            }
+        });
     }
 }
