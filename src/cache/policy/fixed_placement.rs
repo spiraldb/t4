@@ -91,7 +91,7 @@ mod tests {
     #[test]
     fn on_write_matches_configured_admit() {
         TestSchedule::once(|| {
-            let sizes = TierSizes::new(NonZeroU32::new(4).unwrap(), NonZeroU32::new(4));
+            let sizes = TierSizes::new(4, NonZeroU32::new(4));
             let write = BlockWrite::new(
                 BlockKey::new(FileVersionId::new(1), 0),
                 4096,

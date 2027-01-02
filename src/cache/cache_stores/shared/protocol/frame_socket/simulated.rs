@@ -39,7 +39,7 @@ pub(crate) struct Transport {
     reason = "A poisoned lock invalidates the queue state."
 )]
 impl Transport {
-    #[cfg(feature = "object-store")]
+    #[cfg(any(test, feature = "object-store"))]
     pub(crate) fn clock(&self) -> &Clock {
         &self.clock
     }
@@ -58,7 +58,7 @@ impl Transport {
         self
     }
 
-    #[cfg(feature = "object-store")]
+    #[cfg(any(test, feature = "object-store"))]
     pub(crate) fn with_region_bytes(mut self, bytes: u64) -> Self {
         self.region_bytes = Some(bytes);
         self
@@ -95,12 +95,12 @@ impl Transport {
         *self.fail_listen.lock().unwrap() = true;
     }
 
-    #[cfg(feature = "object-store")]
+    #[cfg(any(test, feature = "object-store"))]
     pub(in crate::cache) fn hold_handshakes(&self) {
         *self.handshakes.0.lock().unwrap() = true;
     }
 
-    #[cfg(feature = "object-store")]
+    #[cfg(any(test, feature = "object-store"))]
     pub(in crate::cache) fn release_handshakes(&self) {
         *self.handshakes.0.lock().unwrap() = false;
         self.handshakes.1.notify_all();

@@ -1,5 +1,6 @@
 //! Tiers are exclusive: a block is in one at a time, and the index names it there.
 
+#[cfg(all(test, feature = "shuttle"))]
 use std::num::NonZeroU32;
 use std::num::NonZeroUsize;
 use std::ops::Range;
@@ -213,7 +214,7 @@ impl ObjectCache {
         placement: Arc<dyn PlacementPolicy>,
     ) -> Result<Self> {
         Self::open(
-            memory_chunks,
+            memory_chunks.get(),
             disk.into(),
             placement,
             None,
@@ -223,11 +224,40 @@ impl ObjectCache {
         )
     }
 
+    #[cfg(any(
+        all(test, any(unix, feature = "shuttle", feature = "simulation")),
+        all(unix, feature = "__fuzz")
+    ))]
     pub(in crate::cache) fn open(
-        memory_chunks: NonZeroU32,
-        mut disk: Option<CacheFiles>,
+        memory_chunks: u32,
+        disk: Option<CacheFiles>,
         placement: Arc<dyn PlacementPolicy>,
         max_tracked_paths: Option<NonZeroUsize>,
+        clock: Clock,
+        #[cfg(feature = "simulation")] sim: Option<(crate::sim::Simulation, u64)>,
+    ) -> Result<Self> {
+        let capacity = max_tracked_paths.unwrap_or_else(|| {
+            let disk_chunks = disk
+                .as_ref()
+                .map_or(0, |files| files.chunk_count() as usize);
+            Self::default_tracked_paths(memory_chunks, disk_chunks)
+        });
+        Self::open_with_path_capacity(
+            memory_chunks,
+            disk,
+            placement,
+            capacity,
+            clock,
+            #[cfg(feature = "simulation")]
+            sim,
+        )
+    }
+
+    pub(in crate::cache) fn open_with_path_capacity(
+        memory_chunks: u32,
+        mut disk: Option<CacheFiles>,
+        placement: Arc<dyn PlacementPolicy>,
+        tracked_paths_capacity: NonZeroUsize,
         clock: Clock,
         #[cfg(feature = "simulation")] sim: Option<(crate::sim::Simulation, u64)>,
     ) -> Result<Self> {
@@ -240,12 +270,7 @@ impl ObjectCache {
                 "simulated process crashed or rebooted during cache open",
             )));
         }
-        let disk_chunks = disk
-            .as_ref()
-            .map_or(0, |files| files.chunk_count() as usize);
-        let max_paths = max_tracked_paths
-            .unwrap_or_else(|| Self::default_tracked_paths(memory_chunks, disk_chunks));
-        let paths = PathTable::with_capacity(max_paths);
+        let paths = PathTable::with_capacity(tracked_paths_capacity);
         let kept = disk
             .as_mut()
             .map(|files| files.restore_paths(&paths))
@@ -258,7 +283,7 @@ impl ObjectCache {
             disk: disk.map(|files| {
                 DiskTier::new(
                     files,
-                    memory_chunks.get(),
+                    memory_chunks,
                     #[cfg(feature = "simulation")]
                     sim.as_ref().map(|(sim, _)| sim.clone()),
                 )
@@ -363,10 +388,10 @@ impl ObjectCache {
 
     #[expect(clippy::expect_used, reason = "The default path limit is positive.")]
     pub(in crate::cache) fn default_tracked_paths(
-        memory_chunks: NonZeroU32,
+        memory_chunks: u32,
         disk_chunks: usize,
     ) -> NonZeroUsize {
-        let total_chunks = (memory_chunks.get() as usize).saturating_add(disk_chunks);
+        let total_chunks = (memory_chunks as usize).saturating_add(disk_chunks);
         let default = PathTable::DEFAULT_MIN_CAPACITY.max(total_chunks.saturating_mul(4));
         NonZeroUsize::new(default).expect("default tracked paths is non-zero")
     }
@@ -481,7 +506,6 @@ impl ObjectCache {
         self.tiers.forget_path(path, scope);
     }
 
-    #[cfg(any(unix, feature = "object-store", all(test, feature = "shuttle")))]
     pub(in crate::cache) fn forget_all_paths(&self) {
         self.tiers.forget_all_paths();
     }
@@ -789,7 +813,6 @@ impl Tiers {
         self.retire_path_locked(path, scope, None, retired, changes);
     }
 
-    #[cfg(any(unix, feature = "object-store", all(test, feature = "shuttle")))]
     fn forget_all_paths(&self) {
         let changes = self.changes_lock();
         let mut retired = self.paths.clear();

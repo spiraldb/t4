@@ -69,6 +69,58 @@ fn cancelled_joined_wait_releases_its_waker_before_delivery() {
 }
 
 #[test]
+fn timeout_detaches_the_joiner_before_drop() {
+    for deliver in [true, false] {
+        let relay = Arc::new(WakerRelay::new("t4-get-waker"));
+        let (mut part, get) = JoinedPart::pair(0..1, None, Arc::clone(&relay));
+        let sleep: Sleep = Arc::new(|_| Box::pin(async {}));
+        let mut timer = ProgressTimer::new(Some((Duration::ZERO, &sleep)));
+        let (waker, _) = SignalWaker::channel();
+        assert!(matches!(
+            get.poll_bytes(&mut Context::from_waker(&waker), &mut timer),
+            Poll::Ready(JoinedOutcome::TimedOut)
+        ));
+
+        // The sender can finish before the receiver destructor runs.
+        if deliver {
+            part.take_front(&mut body(1));
+            part.hand();
+        } else {
+            drop(part);
+        }
+        assert_eq!(relay.relayed_count(), 0);
+        assert!(!relay.has_thread());
+        drop(get);
+    }
+}
+
+#[test]
+fn sender_completion_during_the_last_timer_poll_wins_over_timeout() {
+    for deliver in [true, false] {
+        let (_place, mut parts, get) = merged_pair();
+        parts.take_front(&mut body(1));
+        let sender = Mutex::new(Some(parts));
+        let sleep: Sleep = Arc::new(move |_| {
+            let parts = sender.lock().unwrap().take().unwrap();
+            Box::pin(async move {
+                if deliver {
+                    parts.hand_all();
+                }
+            })
+        });
+        let mut wait = get.wait_bytes(Some((Duration::ZERO, &sleep))).boxed();
+        match polled(&mut wait).unwrap() {
+            JoinedOutcome::Bytes(pieces) => {
+                assert!(deliver);
+                assert_eq!(concatenated(pieces), body(1));
+            }
+            JoinedOutcome::Abandoned => assert!(!deliver),
+            JoinedOutcome::TimedOut => panic!("the sender finished before the timeout"),
+        }
+    }
+}
+
+#[test]
 fn waker_spawn_failure_fails_closed_without_inline_deadlock_or_starving_waiters() {
     use std::sync::Mutex as StdMutex;
 

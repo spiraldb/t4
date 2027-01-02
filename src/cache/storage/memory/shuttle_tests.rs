@@ -2,7 +2,6 @@
     clippy::cast_possible_truncation,
     reason = "The test fixtures use bounded ranges and low bytes for data patterns."
 )]
-use std::num::NonZeroU32;
 
 use super::MemoryPool;
 use crate::cache::BlockKey;
@@ -18,7 +17,7 @@ fn block(file: u64) -> BlockKey {
 }
 
 fn pool_holding(block: BlockKey) -> (Arc<MemoryPool>, ChunkId) {
-    let pool = Arc::new(MemoryPool::new(NonZeroU32::MIN).unwrap());
+    let pool = Arc::new(MemoryPool::new(1).unwrap());
     let chunk = publish(&pool, block).unwrap();
     (pool, chunk)
 }
@@ -88,7 +87,7 @@ fn the_last_to_leave_frees_the_chunk_once() {
 #[test]
 fn slices_outlive_eviction_chunk_reuse_and_the_pool() {
     TestSchedule::iterations(200, || {
-        let pool = Arc::new(MemoryPool::new(NonZeroU32::new(3).unwrap()).unwrap());
+        let pool = Arc::new(MemoryPool::new(3).unwrap());
         let chunks = [1, 2, 3].map(|file| (publish(&pool, block(file)).unwrap(), block(file)));
         let slice = |pool: &MemoryPool, (chunk, block): (ChunkId, BlockKey), from_table: bool| {
             let reader = if from_table {

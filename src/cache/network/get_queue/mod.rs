@@ -11,6 +11,7 @@ use std::sync::atomic::AtomicU64 as StdAtomicU64;
 use std::sync::atomic::AtomicUsize as StdAtomicUsize;
 use std::task::Context;
 use std::task::Poll;
+#[cfg(test)]
 use std::task::Waker;
 use std::time::Duration;
 
@@ -370,19 +371,11 @@ impl GetQueue {
         for member in members {
             // All members agree on whether to race. The policy can adjust the minimum for the span.
             late_race = late_race.min(member.late_race);
-            let handoff = Arc::new(Handoff::new(
-                place.active.tracked(),
-                Arc::clone(&self.wakers),
-            ));
             let bytes = member.merged_bytes().expect("merged").clone();
-            parts.push(JoinedPart::new(bytes, Arc::clone(&handoff)));
-            turns.push((
-                member.turn,
-                GetTurn::Joined(JoinedGet {
-                    handoff,
-                    armed: true,
-                }),
-            ));
+            let (part, get) =
+                JoinedPart::pair(bytes, place.active.tracked(), Arc::clone(&self.wakers));
+            parts.push(part);
+            turns.push((member.turn, GetTurn::Joined(get)));
         }
         let joined = JoinedParts { parts, filled: 0 };
         turns.push((
@@ -899,19 +892,32 @@ struct JoinedPart {
     received: u64,
     pieces: Vec<Bytes>,
     coalesced: Option<Vec<u8>>,
-    handoff: Arc<Handoff>,
+    wakers: Arc<WakerRelay>,
+    handoff: Arc<TaskCompletion<JoinedOutcome>>,
 }
 
 impl JoinedPart {
-    fn new(bytes: Range<u64>, handoff: Arc<Handoff>) -> Self {
-        Self {
+    fn pair(
+        bytes: Range<u64>,
+        sender: Option<Arc<ActiveGet>>,
+        wakers: Arc<WakerRelay>,
+    ) -> (Self, JoinedGet) {
+        let handoff = Arc::new(TaskCompletion::new());
+        let part = Self {
             bytes,
             received: 0,
             armed: true,
             pieces: Vec::new(),
             coalesced: None,
+            wakers,
+            handoff: Arc::clone(&handoff),
+        };
+        let get = JoinedGet {
+            armed: true,
+            sender,
             handoff,
-        }
+        };
+        (part, get)
     }
 
     fn take_front(&mut self, piece: &mut Bytes) -> bool {
@@ -938,22 +944,30 @@ impl JoinedPart {
         if let Some(buffer) = self.coalesced.take() {
             self.pieces.push(buffer.into());
         }
-        self.handoff.end(Some(std::mem::take(&mut self.pieces)));
+        let pieces = std::mem::take(&mut self.pieces);
+        self.end(JoinedOutcome::Bytes(pieces));
+    }
+
+    fn end(&mut self, outcome: JoinedOutcome) {
         self.armed = false;
+        if let Some(waker) = self.handoff.complete_taking_waker(Ok(outcome)) {
+            self.wakers.wake(waker);
+        }
     }
 }
 
 impl Drop for JoinedPart {
     fn drop(&mut self) {
         if self.armed {
-            self.handoff.end(None);
+            self.end(JoinedOutcome::Abandoned);
         }
     }
 }
 
 pub(super) struct JoinedGet {
     armed: bool,
-    handoff: Arc<Handoff>,
+    sender: Option<Arc<ActiveGet>>,
+    handoff: Arc<TaskCompletion<JoinedOutcome>>,
 }
 
 impl JoinedGet {
@@ -967,62 +981,28 @@ impl JoinedGet {
 
     pub(super) async fn wait_bytes(mut self, wait: Option<(Duration, &Sleep)>) -> JoinedOutcome {
         let mut timer = ProgressTimer::new(wait);
-        let outcome = poll_fn(|cx| {
-            if let Some(done) = self.handoff.poll_ready(Some(cx.waker())) {
-                return Poll::Ready(done);
-            }
-            if timer
-                .poll_stalled(cx, || self.handoff.progress())
-                .is_pending()
-            {
-                return Poll::Pending;
-            }
-            Poll::Ready(
-                self.handoff
-                    .poll_ready(None)
-                    .unwrap_or(JoinedOutcome::TimedOut),
-            )
-        })
-        .await;
-        // The final poll also removes the waker on timeout.
+        let outcome = poll_fn(|cx| self.poll_bytes(cx, &mut timer)).await;
         self.armed = false;
         outcome
     }
-}
 
-impl Drop for JoinedGet {
-    fn drop(&mut self) {
-        if !self.armed {
-            return;
+    fn poll_bytes(
+        &self,
+        cx: &mut Context<'_>,
+        timer: &mut ProgressTimer<'_>,
+    ) -> Poll<JoinedOutcome> {
+        if let Poll::Ready(done) = self.poll_ready(cx) {
+            return Poll::Ready(done);
         }
-        // A canceled wait must release its task before the sender finishes.
-        let waker = match &mut *self.handoff.state() {
-            Handed::Not(slot) => slot.take(),
-            _ => None,
-        };
-        drop(waker);
-    }
-}
-
-struct Handoff {
-    wakers: Arc<WakerRelay>,
-    state: Mutex<Handed>,
-    sender: Option<Arc<ActiveGet>>,
-}
-
-#[derive(Debug)]
-enum Handed {
-    Not(Option<Waker>),
-    Bytes(Vec<Bytes>),
-    Never,
-}
-
-impl Handoff {
-    fn new(sender: Option<Arc<ActiveGet>>, wakers: Arc<WakerRelay>) -> Self {
-        Self {
-            wakers,
-            state: Mutex::new(Handed::Not(None)),
-            sender,
+        if timer.poll_stalled(cx, || self.progress()).is_pending() {
+            return Poll::Pending;
+        }
+        // Detach before the final check. Only this receiver can consume a ready result.
+        self.handoff.cancel();
+        if self.handoff.is_ready() {
+            self.poll_ready(cx)
+        } else {
+            Poll::Ready(JoinedOutcome::TimedOut)
         }
     }
 
@@ -1030,45 +1010,19 @@ impl Handoff {
         self.sender.as_ref().map_or(0, |sender| sender.progress())
     }
 
-    fn poll_ready(&self, waker: Option<&Waker>) -> Option<JoinedOutcome> {
-        // Clone before locking `self.state` and drop any unused/replaced waker outside the lock
-        // so custom `RawWaker` clone/drop callbacks cancelling the sender cannot re-enter `Handoff`.
-        let new_waker = waker.cloned();
-        let (outcome, dropped_waker) = {
-            let mut handed = self.state();
-            match &mut *handed {
-                Handed::Bytes(pieces) => (
-                    Some(JoinedOutcome::Bytes(std::mem::take(pieces))),
-                    new_waker,
-                ),
-                Handed::Never => (Some(JoinedOutcome::Abandoned), new_waker),
-                Handed::Not(slot) => (None, std::mem::replace(slot, new_waker)),
-            }
-        };
-        drop(dropped_waker);
-        outcome
+    #[expect(clippy::expect_used, reason = "Both sender outcomes use Ok.")]
+    fn poll_ready(&self, cx: &mut Context<'_>) -> Poll<JoinedOutcome> {
+        self.handoff
+            .poll_result(cx)
+            .map(|result| result.expect("joined GET outcome"))
     }
+}
 
-    fn end(&self, pieces: Option<Vec<Bytes>>) {
-        let waker = {
-            let mut handed = self.state();
-            let Handed::Not(waker) = &mut *handed else {
-                return;
-            };
-            let waker = waker.take();
-            *handed = pieces.map_or(Handed::Never, Handed::Bytes);
-            waker
-        };
-        if let Some(waker) = waker {
-            self.wakers.wake(waker);
+impl Drop for JoinedGet {
+    fn drop(&mut self) {
+        if self.armed {
+            self.handoff.cancel();
         }
-    }
-
-    fn state(&self) -> MutexGuard<'_, Handed> {
-        // Every change is the state set whole: a panic leaves it whole.
-        self.state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 }
 

@@ -92,6 +92,10 @@ _SCHEMA_MARKERS = (
     (4, "cache_paths", ("known_files_open_64k",)),
     (4, "shared_reads", ("client_reads_cold_staged",)),
     (5, "cache_paths", ("clock_evict", "object_store_get_stream_warm_33m")),
+    (6, "cache_paths", ("object_store_get_ranges_sparse_warm",)),
+    (6, "shared_reads", ("client_get_ranges_hot",)),
+    (6, "tier_workload", ("sparse-ranges",)),
+    (6, "cold_reads", ("--sparse-gap",)),
 )
 
 

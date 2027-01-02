@@ -27,8 +27,6 @@ use crate::cache::storage::FetchedBlocks;
 use crate::cache::storage::HeldRun;
 use crate::cache::storage::ObjectCache;
 use crate::cache::storage::PartialRead;
-#[cfg(unix)]
-use crate::cache::storage::PathTable;
 use crate::cache::storage::ProvisionalRead;
 use crate::cache::storage::TierWork;
 #[cfg(unix)]
@@ -64,9 +62,9 @@ pub(in crate::cache) struct TierSettings {
     #[cfg(feature = "simulation")]
     simulation: Option<crate::sim::Simulation>,
     max_log_bytes: NonZeroU64,
-    max_tracked_paths: Option<NonZeroUsize>,
+    tracked_paths_capacity: NonZeroUsize,
     file_system: FileSystem,
-    memory_chunks: NonZeroU32,
+    memory_chunks: u32,
     zero_copy_min_bytes: usize,
     disk_files: Vec<DiskFile>,
     log_file: Option<PathBuf>,
@@ -82,12 +80,12 @@ impl TierSettings {
     )]
     pub(in crate::cache) fn new(
         file_system: FileSystem,
-        memory_chunks: NonZeroU32,
+        memory_chunks: u32,
         zero_copy_min_bytes: usize,
         disk_files: Vec<DiskFile>,
         log_file: Option<PathBuf>,
         max_log_bytes: NonZeroU64,
-        max_tracked_paths: Option<NonZeroUsize>,
+        tracked_paths_capacity: NonZeroUsize,
         queue_depth: NonZeroU32,
         direct_io: bool,
         placement: Option<PlacementMaker>,
@@ -104,7 +102,7 @@ impl TierSettings {
             #[cfg(feature = "simulation")]
             simulation,
             max_log_bytes,
-            max_tracked_paths,
+            tracked_paths_capacity,
             file_system,
             memory_chunks,
             zero_copy_min_bytes,
@@ -129,14 +127,15 @@ impl TierSettings {
         direct_io: bool,
         placement: Option<PlacementMaker>,
     ) -> Self {
+        let disk_chunks = CacheFiles::disk_chunks(&disk_files).expect("valid test disk files");
         Self::new(
             file_system,
-            memory_chunks,
+            memory_chunks.get(),
             0,
             disk_files,
             log_file,
             NonZeroU64::new(CacheFiles::DEFAULT_MAX_LOG_BYTES).expect("nonzero log limit"),
-            None,
+            ObjectCache::default_tracked_paths(memory_chunks.get(), disk_chunks),
             queue_depth,
             direct_io,
             placement,
@@ -161,8 +160,7 @@ impl TierSettings {
 
     #[cfg(unix)]
     pub(super) fn client_retirement_capacity(&self) -> usize {
-        self.max_tracked_paths
-            .map_or(PathTable::DEFAULT_MIN_CAPACITY, NonZeroUsize::get)
+        self.tracked_paths_capacity.get()
     }
 
     fn take_placement(
@@ -259,11 +257,11 @@ impl TierSettings {
             NonZeroU32::new(files.chunk_count()).expect("a disk file holds at least one chunk")
         });
         let placement = self.take_placement(disk_chunks)?;
-        let cache = match ObjectCache::open(
+        let cache = match ObjectCache::open_with_path_capacity(
             self.memory_chunks,
             disk,
             Arc::clone(&placement),
-            self.max_tracked_paths,
+            self.tracked_paths_capacity,
             self.clock.clone(),
             #[cfg(feature = "simulation")]
             open_epoch,
@@ -501,7 +499,7 @@ mod tests {
                 false,
                 Some(Box::new(move |sizes| {
                     made.fetch_add(1, Ordering::Relaxed);
-                    Arc::new(ClockPolicy::new(NonZeroU32::MIN, sizes.disk_chunks()))
+                    Arc::new(ClockPolicy::new(1, sizes.disk_chunks()))
                 })),
             );
 
@@ -511,7 +509,7 @@ mod tests {
             );
             assert_eq!(calls.load(Ordering::Relaxed), 1);
 
-            tiers.memory_chunks = NonZeroU32::MIN;
+            tiers.memory_chunks = 1;
             let opened = InProcessCacheStore::open(&mut tiers);
             assert!(
                 opened.is_ok(),
@@ -536,7 +534,7 @@ mod tests {
         use crate::cache::storage::ObjectCache;
 
         TestSchedule::once(|| {
-            let policy = Arc::new(ClockPolicy::new(NonZeroU32::MIN, None));
+            let policy = Arc::new(ClockPolicy::new(1, None));
             let cache = ObjectCache::new(NonZeroU32::MIN, None, policy).unwrap();
             let file = cache.resolve(b"fragmented", Some("v1"), 64 * MIB).unwrap();
             let reads = FetchRuns::default();
@@ -602,7 +600,7 @@ mod tests {
         }
 
         TestSchedule::once(|| {
-            let policy = Arc::new(ClockPolicy::new(NonZeroU32::MIN, None));
+            let policy = Arc::new(ClockPolicy::new(1, None));
             let cache = ObjectCache::new(NonZeroU32::MIN, None, policy).unwrap();
             let size = 258 * MIB;
             let file = cache.resolve(b"sparse", Some("v1"), size).unwrap();

@@ -50,6 +50,11 @@ fn immutable_and_versioned_reads_use_distinct_keys() {
         ]
     );
     assert!(block_on(cache.open("file", "unknown", 4).read(0..4, None)).is_err());
+
+    block_on(cache.invalidate(""));
+    assert!(empty_path_immutable.try_read_memory(0..4).is_none());
+    assert!(empty_path_versioned.try_read_memory(0..4).is_none());
+    assert_eq!(immutable.try_read_memory(0..4).unwrap(), "abcd");
 }
 
 #[test]

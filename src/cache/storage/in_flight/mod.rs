@@ -6,6 +6,7 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::task::Context;
 use std::task::Poll;
+#[cfg(any(unix, test))]
 use std::task::Waker;
 use std::time::Duration;
 
@@ -16,130 +17,13 @@ use super::index::Location;
 use crate::cache::BlockKey;
 use crate::cache::Sleep;
 use crate::cache::policy::Admit;
+use crate::io::WakerSlots;
 use crate::io::sync::Arc;
 use crate::io::sync::Mutex;
 use crate::io::sync::MutexGuard;
 use crate::io::time::Clock;
+#[cfg(unix)]
 use crate::io::waker_relay::WakerRelay;
-
-#[derive(Debug, Default)]
-pub(in crate::cache::storage) struct WakerSlots {
-    next_id: u64,
-    entries: Vec<(u64, Waker)>,
-}
-
-impl WakerSlots {
-    /// Inserts or updates `slot`, returning any displaced `Waker` so callers drop it outside the
-    /// enclosing mutex.
-    fn register(&mut self, slot: &mut Option<u64>, waker: Waker) -> Option<Waker> {
-        if let Some(id) = *slot
-            && let Some((_, existing)) = self
-                .entries
-                .iter_mut()
-                .find(|(entry_id, _)| *entry_id == id)
-        {
-            return Some(std::mem::replace(existing, waker));
-        }
-        self.next_id += 1;
-        let id = self.next_id;
-        *slot = Some(id);
-        self.entries.push((id, waker));
-        None
-    }
-
-    fn remove(&mut self, id: u64) -> Option<Waker> {
-        self.entries
-            .iter()
-            .position(|(entry_id, _)| *entry_id == id)
-            .map(|idx| self.entries.swap_remove(idx).1)
-    }
-
-    pub(in crate::cache::storage) fn take_all(&mut self) -> Vec<Waker> {
-        std::mem::take(&mut self.entries)
-            .into_iter()
-            .map(|(_, waker)| waker)
-            .collect()
-    }
-
-    fn clear_slot(&mut self, slot: &mut Option<u64>) -> Option<Waker> {
-        slot.take().and_then(|id| self.remove(id))
-    }
-
-    fn is_current(&self, slot: Option<u64>, waker: &Waker) -> bool {
-        slot.is_some_and(|id| self.will_wake(id, waker))
-    }
-
-    fn wake_all(wakers: Vec<Waker>) {
-        WakerRelay::wake_inline(wakers);
-    }
-
-    /// Polls `access` under `lock` and registers `cx.waker()` into `slot` when pending, cloning
-    /// new wakers and dropping displaced or unused wakers strictly outside `lock` so reentrant
-    /// `RawWaker` clone/drop callbacks cannot re-enter the enclosing mutex.
-    pub(in crate::cache::storage) fn poll_locked<'m, S: 'm, R>(
-        slot: &mut Option<u64>,
-        cx: &Context<'_>,
-        mut lock: impl FnMut() -> MutexGuard<'m, S>,
-        mut access: impl FnMut(&mut S) -> (Option<R>, &mut Self),
-    ) -> Poll<R> {
-        {
-            let mut guard = lock();
-            let (ready, slots) = access(&mut guard);
-            if let Some(output) = ready {
-                let old = slots.clear_slot(slot);
-                drop(guard);
-                drop(old);
-                return Poll::Ready(output);
-            }
-            if slots.is_current(*slot, cx.waker()) {
-                return Poll::Pending;
-            }
-        }
-        let new_waker = cx.waker().clone();
-        let (poll, drop_a, drop_b) = {
-            let mut guard = lock();
-            let (ready, slots) = access(&mut guard);
-            match ready {
-                Some(output) => (Poll::Ready(output), Some(new_waker), slots.clear_slot(slot)),
-                None => (Poll::Pending, slots.register(slot, new_waker), None),
-            }
-        };
-        drop((drop_a, drop_b));
-        poll
-    }
-
-    /// Removes any waker registered in `slot` and drops it after releasing `lock`.
-    pub(in crate::cache::storage) fn clear_locked<'m, S: 'm>(
-        slot: &mut Option<u64>,
-        lock: impl FnOnce() -> MutexGuard<'m, S>,
-        access: impl FnOnce(&mut S) -> &mut Self,
-    ) {
-        if let Some(id) = slot.take() {
-            let removed = {
-                let mut guard = lock();
-                access(&mut guard).remove(id)
-            };
-            drop(removed);
-        }
-    }
-
-    fn will_wake(&self, id: u64, waker: &Waker) -> bool {
-        self.entries
-            .iter()
-            .find(|(entry_id, _)| *entry_id == id)
-            .is_some_and(|(_, existing)| existing.will_wake(waker))
-    }
-
-    #[cfg(test)]
-    fn len(&self) -> usize {
-        self.entries.len()
-    }
-
-    #[cfg(test)]
-    pub(in crate::cache::storage) fn is_empty(&self) -> bool {
-        self.entries.is_empty()
-    }
-}
 
 #[repr(align(64))]
 #[derive(Debug, Default)]

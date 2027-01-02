@@ -87,6 +87,18 @@ impl Blocks {
         }
     }
 
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn matches_pages(&self, ranges: &[Range<u64>], pages: &[Bytes]) -> bool {
+        ranges.len() == pages.len()
+            && ranges.iter().zip(pages).all(|(range, page)| {
+                self.objects
+                    .matches_range(&self.path, range.clone(), page, true)
+            })
+    }
+
     pub fn count(&self) -> u64 {
         self.count
     }
@@ -228,7 +240,7 @@ impl DiskCache {
         }
     }
 
-    pub async fn read(self: &Arc<Self>, index: u64) -> Result<Option<Bytes>, Error> {
+    pub async fn read_block(self: &Arc<Self>, index: u64) -> Result<Option<Bytes>, Error> {
         self.read_sized(index, Blocks::SIZE).await
     }
 
@@ -285,7 +297,11 @@ pub struct T4Blocks {
 }
 
 impl T4Blocks {
-    /// t4 needs some memory; the policy puts nothing there.
+    pub(crate) fn store(&self) -> &T4Caching {
+        &self.store
+    }
+
+    /// Fixed disk placement keeps the 64 MiB memory reserve empty.
     const MEMORY: u64 = 64 << 20;
 
     fn new(
@@ -679,7 +695,11 @@ mod tests {
         );
         let gets_before = counter.counts().gets();
         for index in 0..blocks.count() {
-            let bytes = cache.read(index).await.unwrap().expect("cached on disk");
+            let bytes = cache
+                .read_block(index)
+                .await
+                .unwrap()
+                .expect("cached on disk");
             assert_eq!(bytes, blocks.bytes(index));
         }
         assert_eq!(

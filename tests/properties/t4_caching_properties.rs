@@ -47,6 +47,9 @@ type ActiveInspector = equivalence::NoopCacheInspector;
 struct T4CachingRunner;
 
 impl T4CachingRunner {
+    #[cfg(unix)]
+    const SHARED_MEMORY_BLOCKS: [[u64; 2]; 4] = [[16, 16], [0, 0], [16, 0], [0, 16]];
+
     fn run_in_memory(ops: &[Op]) {
         use arbtest::arbitrary::Unstructured;
 
@@ -56,14 +59,19 @@ impl T4CachingRunner {
         block_on(EquivalenceHarness::<ActiveInspector>::new(&scenario).run(ops));
     }
 
-    fn run(scenario: &Scenario, u: &mut arbitrary::Unstructured<'_>) -> arbitrary::Result<()> {
+    fn run(
+        scenario: &Scenario,
+        u: &mut arbitrary::Unstructured<'_>,
+        memory_blocks: u64,
+    ) -> arbitrary::Result<()> {
         let mut writes = Vec::new();
         for op in scenario.operations() {
             if matches!(op, Op::Put { .. } | Op::PutBehind { .. }) {
                 writes.push(*u.choose(&WriteIdentity::ALL)?);
             }
         }
-        let mut harness = EquivalenceHarness::<ActiveInspector>::with_writes(scenario, writes);
+        let mut harness =
+            EquivalenceHarness::<ActiveInspector>::with_memory(scenario, writes, memory_blocks);
         if u.arbitrary()? {
             harness.omit_list_tag();
         }
@@ -77,7 +85,13 @@ fn t4_caching_matches_reference_model() {
     let mut completed = 0usize;
     arbtest(|u| {
         let scenario = Scenario::arbitrary_bounded(u, 2, 16, true)?;
-        T4CachingRunner::run(&scenario, u)?;
+        let config = scenario.config();
+        let memory = if cfg!(unix) && !config.is_memory_only() && u.int_in_range(0u8..=3)? == 3 {
+            0
+        } else {
+            config.memory_blocks()
+        };
+        T4CachingRunner::run(&scenario, u, memory)?;
         completed += 1;
         Ok(())
     })
@@ -196,8 +210,7 @@ fn mixed_writes_retire_the_missing_pin_before_the_next_head() {
 #[test]
 fn t4_caching_deterministic_seeds() {
     let mut completed = 0usize;
-    let mut saw_memory_only = false;
-    let mut saw_disk_requested = false;
+    let mut default_depth_by_drives = [false; 4];
     let mut saw_small_log = false;
     let mut saw_bounded_paths = false;
     let mut saw_write_through = false;
@@ -211,6 +224,8 @@ fn t4_caching_deterministic_seeds() {
         .map(|seed| (seed, 24))
         // Preserve the operation count so the write identities use the same input bytes.
         .chain([
+            (0x0000_0009_0000_0400, 16), // Default queue depth on two drives.
+            (0x0000_0022_0000_0400, 16), // Default queue depth on three drives.
             (0xe5b9_3fbf_0000_0400, 16), // Untagged LIST during a rewrite of A.
             (0x6846_723a_0000_009c, 16), // Bytes-only read after LIST in a later second.
         ]);
@@ -219,8 +234,14 @@ fn t4_caching_deterministic_seeds() {
         arbtest(|u| {
             let scenario = Scenario::arbitrary_bounded(u, 2, max_operations, true)?;
             let config = scenario.config();
-            saw_memory_only |= config.is_memory_only();
-            saw_disk_requested |= !config.is_memory_only();
+            if config.use_default_queue_depth() {
+                let drives = if config.is_memory_only() {
+                    0
+                } else {
+                    config.disk_files().indices().len()
+                };
+                default_depth_by_drives[drives] = true;
+            }
             saw_small_log |= config.max_log_bytes().is_some();
             saw_bounded_paths |= config.max_tracked_paths().is_some();
             saw_write_through |= config.write_through_limit().is_some();
@@ -229,18 +250,15 @@ fn t4_caching_deterministic_seeds() {
                 .operations()
                 .iter()
                 .any(|op| matches!(op, Op::Kill { .. }));
-            T4CachingRunner::run(&scenario, u)?;
+            T4CachingRunner::run(&scenario, u, config.memory_blocks())?;
             completed += 1;
             Ok(())
         })
         .seed(seed)
         .run();
     }
-    assert_eq!(completed, 15);
-    assert!(
-        saw_memory_only && saw_disk_requested,
-        "deterministic T4Caching seeds must include both memory-only and disk-backed scenarios"
-    );
+    assert_eq!(completed, 17);
+    assert_eq!(default_depth_by_drives, [true; 4]);
     assert!(
         saw_small_log && saw_bounded_paths && saw_write_through && saw_no_write_through,
         "deterministic T4Caching seeds must exercise small max_log_bytes, max_tracked_paths, and write-through on/off"
@@ -337,7 +355,47 @@ fn write_through_releases_each_canceled_write_before_the_next_operation() {
         });
     }
     let mut harness = EquivalenceHarness::<ActiveInspector>::new(&scenario);
+    assert_eq!(scenario.config().queue_depth(), 8);
+    assert_eq!(scenario.config().disk_blocks(), 4);
+    assert_eq!(
+        harness.cache().stats().memory_capacity_bytes(),
+        t4_models::BLOCK_SIZE
+    );
     block_on(harness.run(&ops));
+}
+
+#[cfg(unix)]
+#[test]
+fn disk_only_fuzz_scripts_cover_every_queue_depth() {
+    use arbitrary::Unstructured;
+    use t4_models::BLOCK_SIZE;
+    use t4_models::ByteRange;
+    use t4_models::FileName;
+    use t4_models::ReadRequest;
+
+    for queue in 0..8 {
+        for tail in [0, 16] {
+            // One disk file, CLOCK, default reads, then a put of two blocks plus a tail.
+            let input = [0, 3, 0, 0, queue, 1, 1, 0, 0, 0, 0, 0, 0, 2, 1, tail, 0];
+            let scenario =
+                Scenario::arbitrary_bounded(&mut Unstructured::new(&input), 2, 1, false).unwrap();
+            assert!(!scenario.config().use_default_queue_depth());
+            assert_eq!(scenario.config().queue_depth(), u32::from(queue) + 1);
+            let mut harness = EquivalenceHarness::<ActiveInspector>::new(&scenario);
+            let memory = if tail == 0 { BLOCK_SIZE } else { 0 };
+            assert_eq!(
+                harness.cache().stats().memory_capacity_bytes(),
+                memory,
+                "{scenario:?}"
+            );
+            if matches!(queue, 0 | 7) {
+                let get = Op::Get(ReadRequest::new(FileName::new(0), ByteRange::Full));
+                let put = scenario.operations()[0].clone();
+                assert!(matches!(put, Op::Put { size, .. } if size.bytes() > 2 * BLOCK_SIZE));
+                block_on(harness.run(&[put, get.clone(), Op::Restart { on: None }, get]));
+            }
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -387,7 +445,10 @@ fn shared_owner_and_client_match_the_reference_model() {
             }
         }
         block_on(EquivalenceHarness::<ActiveInspector>::run_shared(
-            &scenario, &ops, writes,
+            &scenario,
+            &ops,
+            writes,
+            *u.choose(&T4CachingRunner::SHARED_MEMORY_BLOCKS)?,
         ));
         completed += 1;
         Ok(())
@@ -940,9 +1001,12 @@ fn shared_open_accepts_cached_time_after_an_identical_overwrite() {
             size: FileSize::new(PAGE_SIZE),
         })
     };
-    block_on(EquivalenceHarness::<ActiveInspector>::run_shared(
-        &scenario,
-        &[put(), put()],
-        vec![WriteIdentity::Content; 2],
-    ));
+    for memory_blocks in T4CachingRunner::SHARED_MEMORY_BLOCKS {
+        block_on(EquivalenceHarness::<ActiveInspector>::run_shared(
+            &scenario,
+            &[put(), put()],
+            vec![WriteIdentity::Content; 2],
+            memory_blocks,
+        ));
+    }
 }

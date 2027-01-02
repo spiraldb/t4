@@ -293,7 +293,7 @@ impl ScenarioRun<'_> {
                 self.slots[slot].live_process().shutdown_started |= is_owner;
                 if !is_owner {
                     self.allow_direct(step, Some(slot));
-                } else if self.settings.on_disk {
+                } else if self.settings.admits_only_to_disk() {
                     self.allow_uncached(step, |_| true);
                 }
                 self.finish_flush(&flush);

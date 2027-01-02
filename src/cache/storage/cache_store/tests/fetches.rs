@@ -293,7 +293,7 @@ fn bypass_fetches_exact_range_and_leaves_cache_empty() {
 
 fn cold_bypass_cache() -> ObjectCache {
     let one = NonZeroU32::new(1).unwrap();
-    let policy = ClockPolicy::new(one, one).with_bypass_below(4);
+    let policy = ClockPolicy::new(one.get(), one).with_bypass_below(4);
     cache_with_policy(1, 1, Arc::new(policy))
 }
 

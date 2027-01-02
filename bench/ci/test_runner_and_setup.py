@@ -143,13 +143,15 @@ from pathlib import Path
 
 args = sys.argv[1:]
 if "--help" in args:
-    print(os.environ.get("FAKE_COLD_HELP", "Usage: cold_reads --dir <DIR> (repeatable) --read-bytes <N>"))
+    help_text = "Usage: cold_reads --dir <DIR> (repeatable) --read-bytes <N> --sparse-gap <GAP>"
+    print(os.environ.get("FAKE_COLD_HELP", help_text))
     sys.exit(0)
 out = Path(args[args.index("--out") + 1])
 label = args[args.index("--label") + 1]
 blocks = args[args.index("--blocks") + 1]
 in_flight = args[args.index("--in-flight") + 1]
 read_bytes = args[args.index("--read-bytes") + 1] if "--read-bytes" in args else "1048576"
+gap = args[args.index("--sparse-gap") + 1] if "--sparse-gap" in args else ""
 dirs = [args[i + 1] for i, a in enumerate(args) if a == "--dir"]
 for d in dirs:
     (Path(d) / "t4.cache").write_bytes(b"c" * 8192)
@@ -161,9 +163,9 @@ if os.environ.get("RECORD_COLD_DIRS"):
 gb_s = 12.6 if len(dirs) > 1 else 4.2
 out.write_text(
     "cache,label,pass,blocks,in_flight,seconds,gb_per_s,p50_us,p99_us,max_us,"
-    "misses,wrong,source_gets,read_bytes,p50_ns,mean_ns,cpu_seconds\\n"
+    "misses,wrong,source_gets,read_bytes,p50_ns,mean_ns,cpu_seconds,sparse_gap\\n"
     + "".join(f"T4,{{label}},{{index}},{{blocks}},{{in_flight}},0.500,{{gb_s:.3f}},65.0,250.0,"
-              f"400.0,0,0,0,{{read_bytes}},65000,68000,0.050\\n"
+              f"400.0,0,0,0,{{read_bytes}},65000,68000,0.050,{{gap}}\\n"
               for index in range(int(args[args.index("--passes") + 1]))),
     encoding="utf-8",
 )
@@ -314,7 +316,7 @@ print("╰─ lookup  100 ns │ 100 ns │ 100 ns │ 100 ns │ 2 │ 4")
             cold_wraps = [cpus for exe, cpus in seen_wraps if exe == "cold_reads"]
             self.assertEqual(
                 cold_wraps,
-                ["2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17"] * 4,
+                ["2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17"] * 8,
             )
             restart_wraps = [cpus for exe, cpus in seen_wraps if exe == "disk_restart"]
             self.assertEqual(
@@ -325,7 +327,12 @@ print("╰─ lookup  100 ns │ 100 ns │ 100 ns │ 100 ns │ 2 │ 4")
             self.assertEqual(host.workload_tokio_workers("2-7"), 6)
 
             history = json.loads(rec_file.read_text(encoding="utf-8"))
-            self.assertEqual(set(history), {"t4", "t4-striped", "t4-qd1-4k", "t4-qd1-1m"})
+            self.assertEqual(
+                set(history),
+                {"t4", "t4-striped", "t4-qd1-4k", "t4-qd1-1m"}
+                | {f"{tag}-ranges-{gap}" for tag in ("t4", "t4-striped") for gap in ("bridge", "split")},
+            )
+            self.assertEqual(len(history["t4-striped-ranges-split"]), 3)
             self.assertEqual(
                 [Path(p).name for p in history["t4-striped"]],
                 ["stripe-0", "stripe-1", "stripe-2"],
@@ -392,7 +399,7 @@ print("╰─ lookup  100 ns │ 100 ns │ 100 ns │ 100 ns │ 2 │ 4")
             summary, report = compare.compare_payloads(base, head)
             self.assertGreater(summary["skipped"], 0)
             self.assertEqual(summary["new"], 0)
-            for flag in ("repeatable --dir", "--read-bytes", "--churn"):
+            for flag in ("repeatable --dir", "--read-bytes", "--churn", "--sparse-gap"):
                 self.assertIn(f"baseline CLI lacks `{flag}`", report)
             binaries.binary_help_text.cache_clear()
 

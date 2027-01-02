@@ -1127,7 +1127,7 @@ impl TruncationFixture {
         let policy = Arc::new(TestPolicy::new());
         policy.set_admit(Admit::Disk);
         let cache = ObjectCache::open(
-            NonZeroU32::new(2).unwrap(),
+            2,
             Some(disk),
             Arc::clone(&policy) as Arc<dyn PlacementPolicy>,
             self.max_paths,

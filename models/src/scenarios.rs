@@ -71,6 +71,7 @@ pub struct TierConfig {
     memory_only: bool,
     with_log: bool,
     queue_depth: u32,
+    use_default_queue_depth: bool,
     zero_copy_min_bytes: usize,
     /// `None` keeps the builder's default of 4 MiB.
     merged_up_to: Option<u64>,
@@ -125,6 +126,10 @@ impl TierConfig {
 
     pub fn queue_depth(&self) -> u32 {
         self.queue_depth
+    }
+
+    pub fn use_default_queue_depth(&self) -> bool {
+        self.use_default_queue_depth
     }
 
     pub fn zero_copy_min_bytes(&self) -> usize {
@@ -218,6 +223,8 @@ impl TierConfig {
             memory_only,
             with_log,
             queue_depth,
+            // The high bits select the default independently of all eight small depths.
+            use_default_queue_depth: write >> 6 == 1,
             zero_copy_min_bytes,
             merged_up_to,
             bypass_below,

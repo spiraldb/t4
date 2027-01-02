@@ -37,9 +37,9 @@ fn batched_starts_resolve_after_retirement_without_republishing_the_old_version(
 
     TestSchedule::once(|| {
         let cache = ObjectCache::open(
-            NonZeroU32::MIN,
+            1,
             None,
-            Arc::new(ClockPolicy::new(NonZeroU32::MIN, NonZeroU32::MIN)),
+            Arc::new(ClockPolicy::new(1, NonZeroU32::MIN)),
             None,
             Clock::default(),
             #[cfg(feature = "simulation")]
@@ -111,11 +111,10 @@ fn client_reads_caps_open_reads_and_heap_output_bytes() {
         use crate::cache::storage::ObjectCache;
         use crate::io::sync::Arc;
 
-        let policy: Arc<dyn PlacementPolicy> =
-            Arc::new(ClockPolicy::new(NonZeroU32::MIN, NonZeroU32::MIN));
+        let policy: Arc<dyn PlacementPolicy> = Arc::new(ClockPolicy::new(1, NonZeroU32::MIN));
         let cache = Arc::new(
             ObjectCache::open(
-                NonZeroU32::MIN,
+                1,
                 None,
                 policy,
                 None,
@@ -242,12 +241,12 @@ fn cancelled_heap_read_keeps_budget_reserved_until_in_flight_disk_read_drops_mem
         let worker = io.clone();
         let disk = CacheFiles::on(io, NonZeroU32::MIN, 4).unwrap();
         let policy: Arc<dyn PlacementPolicy> = Arc::new(FixedPlacementPolicy::new(
-            TierSizes::new(NonZeroU32::MIN, NonZeroU32::new(4)),
+            TierSizes::new(1, NonZeroU32::new(4)),
             Admit::Disk,
         ));
         let cache = Arc::new(
             ObjectCache::open(
-                NonZeroU32::MIN,
+                1,
                 Some(disk),
                 policy,
                 None,
@@ -432,11 +431,10 @@ fn client_reads_caps_queued_inbox_bytes_and_frames_and_releases_on_drain_or_end(
         use crate::cache::storage::ObjectCache;
         use crate::io::sync::Arc;
 
-        let policy: Arc<dyn PlacementPolicy> =
-            Arc::new(ClockPolicy::new(NonZeroU32::MIN, NonZeroU32::MIN));
+        let policy: Arc<dyn PlacementPolicy> = Arc::new(ClockPolicy::new(1, NonZeroU32::MIN));
         let cache = Arc::new(
             ObjectCache::open(
-                NonZeroU32::MIN,
+                1,
                 None,
                 policy,
                 None,

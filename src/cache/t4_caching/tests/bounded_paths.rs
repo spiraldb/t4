@@ -191,7 +191,7 @@ fn bounded_builder_rejects_zero_max_tracked_paths_and_checks_defaults_and_debug(
             T4CachingBuilder::DEFAULT_MIN_TRACKED_PATHS
         );
         assert_eq!(
-            ObjectCache::default_tracked_paths(NonZeroU32::new(2).unwrap(), 20_000,).get(),
+            ObjectCache::default_tracked_paths(2, 20_000).get(),
             4 * 20_002
         );
     });

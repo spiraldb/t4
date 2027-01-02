@@ -154,9 +154,9 @@ class TestCmdCompareAndMergeQueueTransitions(unittest.TestCase):
         self.assertTrue(inventory.SINGLE_BLOCK_WARM_RAM_6PCT_IDS.isdisjoint(inventory.SINGLE_BLOCK_TRY_READ_8PCT_IDS))
         records = make_full_v2_records()
         _, summary, _ = run_cli_compare(records, records)
-        self.assertEqual((summary["gated_compared"], summary["informational"]), (89, 16))
+        self.assertEqual((summary["gated_compared"], summary["informational"]), (101, 26))
         gates = {row["id"]: row["threshold_pct"] for row in summary["comparisons"]}
-        self.assertEqual(Counter(gates.values()), {6: 17, 8: 14, 10: 58, None: 16})
+        self.assertEqual(Counter(gates.values()), {6: 17, 8: 14, 10: 70, None: 26})
         self.assertEqual({key for key, gate in gates.items() if gate == 6}, warm)
         self.assertEqual({key for key, gate in gates.items() if gate == 8}, hits)
 
@@ -227,6 +227,19 @@ class TestCmdCompareAndMergeQueueTransitions(unittest.TestCase):
         self.assertIn("s/GB", md_cpu)
         self.assertIn("🔴", md_cpu)
 
+    def test_sparse_timer_floors_and_informational_cpu(self) -> None:
+        for gap, p50, floor in (("split", 5_540_000, 600_000), ("bridge", 7_990_000, 1_600_000)):
+            latency = f"workloads/net_get_ranges_{gap}/p50_ns"
+            cpu = f"nvme/cold_reads/t4-ranges-{gap}/cpu_s_per_gb"
+            self.assertEqual(inventory.TOKIO_TIMER_MIN_ABS_DELTA_NS[latency], floor)
+            base = [rec(latency, p50), rec(cpu, 15)]
+            for delta, expected in ((floor - 1, 0), (floor, 1)):
+                head = [rec(latency, p50 + delta), rec(cpu, 107)]
+                rc, summary, _ = run_cli_compare(base, head, fail_on_regression=True)
+                self.assertEqual(rc, expected)
+                self.assertEqual(summary["regressions"], expected)
+                self.assertEqual(summary["informational"], 1)
+
     def test_tightened_straggler_floors_catch_p50_regression_while_ignoring_timer_tick(self) -> None:
         base = [
             rec("workloads/net_straggler_raced/p50_ns", 3_230_000.0),
@@ -283,8 +296,8 @@ class TestCmdCompareAndMergeQueueTransitions(unittest.TestCase):
         self.assertEqual(summary["regressions"], 0)
         self.assertEqual(summary["missing"], 0)
         self.assertEqual(summary["retired"], 16)
-        # 14 cache paths, 5 shared reads, 6 NVMe metrics, 4 lazy churn metrics and 2 CLOCK metrics.
-        self.assertEqual(summary["new"], 31)
+        # Schema seven adds 22 sparse records to the 31 earlier additions.
+        self.assertEqual(summary["new"], 53)
         self.assertGreater(summary["gated_compared"], 50)
         self.assertIn("16 retired", md)
         self.assertIn("➖", md)
@@ -295,7 +308,7 @@ class TestCmdCompareAndMergeQueueTransitions(unittest.TestCase):
         v040_records = [
             r
             for r in v2_head["results"]
-            if r["id"] not in inventory.SCHEMA_V6_ADDED_IDS
+            if r["id"] not in inventory.SCHEMA_V6_ADDED_IDS | inventory.SCHEMA_V7_ADDED_IDS
             and not r["id"].startswith(("workloads/compaction_lazy_path_churn/", "micro/cache_paths/full_pool_"))
         ] + [
             rec("workloads/compaction_path_churn/gb_per_s", 13.84),
@@ -318,7 +331,7 @@ class TestCmdCompareAndMergeQueueTransitions(unittest.TestCase):
         self.assertEqual(v040_summary["regressions"], 0)
         self.assertEqual(v040_summary["missing"], 0)
         self.assertEqual(v040_summary["retired"], 4)
-        self.assertEqual(v040_summary["new"], 9)
+        self.assertEqual(v040_summary["new"], 31)
 
         broken_v040_anchor = make_results_payload(
             "74187614bf",

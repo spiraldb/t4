@@ -5,11 +5,23 @@
 /// Paths or tags over the byte limits bypass the cache.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum ObjectVersion {
-    /// Caches the file under this tag. [`RemoteStorage::get`](crate::RemoteStorage::get)
-    /// receives `Some(tag)` and must validate the tag. The path and tag each
-    /// have a limit of 1,024 bytes. For a given path and size, the same tag
-    /// must always identify the same bytes, even after a restart.
+    /// Caches the file under a caller-supplied version tag.
+    /// [`RemoteStorage::get`](crate::RemoteStorage::get) receives `Some(tag)` and must validate
+    /// the tag.
+    /// The path and tag each have a limit of 1,024 bytes.
     ///
+    /// The tag must be a strong validator (HTTP RFC 9110, Section 8.8.1).
+    /// The cache compares tags as exact strings and does not reject weak tags such as `W/"..."`.
+    /// While the cache retains a tagged entry, the same `(path, tag, size)` tuple must always
+    /// identify identical bytes.
+    /// An entry can stay cached across restarts that replay the persistence log until it is
+    /// retired or superseded.
+    /// Weak identifiers require [`ObjectVersion::Uncached`].
+    /// The same requirement applies if bytes can change while the cache retains
+    /// the same `(path, tag, size)` entry.
+    ///
+    /// Cached reads match only a retained tagged entry with the same `(path, tag, size)`.
+    /// A newer read with a different tag or size can supersede the prior tagged entry.
     /// [`RemoteCache::known_size`](crate::RemoteCache::known_size) matches only a cached tagged
     /// entry for the path with the exact same tag.
     /// [`RemoteCache::admit_committed`](crate::RemoteCache::admit_committed) retires the

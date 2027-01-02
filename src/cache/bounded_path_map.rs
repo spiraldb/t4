@@ -549,7 +549,6 @@ impl<V, I: SlotIndex<V>> BoundedPathMap<V, I> {
 
     /// Retains only entries satisfying `keep`, compacting stale FIFO queue entries if needed and
     /// dropping removed values outside the eviction mutex.
-    #[cfg(any(unix, test, feature = "object-store"))]
     pub(in crate::cache) fn retain(&self, mut keep: impl FnMut(&[u8], &V) -> bool) {
         let mut removed = Vec::new();
         let mut state = self.lock_state();

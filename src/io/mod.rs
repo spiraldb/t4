@@ -40,6 +40,9 @@ pub(crate) mod sync;
     allow(dead_code)
 )]
 pub(crate) mod waker_relay;
+mod waker_slots;
+
+pub(crate) use waker_slots::WakerSlots;
 
 #[cfg(all(unix, not(all(feature = "shuttle", any(test, t4_simulated)))))]
 mod blocking;
