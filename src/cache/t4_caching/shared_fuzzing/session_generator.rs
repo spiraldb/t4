@@ -152,6 +152,7 @@ impl FuzzedSession {
                     0 => Some(ReadIntent::Latency),
                     1 => Some(ReadIntent::Throughput),
                     2 => Some(ReadIntent::Warm),
+                    3 => Some(ReadIntent::Bypass),
                     _ => None,
                 },
                 output: match u.int_in_range(0..=3)? {

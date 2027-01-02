@@ -645,7 +645,8 @@ impl PinnedFile {
             Some(ReadIntent::Warm),
             Some(ReadIntent::Throughput),
             Some(ReadIntent::Latency),
-        ][start as usize % 4]
+            Some(ReadIntent::Bypass),
+        ][start as usize % 5]
     }
 
     async fn read(

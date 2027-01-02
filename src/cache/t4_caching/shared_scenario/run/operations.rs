@@ -51,10 +51,11 @@ impl ScenarioRun<'_> {
                     return;
                 };
                 let file = read.file();
+                let bypass = read.intent == Some(ReadIntent::Bypass);
                 let cold = self.cold_write[file].filter(|&written| {
                     !concurrent
                         && !self.settings.on_disk
-                        && self.settings.bypass_below > 0
+                        && (bypass || self.settings.bypass_below > 0)
                         && read.intent != Some(ReadIntent::Warm)
                         && self.model.tagged_step(file) == Some(written)
                 });
@@ -77,7 +78,7 @@ impl ScenarioRun<'_> {
                         ..
                     } = &answer
                     && !bytes.is_empty()
-                    && (bytes.len() as u64) < self.settings.bypass_below
+                    && (bypass || (bytes.len() as u64) < self.settings.bypass_below)
                     && self.remote.step_of_etag(file, tag) == cold
                 {
                     assert_eq!(

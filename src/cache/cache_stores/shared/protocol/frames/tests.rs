@@ -352,8 +352,20 @@ fn a_value_no_field_takes_is_malformed() {
     let backwards = [5u64.to_le_bytes(), 1u64.to_le_bytes()].concat();
     let backwards = patched(&start, range, &backwards);
     assert!(ClientFrame::decode(backwards).is_err(), "range");
-    let intent = patched(&start, range + 16, &[4]);
-    assert!(ClientFrame::decode(intent).is_err(), "intent");
+    let bypass = patched(&start, range + 16, &[4]);
+    let decoded = ClientFrame::decode(bypass.clone()).unwrap();
+    assert!(matches!(
+        decoded,
+        ClientFrame::StartRead {
+            intent: Some(ReadIntent::Bypass),
+            ..
+        }
+    ));
+    assert_eq!(body(&decoded.encode()), bypass);
+    for tag in 5..=u8::MAX {
+        let intent = patched(&start, range + 16, &[tag]);
+        assert!(ClientFrame::decode(intent).is_err(), "intent {tag}");
+    }
 
     let take = ClientFrame::TakeGets {
         call: 1,

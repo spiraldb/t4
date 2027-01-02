@@ -661,7 +661,8 @@ impl PathReadResult {
             Some(ReadIntent::Warm),
             Some(ReadIntent::Latency),
             Some(ReadIntent::Throughput),
-        ][selector % 4]
+            Some(ReadIntent::Bypass),
+        ][selector % 5]
     }
 
     /// Executes `request` through `get`, `get_range`, or `get_opts`, retaining zero-copy

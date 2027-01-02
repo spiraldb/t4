@@ -7,6 +7,7 @@ use super::super::FrameReceiver;
 use super::super::FrameSocket;
 use super::ClientFrame;
 use super::OwnerFrame;
+use super::ReadIntent;
 
 #[doc(hidden)]
 pub struct FuzzedFrame {
@@ -48,7 +49,7 @@ impl FuzzedFrame {
             e_tag: "v".into(),
             size,
             spans,
-            intent: None,
+            intent: (self.body[0] & 1 != 0).then_some(ReadIntent::Bypass),
             output: Some(super::SpanName::new(4096, len)),
         };
         let served = OwnerFrame::ServedInSpan { call: 3 };

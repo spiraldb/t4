@@ -337,10 +337,10 @@ impl<T> CacheBuilder<T> {
         self
     }
 
-    /// Sets the cold-bypass threshold in bytes. Zero disables bypass by default.
-    /// For smaller cold misses, the cache fetches only the requested range and stores no blocks.
-    /// [`ReadIntent::Warm`] reads ignore this threshold.
-    /// The cache still reuses resident blocks, concurrent fills, and blocks that the log restores.
+    /// Sets the threshold for cold reads in bytes. The default of zero disables the size rule.
+    /// For reads below this threshold, the cache fetches only the requested bytes on a cold miss and stores no blocks.
+    /// [`ReadIntent::Warm`] never bypasses a cold miss. [`ReadIntent::Bypass`] bypasses cold misses of any size.
+    /// Both intents reuse resident blocks, concurrent fills, and blocks that the log restores.
     pub fn with_bypass_below(mut self, bytes: u64) -> Self {
         self.bypass_below = bytes;
         self

@@ -462,8 +462,9 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
                 if let Some(size) = size.filter(|size| *size > 0) {
                     let range = 0..size.min(PAGE_SIZE);
                     let intent = PathReadResult::intent(step);
-                    let bypass = range.end < scenario.config().bypass_below()
-                        && intent != Some(t4::ReadIntent::Warm);
+                    let bypass = intent == Some(t4::ReadIntent::Bypass)
+                        || (range.end < scenario.config().bypass_below()
+                            && intent != Some(t4::ReadIntent::Warm));
                     let cold = bypass && roles[0].known_size(&path).await.is_none();
                     let bytes = handle.read(range.clone(), intent).await.unwrap();
                     assert_eq!(bytes, version.bytes(range.clone()));

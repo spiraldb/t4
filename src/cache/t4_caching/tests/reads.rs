@@ -603,6 +603,46 @@ fn cold_bypass_preserves_page_offsets_for_object_store_reads() {
 }
 
 #[test]
+fn bypass_extension_applies_to_each_stream_window() {
+    TestSchedule::once(|| {
+        let (_dir, store, inner) = t4_caching();
+        let path = Path::from("windows.parquet");
+        let window = 32 * MIB;
+        let data = file_bytes(window + MIB, 7);
+        put(inner.as_ref(), &path, &data);
+        let file = block_on(store.open(&path)).unwrap();
+        let tag = file.meta().e_tag.clone().unwrap();
+        inner.take_asked();
+        inner.on_get(move |mem, path, options| {
+            assert_eq!(options.if_match.as_ref(), Some(&tag));
+            assert_eq!(
+                options.extensions.get::<ReadIntent>(),
+                Some(&ReadIntent::Bypass)
+            );
+            mem.get_opts(path, options)
+        });
+        for end in [500, window + 500] {
+            let mut options = GetOptions::new().with_range(Some(13..end));
+            options.extensions.insert(ReadIntent::Bypass);
+            let result = block_on(store.get_opts(&path, options)).unwrap();
+            assert_eq!(result.range, 13..end);
+            let mut body = result.into_stream();
+            for start in (13..end).step_by(window as usize) {
+                let stop = end.min(start + window);
+                let bytes = block_on(body.try_next()).unwrap().unwrap();
+                assert_eq!(bytes, data.slice(start as usize..stop as usize));
+                assert!(agrees_with_its_offset(&bytes, start));
+                assert_eq!(inner.take_asked(), [bounded(start..stop)]);
+                assert_eq!(block_on(store.known_size(&path)), None);
+            }
+            assert!(block_on(body.next()).is_none());
+        }
+        assert_eq!(store.stats().memory_used_bytes(), 0);
+        assert_eq!(store.stats().disk_used_bytes(), 0);
+    });
+}
+
+#[test]
 fn a_hit_asks_the_store_nothing() {
     TestSchedule::check(|| {
         let (_dir, store, inner) = t4_caching();

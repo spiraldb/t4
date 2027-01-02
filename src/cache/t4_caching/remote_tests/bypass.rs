@@ -8,26 +8,32 @@ use crate::io::test_schedule::TestSchedule;
 
 #[test]
 fn cold_bypass_shares_one_get_across_commit() {
-    TestSchedule::check(|| {
-        let started = Arc::new(Barrier::new(2));
-        let ready = Arc::clone(&started);
-        let source = TestStorage::new(move |_, _, range| {
-            if range == (0..8) {
-                ready.wait();
-            }
-            let bytes =
-                Bytes::from_static(b"abcdefgh").slice(range.start as usize..range.end as usize);
-            Ok(Box::pin(stream::iter([Ok(bytes)])))
+    for (threshold, intent) in [(4, None), (0, Some(ReadIntent::Bypass))] {
+        TestSchedule::check(move || {
+            let started = Arc::new(Barrier::new(2));
+            let ready = Arc::clone(&started);
+            let source = TestStorage::new(move |_, _, range| {
+                if range == (0..8) {
+                    ready.wait();
+                }
+                let bytes =
+                    Bytes::from_static(b"abcdefgh").slice(range.start as usize..range.end as usize);
+                Ok(Box::pin(stream::iter([Ok(bytes)])))
+            });
+            let cache = source
+                .builder()
+                .with_bypass_below(threshold)
+                .build()
+                .unwrap();
+            let file = cache.open("file", "v1", 8);
+            let reader = file.clone();
+            let fill = thread::spawn(move || block_on(reader.read(0..8, None)).unwrap());
+            started.wait();
+            assert_eq!(block_on(file.read(6..8, intent)).unwrap(), "gh");
+            assert_eq!(fill.join().unwrap(), "abcdefgh");
+            assert_eq!(source.get_count(), 1);
         });
-        let cache = source.builder().with_bypass_below(4).build().unwrap();
-        let file = cache.open("file", "v1", 8);
-        let reader = file.clone();
-        let fill = thread::spawn(move || block_on(reader.read(0..8, None)).unwrap());
-        started.wait();
-        assert_eq!(block_on(file.read(6..8, None)).unwrap(), "gh");
-        assert_eq!(fill.join().unwrap(), "abcdefgh");
-        assert_eq!(source.get_count(), 1);
-    });
+    }
 }
 
 #[test]

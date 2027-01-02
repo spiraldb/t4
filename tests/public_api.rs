@@ -136,6 +136,28 @@ fn remote_reads_and_retirement() {
 }
 
 #[test]
+fn bypass_reads_leave_a_cold_file_untracked_by_default() {
+    block_on(async {
+        let cache = RemoteCache::builder(Arc::new(Source))
+            .with_memory_capacity(BLOCK)
+            .build()
+            .unwrap();
+        let file = cache.open("file", "v1", 4);
+        let intent = Some(ReadIntent::Bypass);
+        let bytes = file.read(1..3, intent).await.unwrap();
+        assert_eq!(bytes, "at");
+        assert_eq!(bytes.as_ptr() as usize % 4096, 1);
+        assert_eq!(cache.stats().remote_bytes_read(), 2);
+        assert_eq!(cache.known_size("file", file.object_version()).await, None);
+        let parts = file.read_ranges(&[2..4, 1..3], intent).await.unwrap();
+        assert_eq!(parts, ["ta", "at"]);
+        assert_eq!(cache.known_size("file", file.object_version()).await, None);
+        assert_eq!(cache.stats().memory_used_bytes(), 0);
+        assert_eq!(cache.stats().tracked_paths(), 0);
+    });
+}
+
+#[test]
 fn sharing_requires_a_disk_file() {
     let result: Result<RemoteCache> = RemoteCache::builder(Arc::new(Source))
         .with_memory_capacity(BLOCK)

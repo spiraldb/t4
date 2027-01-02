@@ -286,11 +286,12 @@ impl RemoteScenario {
     }
 
     fn arbitrary_intent(u: &mut Unstructured<'_>) -> arbitrary::Result<Option<ReadIntent>> {
-        Ok(match u.int_in_range(0u8..=3)? {
+        Ok(match u.int_in_range(0u8..=4)? {
             0 => None,
             1 => Some(ReadIntent::Latency),
             2 => Some(ReadIntent::Throughput),
-            _ => Some(ReadIntent::Warm),
+            3 => Some(ReadIntent::Warm),
+            _ => Some(ReadIntent::Bypass),
         })
     }
 
@@ -454,6 +455,7 @@ impl<'a> Arbitrary<'a> for RemoteScenario {
                         None,
                         Some(ReadIntent::Latency),
                         Some(ReadIntent::Throughput),
+                        Some(ReadIntent::Bypass),
                     ])?,
                     retain_pin: false,
                 });
@@ -1239,7 +1241,9 @@ impl RemoteHarness {
                         // under CLOCK. The scripted policy can bypass every block of any cold read.
                         let invalid = expected.is_none();
                         let fetches = expected.as_ref().is_some_and(|r| !r.is_empty());
-                        let can_bypass = scripted || (small && *intent != Some(ReadIntent::Warm));
+                        let can_bypass = scripted
+                            || *intent == Some(ReadIntent::Bypass)
+                            || (small && *intent != Some(ReadIntent::Warm));
                         let can_cache_nothing =
                             invalid || (can_bypass && actor.known(file).await.is_none());
                         let previous = if can_cache_nothing {

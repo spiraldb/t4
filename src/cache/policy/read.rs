@@ -11,8 +11,10 @@ use crate::cache::BLOCK_SIZE_U64;
 
 /// Describes the goal of a read.
 ///
-/// Pass the intent to [`RemoteFile::read`](crate::RemoteFile::read).
-/// With the `object-store` feature, `FileHandle::read` and `GetOptions::extensions` also accept it.
+/// [`RemoteFile::read`](crate::RemoteFile::read) and
+/// [`RemoteFile::read_ranges`](crate::RemoteFile::read_ranges) accept the intent.
+/// With the `object-store` feature, `FileHandle::read` and `FileHandle::read_ranges` also accept it.
+/// For object store requests, `GetOptions::extensions` carries the intent.
 ///
 /// The GET limits apply to planned reads. A bypass fetches the requested range directly.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -25,6 +27,12 @@ pub enum ReadIntent {
     /// Populates the cache. The same GET limits apply as for [`Self::Throughput`].
     /// The cache skips backup requests and ignores [`crate::CacheBuilder::with_bypass_below`].
     Warm,
+    /// The cache reuses resident memory and disk blocks and blocks that the persistence log restores.
+    /// The cache also joins fills in flight for the same blocks.
+    /// The default CLOCK policy admits no cold blocks regardless of [`crate::CacheBuilder::with_bypass_below`].
+    /// Hits leave CLOCK reference bits unchanged and do not promote disk blocks to memory.
+    /// The default planner limits planned GETs to 32 MiB and skips backup requests.
+    Bypass,
 }
 
 /// Hooks take `&self`: a policy brings its own state and concurrency.
@@ -112,7 +120,7 @@ impl<'r> LocatedRead<'r> {
     pub(super) fn is_bulk(&self) -> bool {
         match self.intent() {
             None | Some(ReadIntent::Latency) => false,
-            Some(ReadIntent::Throughput | ReadIntent::Warm) => true,
+            Some(ReadIntent::Throughput | ReadIntent::Warm | ReadIntent::Bypass) => true,
         }
     }
 
@@ -464,7 +472,7 @@ impl PlannedGet {
 
 /// Splits each remote run into GETs and sends each GET once by default.
 /// Normal reads and [`ReadIntent::Latency`] reads use [`Self::NORMAL_GET_MOST`] as the limit.
-/// [`ReadIntent::Throughput`] and [`ReadIntent::Warm`] reads use [`Self::BULK_GET_MOST`].
+/// All other intents use [`Self::BULK_GET_MOST`].
 /// [`Self::racing_footers`] enables duplicate footer requests only for normal and latency reads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FetchRuns {
@@ -664,6 +672,8 @@ mod tests {
     use super::*;
 
     const MIB: u64 = BLOCK_SIZE_U64;
+    const BULK_INTENTS: [ReadIntent; 3] =
+        [ReadIntent::Throughput, ReadIntent::Warm, ReadIntent::Bypass];
 
     fn read(sources: &[BlockSource], first: u32) -> LocatedRead<'_> {
         let size = 10 * MIB + MIB / 2;
@@ -708,7 +718,7 @@ mod tests {
         let size = 10 * MIB + MIB / 2;
         let latency = LocatedRead::new(b"f", size, 0..size, Some(ReadIntent::Latency), 0, &sources);
         assert_eq!(FetchRuns::default().plan(&latency).gets(), split);
-        for intent in [ReadIntent::Throughput, ReadIntent::Warm] {
+        for intent in BULK_INTENTS {
             let bulk = LocatedRead::new(b"f", size, 0..size, Some(intent), 0, &sources);
             assert_eq!(
                 FetchRuns::default().plan(&bulk).gets(),
@@ -736,7 +746,7 @@ mod tests {
             FetchRuns::default(),
             FetchRuns::racing_footers(FetchRuns::FOOTER_RACE),
         ] {
-            for intent in [Some(ReadIntent::Throughput), Some(ReadIntent::Warm)] {
+            for intent in BULK_INTENTS.map(Some) {
                 let plan = |blocks: usize| {
                     plan_by(
                         fetches,
@@ -800,7 +810,7 @@ mod tests {
                     "a 3.5 MiB file stays one GET without splitting at footer_start"
                 );
             }
-            for intent in [Some(ReadIntent::Throughput), Some(ReadIntent::Warm)] {
+            for intent in BULK_INTENTS.map(Some) {
                 assert_eq!(
                     plan_by(fetches, path, size, intent, 0, &whole),
                     [PlannedGet::once(0..10)]
@@ -842,7 +852,7 @@ mod tests {
                 ]
             );
         }
-        for intent in [Some(ReadIntent::Throughput), Some(ReadIntent::Warm)] {
+        for intent in BULK_INTENTS.map(Some) {
             assert_eq!(
                 plan(b"t/a.parquet", size, intent, 0, &whole),
                 [PlannedGet::once(0..10)]
@@ -1012,11 +1022,12 @@ mod tests {
     #[test]
     fn fetch_runs_default_and_racing_plans_always_validate() {
         const PATHS: [&[u8]; 4] = [b"", b"dir/data.bin", b"t/part.parquet", b"t/part.vortex"];
-        const INTENTS: [Option<ReadIntent>; 4] = [
+        const INTENTS: [Option<ReadIntent>; 5] = [
             None,
             Some(ReadIntent::Latency),
             Some(ReadIntent::Throughput),
             Some(ReadIntent::Warm),
+            Some(ReadIntent::Bypass),
         ];
 
         arbtest::arbtest(|u| {
