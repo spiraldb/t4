@@ -507,7 +507,7 @@ impl PersistenceLog {
         }
     }
 
-    #[cfg(all(feature = "object-store", any(all(unix, test), feature = "__fuzz")))]
+    #[cfg(all(feature = "object-store", any(all(unix, test), feature = "__verify")))]
     pub(in crate::cache::storage) fn abandon(&self) {
         if let Some(append) = self.changes().current_mut()
             && append.state == AppendState::Active
@@ -722,11 +722,7 @@ impl LogChanges<'_> {
         })
     }
 
-    #[cfg(any(
-        all(test, feature = "shuttle"),
-        feature = "__fuzz",
-        feature = "simulation"
-    ))]
+    #[cfg(any(test, feature = "__verify"))]
     pub(in crate::cache::storage) fn retained_version_size(
         &self,
         version: FileVersionId,
@@ -978,7 +974,7 @@ enum AppendState {
     Sealed,
     /// The sealed log lost its versions after a successful truncation.
     Invalidated,
-    #[cfg(all(feature = "object-store", any(all(unix, test), feature = "__fuzz")))]
+    #[cfg(all(feature = "object-store", any(all(unix, test), feature = "__verify")))]
     Abandoned,
     Failed,
 }
@@ -1023,17 +1019,9 @@ impl Hasher for VersionIdHasher {
     }
 }
 
-#[cfg(any(
-    all(test, feature = "shuttle"),
-    feature = "__fuzz",
-    feature = "simulation"
-))]
+#[cfg(any(test, feature = "__verify"))]
 type TrackedVersionSize = u64;
-#[cfg(not(any(
-    all(test, feature = "shuttle"),
-    feature = "__fuzz",
-    feature = "simulation"
-)))]
+#[cfg(not(any(test, feature = "__verify")))]
 type TrackedVersionSize = ();
 
 type KnownVersions = HashMap<u64, TrackedVersionSize, BuildHasherDefault<VersionIdHasher>>;
@@ -1103,17 +1091,9 @@ impl LogAppend {
     }
 
     fn insert_known(versions: &mut KnownVersions, version: FileVersion) {
-        #[cfg(any(
-            all(test, feature = "shuttle"),
-            feature = "__fuzz",
-            feature = "simulation"
-        ))]
+        #[cfg(any(test, feature = "__verify"))]
         versions.insert(version.id().get(), version.size());
-        #[cfg(not(any(
-            all(test, feature = "shuttle"),
-            feature = "__fuzz",
-            feature = "simulation"
-        )))]
+        #[cfg(not(any(test, feature = "__verify")))]
         versions.insert(version.id().get(), ());
     }
 

@@ -54,12 +54,10 @@ pub use stats::CacheStats;
 #[cfg(all(unix, feature = "__fuzz"))]
 pub use storage::FuzzedLogBase;
 #[cfg(all(unix, feature = "__fuzz"))]
-pub use storage::FuzzedLogEntry;
-#[cfg(all(unix, feature = "__fuzz"))]
 pub use storage::FuzzedLogRecords;
-#[cfg(all(unix, feature = "__fuzz"))]
-pub use storage::FuzzedVersion;
 pub use t4_caching::CacheBuilder;
+#[cfg(feature = "__verify")]
+pub use t4_caching::CacheVerifier;
 #[cfg(feature = "object-store")]
 pub use t4_caching::FileHandle;
 #[cfg(all(
@@ -69,47 +67,7 @@ pub use t4_caching::FileHandle;
     feature = "object-store",
     t4_simulated
 ))]
-pub use t4_caching::FuzzedHello;
-#[cfg(all(
-    unix,
-    feature = "__fuzz",
-    feature = "shuttle",
-    feature = "object-store",
-    t4_simulated
-))]
-pub use t4_caching::FuzzedPath;
-#[cfg(all(
-    unix,
-    feature = "__fuzz",
-    feature = "shuttle",
-    feature = "object-store",
-    t4_simulated
-))]
-pub use t4_caching::FuzzedRead;
-#[cfg(all(
-    unix,
-    feature = "__fuzz",
-    feature = "shuttle",
-    feature = "object-store",
-    t4_simulated
-))]
 pub use t4_caching::FuzzedSession;
-#[cfg(all(
-    unix,
-    feature = "__fuzz",
-    feature = "shuttle",
-    feature = "object-store",
-    t4_simulated
-))]
-pub use t4_caching::FuzzedSpan;
-#[cfg(all(
-    unix,
-    feature = "__fuzz",
-    feature = "shuttle",
-    feature = "object-store",
-    t4_simulated
-))]
-pub use t4_caching::FuzzedStep;
 pub use t4_caching::RemoteCache;
 pub use t4_caching::RemoteFile;
 pub use t4_caching::RemoteStorage;
@@ -120,31 +78,7 @@ pub use t4_caching::RemoteStorage;
     feature = "object-store",
     t4_simulated
 ))]
-pub use t4_caching::ScenarioRead;
-#[cfg(all(
-    unix,
-    feature = "__fuzz",
-    feature = "shuttle",
-    feature = "object-store",
-    t4_simulated
-))]
-pub use t4_caching::SharedOperation;
-#[cfg(all(
-    unix,
-    feature = "__fuzz",
-    feature = "shuttle",
-    feature = "object-store",
-    t4_simulated
-))]
 pub use t4_caching::SharedScenario;
-#[cfg(all(
-    unix,
-    feature = "__fuzz",
-    feature = "shuttle",
-    feature = "object-store",
-    t4_simulated
-))]
-pub use t4_caching::SharedSettings;
 #[cfg(feature = "object-store")]
 pub use t4_caching::T4Caching;
 #[cfg(verus_only)]

@@ -1,13 +1,8 @@
-#[cfg(feature = "__fuzz")]
-use std::time::Duration;
-
 use arbtest::arbitrary;
 use arbtest::arbtest;
 use pollster::block_on;
 #[cfg(feature = "__fuzz")]
-use t4::__internal::policy::ChunkId;
-#[cfg(feature = "__fuzz")]
-use t4::__internal::policy::Tier;
+use t4::__internal::CacheVerifier;
 use t4_models::Op;
 use t4_models::Scenario;
 
@@ -17,32 +12,16 @@ use super::equivalence::WriteIdentity;
 use super::equivalence::script;
 use super::equivalence::{self};
 
-#[cfg(feature = "__fuzz")]
-struct ActiveInspector;
-
-#[cfg(feature = "__fuzz")]
+pub(super) struct ActiveInspector;
 impl equivalence::CacheInspector for ActiveInspector {
-    fn abandon_persistence(cache: &t4::T4Caching) {
-        cache.abandon_persistence();
-    }
-
-    fn wait_until_at_rest(
-        cache: &t4::T4Caching,
-        timeout: Duration,
-    ) -> Option<Result<Vec<(Tier, ChunkId)>, String>> {
-        Some(cache.wait_until_at_rest(timeout))
-    }
-
+    #[cfg(feature = "__fuzz")]
     async fn check_what_a_kill_keeps(
         cache: &t4::T4Caching,
         expected: &equivalence::ExpectedVersionBytes<'_>,
     ) -> Result<(), String> {
-        cache.check_what_a_kill_keeps(expected).await
+        CacheVerifier::check_what_a_kill_keeps(cache, expected).await
     }
 }
-
-#[cfg(not(feature = "__fuzz"))]
-type ActiveInspector = equivalence::NoopCacheInspector;
 
 struct T4CachingRunner;
 

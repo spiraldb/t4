@@ -1,7 +1,7 @@
 use std::sync::PoisonError;
-#[cfg(any(test, feature = "__fuzz", feature = "simulation"))]
+#[cfg(any(test, feature = "__verify"))]
 use std::time::Duration;
-#[cfg(any(test, feature = "__fuzz", feature = "simulation"))]
+#[cfg(any(test, feature = "__verify"))]
 use std::time::Instant;
 
 use bytes::Bytes;
@@ -12,7 +12,7 @@ use crate::cache::storage::PathTable;
 use crate::io::sync::Arc;
 use crate::io::sync::Mutex;
 use crate::io::sync::MutexGuard;
-#[cfg(any(test, feature = "__fuzz", feature = "simulation"))]
+#[cfg(any(test, feature = "__verify"))]
 use crate::io::sync::thread;
 #[cfg(test)]
 use crate::io::test_schedule::TestSchedule;
@@ -61,7 +61,7 @@ impl WriteStagingBudget {
         ))))
     }
 
-    #[cfg(any(test, feature = "__fuzz", feature = "simulation"))]
+    #[cfg(any(test, feature = "__verify"))]
     pub(super) fn usage(&self) -> (u64, usize) {
         self.inner.as_ref().map_or((0, 0), |inner| {
             let used = inner.used();
@@ -69,7 +69,7 @@ impl WriteStagingBudget {
         })
     }
 
-    #[cfg(any(test, feature = "__fuzz", feature = "simulation"))]
+    #[cfg(any(test, feature = "__verify"))]
     pub(super) fn wait_until_at_rest(&self, timeout: Duration) -> Result<(), String> {
         let start = Instant::now();
         loop {

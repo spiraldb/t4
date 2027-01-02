@@ -8,11 +8,7 @@ use crate::cache::BLOCK_SIZE_U64;
 use crate::cache::BlockKey;
 use crate::cache::ChunkId;
 use crate::cache::storage::cache_file_owner::CacheFileOwner;
-#[cfg(any(
-    all(test, feature = "shuttle"),
-    feature = "__fuzz",
-    feature = "simulation"
-))]
+#[cfg(any(test, feature = "__verify"))]
 use crate::cache::storage::chunks::ChunkAtRestError;
 use crate::cache::storage::chunks::ChunkLease;
 use crate::cache::storage::chunks::ChunkPin;
@@ -52,11 +48,7 @@ impl DiskChunks {
         self.table.free_count()
     }
 
-    #[cfg(any(
-        all(test, feature = "shuttle"),
-        feature = "__fuzz",
-        feature = "simulation"
-    ))]
+    #[cfg(any(test, feature = "__verify"))]
     pub(super) fn blocks_at_rest(
         &self,
     ) -> std::result::Result<Vec<Option<BlockKey>>, ChunkAtRestError> {
@@ -290,11 +282,7 @@ impl DiskChunkReader<'_> {
         self.pin.hold_owned(chunks)
     }
 
-    #[cfg(any(
-        all(test, feature = "shuttle"),
-        feature = "__fuzz",
-        feature = "simulation"
-    ))]
+    #[cfg(any(test, feature = "__verify"))]
     pub(in crate::cache::storage) fn initialized_len(&self) -> u32 {
         self.pin.initialized_len().get()
     }

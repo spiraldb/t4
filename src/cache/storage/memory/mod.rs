@@ -29,11 +29,7 @@ use windows_sys::Win32::System::Memory::VirtualAlloc;
 #[cfg(all(windows, not(any(miri, loom))))]
 use windows_sys::Win32::System::Memory::VirtualFree;
 
-#[cfg(any(
-    all(test, feature = "shuttle"),
-    feature = "__fuzz",
-    feature = "simulation"
-))]
+#[cfg(any(test, feature = "__verify"))]
 use super::chunks::ChunkAtRestError;
 use super::chunks::ChunkLease;
 use super::chunks::ChunkPin;
@@ -133,11 +129,7 @@ impl MemoryPool {
         self.inner.caller_pins.pinned_chunks()
     }
 
-    #[cfg(any(
-        all(test, feature = "shuttle"),
-        feature = "__fuzz",
-        feature = "simulation"
-    ))]
+    #[cfg(any(test, feature = "__verify"))]
     pub(in crate::cache::storage) fn blocks_at_rest(
         &self,
     ) -> std::result::Result<Vec<Option<BlockKey>>, ChunkAtRestError> {

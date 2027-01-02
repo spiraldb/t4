@@ -30,11 +30,7 @@ use crate::cache::BlockKey;
 use crate::cache::ChunkId;
 use crate::cache::FileVersionId;
 use crate::cache::storage::cache_file_owner::CacheFileOwner;
-#[cfg(any(
-    all(test, feature = "shuttle"),
-    feature = "__fuzz",
-    feature = "simulation"
-))]
+#[cfg(any(test, feature = "__verify"))]
 use crate::cache::storage::chunks::ChunkAtRestError;
 use crate::cache::storage::index::PathTable;
 use crate::cache::storage::persistence::LogBase;
@@ -504,11 +500,7 @@ impl CacheFiles {
         self.chunks.free_count()
     }
 
-    #[cfg(any(
-        all(test, feature = "shuttle"),
-        feature = "__fuzz",
-        feature = "simulation"
-    ))]
+    #[cfg(any(test, feature = "__verify"))]
     pub(in crate::cache::storage) fn check_chunks_at_rest(
         &self,
     ) -> std::result::Result<Vec<Option<BlockKey>>, ChunkAtRestError> {
@@ -561,7 +553,7 @@ impl CacheFiles {
         }
     }
 
-    #[cfg(all(feature = "object-store", any(all(unix, test), feature = "__fuzz")))]
+    #[cfg(all(feature = "object-store", any(all(unix, test), feature = "__verify")))]
     pub(in crate::cache::storage) fn abandon_log(&self) {
         if let Some(log) = &self.log {
             log.abandon();

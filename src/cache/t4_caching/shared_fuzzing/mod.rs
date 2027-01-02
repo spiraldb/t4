@@ -13,10 +13,10 @@ use shuttle::future::block_on;
 use crate::cache::BLOCK_SIZE_U64;
 use crate::cache::T4Caching;
 use crate::cache::cache_stores::TestTransport;
-pub use crate::cache::cache_stores::fuzzing::FuzzedHello;
-pub use crate::cache::cache_stores::fuzzing::FuzzedPath;
-pub use crate::cache::cache_stores::fuzzing::FuzzedSpan;
-pub use crate::cache::cache_stores::fuzzing::FuzzedStep;
+use crate::cache::cache_stores::fuzzing::FuzzedHello;
+use crate::cache::cache_stores::fuzzing::FuzzedPath;
+use crate::cache::cache_stores::fuzzing::FuzzedSpan;
+use crate::cache::cache_stores::fuzzing::FuzzedStep;
 use crate::cache::cache_stores::fuzzing::MisbehavingClient;
 use crate::cache::cache_stores::fuzzing::SharedFiles;
 use crate::io::file_system::FileSystem;
@@ -40,15 +40,14 @@ pub struct FuzzedSession {
 }
 
 /// A read of the well-behaved client's, of the files it shares with the other.
-#[doc(hidden)]
 #[derive(Clone, Debug)]
-pub struct FuzzedRead {
+struct FuzzedRead {
     file: u8,
     range: Range<u64>,
 }
 
 impl FuzzedRead {
-    pub fn new(file: u8, range: Range<u64>) -> Self {
+    fn new(file: u8, range: Range<u64>) -> Self {
         Self { file, range }
     }
 }
@@ -58,12 +57,7 @@ impl FuzzedSession {
     const MOST_WAITS: u32 = 10_000;
 
     /// `seed` picks the schedule: an input replays exactly.
-    pub fn new(
-        seed: u64,
-        hello: FuzzedHello,
-        steps: Vec<FuzzedStep>,
-        reads: Vec<FuzzedRead>,
-    ) -> Self {
+    fn new(seed: u64, hello: FuzzedHello, steps: Vec<FuzzedStep>, reads: Vec<FuzzedRead>) -> Self {
         Self {
             seed,
             coalescing_frames: false,
@@ -74,7 +68,7 @@ impl FuzzedSession {
         }
     }
 
-    pub fn with_transport(mut self, coalescing_frames: bool, fence_before_close: bool) -> Self {
+    fn with_transport(mut self, coalescing_frames: bool, fence_before_close: bool) -> Self {
         self.coalescing_frames = coalescing_frames;
         self.fence_before_close = fence_before_close;
         self

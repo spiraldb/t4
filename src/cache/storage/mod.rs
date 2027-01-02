@@ -16,11 +16,7 @@ pub(in crate::cache) use cache_store::FetchedBlocks;
 #[cfg(all(unix, feature = "__fuzz"))]
 pub use cache_store::FuzzedLogBase;
 #[cfg(all(unix, feature = "__fuzz"))]
-pub use cache_store::FuzzedLogEntry;
-#[cfg(all(unix, feature = "__fuzz"))]
 pub use cache_store::FuzzedLogRecords;
-#[cfg(all(unix, feature = "__fuzz"))]
-pub use cache_store::FuzzedVersion;
 pub(in crate::cache) use cache_store::HeldRun;
 #[cfg(unix)]
 pub(in crate::cache) use cache_store::LocatedRun;

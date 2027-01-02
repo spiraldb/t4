@@ -21,6 +21,8 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use futures_util::stream;
 use pollster::block_on;
+#[cfg(feature = "simulation")]
+use t4::__internal::CacheVerifier;
 #[cfg(any(unix, feature = "simulation"))]
 use t4::__internal::policy::Admit;
 use t4::__internal::policy::Io;
@@ -604,7 +606,7 @@ impl DiskTrial {
             hot.whole_bytes()
         );
         #[cfg(feature = "simulation")]
-        self.cache.check_at_rest().unwrap();
+        CacheVerifier::check_remote_at_rest(&self.cache).unwrap();
     }
 }
 
@@ -696,7 +698,7 @@ impl DiskTrial {
             trial.drain(2);
             read();
             trial.verify([1, 0, 0], [0; 3]);
-            trial.cache.check_at_rest().unwrap();
+            CacheVerifier::check_remote_at_rest(&trial.cache).unwrap();
             block_on(trial.cache.shutdown()).unwrap();
         }
     }

@@ -136,7 +136,7 @@ impl InFlight {
         }
     }
 
-    #[cfg(any(test, feature = "__fuzz", feature = "simulation"))]
+    #[cfg(any(test, feature = "__verify"))]
     pub(in crate::cache) fn is_empty(&self) -> bool {
         self.shards.iter().all(|shard| shard.lock().is_empty())
     }
