@@ -194,11 +194,11 @@ impl<'r> LocatedRead<'r> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BlockSource {
     /// Requires no planned GET.
-    /// This state covers memory hits, landed bytes, held gap spans, and blocks that use separate
-    /// bypass GETs.
-    /// Built-in planners skip this block.
-    /// Custom policies can include this block in a planned GET.
-    /// The cache splits GETs around separate bypass requests and discards other redundant bytes.
+    /// Built-in planners skip memory hits, landed bytes, separate bypass requests, and unrequested gaps.
+    /// The cache splits custom GETs around bypass requests and discards redundant bytes for hits.
+    /// A custom GET across an unrequested gap treats its blocks as widened blocks.
+    /// The cache admits cold gap blocks if placement permits.
+    /// It discards gap bytes for cached, in-flight, or bypassed blocks.
     Memory,
     /// Resides in the disk tier, so the cache serves this block locally.
     /// Built-in planners skip this block.

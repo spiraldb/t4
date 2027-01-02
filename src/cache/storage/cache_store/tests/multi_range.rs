@@ -209,6 +209,121 @@ fn cold_plans_split_only_at_holes_limits_or_raced_footers() {
     });
 }
 
+struct WidenSparse;
+
+impl ReadPolicy for WidenSparse {
+    fn plan(&self, read: &LocatedRead<'_>) -> ReadPlan {
+        assert_eq!(read.source(1), Some(BlockSource::Memory));
+        ReadPlan::new(vec![PlannedGet::once(0..3)])
+    }
+
+    fn on_io(&self, _: &IoEvent<'_>) {}
+}
+
+#[test]
+fn widened_sparse_get_places_only_the_cold_gap_as_unasked() {
+    for admit in [Admit::Memory, Admit::Disk, Admit::Bypass] {
+        TestSchedule::once(move || {
+            let (cache, policy) = cache(3, 3);
+            let file = cache.resolve(b"gap", Some("v"), 3 * MIB).unwrap();
+            let ranges = [0..1, 2 * MIB..2 * MIB + 1];
+            let spans = ReadSpans::new(file.version.size(), &ranges);
+            let (mut read, mut work) = cache.start_read_ranges(&file, spans, None, &WidenSparse);
+            let held = work.locate(&mut read).unwrap().unwrap();
+            policy.set_admit(admit);
+            let plan = held.run().planned_by(&WidenSparse, &file, None);
+            work.take_gets(&mut read, held, &plan);
+            let gap = key(&file, 1);
+            assert_eq!(read.fetches(), [0..3 * MIB]);
+            assert_eq!(
+                policy.heard(),
+                [
+                    Heard::Remote(key(&file, 0)),
+                    Heard::Remote(key(&file, 2)),
+                    Heard::Widened(gap),
+                ]
+            );
+            assert_eq!(cache.in_flight.get(gap).is_some(), admit != Admit::Bypass);
+            block_on(cache.take_fetched(&mut read, 0..3 * MIB, &payload(0..3 * MIB))).unwrap();
+            assert!(block_on(work.finish(&mut read, None)).unwrap().is_empty());
+            cache.wait_for_disk_writes();
+            verify(3 * MIB, &ranges, &read.into_ranges().unwrap());
+            match admit {
+                Admit::Memory => {
+                    memory_chunk(&cache, &file, 1);
+                }
+                Admit::Disk => {
+                    disk_chunk(&cache, &file, 1);
+                }
+                Admit::Bypass => assert_eq!(location(&cache, &file, 1), None),
+                Admit::Discard => unreachable!(),
+            }
+            if admit != Admit::Bypass {
+                drop(serve(
+                    &cache,
+                    &file,
+                    &[MIB..MIB + 1],
+                    None,
+                    &DiskReads::default(),
+                ));
+            }
+            cache.check_at_rest().unwrap();
+        });
+    }
+}
+
+#[test]
+fn stale_sparse_endpoints_cancel_the_get_before_gap_placement() {
+    TestSchedule::once(|| {
+        let (cache, policy) = cache(3, 1);
+        let file = cache.resolve(b"stale", Some("v"), 3 * MIB).unwrap();
+        let claims = [0, 2].map(|i| cache.in_flight.claim(key(&file, i), Admit::Memory).unwrap());
+        let spans = ReadSpans::new(file.version.size(), &[0..1, 2 * MIB..2 * MIB + 1]);
+        let (mut read, mut work) = cache.start_read_ranges(&file, spans, None, &WidenSparse);
+        let held = work.locate(&mut read).unwrap().unwrap();
+        let plan = ReadPlan::new(vec![PlannedGet::new(0..3, 2.try_into().unwrap())]);
+        assert!(held.run().located(&file, None).accepts(&plan));
+        drop(claims);
+        work.take_gets(&mut read, held, &plan);
+        assert!(read.fetches().is_empty());
+        assert!(policy.heard().is_empty());
+        assert!(cache.in_flight.get(key(&file, 1)).is_none());
+        assert_eq!(block_on(work.finish(&mut read, None)).unwrap().len(), 2);
+        cache.check_at_rest().unwrap();
+    });
+}
+
+#[test]
+fn widened_get_discards_requested_memory_and_disk_hits() {
+    TestSchedule::once(|| {
+        let (cache, policy) = cache(3, 3);
+        let file = cache.resolve(b"hits", Some("v"), 3 * MIB).unwrap();
+        let reads = FetchRuns::default();
+        drop(serve(&cache, &file, &[MIB..MIB + 1], None, &reads));
+        policy.set_admit(Admit::Disk);
+        drop(serve(&cache, &file, &[0..1], None, &reads));
+        let before = policy.heard().len();
+        let ranges = [0..1, MIB..MIB + 1, 2 * MIB..2 * MIB + 1];
+        let (mut read, work) = planned(&cache, &file, &ranges, None, &WidenSparse);
+        assert_eq!(read.fetches(), [0..3 * MIB]);
+        assert_eq!(
+            &policy.heard()[before..],
+            [
+                Heard::DiskHit(disk_chunk(&cache, &file, 0)),
+                Heard::MemoryHit(memory_chunk(&cache, &file, 1)),
+                Heard::Remote(key(&file, 2)),
+            ]
+        );
+        let mut bytes = payload(0..3 * MIB).to_vec();
+        bytes[..2 * MIB as usize].fill(255);
+        block_on(cache.take_fetched(&mut read, 0..3 * MIB, &bytes)).unwrap();
+        assert!(block_on(work.finish(&mut read, None)).unwrap().is_empty());
+        cache.wait_for_disk_writes();
+        verify(3 * MIB, &ranges, &read.into_ranges().unwrap());
+        cache.check_at_rest().unwrap();
+    });
+}
+
 #[test]
 fn bypass_skips_holes_and_joins_only_contiguous_windows() {
     TestSchedule::once(|| {
@@ -738,11 +853,12 @@ fn bypass_keeps_one_slot_per_block_across_a_policy_get() {
             0..2,
             &run,
             |_, _| {
-                partial_read::FetchBlockPlan::new(
+                Some(partial_read::FetchBlockPlan::new(
                     partial_read::BlockFate::Asked(Admit::Memory),
                     None,
-                )
+                ))
             },
+            |_, _| panic!("the GET covers only the requested block"),
         );
         read.plan_bypass(&blocks[2]);
         assert_eq!(read.fetches(), [2 * MIB - 2..2 * MIB + 1, 0..MIB]);

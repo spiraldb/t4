@@ -925,3 +925,43 @@ fn listed_batches_retain_slices_across_takeover_and_cancellation() {
     )
     .check();
 }
+
+#[test]
+fn widened_sparse_batches_admit_cold_interior_gap_blocks() {
+    for on_disk in [false, true] {
+        for (sparse_proc, full_proc) in [(1, 0), (0, 1)] {
+            for via_listed in [true, false] {
+                let mut settings = roomy(2, 3).with_custom_reads();
+                if on_disk {
+                    settings = settings.on_disk();
+                }
+                let mut operations = vec![WriteBehind {
+                    file: 0,
+                    size: Some(3 * MIB - 1414),
+                }];
+                if via_listed {
+                    operations.push(ListedRanges {
+                        process: sparse_proc,
+                        file: 0,
+                        mode: BatchMode::Hold,
+                    });
+                } else {
+                    operations.push(Spawn {
+                        process: sparse_proc,
+                        action: SpawnAction::GetRanges {
+                            handle: true,
+                            file: 0,
+                            gap: 2 * MIB,
+                        },
+                    });
+                    operations.push(Join);
+                }
+                operations.push(Read {
+                    process: full_proc,
+                    read: whole(0),
+                });
+                SharedScenario::new(settings, operations).check();
+            }
+        }
+    }
+}
