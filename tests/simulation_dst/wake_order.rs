@@ -5,13 +5,13 @@
 use std::sync::atomic::AtomicBool;
 use std::task::Wake;
 
-use t4::policy::FetchRuns;
-use t4::policy::Io;
-use t4::policy::IoEvent;
-use t4::policy::IoPhase;
-use t4::policy::LocatedRead;
-use t4::policy::ReadPlan;
-use t4::policy::ReadPolicy;
+use t4::__internal::policy::FetchRuns;
+use t4::__internal::policy::Io;
+use t4::__internal::policy::IoEvent;
+use t4::__internal::policy::IoPhase;
+use t4::__internal::policy::LocatedRead;
+use t4::__internal::policy::ReadPlan;
+use t4::__internal::policy::ReadPolicy;
 
 use super::*;
 

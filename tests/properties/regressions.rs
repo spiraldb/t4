@@ -349,17 +349,17 @@ fn a_stopped_writer_counts_only_live_queued_victims() {
     use std::sync::mpsc;
     use std::time::Duration;
 
+    use t4::__internal::policy::Admit;
+    use t4::__internal::policy::BlockKey;
+    use t4::__internal::policy::BlockRead;
+    use t4::__internal::policy::ChunkId;
+    use t4::__internal::policy::ClockPolicy;
+    use t4::__internal::policy::DiskHit;
+    use t4::__internal::policy::MemoryVictim;
+    use t4::__internal::policy::PlacementPolicy;
+    use t4::__internal::policy::Tier;
     use t4::CacheMode;
     use t4::ObjectVersion;
-    use t4::policy::Admit;
-    use t4::policy::BlockKey;
-    use t4::policy::BlockRead;
-    use t4::policy::ChunkId;
-    use t4::policy::ClockPolicy;
-    use t4::policy::DiskHit;
-    use t4::policy::MemoryVictim;
-    use t4::policy::PlacementPolicy;
-    use t4::policy::Tier;
 
     #[derive(Clone, Copy)]
     enum Mode {

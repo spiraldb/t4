@@ -22,22 +22,29 @@ pub use cache::CacheStats;
 #[cfg(feature = "object-store")]
 pub use cache::FileHandle;
 pub use cache::ObjectVersion;
+pub use cache::ReadIntent;
 pub use cache::RemoteByteStream;
 pub use cache::RemoteCache;
-pub use cache::RemoteCacheBuilder;
 pub use cache::RemoteError;
 pub use cache::RemoteFile;
 pub use cache::RemoteResult;
 pub use cache::RemoteStorage;
 #[cfg(feature = "object-store")]
 pub use cache::T4Caching;
-#[cfg(feature = "object-store")]
-pub use cache::T4CachingBuilder;
-pub use cache::policy;
 pub use io::error::Error;
 pub use io::error::Result;
 #[cfg(verus_only)]
 use vstd::prelude::*;
+
+#[cfg(feature = "__internal")]
+#[doc(hidden)]
+pub mod __internal {
+    pub const PAGE_SIZE: usize = crate::PAGE_SIZE;
+    pub const PAGE_SIZE_U64: u64 = crate::PAGE_SIZE_U64;
+
+    #[doc(hidden)]
+    pub use crate::cache::policy;
+}
 
 #[cfg(all(unix, feature = "__fuzz"))]
 #[doc(hidden)]
@@ -77,7 +84,7 @@ pub mod __fuzz {
 
 /// Defines the 4 KiB size of a cache page in bytes.
 #[cfg_attr(verus_only, verus_verify)]
-pub const PAGE_SIZE: usize = 4096;
+const PAGE_SIZE: usize = 4096;
 
 #[cfg(any(test, verus_only))]
 #[cfg_attr(verus_only, verus_verify)]
@@ -89,7 +96,7 @@ const PAGE_SIZE_U32: u32 = PAGE_SIZE as u32;
 
 /// Defines the 4 KiB size of a cache page in bytes as a `u64`.
 #[cfg_attr(verus_only, verus_verify)]
-pub const PAGE_SIZE_U64: u64 = PAGE_SIZE as u64;
+const PAGE_SIZE_U64: u64 = PAGE_SIZE as u64;
 
 #[cfg(all(test, any(unix, feature = "simulation", feature = "shuttle")))]
 const PAGE_SIZE_NZ_U32: NonZeroU32 = match NonZeroU32::new(PAGE_SIZE_U32) {

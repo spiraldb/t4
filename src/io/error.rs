@@ -14,7 +14,7 @@ pub enum Error {
     /// An argument is invalid. The message explains why.
     InvalidArgument(&'static str),
     /// Another cache owns a cache file, or a shared-mode connection timed out after
-    /// [`crate::CacheBuilder::OWNER_WAIT`]. Shared mode also returns this error when another OS
+    /// 10 seconds. Shared mode also returns this error when another OS
     /// user owns the socket or the owner uses an incompatible protocol version.
     Busy,
 }

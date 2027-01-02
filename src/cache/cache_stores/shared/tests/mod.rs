@@ -46,7 +46,6 @@ use super::protocol::SpanName;
 use crate::cache::CacheBuilder;
 use crate::cache::FileVersionId;
 use crate::cache::T4Caching;
-use crate::cache::T4CachingBuilder;
 use crate::cache::policy::Admit;
 use crate::cache::policy::BlockSource;
 use crate::cache::policy::FetchRuns;
@@ -75,7 +74,7 @@ mod retirements;
 
 const MIB: u64 = 1 << 20;
 
-fn shared(inner: &Arc<InMemory>, dir: &TestDirectory) -> T4CachingBuilder {
+fn shared(inner: &Arc<InMemory>, dir: &TestDirectory) -> CacheBuilder<T4Caching> {
     dir.configure(T4Caching::builder(Arc::clone(inner) as Arc<dyn ObjectStore>))
 }
 

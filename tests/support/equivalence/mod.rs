@@ -40,12 +40,11 @@ use scripted_policies::PickableChunks;
 use scripted_policies::ScriptedPolicy;
 use scripted_policies::ScriptedReads;
 use scripted_policies::SpillMode;
+use t4::__internal::policy::ChunkId;
+use t4::__internal::policy::FetchRuns;
+use t4::__internal::policy::Tier;
 use t4::FileHandle;
 use t4::T4Caching;
-use t4::T4CachingBuilder;
-use t4::policy::ChunkId;
-use t4::policy::FetchRuns;
-use t4::policy::Tier;
 use t4_models::BLOCK_SIZE;
 use t4_models::ByteRange;
 use t4_models::FileName;
@@ -238,11 +237,7 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
             builder = builder.with_waiting_gets_merged(limit);
         }
         if let Some(limit) = config.write_through_limit() {
-            builder = if limit == T4CachingBuilder::DEFAULT_WRITE_THROUGH_LIMIT {
-                builder.with_write_through()
-            } else {
-                builder.with_write_through_limit(limit)
-            };
+            builder = builder.with_write_through(limit);
         }
         if let Some(max_log_bytes) = config.max_log_bytes() {
             builder = builder.with_max_log_bytes(max_log_bytes);
@@ -271,6 +266,10 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
                 self.store
                     .record_reads(FetchRuns::default(), &self.counters),
             ),
+            ReadsChoice::Racing { stragglers } => builder
+                .with_footer_racing(true)
+                .with_sleep(|_| Box::pin(std::future::ready(())))
+                .with_straggler_quantile(stragglers.then_some(0.9)),
             ReadsChoice::Scripted(script) => builder.with_read_policy(
                 self.store
                     .record_reads(ScriptedReads::new(script.clone()), &self.counters),
@@ -325,8 +324,14 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
             assert_eq!(stats.memory_used_bytes(), 0);
             assert_eq!(stats.memory_pinned_bytes(), 0);
         }
-        self.counters
-            .check(|| self.cache().stats(), self.pickable.as_deref());
+        let snapshot = || self.cache().stats();
+        let policy = self.pickable.as_deref();
+        // The public race controls exclude the custom policy that records GETs.
+        if matches!(self.config.reads(), ReadsChoice::Racing { .. }) {
+            self.counters.check_evictions(snapshot, policy);
+        } else {
+            self.counters.check(snapshot, policy);
+        }
     }
 
     pub(super) async fn run(&mut self, operations: &[Op]) {
@@ -380,7 +385,7 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
                 .with_log_file(dir.join("cache.log"))
                 .with_direct_io(false)
                 .with_multiprocess_sharing()
-                .with_write_through();
+                .with_write_through(64 << 20);
             if let Some(limit) = scenario.config().merged_up_to() {
                 builder = builder.with_waiting_gets_merged(limit);
             }
@@ -463,7 +468,7 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
                     let range = 0..size.min(PAGE_SIZE);
                     let intent = PathReadResult::intent(step);
                     let bypass = range.end < scenario.config().bypass_below()
-                        && intent != Some(t4::policy::ReadIntent::Warm);
+                        && intent != Some(t4::ReadIntent::Warm);
                     let cold = bypass && roles[0].known_size(&path).await.is_none();
                     let bytes = handle.read(range.clone(), intent).await.unwrap();
                     assert_eq!(bytes, version.bytes(range.clone()));
@@ -1423,6 +1428,7 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
                 .await
             {
                 Ok(bytes) => {
+                    PageAlignment::assert_offset(&bytes, probe_range.start, "FileHandle::read");
                     let resolved = probe_range.start..probe_range.start + bytes.len() as u64;
                     ReadOutcome::Bytes {
                         range: resolved,
@@ -1464,11 +1470,10 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
                 tag
             );
             self.model.observe_pinned_error(pinned.file, tag, &outcome);
-            if let ReadOutcome::Bytes { bytes, .. } = &outcome {
-                PageAlignment::assert_offset(bytes, probe_range.start, "FileHandle::read");
-                if self.model.file(pinned.file).current_etag() == Some(tag) {
-                    self.model.observe_refresh(pinned.file, tag);
-                }
+            if matches!(outcome, ReadOutcome::Bytes { .. })
+                && self.model.file(pinned.file).current_etag() == Some(tag)
+            {
+                self.model.observe_refresh(pinned.file, tag);
             }
         }
     }
@@ -1487,7 +1492,7 @@ mod tests {
         let policy = Arc::clone(&picks);
         let cache = T4Caching::builder(Arc::new(InMemory::new()))
             .with_memory_capacity(2 * BLOCK_SIZE)
-            .with_write_through()
+            .with_write_through(64 << 20)
             .with_placement_policy(move |sizes| {
                 ScriptedPolicy::new(sizes, vec![0], policy, SpillMode::Never)
             })

@@ -21,21 +21,21 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use futures_util::stream;
 use pollster::block_on;
+#[cfg(any(unix, feature = "simulation"))]
+use t4::__internal::policy::Admit;
+use t4::__internal::policy::Io;
+use t4::__internal::policy::IoEvent;
+use t4::__internal::policy::IoPhase;
+use t4::__internal::policy::LocatedRead;
+use t4::__internal::policy::PlannedGet;
+use t4::__internal::policy::ReadPlan;
+use t4::__internal::policy::ReadPolicy;
 use t4::RemoteByteStream;
 use t4::RemoteCache;
 #[cfg(any(unix, feature = "simulation"))]
 use t4::RemoteFile;
 use t4::RemoteResult;
 use t4::RemoteStorage;
-#[cfg(any(unix, feature = "simulation"))]
-use t4::policy::Admit;
-use t4::policy::Io;
-use t4::policy::IoEvent;
-use t4::policy::IoPhase;
-use t4::policy::LocatedRead;
-use t4::policy::PlannedGet;
-use t4::policy::ReadPlan;
-use t4::policy::ReadPolicy;
 use t4_models::BLOCK_SIZE;
 use t4_models::ObjectContent;
 use t4_models::PAGE_SIZE;

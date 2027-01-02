@@ -72,13 +72,10 @@ impl fmt::Debug for RemoteCache {
     }
 }
 
-/// Configures a [`RemoteCache`] instance through [`CacheBuilder`].
-pub type RemoteCacheBuilder = CacheBuilder<RemoteCache>;
-
 impl RemoteCache {
-    /// Creates a [`RemoteCacheBuilder`] backed by `storage`.
-    pub fn builder(storage: Arc<dyn RemoteStorage>) -> RemoteCacheBuilder {
-        CacheBuilder::new("RemoteCacheBuilder", |resources| Self {
+    /// Creates a [`CacheBuilder`] backed by `storage`.
+    pub fn builder(storage: Arc<dyn RemoteStorage>) -> CacheBuilder<Self> {
+        CacheBuilder::new(|resources| Self {
             inner: Arc::new(RemoteBackend {
                 storage,
                 cache: resources.cache,
@@ -235,7 +232,7 @@ impl RemoteCache {
     /// Admission is best-effort. A later read fetches missing blocks from [`RemoteStorage`].
     /// The cache can skip blocks for these reasons:
     ///
-    /// - The [`PlacementPolicy`](crate::policy::PlacementPolicy) bypasses or discards a block.
+    /// - The target tier has no space for the block.
     /// - A read of the same block is already in flight.
     /// - If `pieces` yields more than 16,384 non-empty pieces, the owner admits only metadata.
     ///   A matching tagged entry keeps its blocks.
@@ -420,11 +417,6 @@ impl RemoteFile {
         &self.version
     }
 
-    /// Returns the explicit tag, or `None` for immutable and uncached files.
-    pub fn version(&self) -> Option<&str> {
-        self.version.as_tag()
-    }
-
     /// Returns the file size in bytes.
     pub fn size(&self) -> u64 {
         self.size
@@ -436,7 +428,7 @@ impl RemoteFile {
             self.immutable_key
                 .as_deref()
                 .unwrap_or(self.path.as_bytes()),
-            self.version().unwrap_or_default(),
+            self.version.as_tag().unwrap_or_default(),
         )
     }
 
@@ -534,7 +526,7 @@ impl RangeReader for RemoteFile {
         self.cache
             .inner
             .storage
-            .get(&self.path, self.version(), range)
+            .get(&self.path, self.version.as_tag(), range)
             .await
     }
 

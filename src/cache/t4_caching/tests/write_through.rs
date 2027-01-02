@@ -220,7 +220,11 @@ fn put_and_put_opts_write_through_serves_with_one_head_and_zero_body_gets() {
     TestSchedule::once(|| {
         let dir = CacheDirectory::new();
         let inner = Arc::new(CountingStore::default());
-        let store = dir.builder(&inner).with_write_through().build().unwrap();
+        let store = dir
+            .builder(&inner)
+            .with_write_through(64 << 20)
+            .build()
+            .unwrap();
 
         // 1. Single-block put.
         let single_path = Path::from("single");
@@ -318,7 +322,7 @@ fn put_multipart_write_through_spans_blocks_with_concurrent_out_of_order_parts()
             .with_memory_capacity(4 * MIB)
             .with_disk_file(dir.path().join("cache"), 8 * MIB)
             .with_log_file(dir.path().join("cache.log"))
-            .with_write_through()
+            .with_write_through(64 << 20)
             .build()
             .unwrap();
 
@@ -368,7 +372,11 @@ fn rejected_conditional_put_does_not_overwrite_or_poison_cached_bytes() {
     TestSchedule::once(|| {
         let dir = CacheDirectory::new();
         let inner = Arc::new(CountingStore::default());
-        let store = dir.builder(&inner).with_write_through().build().unwrap();
+        let store = dir
+            .builder(&inner)
+            .with_write_through(64 << 20)
+            .build()
+            .unwrap();
         let path = Path::from("conditional");
 
         let v1 = file_bytes(128 * 1024, 5);
@@ -439,7 +447,7 @@ fn failed_dropped_and_aborted_multipart_uploads_release_staging_budget() {
             .with_memory_capacity(4 * MIB)
             .with_disk_file(dir.path().join("cache"), 8 * MIB)
             .with_log_file(dir.path().join("cache.log"))
-            .with_write_through_limit(MIB)
+            .with_write_through(MIB)
             .build()
             .unwrap();
 
@@ -542,14 +550,10 @@ fn aggregate_staging_limit_and_empty_part_flood() {
     TestSchedule::once(|| {
         let dir = CacheDirectory::new();
         let inner = Arc::new(CountingStore::default());
-        let store = dir
-            .builder(&inner)
-            .with_write_through_limit(MIB)
-            .build()
-            .unwrap();
+        let store = dir.builder(&inner).with_write_through(MIB).build().unwrap();
         let clone = store.clone();
 
-        // 1. Exact limit single-buffer put fits cleanly inside `.with_write_through_limit(limit)`.
+        // 1. Exact limit single-buffer put fits cleanly inside `.with_write_through(limit)`.
         let exact_path = Path::from("exact-limit");
         let exact_data = file_bytes(MIB, 10);
         put(&store, &exact_path, &exact_data);
@@ -648,7 +652,7 @@ fn cancelling_put_opts_and_complete_mid_admit_written_invalidates_known_files() 
         let store = dir
             .builder(&inner)
             .with_queue_depth(1)
-            .with_write_through()
+            .with_write_through(64 << 20)
             .with_placement_policy(move |tiers: TierSizes| {
                 let gate = Arc::clone(&gate);
                 ScriptedPlacement::new(tiers, |_| Admit::Memory)
@@ -716,7 +720,11 @@ fn out_of_order_admit_written_never_serves_stale_bytes_for_winning_etag() {
     TestSchedule::once(|| {
         let dir = CacheDirectory::new();
         let inner = Arc::new(CountingStore::default());
-        let store = dir.builder(&inner).with_write_through().build().unwrap();
+        let store = dir
+            .builder(&inner)
+            .with_write_through(64 << 20)
+            .build()
+            .unwrap();
         let path = Path::from("out-of-order-admit");
         let data_a = file_bytes(128 * 1024, 18);
         let data_b = file_bytes(128 * 1024, 19);
@@ -755,7 +763,11 @@ fn concurrent_puts_to_same_path_under_shuttle_never_serve_wrong_bytes() {
     TestSchedule::iterations(64, || {
         let dir = CacheDirectory::new();
         let inner = Arc::new(CountingStore::default());
-        let store = dir.builder(&inner).with_write_through().build().unwrap();
+        let store = dir
+            .builder(&inner)
+            .with_write_through(64 << 20)
+            .build()
+            .unwrap();
         let path = Path::from("raced-put");
         let data_a = file_bytes(96 * 1024, 20);
         let data_b = file_bytes(144 * 1024, 21);
@@ -821,14 +833,14 @@ fn shared_cache_owner_admits_write_through_and_client_falls_back() {
             .builder(&inner)
             .with_test_transport(transport.clone())
             .with_multiprocess_sharing()
-            .with_write_through()
+            .with_write_through(64 << 20)
             .build()
             .unwrap();
         let client = dir
             .builder(&inner)
             .with_test_transport(transport)
             .with_multiprocess_sharing()
-            .with_write_through()
+            .with_write_through(64 << 20)
             .build()
             .unwrap();
 
@@ -870,7 +882,7 @@ fn retained_multipart_upload_does_not_hold_disk_cache_lock() {
             let build = || {
                 let builder = dir.builder(&inner);
                 if enable_write_through {
-                    builder.with_write_through().build()
+                    builder.with_write_through(64 << 20).build()
                 } else {
                     builder.build()
                 }
@@ -910,7 +922,11 @@ fn delayed_write_admission_fenced_by_not_found_failed_condition_and_newer_metada
     TestSchedule::once(|| {
         let dir = CacheDirectory::new();
         let inner = Arc::new(CountingStore::default());
-        let store = dir.builder(&inner).with_write_through().build().unwrap();
+        let store = dir
+            .builder(&inner)
+            .with_write_through(64 << 20)
+            .build()
+            .unwrap();
 
         // 1. External delete observed via 404 NotFound revokes the delayed PUT's admission ticket.
         {
@@ -1052,7 +1068,7 @@ impl RevertProbe {
                 .with_memory_capacity(16 * MIB)
                 .with_max_tracked_paths(1)
                 .with_direct_io(false)
-                .with_write_through()
+                .with_write_through(64 << 20)
                 .build()
                 .unwrap(),
         );
@@ -1190,7 +1206,11 @@ fn a_duplicate_during_a_write_keeps_admission_if_the_commit_is_current() {
     TestSchedule::check(|| {
         let dir = CacheDirectory::new();
         let inner = Arc::new(CountingStore::default());
-        let store = dir.builder(&inner).with_write_through().build().unwrap();
+        let store = dir
+            .builder(&inner)
+            .with_write_through(64 << 20)
+            .build()
+            .unwrap();
         let path = Path::from("overlap");
         put(inner.as_ref(), &path, &file_bytes(64, 1));
         let old = block_on(store.head(&path)).unwrap();

@@ -13,7 +13,7 @@ use arbitrary::Unstructured;
 
 use crate::BLOCK_SIZE;
 
-/// Store-agnostic representation of `t4::policy::BlockSource` for read-plan oracle verification.
+/// Store-agnostic representation of `t4::__internal::policy::BlockSource` for read-plan oracle verification.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ModelBlockSource {
     Memory,
@@ -22,7 +22,7 @@ pub enum ModelBlockSource {
     InFlight { requests: u32 },
 }
 
-/// Store-agnostic representation of `t4::policy::PlannedGet`.
+/// Store-agnostic representation of `t4::__internal::policy::PlannedGet`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ModelPlannedGet {
     blocks: Range<u32>,

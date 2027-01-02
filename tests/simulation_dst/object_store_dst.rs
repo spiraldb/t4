@@ -143,7 +143,7 @@ impl ObjectScenario {
             .with_log_file("objects.log")
             .with_max_log_bytes(256)
             .with_max_tracked_paths(2)
-            .with_write_through_limit(16 * 1024)
+            .with_write_through(16 * 1024)
             // The wrapper uses the default memory policy for writes and disk for remote reads.
             .with_placement_policy(|sizes| OnAdmitHookPolicy {
                 inner: FixedPlacementPolicy::new(sizes, Admit::Disk),
@@ -396,7 +396,7 @@ fn memory_only_mutations_leave_the_log_unchanged() {
         .with_memory_capacity(2 * BLOCK)
         .with_disk_file("data", 4 * BLOCK)
         .with_log_file("objects.log")
-        .with_write_through()
+        .with_write_through(64 << 20)
         .with_placement_policy(|sizes| FixedPlacementPolicy::new(sizes, Admit::Memory))
         .with_simulation(&sim)
         .build()
@@ -426,7 +426,7 @@ fn busy_writer_defers_retirement_compaction_until_batch_end() {
             .with_disk_file("data", 4 * BLOCK)
             .with_log_file("objects.log")
             .with_max_log_bytes(1)
-            .with_write_through()
+            .with_write_through(64 << 20)
             .with_simulation(&sim)
             .build()
             .unwrap()

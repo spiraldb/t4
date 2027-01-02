@@ -279,7 +279,7 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
         let store = Arc::new(RaceStore::default());
         let cache = T4Caching::builder(Arc::<RaceStore>::clone(&store))
             .with_memory_capacity(4 * BLOCK_SIZE)
-            .with_write_through()
+            .with_write_through(64 << 20)
             .build()
             .unwrap();
         let file = FileName::new(0);

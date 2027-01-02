@@ -6,7 +6,7 @@ use std::time::Instant;
 
 use bytes::Bytes;
 use object_store::path::Path;
-use t4::PAGE_SIZE_U64;
+use t4::__internal::PAGE_SIZE_U64;
 use t4_bench::Error;
 use t4_bench::synthetic_objects::SyntheticObjects;
 

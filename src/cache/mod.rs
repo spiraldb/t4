@@ -4,7 +4,11 @@ mod io_report;
 mod network;
 mod object_version;
 mod page_align;
+#[cfg(feature = "__internal")]
+#[doc(hidden)]
 pub mod policy;
+#[cfg(not(feature = "__internal"))]
+pub(crate) mod policy;
 mod read_output;
 #[cfg(all(
     unix,
@@ -44,6 +48,7 @@ pub use network::RemoteByteStream;
 pub use network::RemoteError;
 pub use network::RemoteResult;
 pub use object_version::ObjectVersion;
+pub use policy::ReadIntent;
 pub use stats::CacheMode;
 pub use stats::CacheStats;
 #[cfg(all(unix, feature = "__fuzz"))]
@@ -106,7 +111,6 @@ pub use t4_caching::FuzzedSpan;
 ))]
 pub use t4_caching::FuzzedStep;
 pub use t4_caching::RemoteCache;
-pub use t4_caching::RemoteCacheBuilder;
 pub use t4_caching::RemoteFile;
 pub use t4_caching::RemoteStorage;
 #[cfg(all(
@@ -143,8 +147,6 @@ pub use t4_caching::SharedScenario;
 pub use t4_caching::SharedSettings;
 #[cfg(feature = "object-store")]
 pub use t4_caching::T4Caching;
-#[cfg(feature = "object-store")]
-pub use t4_caching::T4CachingBuilder;
 #[cfg(verus_only)]
 use vstd::prelude::*;
 

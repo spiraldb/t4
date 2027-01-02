@@ -13,7 +13,7 @@ mod timeouts;
 fn process(
     path: &Path,
     data: &Bytes,
-    build: impl FnOnce(&Arc<CountingStore>) -> T4CachingBuilder,
+    build: impl FnOnce(&Arc<CountingStore>) -> CacheBuilder<T4Caching>,
 ) -> (T4Caching, Arc<CountingStore>, ObjectMeta) {
     let inner = Arc::new(CountingStore::default());
     put(inner.as_ref(), path, data);
@@ -61,7 +61,7 @@ fn a_clients_cold_read_is_cached_for_its_owner() {
         assert_eq!(stats.disk_capacity_bytes(), 0);
         assert_eq!(
             client.known_files_capacity(),
-            T4CachingBuilder::DEFAULT_MIN_TRACKED_PATHS
+            PathTable::DEFAULT_MIN_CAPACITY
         );
         assert_eq!(client.known_files_len(), 1);
         assert!(client.cache_store().local_cache().is_none());
@@ -336,7 +336,7 @@ fn direct_reads_share_the_client_budget_after_owner_disconnect() {
         let path = Path::from("disconnect");
         let data = file_bytes(128, 8);
         let shared = |inner: &Arc<CountingStore>| {
-            sharing_builder(inner, &dir, &transport).with_network_rate(64, Duration::from_secs(1))
+            sharing_builder(inner, &dir, &transport).with_network_bytes_in_flight(64)
         };
         let (owner, ..) = process(&path, &data, shared);
         let (client, store, _) = process(&path, &data, shared);
@@ -476,8 +476,7 @@ fn a_get_waiting_as_its_owner_goes_merges_with_none_of_the_next_cache() {
         let (b_data, c_data) = (file_bytes(3 * MIB, 13), file_bytes(3 * MIB, 14));
         // Two blocks' GETs out at a time: room for two waiting to go as one.
         let shared = |inner: &Arc<CountingStore>| {
-            sharing_builder(inner, &dir, &transport)
-                .with_network_rate(2 * MIB, Duration::from_secs(1))
+            sharing_builder(inner, &dir, &transport).with_network_bytes_in_flight(2 * MIB)
         };
         let (owner, ..) = process(&b, &b_data, shared);
         let (client, clients, b_meta) = process(&b, &b_data, shared);
@@ -1026,7 +1025,7 @@ fn sharing_builder(
     inner: &Arc<CountingStore>,
     dir: &CacheDirectory,
     transport: &TestTransport,
-) -> T4CachingBuilder {
+) -> CacheBuilder<T4Caching> {
     dir.builder(inner)
         .with_multiprocess_sharing()
         .with_test_transport(transport.clone())
@@ -1378,7 +1377,7 @@ fn first_size_probe_after_takeover_waits_for_local_retirement() {
         assert_eq!(disconnected.mode(), CacheMode::SharedDisconnected);
         assert_eq!(
             client.known_files_capacity(),
-            T4CachingBuilder::DEFAULT_MIN_TRACKED_PATHS
+            PathTable::DEFAULT_MIN_CAPACITY
         );
         // After takeover, `own()` must apply the retirement before `known_size` reads the log.
         put(inner.as_ref(), &path, &file_bytes(128, 2));
@@ -1533,7 +1532,7 @@ fn client_invalidation_revokes_owners_delayed_write_through_admission() {
         let inner = Arc::new(CountingStore::default());
         let build = || {
             sharing_builder(&inner, &dir, &transport)
-                .with_write_through()
+                .with_write_through(64 << 20)
                 .build()
                 .unwrap()
         };

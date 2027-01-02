@@ -154,7 +154,7 @@ fn a_write_through_the_cache_replaces_the_attributes() {
             let inner = Arc::new(CountingStore::default());
             let store = dir
                 .builder(&inner)
-                .with_write_through_limit(write_through)
+                .with_write_through(write_through)
                 .build()
                 .unwrap();
             for encoding in ["gzip", "zstd"] {

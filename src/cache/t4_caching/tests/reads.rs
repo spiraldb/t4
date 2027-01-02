@@ -37,7 +37,7 @@ fn untagged_get_range_queues_and_reports_cold_and_warm_reads() {
             let store = dir
                 .builder(&inner)
                 .with_read_policy(reads.clone())
-                .with_network_rate(64, Duration::from_secs(1))
+                .with_network_bytes_in_flight(64)
                 .with_waiting_gets_merged(64)
                 .build()
                 .unwrap();
@@ -107,7 +107,7 @@ fn untagged_get_ranges_queues_each_span_and_cancels_the_whole_read() {
             let store = dir
                 .builder(&inner)
                 .with_read_policy(reads.clone())
-                .with_network_rate(64, Duration::from_secs(1))
+                .with_network_bytes_in_flight(64)
                 .build()
                 .unwrap();
             let path = Path::from("spans");
@@ -163,7 +163,7 @@ fn uncacheable_strong_etag_queues_get_range_and_retries_only_after_precondition(
         let store = dir
             .builder(&inner)
             .with_read_policy(reads.clone())
-            .with_network_rate(16, Duration::from_secs(1))
+            .with_network_bytes_in_flight(16)
             .build()
             .unwrap();
         let path = Path::from("x".repeat(PathTable::MAX_PATH_LEN + 1));
@@ -242,7 +242,7 @@ fn queued_untagged_get_range_retries_the_original_range_after_growth() {
             let inner = Arc::new(CountingStore::default());
             let store = dir
                 .builder(&inner)
-                .with_network_rate(16, Duration::from_secs(1))
+                .with_network_bytes_in_flight(16)
                 .build()
                 .unwrap();
             let path = Path::from("grow");
@@ -352,7 +352,11 @@ impl Replacement {
     fn race(self, expect_superseded: bool) {
         let dir = CacheDirectory::new();
         let inner = Arc::new(CountingStore::default());
-        let store = dir.builder(&inner).with_write_through().build().unwrap();
+        let store = dir
+            .builder(&inner)
+            .with_write_through(64 << 20)
+            .build()
+            .unwrap();
         let path = Path::from("superseded");
         let old = file_bytes(16, 1);
         let new = file_bytes(16, 2);
@@ -430,7 +434,7 @@ fn untagged_get_range_cancellation_releases_the_waiter_and_the_partial_body() {
         let store = dir
             .builder(&inner)
             .with_read_policy(reads.clone())
-            .with_network_rate(16, Duration::from_secs(1))
+            .with_network_bytes_in_flight(16)
             .build()
             .unwrap();
         let path = Path::from("cancel");

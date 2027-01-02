@@ -180,7 +180,7 @@ fn hostile_executor_waker_lock_and_last_handle_drop_sweep() {
             .holding(
                 T4Caching::builder(Arc::clone(&chaos) as Arc<dyn ObjectStore>)
                     .with_memory_capacity(4 * MIB)
-                    .with_network_rate(MIB, Duration::from_secs(1))
+                    .with_network_bytes_in_flight(MIB)
                     .with_waiting_gets_merged(0),
             )
             .build()

@@ -209,12 +209,12 @@ impl TestStorage {
         })
     }
 
-    fn builder(self: &Arc<Self>) -> RemoteCacheBuilder {
+    fn builder(self: &Arc<Self>) -> CacheBuilder<RemoteCache> {
         RemoteCache::builder(Arc::<TestStorage>::clone(self)).with_memory_capacity(8 << 20)
     }
 
     #[cfg(all(unix, not(feature = "shuttle")))]
-    fn disk_builder(self: &Arc<Self>, dir: &tempfile::TempDir) -> RemoteCacheBuilder {
+    fn disk_builder(self: &Arc<Self>, dir: &tempfile::TempDir) -> CacheBuilder<RemoteCache> {
         self.builder()
             .with_disk_file(dir.path().join("cache"), 8 << 20)
             .with_log_file(dir.path().join("log"))

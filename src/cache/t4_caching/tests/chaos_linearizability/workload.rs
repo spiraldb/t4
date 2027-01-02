@@ -225,7 +225,7 @@ impl ChaosWorkload {
         }
     }
 
-    fn base_builder(&self, dir: &CacheDirectory) -> T4CachingBuilder {
+    fn base_builder(&self, dir: &CacheDirectory) -> CacheBuilder<T4Caching> {
         dir.holding(
             T4Caching::builder(Arc::new(WorkloadStore(Arc::clone(&self.chaos))))
                 .with_memory_capacity(2 * MIB)
@@ -233,7 +233,7 @@ impl ChaosWorkload {
                 .with_log_file(dir.path().join("chaos.log"))
                 .with_max_log_bytes(512)
                 .with_max_tracked_paths(2)
-                .with_write_through_limit(2 * MIB)
+                .with_write_through(2 * MIB)
                 // A merged GET would join a FaultyRead's block with a neighbor's.
                 .with_waiting_gets_merged(0)
                 .with_direct_io(false),

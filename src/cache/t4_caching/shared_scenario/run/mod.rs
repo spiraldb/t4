@@ -12,7 +12,6 @@ use std::sync::atomic::Ordering;
 use std::task::Context;
 use std::task::Poll;
 use std::task::Waker;
-use std::time::Duration;
 
 use bytes::Bytes;
 use fetch_counts::FetchCount;
@@ -530,10 +529,7 @@ impl<'s> ScenarioRun<'s> {
             .with_log_file(format!("cache{}.log", self.files[0]))
             .with_memory_capacity(settings.memory_blocks(slot) * BLOCK_SIZE_U64)
             .with_zero_copy_min_bytes(settings.zero_copy_min_bytes)
-            .with_network_rate(
-                settings.network_blocks * BLOCK_SIZE_U64,
-                Duration::from_secs(1),
-            )
+            .with_network_bytes_in_flight(settings.network_blocks * BLOCK_SIZE_U64)
             .with_waiting_gets_merged(settings.merged_up_to)
             .with_multiprocess_sharing()
             .with_test_transport(self.transport.clone())
@@ -550,7 +546,7 @@ impl<'s> ScenarioRun<'s> {
         };
         let mut builder = builder.with_read_policy(ScriptedReads::new(self.wide_gets.clone()));
         if settings.is_write_through() {
-            builder = builder.with_write_through();
+            builder = builder.with_write_through(64 << 20);
         }
         if let Some(timeout) = settings.in_flight_wait_timeout() {
             let clock = self.transport.clock().clone();

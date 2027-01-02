@@ -830,7 +830,7 @@ fn clock_promotions_without_room_evict_each_failed_disk_block() {
         // The first hit marks all three blocks, so the next one asks to promote each.
         let three = tiers.file(&cache, "three");
         let range = 17..three.size() - 12;
-        let expected = store.expected("three", three.version(), range.clone());
+        let expected = store.expected("three", three.object_version().as_tag(), range.clone());
         let first = exec.drive(three.read(range.clone(), None)).unwrap();
         assert_eq!(first, expected);
         for path in &fillers {

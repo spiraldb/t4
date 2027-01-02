@@ -12,14 +12,12 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use futures_util::stream;
 use t4::Error;
-use t4::PAGE_SIZE;
 use t4::RemoteByteStream;
 use t4::RemoteCache;
 use t4::RemoteResult;
 use t4::RemoteStorage;
-use t4::policy::Admit;
-use t4::policy::FixedPlacementPolicy;
 
+const PAGE_SIZE: usize = 4096;
 const BLOCK: u64 = 1 << 20;
 
 struct MemorySource {
@@ -80,8 +78,12 @@ fn remote_cache_memory_only_reuses_its_single_block() {
     });
 }
 
+#[cfg(feature = "__internal")]
 #[test]
 fn remote_cache_disk_admission_without_disk_serves_uncached() {
+    use t4::__internal::policy::Admit;
+    use t4::__internal::policy::FixedPlacementPolicy;
+
     pollster::block_on(async {
         let source = MemorySource::new(Bytes::from_static(b"data"));
         let cache = RemoteCache::builder(source)
@@ -244,5 +246,202 @@ fn stats_count_whole_chunks_and_distinct_caller_pins() {
         assert_eq!(full.memory_used_bytes(), 2 * BLOCK);
         assert_eq!(full.evicted_blocks(), 1);
         assert_eq!(full.remote_bytes_read(), 3 * BLOCK);
+    });
+}
+
+#[test]
+fn builder_rejects_invalid_read_settings() {
+    let builder =
+        || RemoteCache::builder(MemorySource::new(Bytes::new())).with_memory_capacity(BLOCK);
+    for q in [
+        0.0,
+        1.0,
+        -0.1,
+        1.1,
+        f64::NAN,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+    ] {
+        let result = builder()
+            .with_sleep(|_| Box::pin(std::future::pending()))
+            .with_straggler_quantile(Some(q))
+            .build();
+        assert!(
+            matches!(
+                result,
+                Err(Error::InvalidArgument(
+                    "straggler quantile must be strictly between 0 and 1"
+                ))
+            ),
+            "{q}"
+        );
+    }
+    assert!(matches!(
+        builder().with_straggler_quantile(Some(0.9)).build(),
+        Err(Error::InvalidArgument(
+            "straggler racing requires with_sleep or with_simulation"
+        ))
+    ));
+    assert!(matches!(
+        builder().with_network_bytes_in_flight(0).build(),
+        Err(Error::InvalidArgument(
+            "the network's bytes in flight must be > 0"
+        ))
+    ));
+}
+
+#[derive(Default)]
+struct PendingGets {
+    started: AtomicUsize,
+    retry: Option<Bytes>,
+}
+
+#[async_trait]
+impl RemoteStorage for PendingGets {
+    async fn get(
+        &self,
+        _path: &str,
+        _version: Option<&str>,
+        _range: Range<u64>,
+    ) -> RemoteResult<RemoteByteStream> {
+        if self.started.fetch_add(1, Ordering::Relaxed) > 0
+            && let Some(bytes) = &self.retry
+        {
+            return Ok(Box::pin(stream::iter([Ok(bytes.clone())])));
+        }
+        std::future::pending().await
+    }
+}
+
+impl PendingGets {
+    // Keep all requests open so an immediate winner cannot cancel the other GETs before the first poll.
+    fn count(
+        &self,
+        cache: &RemoteCache,
+        path: &str,
+        offset: u64,
+        intent: Option<t4::ReadIntent>,
+    ) -> usize {
+        use futures_util::FutureExt;
+
+        let file = cache.open(path, "v1", 4 * BLOCK);
+        assert!(
+            file.read(offset..offset + 1, intent)
+                .now_or_never()
+                .is_none()
+        );
+        self.started.swap(0, Ordering::Relaxed)
+    }
+}
+
+#[test]
+fn explicit_none_keeps_wait_timeouts_without_late_gets() {
+    use std::time::Duration;
+
+    use futures_util::FutureExt;
+    use futures_util::lock::Mutex;
+
+    let timeout = Duration::from_secs(10);
+    let timer = Arc::new(Mutex::new(()));
+    let gate = timer.try_lock().unwrap();
+    let builder = |source: &Arc<PendingGets>| {
+        let timer = Arc::clone(&timer);
+        RemoteCache::builder(Arc::<PendingGets>::clone(source))
+            .with_memory_capacity(BLOCK)
+            .with_sleep(move |delay| {
+                if delay < Duration::from_secs(1) {
+                    return Box::pin(std::future::ready(()));
+                }
+                assert_eq!(delay, timeout);
+                Box::pin(Arc::clone(&timer).lock_owned().map(drop))
+            })
+            .with_in_flight_wait_timeout(timeout)
+    };
+    let default = Arc::new(PendingGets::default());
+    let cache = builder(&default).build().unwrap();
+    assert_eq!(default.count(&cache, "data", 0, None), 2);
+
+    let source = Arc::new(PendingGets {
+        retry: Some(Bytes::from_static(b"data")),
+        ..PendingGets::default()
+    });
+    let disabled = builder(&source)
+        .with_straggler_quantile(None)
+        .build()
+        .unwrap();
+    let file = disabled.open("data", "v1", 4);
+    let mut first = std::pin::pin!(file.read(0..4, None));
+    let mut waiter = std::pin::pin!(file.read(0..4, None));
+    assert!(first.as_mut().now_or_never().is_none());
+    assert!(waiter.as_mut().now_or_never().is_none());
+    assert_eq!(source.started.load(Ordering::Relaxed), 1);
+
+    drop(gate);
+    assert_eq!(waiter.now_or_never().unwrap().unwrap(), "data");
+    assert_eq!(source.started.load(Ordering::Relaxed), 2);
+    assert_eq!(file.try_read_memory(0..4).unwrap(), "data");
+}
+
+#[test]
+fn footer_races_respect_intent_and_compose_with_late_gets() {
+    use t4::ReadIntent;
+
+    let source = Arc::new(PendingGets::default());
+    for late in [false, true] {
+        let mut builder = RemoteCache::builder(Arc::<PendingGets>::clone(&source))
+            .with_memory_capacity(BLOCK)
+            .with_footer_racing(true);
+        if late {
+            builder = builder
+                .with_straggler_quantile(Some(0.9))
+                .with_sleep(|_| Box::pin(std::future::ready(())));
+        }
+        let cache = builder.build().unwrap();
+        for path in ["data.parquet", "data.vortex", "data.bin"] {
+            for intent in [
+                None,
+                Some(ReadIntent::Latency),
+                Some(ReadIntent::Throughput),
+                Some(ReadIntent::Warm),
+            ] {
+                let normal = matches!(intent, None | Some(ReadIntent::Latency));
+                for offset in [2 * BLOCK - 1, 2 * BLOCK, 4 * BLOCK - 1] {
+                    let footer = path != "data.bin" && offset >= 2 * BLOCK;
+                    let expected = 1 + usize::from(normal && footer) + usize::from(normal && late);
+                    assert_eq!(
+                        source.count(&cache, path, offset, intent),
+                        expected,
+                        "{path} {offset} {intent:?} {late}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[cfg(feature = "object-store")]
+#[test]
+fn write_through_budget_controls_admission_across_clones() {
+    use object_store::ObjectStoreExt;
+    use object_store::memory::InMemory;
+    use object_store::path::Path;
+    use t4::T4Caching;
+
+    pollster::block_on(async {
+        for budget in [0, 64 << 20] {
+            let cache = T4Caching::builder(Arc::new(InMemory::new()))
+                .with_memory_capacity(BLOCK)
+                .with_write_through(budget)
+                .build()
+                .unwrap();
+            let path = Path::from("data");
+            cache
+                .clone()
+                .put(&path, Bytes::from_static(b"data").into())
+                .await
+                .unwrap();
+            assert_eq!(cache.get_range(&path, 0..4).await.unwrap(), "data");
+            assert_eq!(cache.stats().remote_gets(), u64::from(budget == 0));
+        }
     });
 }

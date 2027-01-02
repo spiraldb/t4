@@ -10,7 +10,6 @@ use std::num::NonZeroU8;
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
 
 use clap::ValueEnum;
 use object_store::ClientOptions;
@@ -26,11 +25,11 @@ use object_store::gcp::GoogleCloudStorageBuilder;
 use object_store::limit::LimitStore;
 use object_store::local::LocalFileSystem;
 use object_store::path::Path;
+use t4::__internal::policy::Admit;
+use t4::__internal::policy::FetchRuns;
+use t4::__internal::policy::FixedPlacementPolicy;
+use t4::__internal::policy::RaceStragglers;
 use t4::T4Caching;
-use t4::policy::Admit;
-use t4::policy::FetchRuns;
-use t4::policy::FixedPlacementPolicy;
-use t4::policy::RaceStragglers;
 use tokio::runtime::Handle;
 use tokio::runtime::Runtime;
 use url::Url;
@@ -323,10 +322,8 @@ impl CacheOptions {
             None => builder,
         };
         let builder = match self.network_gbit {
-            Some(gbit) => builder.with_network_rate(
-                (gbit * 1e9 / 8.0) as u64,
-                Duration::from_secs_f64(self.unloaded_get_ms / 1e3),
-            ),
+            Some(gbit) => builder
+                .with_network_bytes_in_flight((gbit * self.unloaded_get_ms * 125_000.0) as u64),
             None => builder,
         };
         let builder = match self.merge_waiting_mib {

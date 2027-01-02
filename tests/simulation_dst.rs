@@ -1,5 +1,5 @@
 #![cfg(test)]
-#![cfg(feature = "simulation")]
+#![cfg(all(feature = "simulation", feature = "__internal"))]
 #![expect(
     clippy::cast_possible_truncation,
     reason = "The simulation uses bounded ranges and low bytes for data patterns."
@@ -20,16 +20,17 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use futures_util::future::BoxFuture;
 use futures_util::stream;
+use t4::__internal::PAGE_SIZE;
+use t4::__internal::policy;
+use t4::__internal::policy::Admit;
+use t4::__internal::policy::FixedPlacementPolicy;
+use t4::__internal::policy::RaceStragglers;
 use t4::Error;
-use t4::PAGE_SIZE;
+use t4::ReadIntent;
 use t4::RemoteByteStream;
 use t4::RemoteCache;
 use t4::RemoteResult;
 use t4::RemoteStorage;
-use t4::policy::Admit;
-use t4::policy::FixedPlacementPolicy;
-use t4::policy::RaceStragglers;
-use t4::policy::ReadIntent;
 use t4::sim::IoCompletionOrder;
 use t4::sim::SimRng;
 use t4::sim::Simulation;
@@ -341,42 +342,33 @@ impl RemoteStorage for StragglerSource {
     }
 }
 
-/// Passthrough [`t4::policy::PlacementPolicy`] wrapper running a custom hook before `on_admit`.
+/// Passthrough [`policy::PlacementPolicy`] wrapper running a custom hook before `on_admit`.
 struct OnAdmitHookPolicy<F> {
     inner: FixedPlacementPolicy,
     on_admit_hook: F,
 }
 
-impl<F> t4::policy::PlacementPolicy for OnAdmitHookPolicy<F>
+impl<F> policy::PlacementPolicy for OnAdmitHookPolicy<F>
 where
-    F: Fn(t4::policy::Tier, t4::policy::ChunkId, t4::policy::BlockKey) + Send + Sync + 'static,
+    F: Fn(policy::Tier, policy::ChunkId, policy::BlockKey) + Send + Sync + 'static,
 {
-    fn on_memory_hit(&self, chunk: t4::policy::ChunkId, read: &t4::policy::BlockRead<'_>) {
+    fn on_memory_hit(&self, chunk: policy::ChunkId, read: &policy::BlockRead<'_>) {
         self.inner.on_memory_hit(chunk, read);
     }
-    fn on_disk_hit(
-        &self,
-        chunk: t4::policy::ChunkId,
-        read: &t4::policy::BlockRead<'_>,
-    ) -> t4::policy::DiskHit {
+    fn on_disk_hit(&self, chunk: policy::ChunkId, read: &policy::BlockRead<'_>) -> policy::DiskHit {
         self.inner.on_disk_hit(chunk, read)
     }
-    fn on_remote_read(&self, read: &t4::policy::BlockRead<'_>) -> Admit {
+    fn on_remote_read(&self, read: &policy::BlockRead<'_>) -> Admit {
         self.inner.on_remote_read(read)
     }
-    fn on_admit(
-        &self,
-        tier: t4::policy::Tier,
-        chunk: t4::policy::ChunkId,
-        block: t4::policy::BlockKey,
-    ) {
+    fn on_admit(&self, tier: policy::Tier, chunk: policy::ChunkId, block: policy::BlockKey) {
         (self.on_admit_hook)(tier, chunk, block);
         self.inner.on_admit(tier, chunk, block);
     }
-    fn pick_memory_victims(&self, count: usize) -> Vec<t4::policy::MemoryVictim> {
+    fn pick_memory_victims(&self, count: usize) -> Vec<policy::MemoryVictim> {
         self.inner.pick_memory_victims(count)
     }
-    fn pick_disk_victims(&self, count: usize) -> Vec<t4::policy::ChunkId> {
+    fn pick_disk_victims(&self, count: usize) -> Vec<policy::ChunkId> {
         self.inner.pick_disk_victims(count)
     }
 }
@@ -562,7 +554,7 @@ fn virtual_clock_drives_race_stragglers_late_racer_without_wall_clock_wait() {
     // Note: `.with_sleep(...)` is intentionally NOT called; `.with_simulation(&sim)` wires it.
     let cache = RemoteCache::builder(Arc::<StragglerSource>::clone(&source))
         .with_memory_capacity(4 * BLOCK)
-        .with_read_policy(RaceStragglers::at(0.9))
+        .with_straggler_quantile(Some(0.9))
         .with_placement_policy(|sizes| FixedPlacementPolicy::new(sizes, Admit::Discard))
         .with_simulation(&sim)
         .build()

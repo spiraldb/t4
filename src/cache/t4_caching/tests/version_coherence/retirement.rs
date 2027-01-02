@@ -325,7 +325,7 @@ fn not_found_retires_pre_request_version_across_unrelated_write_and_keeps_newer_
             .builder(&inner)
             .with_max_tracked_paths(1)
             .with_direct_io(false)
-            .with_write_through()
+            .with_write_through(64 << 20)
             .build()
             .unwrap();
         let (pa, pb, pevict) = (
@@ -761,9 +761,9 @@ fn mc14_restart_after_overwrite_or_delete_never_resurrects_retired_disk_blocks()
                     .with_direct_io(false)
                     .with_placement_policy(|sizes| FixedPlacementPolicy::new(sizes, Admit::Disk));
                 let b = if write_through {
-                    b.with_write_through()
+                    b.with_write_through(64 << 20)
                 } else {
-                    b.with_write_through_limit(0)
+                    b.with_write_through(0)
                 };
                 b.build().unwrap()
             };

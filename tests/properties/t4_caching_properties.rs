@@ -5,9 +5,9 @@ use arbtest::arbitrary;
 use arbtest::arbtest;
 use pollster::block_on;
 #[cfg(feature = "__fuzz")]
-use t4::policy::ChunkId;
+use t4::__internal::policy::ChunkId;
 #[cfg(feature = "__fuzz")]
-use t4::policy::Tier;
+use t4::__internal::policy::Tier;
 use t4_models::Op;
 use t4_models::Scenario;
 

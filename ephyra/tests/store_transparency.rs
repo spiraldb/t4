@@ -58,11 +58,11 @@ use object_store::UploadPart;
 use object_store::memory::InMemory;
 use object_store::path::Path;
 use pollster::block_on;
+use t4::__internal::policy::Admit;
+use t4::__internal::policy::FixedPlacementPolicy;
 use t4::FileHandle;
+use t4::ReadIntent;
 use t4::T4Caching;
-use t4::policy::Admit;
-use t4::policy::FixedPlacementPolicy;
-use t4::policy::ReadIntent;
 use t4_models::BLOCK_SIZE;
 use t4_models::ByteRange;
 use t4_models::ObjectContent;
@@ -98,8 +98,8 @@ impl ObjectName {
 
     fn from_path(path: &Path) -> Option<Self> {
         match path.as_ref() {
-            "table/part-0" => Some(Self::First),
-            "table2/part-0" => Some(Self::Second),
+            "table/part-0.parquet" => Some(Self::First),
+            "table2/part-0.vortex" => Some(Self::Second),
             "table/part-1" => Some(Self::Third),
             _ => None,
         }
@@ -107,8 +107,8 @@ impl ObjectName {
 
     fn path(self) -> Path {
         Path::from(match self {
-            Self::First => "table/part-0",
-            Self::Second => "table2/part-0",
+            Self::First => "table/part-0.parquet",
+            Self::Second => "table2/part-0.vortex",
             Self::Third => "table/part-1",
         })
     }
@@ -368,11 +368,12 @@ struct CacheShape {
     bypass_below: u64,
     #[ephyra(gen = gens::pick_from(vec![0, BLOCK_SIZE, 4 * BLOCK_SIZE]))]
     merged_up_to: u64,
+    footer_racing: bool,
     #[ephyra(gen = gens::pick_from(vec![None, Some(ReadIntent::Warm), Some(ReadIntent::Latency), Some(ReadIntent::Throughput)]))]
     intent: Option<ReadIntent>,
     #[ephyra(gen = gens::pick_from(TierConfig::ZERO_COPY_THRESHOLDS.to_vec()))]
     zero_copy_min_bytes: usize,
-    #[ephyra(gen = gens::pick_from(vec![1u64, 2, 15, 16, 17]))]
+    #[ephyra(gen = gens::pick_from(vec![0u64, 1, 2, 15, 16, 17]))]
     memory_blocks: u64,
     #[ephyra(gen = gens::option(gens::int(1u64..=4)))]
     disk_blocks: Option<u64>,
@@ -390,8 +391,13 @@ impl CacheShape {
     }
 
     fn build(&self, store: &Arc<RecordedStore>, dir: &std::path::Path) -> T4Caching {
+        let memory_blocks = match (self.memory_blocks, self.disk_blocks) {
+            (0, None) => 1,
+            (blocks, _) => blocks,
+        };
         let mut builder = T4Caching::builder(Arc::clone(store) as Arc<dyn ObjectStore>)
-            .with_memory_capacity(self.memory_blocks * BLOCK_SIZE)
+            .with_memory_capacity(memory_blocks * BLOCK_SIZE)
+            .with_footer_racing(self.footer_racing)
             .with_zero_copy_min_bytes(self.zero_copy_min_bytes)
             .with_waiting_gets_merged(self.merged_up_to)
             .with_direct_io(false);
@@ -409,12 +415,17 @@ impl CacheShape {
             builder = builder.with_bypass_below(self.bypass_below);
         }
         if let Some(limit) = self.staging_limit() {
-            builder = builder.with_write_through_limit(limit);
+            builder = builder.with_write_through(limit);
         }
         if let Some(paths) = self.max_tracked_paths {
             builder = builder.with_max_tracked_paths(paths);
         }
-        builder.build().expect("the cache builds")
+        let cache = builder.build().expect("the cache builds");
+        assert_eq!(
+            cache.stats().memory_capacity_bytes(),
+            memory_blocks * BLOCK_SIZE
+        );
+        cache
     }
 }
 
@@ -1712,6 +1723,7 @@ fn oversized_suffix_after_a_wrong_size_hint_preserves_verified_metadata() {
     let mut cached = CachedStore::new(CacheShape {
         bypass_below: 0,
         merged_up_to: 4 * BLOCK_SIZE,
+        footer_racing: false,
         intent: None,
         zero_copy_min_bytes: 0,
         memory_blocks: 1,

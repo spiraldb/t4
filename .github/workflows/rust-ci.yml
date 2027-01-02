@@ -73,6 +73,8 @@ jobs:
           rustup target add x86_64-unknown-freebsd x86_64-unknown-netbsd
           cargo clippy --locked -p t4 --tests --target x86_64-unknown-freebsd -- -D warnings
           cargo clippy --locked -p t4 --tests --target x86_64-unknown-netbsd -- -D warnings
+          cargo clippy --locked -p t4 --features __internal --tests --target x86_64-unknown-freebsd -- -D warnings
+          cargo clippy --locked -p t4 --features __internal --tests --target x86_64-unknown-netbsd -- -D warnings
 
       - name: Check tests in the published crate
         run: |
@@ -144,6 +146,12 @@ jobs:
       - name: Run Clippy (no default features)
         if: matrix.suite == 'tests'
         run: cargo clippy --locked -p t4 --no-default-features --tests -- -D warnings
+      - name: Run Clippy on property tests (default features)
+        if: matrix.suite == 'tests'
+        run: cargo clippy --locked -p t4 --features __internal --test properties -- -D warnings
+      - name: Run Clippy on property tests (no default features)
+        if: matrix.suite == 'tests'
+        run: cargo clippy --locked -p t4 --no-default-features --features __internal --test properties -- -D warnings
       - name: Run Clippy (shuttle)
         if: matrix.suite == 'tests'
         run: cargo clippy --locked -p t4 --no-default-features --features shuttle --tests -- -D warnings
@@ -153,6 +161,9 @@ jobs:
       - name: Run Clippy (simulation)
         if: matrix.suite == 'tests'
         run: cargo clippy --locked -p t4 --no-default-features --features simulation --tests -- -D warnings
+      - name: Run Clippy on simulation DST tests (no default features)
+        if: matrix.suite == 'tests'
+        run: cargo clippy --locked -p t4 --no-default-features --features simulation,__internal --test simulation_dst -- -D warnings
       - name: Run Clippy (simulation with default features)
         if: matrix.suite == 'tests'
         run: cargo clippy --locked -p t4 --features simulation --tests -- -D warnings
@@ -168,9 +179,16 @@ jobs:
       - name: Run tests (no default features)
         if: matrix.suite == 'tests'
         run: cargo test --locked -p t4 --no-default-features
+      - name: Run property tests with and without default features
+        if: matrix.suite == 'tests'
+        run: |
+          cargo test --locked -p t4 --features __internal --test memory_only --test properties
+          cargo test --locked -p t4 --no-default-features --features __internal --test properties
       - name: Run simulation tests without default features
         if: matrix.suite == 'tests'
-        run: cargo test --locked -p t4 --no-default-features --features simulation --lib --test simulation_dst
+        run: |
+          cargo test --locked -p t4 --no-default-features --features simulation --lib
+          cargo test --locked -p t4 --no-default-features --features simulation,__internal --test simulation_dst
       - name: Run Simulation unit tests
         if: matrix.suite == 'tests'
         run: cargo test --locked -p t4 --features simulation,__fuzz --lib

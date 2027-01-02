@@ -36,6 +36,7 @@ use super::cache_stores::TierSettings;
 use super::network::Network;
 use super::network::RangeReader;
 use super::policy::FetchRuns;
+#[cfg(any(test, feature = "__internal"))]
 use super::policy::PlacementPolicy;
 use super::policy::RaceStragglers;
 use super::policy::ReadIntent;
@@ -46,11 +47,11 @@ use super::policy::ReadPolicy;
     feature = "simulation"
 ))]
 use super::policy::Tier;
+#[cfg(any(test, feature = "__internal"))]
 use super::policy::TierSizes;
 use super::storage::CacheFiles;
 use super::storage::DiskFile;
 use super::storage::ObjectCache;
-use super::storage::PathTable;
 #[cfg(all(unix, feature = "shuttle", any(test, t4_simulated)))]
 use crate::cache::cache_stores::TestTransport;
 use crate::io::file_system::FileSystem;
@@ -83,9 +84,9 @@ struct CacheResources {
 /// On Unix or with simulation, use [`Self::with_disk_file`] alone for a disk-only cache.
 /// Set both capacities for a two-tier cache.
 ///
-/// For `T4Caching`, `with_write_through` and `with_write_through_limit` admit blocks only
-/// in a local cache or the shared owner process. A connected client queues path
-/// retirement on the owner. It does not stage payloads or populate the owner's blocks.
+/// With `T4Caching`, write-through admits blocks only in a local cache or on the shared owner.
+/// Connected clients queue path retirement on the owner and skip payload staging.
+#[must_use]
 pub struct CacheBuilder<T> {
     clock: Option<Clock>,
     #[cfg(all(unix, feature = "shuttle", any(test, t4_simulated)))]
@@ -93,7 +94,6 @@ pub struct CacheBuilder<T> {
     file_system: FileSystem,
     #[cfg(feature = "simulation")]
     simulation: Option<crate::sim::Simulation>,
-    builder_name: &'static str,
     finish: Box<dyn FnOnce(CacheResources) -> T + Send>,
     memory_capacity: u64,
     zero_copy_min_bytes: usize,
@@ -106,9 +106,11 @@ pub struct CacheBuilder<T> {
     placement: Option<PlacementMaker>,
     bypass_below: u64,
     reads: Option<Arc<dyn ReadPolicy>>,
+    straggler_quantile: Option<Option<f64>>,
+    footer_racing: bool,
     sleep: Option<Sleep>,
     in_flight_wait_timeout: Option<Duration>,
-    network_rate: (u64, Duration),
+    network_bytes_in_flight: u64,
     merged_up_to: u64,
     sharing: bool,
     #[cfg(feature = "object-store")]
@@ -116,10 +118,7 @@ pub struct CacheBuilder<T> {
 }
 
 impl<T> CacheBuilder<T> {
-    fn new(
-        builder_name: &'static str,
-        finish: impl FnOnce(CacheResources) -> T + Send + 'static,
-    ) -> Self {
+    fn new(finish: impl FnOnce(CacheResources) -> T + Send + 'static) -> Self {
         Self {
             clock: None,
             #[cfg(all(unix, feature = "shuttle", any(test, t4_simulated)))]
@@ -127,7 +126,6 @@ impl<T> CacheBuilder<T> {
             file_system: Default::default(),
             #[cfg(feature = "simulation")]
             simulation: None,
-            builder_name,
             finish: Box::new(finish),
             memory_capacity: 0,
             zero_copy_min_bytes: Self::DEFAULT_ZERO_COPY_MIN_BYTES,
@@ -140,9 +138,11 @@ impl<T> CacheBuilder<T> {
             placement: None,
             bypass_below: 0,
             reads: None,
+            straggler_quantile: None,
+            footer_racing: false,
             sleep: None,
             in_flight_wait_timeout: None,
-            network_rate: (Self::DEFAULT_NETWORK_RATE, Self::DEFAULT_UNLOADED_GET_TIME),
+            network_bytes_in_flight: Self::DEFAULT_NETWORK_BYTES_IN_FLIGHT,
             merged_up_to: Self::DEFAULT_MERGED_UP_TO,
             sharing: false,
             #[cfg(feature = "object-store")]
@@ -180,21 +180,17 @@ impl<T> CacheBuilder<T> {
     }
 
     /// By default, even a one-byte read can use zero-copy output.
-    pub const DEFAULT_ZERO_COPY_MIN_BYTES: usize = 0;
-    /// Sets the 50 Gbit/s default network rate, in bytes per second.
-    pub const DEFAULT_NETWORK_RATE: u64 = 50_000_000_000 / 8;
-    /// Sets the default 32 ms unloaded GET round-trip time used with
-    /// [`Self::DEFAULT_NETWORK_RATE`].
-    pub const DEFAULT_UNLOADED_GET_TIME: Duration = Duration::from_millis(32);
+    const DEFAULT_ZERO_COPY_MIN_BYTES: usize = 0;
+    // 50 Gbit/s for 32 ms.
+    const DEFAULT_NETWORK_BYTES_IN_FLIGHT: u64 = 200_000_000;
     /// Sets the 4 MiB default merged-GET cap to match the default read policy's normal GET limit.
-    pub const DEFAULT_MERGED_UP_TO: u64 = FetchRuns::NORMAL_GET_MOST;
+    const DEFAULT_MERGED_UP_TO: u64 = FetchRuns::NORMAL_GET_MOST;
     /// Sets the default 64 MiB appended log record threshold before online compaction runs.
-    pub const DEFAULT_MAX_LOG_BYTES: u64 = CacheFiles::DEFAULT_MAX_LOG_BYTES;
-    /// Sets the `65_536` minimum default tracked path capacity.
-    pub const DEFAULT_MIN_TRACKED_PATHS: usize = PathTable::DEFAULT_MIN_CAPACITY;
+    const DEFAULT_MAX_LOG_BYTES: u64 = CacheFiles::DEFAULT_MAX_LOG_BYTES;
     /// Sets the 10-second timeout for a shared client to reach its owner before
     /// [`crate::Error::Busy`].
-    pub const OWNER_WAIT: Duration = Duration::from_secs(10);
+    #[cfg(unix)]
+    pub(in crate::cache) const OWNER_WAIT: Duration = Duration::from_secs(10);
 
     /// The cache uses whole 1 MiB blocks. A positive capacity must hold at least one block.
     /// The memory tier holds at most `2^32 - 1` blocks.
@@ -226,7 +222,7 @@ impl<T> CacheBuilder<T> {
     /// In shared mode, the client retains the protocol span until the read finishes.
     /// If copy allocation fails, the client returns the shared span instead.
     ///
-    /// The default is [`Self::DEFAULT_ZERO_COPY_MIN_BYTES`] (zero).
+    /// The default is zero.
     /// Results at or above the threshold use zero-copy [`Bytes`] when the memory pool or shared
     /// region reserve permits it.
     /// Retained slices can pin roughly 7/8 of the memory pool, fragment the 1 GiB client region,
@@ -284,7 +280,7 @@ impl<T> CacheBuilder<T> {
     }
 
     /// Sets the size trigger for online log compaction, in bytes of appended records. Defaults to
-    /// [`Self::DEFAULT_MAX_LOG_BYTES`] (64 MiB), and must be greater than 0.
+    /// 64 MiB, and must be greater than 0.
     ///
     /// The disk writer compacts the log through `<log>.tmp` between batches.
     /// Appended records trigger compaction at `max_bytes.max(base_bytes)`.
@@ -296,6 +292,8 @@ impl<T> CacheBuilder<T> {
     /// That keeps path memory bounded.
     /// A batch record or the final flush can exceed `max_bytes` before the next compaction or
     /// build.
+    #[cfg(any(test, feature = "__internal"))]
+    #[doc(hidden)]
     pub fn with_max_log_bytes(mut self, max_bytes: u64) -> Self {
         self.max_log_bytes = max_bytes;
         self
@@ -311,9 +309,8 @@ impl<T> CacheBuilder<T> {
     /// The metadata cache uses strict FIFO order.
     ///
     /// The limit must exceed zero.
-    /// When unset, each capacity defaults to `max(65_536, 4 * total_chunks)`
-    /// ([`Self::DEFAULT_MIN_TRACKED_PATHS`]), where `total_chunks` sums this builder's memory
-    /// capacity and disk files.
+    /// When unset, each capacity defaults to `max(65_536, 4 * total_chunks)`,
+    /// where `total_chunks` counts whole blocks across memory and all disk files.
     /// [`Self::build`] applies the same limit to the path index and to path retirements
     /// that await confirmation on a shared client.
     pub fn with_max_tracked_paths(mut self, max_paths: usize) -> Self {
@@ -323,6 +320,8 @@ impl<T> CacheBuilder<T> {
 
     /// This limit sets the maximum number of concurrent I/O operations across all cache files.
     /// The default is `(drives * 32).clamp(64, 256)`, with one cache file per drive.
+    #[cfg(any(test, feature = "__internal"))]
+    #[doc(hidden)]
     pub fn with_queue_depth(mut self, queue_depth: u32) -> Self {
         self.queue_depth = Some(queue_depth);
         self
@@ -340,17 +339,10 @@ impl<T> CacheBuilder<T> {
         self
     }
 
-    /// Sets the cold-bypass threshold in bytes for the default
-    /// [`ClockPolicy`](crate::policy::ClockPolicy).
-    ///
-    /// Cold misses strictly smaller than `bytes` bypass caching, except for [`ReadIntent::Warm`]
-    /// reads.
-    /// See [`PlacementPolicy::bypasses_cold_read`] for the cold-bypass contract, including warm
-    /// hits, persistence-log restoration, and alignment.
-    /// The default threshold of `0` disables bypass.
-    ///
-    /// With a nonzero threshold and [`Self::with_placement_policy`], [`Self::build`] returns
-    /// [`crate::Error::InvalidArgument`].
+    /// Sets the cold-bypass threshold in bytes. Zero disables bypass by default.
+    /// For smaller cold misses, the cache fetches only the requested range and stores no blocks.
+    /// [`ReadIntent::Warm`] reads ignore this threshold.
+    /// The cache still reuses resident blocks, concurrent fills, and blocks that the log restores.
     pub fn with_bypass_below(mut self, bytes: u64) -> Self {
         self.bypass_below = bytes;
         self
@@ -358,6 +350,8 @@ impl<T> CacheBuilder<T> {
 
     /// Uses a CLOCK policy per tier unless set. A cache built for sharing can build this policy
     /// later, on another thread, when it takes over from a departed owner.
+    #[cfg(any(test, feature = "__internal"))]
+    #[doc(hidden)]
     pub fn with_placement_policy<P: PlacementPolicy + 'static>(
         mut self,
         build: impl FnOnce(TierSizes) -> P + Send + 'static,
@@ -366,17 +360,38 @@ impl<T> CacheBuilder<T> {
         self
     }
 
-    /// Overrides the default read policy. The default is [`FetchRuns`] unless the caller
-    /// sets [`Self::with_sleep`], which selects [`RaceStragglers`] at p90.
-    /// The automatic simulation timer does not change the default.
+    /// Overrides the default read policy.
+    /// This override conflicts with an explicit quantile choice or enabled footer races.
+    #[cfg(any(test, feature = "__internal"))]
+    #[doc(hidden)]
     pub fn with_read_policy(mut self, policy: impl ReadPolicy + 'static) -> Self {
         self.reads = Some(Arc::new(policy));
         self
     }
 
+    /// Sets the latency quantile for one late backup GET on normal and [`ReadIntent::Latency`] reads.
+    /// The delay depends on recent GET times and the request size.
+    /// A quantile must be strictly between zero and one and requires [`Self::with_sleep`] or `with_simulation`.
+    ///
+    /// By default, [`Self::with_sleep`] selects `Some(0.9)`. Simulation alone leaves late races off.
+    /// An explicit `None` disables late races and keeps the timer available for timeouts.
+    pub fn with_straggler_quantile(mut self, quantile: Option<f64>) -> Self {
+        self.straggler_quantile = Some(quantile);
+        self
+    }
+
+    /// Enables two parallel GETs for blocks that overlap the last 2 MiB of a `.parquet` or `.vortex` file.
+    /// The first successful response can cancel its peer before that request reaches storage.
+    /// This option applies only to normal and [`ReadIntent::Latency`] reads. The default is `false`.
+    /// This option requires no timer and can combine with [`Self::with_straggler_quantile`].
+    pub fn with_footer_racing(mut self, enabled: bool) -> Self {
+        self.footer_racing = enabled;
+        self
+    }
+
     /// Sets the timer for late GET races and [`Self::with_in_flight_wait_timeout`].
     /// For example, a Tokio caller can supply a boxed `tokio::time::sleep` future.
-    /// This timer overrides the simulation timer and selects [`RaceStragglers`] as the default policy.
+    /// This timer overrides the simulation timer. See [`Self::with_straggler_quantile`] for the default.
     pub fn with_sleep(
         mut self,
         sleep: impl Fn(Duration) -> BoxFuture<'static, ()> + Send + Sync + 'static,
@@ -402,7 +417,7 @@ impl<T> CacheBuilder<T> {
     /// Set `timeout` to several seconds to bound how long a dead owner stalls its waiters.
     /// Choose a `timeout` longer than a normal queue wait, plus the remote's TTFB, plus a 1 MiB
     /// transfer.
-    /// For tail latency under a second, use [`RaceStragglers`].
+    /// For tail latency under a second, use [`Self::with_straggler_quantile`].
     ///
     /// Requires a nonzero `timeout` and a timer from [`Self::with_sleep`] or simulation.
     /// A stalled reader that later resumes or drops finishes cleanly without corrupting cached blocks.
@@ -417,26 +432,25 @@ impl<T> CacheBuilder<T> {
         self
     }
 
-    /// Sets a soft cap of `bytes_per_second * unloaded_get_time` on in-flight GET bytes to match
-    /// the NIC budget.
-    /// Primary and up-front parallel GETs wait in the queue until the remaining budget fits them.
-    /// Late backup GET racers, such as those scheduled by [`RaceStragglers`], bypass this cap so
-    /// straggler recovery does not wait behind a full queue.
-    /// When no other charge is active, the queue admits a single oversized GET so large requests
-    /// cannot deadlock.
-    /// The default rate is 50 Gbit/s with a 32 ms unloaded GET time (200 MB).
-    pub fn with_network_rate(mut self, bytes_per_second: u64, unloaded_get_time: Duration) -> Self {
-        self.network_rate = (bytes_per_second, unloaded_get_time);
+    /// Sets a positive soft limit on GET bytes in flight.
+    /// The default is 200 MB, the data that a 50 Gbit/s link transfers in 32 ms.
+    /// Primary and parallel GETs wait until the budget permits them.
+    /// Late backup GETs bypass the limit.
+    /// If no other GET consumes the budget, the queue admits one oversized GET.
+    pub fn with_network_bytes_in_flight(mut self, bytes: u64) -> Self {
+        self.network_bytes_in_flight = bytes;
         self
     }
 
     /// Merges queued single-request GETs for adjacent bytes of the same file version into one GET
     /// of at most `up_to` bytes.
-    /// The in-flight byte cap from [`Self::with_network_rate`] also bounds merged GETs.
+    /// The in-flight byte cap from [`Self::with_network_bytes_in_flight`] also bounds merged GETs.
     ///
-    /// Defaults to [`Self::DEFAULT_MERGED_UP_TO`] (4 MiB).
+    /// Defaults to 4 MiB.
     ///
     /// Set `0` to send each queued GET separately.
+    #[cfg(any(test, feature = "__internal"))]
+    #[doc(hidden)]
     pub fn with_waiting_gets_merged(mut self, up_to: u64) -> Self {
         self.merged_up_to = up_to;
         self
@@ -463,9 +477,8 @@ impl<T> CacheBuilder<T> {
     /// The simulation supplies a virtual clock and in-memory disk I/O with fault injection.
     /// File identities and boot IDs are deterministic.
     ///
-    /// The virtual timer supports timeouts and explicit read policies. The default policy stays
-    /// [`FetchRuns`] unless the caller sets [`Self::with_sleep`], which overrides the timer
-    /// and selects [`RaceStragglers`] by default.
+    /// The virtual timer supports timeouts and explicit [`Self::with_straggler_quantile`] values.
+    /// Simulation alone leaves late races off. [`Self::with_sleep`] overrides the virtual timer.
     ///
     /// If a builder also sets [`Self::with_multiprocess_sharing`], [`Self::build`] returns
     /// [`crate::Error::InvalidArgument`].
@@ -486,7 +499,7 @@ impl<T> CacheBuilder<T> {
     /// a file.
     /// In shared mode, the builder first tries to acquire ownership.
     /// If the files are busy, it tries to connect to the owner and returns [`crate::Error::Busy`]
-    /// if no owner responds within [`Self::OWNER_WAIT`].
+    /// if no owner responds within 10 seconds.
     /// Returns [`crate::Error::Io`] on filesystem or socket errors.
     pub fn build(mut self) -> crate::Result<T> {
         let memory_chunks = self.memory_chunks()?;
@@ -495,10 +508,7 @@ impl<T> CacheBuilder<T> {
                 "with_bypass_below cannot be combined with a custom placement policy",
             ));
         }
-        let reads = self.reads.take().unwrap_or_else(|| match self.sleep {
-            Some(_) => Arc::new(RaceStragglers::default()),
-            None => Arc::new(FetchRuns::default()),
-        });
+        let has_explicit_sleep = self.sleep.is_some();
         #[cfg(feature = "simulation")]
         if let Some(sim) = &self.simulation {
             if self.sharing {
@@ -511,6 +521,7 @@ impl<T> CacheBuilder<T> {
                 self.sleep = Some(Arc::new(move |duration| sim_for_sleep.sleep(duration)));
             }
         }
+        let reads = self.resolve_reads(has_explicit_sleep)?;
         #[cfg(not(unix))]
         let allow_disk = {
             #[cfg(feature = "simulation")]
@@ -553,10 +564,7 @@ impl<T> CacheBuilder<T> {
                 ));
             }
         }
-        let (bytes_per_second, unloaded_get_time) = self.network_rate;
-        let bytes = u128::from(bytes_per_second).saturating_mul(unloaded_get_time.as_nanos())
-            / 1_000_000_000;
-        let bytes_in_flight = NonZeroU64::new(u64::try_from(bytes).unwrap_or(u64::MAX)).ok_or(
+        let bytes_in_flight = NonZeroU64::new(self.network_bytes_in_flight).ok_or(
             crate::Error::InvalidArgument("the network's bytes in flight must be > 0"),
         )?;
         let disk_chunks = CacheFiles::disk_chunks(&self.disk_files)?;
@@ -620,6 +628,39 @@ impl<T> CacheBuilder<T> {
         }))
     }
 
+    fn resolve_reads(&mut self, has_explicit_sleep: bool) -> crate::Result<Arc<dyn ReadPolicy>> {
+        if let Some(reads) = self.reads.take() {
+            if self.straggler_quantile.is_some() || self.footer_racing {
+                return Err(crate::Error::InvalidArgument(
+                    "with_read_policy cannot be combined with straggler quantile or footer racing",
+                ));
+            }
+            return Ok(reads);
+        }
+        let quantile = self
+            .straggler_quantile
+            .unwrap_or_else(|| has_explicit_sleep.then_some(0.9));
+        let fetches = if self.footer_racing {
+            FetchRuns::racing_footers(FetchRuns::FOOTER_RACE)
+        } else {
+            FetchRuns::default()
+        };
+        let Some(q) = quantile else {
+            return Ok(Arc::new(fetches));
+        };
+        if !(q > 0.0 && q < 1.0) {
+            return Err(crate::Error::InvalidArgument(
+                "straggler quantile must be strictly between 0 and 1",
+            ));
+        }
+        if self.sleep.is_none() {
+            return Err(crate::Error::InvalidArgument(
+                "straggler racing requires with_sleep or with_simulation",
+            ));
+        }
+        Ok(Arc::new(RaceStragglers::at(q).planning_as(fetches)))
+    }
+
     #[expect(
         clippy::cast_possible_truncation,
         reason = "The default is at most 256."
@@ -647,7 +688,7 @@ impl<T> CacheBuilder<T> {
 
 impl<T> fmt::Debug for CacheBuilder<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let mut s = f.debug_struct(self.builder_name);
+        let mut s = f.debug_struct("CacheBuilder");
         s.field("memory_capacity", &self.memory_capacity)
             .field("zero_copy_min_bytes", &self.zero_copy_min_bytes)
             .field("disk_files", &self.disk_files)
@@ -658,7 +699,9 @@ impl<T> fmt::Debug for CacheBuilder<T> {
             .field("direct_io", &self.direct_io)
             .field("bypass_below", &self.bypass_below)
             .field("in_flight_wait_timeout", &self.in_flight_wait_timeout)
-            .field("network_rate", &self.network_rate)
+            .field("network_bytes_in_flight", &self.network_bytes_in_flight)
+            .field("straggler_quantile", &self.straggler_quantile)
+            .field("footer_racing", &self.footer_racing)
             .field("merged_up_to", &self.merged_up_to)
             .field("sharing", &self.sharing);
         #[cfg(feature = "object-store")]
@@ -925,10 +968,7 @@ mod write_staging;
 pub use file_handle::FileHandle;
 #[cfg(feature = "object-store")]
 pub use object_store_integration::T4Caching;
-#[cfg(feature = "object-store")]
-pub use object_store_integration::T4CachingBuilder;
 pub use remote::RemoteCache;
-pub use remote::RemoteCacheBuilder;
 pub use remote::RemoteFile;
 pub use remote::RemoteStorage;
 #[cfg(all(
@@ -1029,7 +1069,7 @@ mod queue_depth_tests {
                 (8, 256),
                 (9, 256),
             ] {
-                let mut builder = CacheBuilder::new("Cache", |resources| resources.cache);
+                let mut builder = CacheBuilder::new(|resources| resources.cache);
                 for drive in 0..drives {
                     builder = builder.with_disk_file(drive.to_string(), BLOCK_SIZE_U64);
                 }
@@ -1043,7 +1083,7 @@ mod queue_depth_tests {
     #[test]
     fn explicit_zero_is_invalid() {
         TestSchedule::once(|| {
-            let builder = CacheBuilder::new("Cache", |resources| resources.cache)
+            let builder = CacheBuilder::new(|resources| resources.cache)
                 .with_memory_capacity(BLOCK_SIZE_U64)
                 .with_queue_depth(0);
             assert!(matches!(
@@ -1146,7 +1186,7 @@ mod builder_tests {
     use crate::io::test_schedule::TestSchedule;
 
     fn builder() -> CacheBuilder<Cache> {
-        CacheBuilder::new("Cache", |resources| resources.cache)
+        CacheBuilder::new(|resources| resources.cache)
     }
 
     #[test]

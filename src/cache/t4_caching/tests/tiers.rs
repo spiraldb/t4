@@ -21,8 +21,7 @@ fn a_builder_needs_at_least_one_tier_and_valid_settings() {
                 .with_multiprocess_sharing(),
             store().with_memory_capacity(MIB).with_log_file(&path),
             dir.builder(&inner).with_queue_depth(0),
-            dir.builder(&inner)
-                .with_network_rate(0, Duration::from_secs(1)),
+            dir.builder(&inner).with_network_bytes_in_flight(0),
         ];
         for builder in incomplete {
             let error = builder.build().unwrap_err();
@@ -56,7 +55,7 @@ fn disk_only_cache_replays_cold_reads_and_write_through() {
             .with_disk_file(dir.path().join("cache"), 5 * MIB)
             .with_log_file(dir.log())
             .with_direct_io(false)
-            .with_write_through()
+            .with_write_through(64 << 20)
         };
         let cold = Path::from("cold");
         let single = Path::from("single");
@@ -134,7 +133,7 @@ fn disk_only_memory_admission_requires_spill_permission() {
                 .builder(&inner)
                 .with_memory_capacity(0)
                 .with_direct_io(false)
-                .with_write_through();
+                .with_write_through(64 << 20);
             let store = if spill {
                 builder.with_placement_policy(|_| Spill)
             } else {
@@ -170,16 +169,14 @@ fn disk_only_memory_admission_requires_spill_permission() {
 }
 
 #[test]
-fn extreme_network_rates_build_without_overflow() {
+fn extreme_network_byte_limits_build_without_overflow() {
     TestSchedule::once(|| {
         let inner = Arc::new(CountingStore::default());
-        let nanos_2_pow_65 = Duration::new(36_893_488_147, 419_103_232);
-        assert_eq!(nanos_2_pow_65.as_nanos(), 1u128 << 65);
-        for (rate, unloaded) in [(u64::MAX, Duration::MAX), (1u64 << 63, nanos_2_pow_65)] {
+        for limit in [1, 1 << 63, u64::MAX] {
             let dir = CacheDirectory::new();
             dir.builder(&inner)
                 .with_direct_io(false)
-                .with_network_rate(rate, unloaded)
+                .with_network_bytes_in_flight(limit)
                 .build()
                 .unwrap();
         }

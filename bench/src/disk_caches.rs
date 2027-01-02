@@ -43,9 +43,9 @@ use object_store::path::Path;
 use sha2::Digest;
 #[cfg(feature = "query-bench")]
 use sha2::Sha256;
+use t4::__internal::policy::Admit;
+use t4::__internal::policy::FixedPlacementPolicy;
 use t4::T4Caching;
-use t4::policy::Admit;
-use t4::policy::FixedPlacementPolicy;
 
 use crate::Error;
 use crate::synthetic_objects::SyntheticObjects;

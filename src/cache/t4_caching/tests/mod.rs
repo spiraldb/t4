@@ -59,6 +59,7 @@ use crate::cache::policy::MemoryVictim;
 use crate::cache::policy::PlannedGet;
 use crate::cache::policy::ReadPlan;
 use crate::cache::policy::Tier;
+use crate::cache::storage::PathTable;
 use crate::io::file_system::OpenFile;
 use crate::io::sync::Mutex;
 use crate::io::sync::atomic::AtomicBool;
@@ -436,7 +437,10 @@ impl ObjectStore for CountingStore {
     }
 }
 
-fn builder(inner: &Arc<CountingStore>, dir: impl AsRef<std::path::Path>) -> T4CachingBuilder {
+fn builder(
+    inner: &Arc<CountingStore>,
+    dir: impl AsRef<std::path::Path>,
+) -> CacheBuilder<T4Caching> {
     T4Caching::builder(Arc::clone(inner) as Arc<dyn ObjectStore>)
         .with_memory_capacity(4 * MIB)
         .with_disk_file(dir.as_ref().join("cache"), 8 * MIB)
@@ -471,12 +475,12 @@ impl CacheDirectory {
     }
 
     /// The cache most tests build, on the file `cache` here.
-    fn builder(&self, inner: &Arc<CountingStore>) -> T4CachingBuilder {
+    fn builder(&self, inner: &Arc<CountingStore>) -> CacheBuilder<T4Caching> {
         self.holding(builder(inner, self.path()))
     }
 
     /// `builder`, with its files here.
-    fn holding(&self, builder: T4CachingBuilder) -> T4CachingBuilder {
+    fn holding(&self, builder: CacheBuilder<T4Caching>) -> CacheBuilder<T4Caching> {
         #[cfg(feature = "shuttle")]
         let builder = builder.with_test_file_system(self.file_system.clone());
         builder

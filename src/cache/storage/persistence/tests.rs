@@ -1289,8 +1289,8 @@ fn warm_rebase_invalidates_an_offline_hard_link_before_chunk_reuse() {
     use crate::RemoteCache;
     use crate::RemoteResult;
     use crate::RemoteStorage;
-    use crate::policy::Admit;
-    use crate::policy::FixedPlacementPolicy;
+    use crate::cache::policy::Admit;
+    use crate::cache::policy::FixedPlacementPolicy;
 
     #[derive(Debug)]
     struct Source(AtomicUsize);

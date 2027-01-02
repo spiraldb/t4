@@ -120,7 +120,7 @@ fn an_absent_owner_exhausts_the_builders_wait_on_the_manual_clock() {
             shared(&inner, &dir).build(),
             Err(crate::Error::Busy)
         ));
-        assert_eq!(clock.now() - started, T4CachingBuilder::OWNER_WAIT);
+        assert_eq!(clock.now() - started, CacheBuilder::<T4Caching>::OWNER_WAIT);
     });
 }
 

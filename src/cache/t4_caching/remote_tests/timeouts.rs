@@ -315,7 +315,7 @@ fn stalled_owner_exhausting_network_cap_allows_peer_timeout_bypass() {
         let cache = RemoteCache::builder(Arc::<TestStorage>::clone(&source))
             .with_memory_capacity(4 << 20)
             .with_read_policy(FetchRuns::default())
-            .with_network_rate(mib, std::time::Duration::from_secs(1))
+            .with_network_bytes_in_flight(mib)
             .with_sleep(sleeps.make_sleep())
             .with_in_flight_wait_timeout(std::time::Duration::from_millis(25))
             .build()
@@ -387,7 +387,7 @@ fn stalled_merged_get_sender_allows_joined_peer_timeout_bypass() {
         let cache = RemoteCache::builder(Arc::<TestStorage>::clone(&source))
             .with_memory_capacity(6 << 20)
             .with_read_policy(FetchRuns::default())
-            .with_network_rate(2 * mib, std::time::Duration::from_secs(1))
+            .with_network_bytes_in_flight(2 * mib)
             .with_waiting_gets_merged(2 * mib)
             .with_sleep(sleeps.make_sleep())
             .with_in_flight_wait_timeout(std::time::Duration::from_millis(25))
@@ -697,7 +697,7 @@ fn sustained_network_congestion_never_exceeds_bytes_in_flight_cap() {
     let cache = RemoteCache::builder(Arc::<PacedSource>::clone(&source))
         .with_memory_capacity(10 << 20)
         .with_read_policy(FetchRuns::default())
-        .with_network_rate(mib, std::time::Duration::from_secs(1))
+        .with_network_bytes_in_flight(mib)
         .with_sleep({
             let clock = Arc::clone(&clock);
             move |duration| clock.sleep(duration)
@@ -742,7 +742,7 @@ fn stalled_owner_and_four_queued_peers_cap_concurrent_recovery_gets_at_one() {
         let cache = RemoteCache::builder(Arc::<PacedSource>::clone(&source))
             .with_memory_capacity(8 << 20)
             .with_read_policy(FetchRuns::default())
-            .with_network_rate(mib, std::time::Duration::from_secs(1))
+            .with_network_bytes_in_flight(mib)
             .with_sleep({
                 let clock = Arc::clone(&clock);
                 move |duration| clock.sleep(duration)
@@ -809,7 +809,7 @@ fn stalled_recovery_get_after_original_owner_departs_still_recovers_next_reader(
     let cache = RemoteCache::builder(Arc::<TestStorage>::clone(&source))
         .with_memory_capacity(4 << 20)
         .with_read_policy(FetchRuns::default())
-        .with_network_rate(mib, std::time::Duration::from_secs(1))
+        .with_network_bytes_in_flight(mib)
         .with_sleep(sleeps.make_sleep())
         .with_in_flight_wait_timeout(std::time::Duration::from_millis(25))
         .build()
@@ -875,7 +875,7 @@ fn resumed_owner_progress_prevents_recovery_admission_on_waiter_cancellation() {
     let cache = RemoteCache::builder(Arc::<TestStorage>::clone(&source))
         .with_memory_capacity(10 << 20)
         .with_read_policy(FetchRuns::default())
-        .with_network_rate(2 * mib, std::time::Duration::from_secs(1))
+        .with_network_bytes_in_flight(2 * mib)
         .with_waiting_gets_merged(0)
         .with_sleep(sleeps.make_sleep())
         .with_in_flight_wait_timeout(std::time::Duration::from_millis(25))
@@ -962,7 +962,7 @@ fn instant_replacement_timer_after_sibling_recovery_preserves_waiter_wakeup() {
     let cache = RemoteCache::builder(source)
         .with_memory_capacity(6 << 20)
         .with_read_policy(FetchRuns::default())
-        .with_network_rate(mib, std::time::Duration::from_secs(1))
+        .with_network_bytes_in_flight(mib)
         .with_sleep({
             let planned = Arc::clone(&planned_sleeps);
             let issued = Arc::clone(&issued_sleeps);
@@ -1038,7 +1038,7 @@ fn resumed_owner_that_stalls_again_recovers_after_one_timeout() {
     let cache = RemoteCache::builder(Arc::<TestStorage>::clone(&source))
         .with_memory_capacity(6 << 20)
         .with_read_policy(FetchRuns::default())
-        .with_network_rate(mib, std::time::Duration::from_secs(1))
+        .with_network_bytes_in_flight(mib)
         .with_waiting_gets_merged(0)
         .with_sleep(sleeps.make_sleep())
         .with_in_flight_wait_timeout(std::time::Duration::from_millis(25))
@@ -1093,7 +1093,7 @@ fn stats_follow_claims_and_permits_across_queue_cancellation() {
     let source = TestStorage::stall_first(data.clone(), Arc::clone(&gate));
     let cache = source
         .builder()
-        .with_network_rate(mib, std::time::Duration::from_secs(1))
+        .with_network_bytes_in_flight(mib)
         .build()
         .unwrap();
     let first = cache.open("first", "v1", mib);
