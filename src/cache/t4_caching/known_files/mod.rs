@@ -1138,10 +1138,6 @@ impl KnownFiles {
         Self::checked_answer(answer, source)
     }
 
-    pub(super) fn checked_span(answer: GetResult) -> GetResult {
-        Self::checked_answer(answer, StreamSource::Untracked)
-    }
-
     fn checked_answer(mut answer: GetResult, source: StreamSource<'static>) -> GetResult {
         let bounds = BodyBounds::new(&answer.range);
         #[allow(

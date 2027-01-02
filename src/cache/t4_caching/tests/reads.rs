@@ -68,14 +68,138 @@ fn untagged_get_range_queues_and_reports_cold_and_warm_reads() {
             assert_eq!(stats.network_bytes_in_flight(), 0);
             assert_eq!(stats.network_gets_waiting(), 0);
             let expected = ranges.into_iter().flat_map(|bytes| {
-                ["started", "answered", "finished", "landed"].map(|phase| Heard::Get {
-                    bytes: bytes.clone(),
-                    racer: 0,
-                    phase,
-                })
+                Heard::get_phases(bytes, ["started", "answered", "finished", "landed"])
             });
             assert_eq!(reads.heard(), expected.collect::<Vec<_>>());
         }
+    });
+}
+
+impl Heard {
+    fn get_phases<const N: usize>(bytes: Range<u64>, phases: [&'static str; N]) -> [Self; N] {
+        phases.map(|phase| Self::Get {
+            bytes: bytes.clone(),
+            racer: 0,
+            phase,
+        })
+    }
+}
+
+#[test]
+fn untagged_get_ranges_queues_each_span_and_cancels_the_whole_read() {
+    TestSchedule::check(|| {
+        for tag in [None, Some(r#"W/"weak""#)] {
+            let dir = CacheDirectory::new();
+            let inner = Arc::new(CountingStore::default());
+            let reads = ScriptedReads::one_per_block();
+            let store = dir
+                .builder(&inner)
+                .with_read_policy(reads.clone())
+                .with_network_rate(64, Duration::from_secs(1))
+                .build()
+                .unwrap();
+            let path = Path::from("spans");
+            let data = file_bytes(2 * MIB + 64, 7);
+            put(inner.as_ref(), &path, &data);
+            inner.serve_without_strong_etag(tag);
+
+            // The two nearby ranges share the budget. The distant span must wait.
+            let first = 4083..4147;
+            let last = 2 * MIB + 5..2 * MIB + 21;
+            let ranges = [last.clone(), 4131..4147, 4083..4098];
+            inner.stall_next_body(4);
+            let mut pending = Box::pin(store.get_ranges(&path, &ranges));
+            assert!(pending.as_mut().now_or_never().is_none());
+            assert!(inner.stalled.load(Ordering::Relaxed));
+            assert_eq!(inner.take_asked(), [Asked::Head, bounded(first.clone())]);
+            assert_eq!(store.stats().network_bytes_in_flight(), 64);
+            assert_eq!(store.stats().network_gets_waiting(), 1);
+            drop(pending);
+            assert_eq!(store.stats().network_bytes_in_flight(), 0);
+            assert_eq!(store.stats().network_gets_waiting(), 0);
+            assert_eq!(inner.gets_out_now(), 0);
+            let mut events =
+                Heard::get_phases(first.clone(), ["started", "answered", "cancelled"]).to_vec();
+            assert_eq!(reads.heard(), events);
+
+            let single = 13..45;
+            for asked in [&ranges[..], std::slice::from_ref(&single)] {
+                let result = block_on(store.get_ranges(&path, asked)).unwrap();
+                assert_range_bytes(&data, asked, &result, usize::MAX);
+            }
+            let spans = [first, last, single];
+            assert_eq!(inner.take_asked(), spans.clone().map(bounded));
+            for span in spans {
+                events.extend(Heard::get_phases(
+                    span,
+                    ["started", "answered", "finished", "landed"],
+                ));
+            }
+            assert_eq!(reads.heard(), events);
+            assert_eq!(store.stats().remote_gets(), 4);
+            assert_eq!(store.stats().remote_bytes_read(), 4 + 64 + 16 + 32);
+        }
+    });
+}
+
+#[test]
+fn uncacheable_strong_etag_queues_get_range_and_retries_only_after_precondition() {
+    TestSchedule::check(|| {
+        let dir = CacheDirectory::new();
+        let inner = Arc::new(CountingStore::default());
+        let reads = ScriptedReads::one_per_block();
+        let store = dir
+            .builder(&inner)
+            .with_read_policy(reads.clone())
+            .with_network_rate(16, Duration::from_secs(1))
+            .build()
+            .unwrap();
+        let path = Path::from("x".repeat(PathTable::MAX_PATH_LEN + 1));
+        let data = file_bytes(64, 1);
+        put(inner.as_ref(), &path, &data);
+        let tag = block_on(inner.store.head(&path)).unwrap().e_tag.unwrap();
+        let conditions = Arc::new(Mutex::new(Vec::new()));
+        let observed = Arc::clone(&conditions);
+        inner.on_get(move |mem, path, options| {
+            if !options.head {
+                observed.lock().unwrap().push(options.if_match.clone());
+            }
+            mem.get_opts(path, options)
+        });
+
+        inner.stall_next_body(4);
+        let mut first = Box::pin(store.get_range(&path, 0..16));
+        assert!(first.as_mut().now_or_never().is_none());
+        let mut queued = Box::pin(store.get_range(&path, 19..35));
+        assert!(queued.as_mut().now_or_never().is_none());
+        assert_eq!(inner.take_asked(), [Asked::Head, bounded(0..16)]);
+        assert_eq!(store.stats().network_bytes_in_flight(), 16);
+        assert_eq!(store.stats().network_gets_waiting(), 1);
+        drop(first);
+        let bytes = block_on(queued).unwrap();
+        assert_eq!(bytes, data.slice(19..35));
+        assert!(agrees_with_its_offset(&bytes, 19));
+        assert_eq!(inner.take_asked(), [bounded(19..35)]);
+        assert_eq!(store.stats().network_bytes_in_flight(), 0);
+        assert_eq!(store.stats().network_gets_waiting(), 0);
+
+        let new = file_bytes(64, 2);
+        put(inner.as_ref(), &path, &new);
+        assert_eq!(get_range(&store, &path, 6..22), new.slice(6..22));
+        assert_eq!(inner.take_asked(), [bounded(6..22), bounded(6..22)]);
+        assert_eq!(
+            *conditions.lock().unwrap(),
+            [Some(tag.clone()), Some(tag.clone()), Some(tag), None]
+        );
+        assert_eq!(store.stats().remote_gets(), 3);
+        assert_eq!(store.stats().remote_bytes_read(), 4 + 16);
+        let mut events = Heard::get_phases(0..16, ["started", "answered", "cancelled"]).to_vec();
+        events.extend(Heard::get_phases(
+            19..35,
+            ["started", "answered", "finished", "landed"],
+        ));
+        events.extend(Heard::get_phases(6..22, ["started", "failed"]));
+        assert_eq!(reads.heard(), events);
     });
 }
 
@@ -135,7 +259,7 @@ fn queued_untagged_get_range_retries_the_original_range_after_growth() {
 }
 
 #[test]
-fn cold_untagged_get_range_uses_the_new_eof_after_growth() {
+fn cold_untagged_range_reads_use_the_new_eof_after_growth() {
     arbtest::arbtest(|u| {
         let old_size = u.int_in_range(1..=63u64)?;
         let start = u.int_in_range(0..=old_size - 1)?;
@@ -145,7 +269,16 @@ fn cold_untagged_get_range_uses_the_new_eof_after_growth() {
         TestSchedule::check(move || {
             let (_dir, store, inner) = t4_caching();
             let path = Path::from("grow");
-            inner.serve_without_strong_etag(tag);
+            // Only the size distinguishes the two versions.
+            inner.on_get(move |mem, path, options| {
+                Box::pin(async move {
+                    assert_eq!(options.if_match, None);
+                    let mut answer = mem.get_opts(path, options).await?;
+                    answer.meta.e_tag = tag.map(str::to_owned);
+                    answer.meta.last_modified = std::time::UNIX_EPOCH.into();
+                    Ok(answer)
+                })
+            });
             put(inner.as_ref(), &path, &file_bytes(old_size, 1));
             inner.answer_gets_late(true);
             let mut read = Box::pin(store.get_range(&path, start..end));
@@ -158,6 +291,18 @@ fn cold_untagged_get_range_uses_the_new_eof_after_growth() {
             let expected = block_on(inner.store.get_range(&path, start..end)).unwrap();
             assert_eq!(block_on(read).unwrap(), expected);
             assert_eq!(inner.take_asked(), [bounded(start..end)]);
+
+            let path = Path::from("grow-spans");
+            put(inner.as_ref(), &path, &file_bytes(old_size, 1));
+            let ranges = [start..end, 0..1];
+            let mut read = Box::pin(store.get_ranges(&path, &ranges));
+            assert!(read.as_mut().now_or_never().is_none());
+            assert!(read.as_mut().now_or_never().is_none());
+            assert_eq!(inner.take_asked(), [Asked::Head, bounded(0..old_size)]);
+            put(inner.as_ref(), &path, &grown);
+            let bytes = block_on(read).unwrap();
+            assert_range_bytes(&grown, &ranges, &bytes, usize::MAX);
+            assert_eq!(inner.take_asked(), [Asked::Head, bounded(0..end.min(64))]);
         });
         Ok(())
     })
@@ -227,11 +372,7 @@ fn untagged_get_range_cancellation_releases_the_waiter_and_the_partial_body() {
         // Only the admitted GET starts I/O.
         assert_eq!(
             reads.heard(),
-            ["started", "answered", "cancelled"].map(|phase| Heard::Get {
-                bytes: 0..16,
-                racer: 0,
-                phase,
-            })
+            Heard::get_phases(0..16, ["started", "answered", "cancelled"])
         );
     });
 }
