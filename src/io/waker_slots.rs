@@ -136,18 +136,60 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::AtomicUsize;
     use std::sync::atomic::Ordering;
-    use std::task::Wake;
+    use std::task::RawWaker;
+    use std::task::RawWakerVTable;
 
     use super::*;
     use crate::io::sync::Mutex;
     use crate::io::test_schedule::TestSchedule;
 
     #[derive(Default)]
-    struct Counter(AtomicUsize);
+    struct Counter {
+        clones: AtomicUsize,
+        wakes: AtomicUsize,
+    }
 
-    impl Wake for Counter {
-        fn wake(self: Arc<Self>) {
-            self.0.fetch_add(1, Ordering::Relaxed);
+    impl Counter {
+        fn vtable() -> &'static RawWakerVTable {
+            &RawWakerVTable::new(
+                Self::clone_raw,
+                Self::wake_raw,
+                Self::wake_by_ref_raw,
+                Self::drop_raw,
+            )
+        }
+
+        fn waker(this: &Arc<Self>) -> Waker {
+            let raw = RawWaker::new(Arc::into_raw(Arc::clone(this)).cast(), Self::vtable());
+            // SAFETY: `raw` owns one `Arc<Self>` reference balanced by `wake_raw` or `drop_raw`.
+            unsafe { Waker::from_raw(raw) }
+        }
+
+        unsafe fn clone_raw(data: *const ()) -> RawWaker {
+            let ptr = data.cast::<Self>();
+            // SAFETY: `data` came from `Arc::into_raw` with a live strong count.
+            unsafe {
+                (*ptr).clones.fetch_add(1, Ordering::Relaxed);
+                Arc::increment_strong_count(ptr);
+            }
+            RawWaker::new(data, Self::vtable())
+        }
+
+        unsafe fn wake_raw(data: *const ()) {
+            // SAFETY: `wake_raw` consumes one owned `Arc<Self>` reference.
+            let this = unsafe { Arc::from_raw(data.cast::<Self>()) };
+            this.wakes.fetch_add(1, Ordering::Relaxed);
+        }
+
+        unsafe fn wake_by_ref_raw(data: *const ()) {
+            // SAFETY: `data` came from `Arc::into_raw` with a live strong count.
+            let this = unsafe { &*data.cast::<Self>() };
+            this.wakes.fetch_add(1, Ordering::Relaxed);
+        }
+
+        unsafe fn drop_raw(data: *const ()) {
+            // SAFETY: `drop_raw` consumes one owned `Arc<Self>` reference.
+            drop(unsafe { Arc::from_raw(data.cast::<Self>()) });
         }
     }
 
@@ -159,8 +201,8 @@ mod tests {
             let mut slot = None;
             let first = Arc::<Counter>::default();
             let second = Arc::<Counter>::default();
-            let old = Waker::from(Arc::clone(&first));
-            let new = Waker::from(Arc::clone(&second));
+            let old = Counter::waker(&first);
+            let new = Counter::waker(&second);
             let mut poll_pending = |waker: &Waker| {
                 let cx = Context::from_waker(waker);
                 let poll = WakerSlots::poll_locked(&mut slot, &cx, lock, |s| (None::<()>, s));
@@ -170,22 +212,28 @@ mod tests {
                 assert!(slots.entries[0].1.will_wake(waker));
             };
             poll_pending(&old);
+            assert_eq!(first.clones.load(Ordering::Relaxed), 1);
             poll_pending(&old);
+            assert_eq!(first.clones.load(Ordering::Relaxed), 1);
             poll_pending(&new);
+            assert_eq!(second.clones.load(Ordering::Relaxed), 1);
             let batch = lock().take_all();
             WakerSlots::wake_all(batch);
-            assert_eq!(first.0.load(Ordering::Relaxed), 0);
-            assert_eq!(second.0.load(Ordering::Relaxed), 1);
+            assert_eq!(first.wakes.load(Ordering::Relaxed), 0);
+            assert_eq!(second.wakes.load(Ordering::Relaxed), 1);
 
             // A wake drains the registry, but the waiter still holds its old slot ID.
             poll_pending(&new);
             let batch = lock().take_all();
             WakerSlots::wake_all(batch);
-            assert_eq!(second.0.load(Ordering::Relaxed), 2);
+            assert_eq!(second.wakes.load(Ordering::Relaxed), 2);
 
             poll_pending(&new);
             WakerSlots::clear_locked(&mut slot, lock, |s| s);
             assert!(lock().is_empty());
+            drop((old, new));
+            assert_eq!(Arc::strong_count(&first), 1);
+            assert_eq!(Arc::strong_count(&second), 1);
         });
     }
 }
