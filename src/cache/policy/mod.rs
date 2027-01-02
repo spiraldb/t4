@@ -28,7 +28,7 @@ pub use stragglers::RaceStragglers;
 
 pub use super::BlockKey;
 pub use super::ChunkId;
-#[cfg(feature = "__internal")]
+#[cfg(feature = "unstable-placement-policy")]
 pub use super::FileVersionId;
 
 /// The cache frees each picked victim or returns it through [`Self::on_admit`].
@@ -118,13 +118,19 @@ impl TierSizes {
     /// For direct disk admission, custom policies must return [`Admit::Disk`] from
     /// [`PlacementPolicy::on_remote_read`] and [`PlacementPolicy::on_write`].
     /// [`ClockPolicy`] uses this rule.
-    #[cfg_attr(not(any(test, feature = "__internal")), allow(dead_code))]
+    #[cfg_attr(
+        not(any(test, feature = "unstable-placement-policy")),
+        allow(dead_code)
+    )]
     pub fn memory_chunks(&self) -> u32 {
         self.memory_chunks
     }
 
     /// Returns the number of 1 MiB disk chunks, or `None` for a memory-only cache.
-    #[cfg_attr(not(any(test, feature = "__internal")), allow(dead_code))]
+    #[cfg_attr(
+        not(any(test, feature = "unstable-placement-policy")),
+        allow(dead_code)
+    )]
     pub fn disk_chunks(&self) -> Option<NonZeroU32> {
         self.disk_chunks
     }
@@ -177,7 +183,10 @@ impl<'a> BlockRead<'a> {
     }
 
     /// Returns the total file size in bytes.
-    #[cfg_attr(not(any(test, feature = "__internal")), allow(dead_code))]
+    #[cfg_attr(
+        not(any(test, feature = "unstable-placement-policy")),
+        allow(dead_code)
+    )]
     pub fn file_size(&self) -> u64 {
         self.file_size
     }
@@ -188,7 +197,10 @@ impl<'a> BlockRead<'a> {
     }
 
     /// Returns the object path bytes.
-    #[cfg_attr(not(any(test, feature = "__internal")), allow(dead_code))]
+    #[cfg_attr(
+        not(any(test, feature = "unstable-placement-policy")),
+        allow(dead_code)
+    )]
     pub fn path(&self) -> &'a [u8] {
         crate::cache::CachePath::logical_path(self.path)
     }
@@ -196,7 +208,10 @@ impl<'a> BlockRead<'a> {
 
 /// Describes one block of a write-through object for [`PlacementPolicy::on_write`].
 #[derive(Clone, Debug)]
-#[cfg_attr(not(any(test, feature = "__internal")), allow(dead_code))]
+#[cfg_attr(
+    not(any(test, feature = "unstable-placement-policy")),
+    allow(dead_code)
+)]
 pub struct BlockWrite<'a> {
     block: BlockKey,
     file_size: u64,
@@ -213,19 +228,28 @@ impl<'a> BlockWrite<'a> {
     }
 
     /// Returns the block key for this block.
-    #[cfg_attr(not(any(test, feature = "__internal")), allow(dead_code))]
+    #[cfg_attr(
+        not(any(test, feature = "unstable-placement-policy")),
+        allow(dead_code)
+    )]
     pub fn block(&self) -> BlockKey {
         self.block
     }
 
     /// Returns the total file size in bytes.
-    #[cfg_attr(not(any(test, feature = "__internal")), allow(dead_code))]
+    #[cfg_attr(
+        not(any(test, feature = "unstable-placement-policy")),
+        allow(dead_code)
+    )]
     pub fn file_size(&self) -> u64 {
         self.file_size
     }
 
     /// Returns the object path bytes.
-    #[cfg_attr(not(any(test, feature = "__internal")), allow(dead_code))]
+    #[cfg_attr(
+        not(any(test, feature = "unstable-placement-policy")),
+        allow(dead_code)
+    )]
     pub fn path(&self) -> &'a [u8] {
         crate::cache::CachePath::logical_path(self.path)
     }
@@ -285,8 +309,8 @@ pub enum Admit {
     Discard,
     /// Caches no bytes and skips in-flight block claims.
     /// On remote reads, asked blocks fetch only the requested byte range.
-    /// Blocks that a [`ReadPolicy`] widens into another GET drop their bytes, and a read whose
-    /// blocks all bypass commits no path entry.
+    /// If a read plan adds a bypassed block to another GET, the cache discards its bytes.
+    /// If all blocks bypass the cache, the read creates no path entry.
     /// Write-through skips admission.
     Bypass,
 }

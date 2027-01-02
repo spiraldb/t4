@@ -36,6 +36,27 @@ pub use io::error::Result;
 #[cfg(verus_only)]
 use vstd::prelude::*;
 
+/// This module provides custom block placement policies for [`CacheBuilder::with_placement_policy`].
+///
+/// The `unstable-placement-policy` feature exposes this API without SemVer guarantees.
+/// The API can change in minor releases.
+#[cfg(feature = "unstable-placement-policy")]
+pub mod policy {
+    pub use crate::cache::policy::Admit;
+    pub use crate::cache::policy::BlockKey;
+    pub use crate::cache::policy::BlockRead;
+    pub use crate::cache::policy::BlockWrite;
+    pub use crate::cache::policy::ChunkId;
+    pub use crate::cache::policy::ClockPolicy;
+    pub use crate::cache::policy::DiskHit;
+    pub use crate::cache::policy::FileVersionId;
+    pub use crate::cache::policy::MemoryVictim;
+    pub use crate::cache::policy::PlacementPolicy;
+    pub use crate::cache::policy::Tier;
+    pub use crate::cache::policy::TierSizes;
+    pub use crate::cache::policy::VictimAction;
+}
+
 #[cfg(feature = "__internal")]
 #[doc(hidden)]
 pub mod __internal {

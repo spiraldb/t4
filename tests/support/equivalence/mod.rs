@@ -43,6 +43,7 @@ use scripted_policies::SpillMode;
 use t4::__internal::policy::ChunkId;
 use t4::__internal::policy::FetchRuns;
 use t4::__internal::policy::Tier;
+use t4::CacheBuilder;
 use t4::FileHandle;
 use t4::T4Caching;
 use t4_models::BLOCK_SIZE;
@@ -109,7 +110,8 @@ impl CacheInspector for NoopCacheInspector {
     }
 }
 
-type DiskBuilder = Box<dyn Fn(T4CachingBuilder, &std::path::Path, u64) -> T4CachingBuilder>;
+type DiskBuilder =
+    Box<dyn Fn(CacheBuilder<T4Caching>, &std::path::Path, u64) -> CacheBuilder<T4Caching>>;
 
 struct PinnedHandle {
     file: FileName,

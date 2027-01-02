@@ -40,8 +40,9 @@ verus = ["dep:vstd"]
 shuttle = ["dep:shuttle"]
 io-uring = ["dep:io-uring"]
 simulation = []
+unstable-placement-policy = []
 # Exposes the workspace test and benchmark API without extra dependencies.
-__internal = []
+__internal = ["unstable-placement-policy"]
 # Exposes `T4Caching::check_at_rest` to the fuzz target (`fuzz/`). Not part of
 # the public API; the leading underscores signal "do not depend on this".
 __fuzz = ["object-store", "simulation", "__internal", "dep:arbitrary"]

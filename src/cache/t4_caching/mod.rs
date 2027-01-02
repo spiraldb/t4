@@ -36,7 +36,7 @@ use super::cache_stores::TierSettings;
 use super::network::Network;
 use super::network::RangeReader;
 use super::policy::FetchRuns;
-#[cfg(any(test, feature = "__internal"))]
+#[cfg(any(test, feature = "unstable-placement-policy"))]
 use super::policy::PlacementPolicy;
 use super::policy::RaceStragglers;
 use super::policy::ReadIntent;
@@ -47,7 +47,7 @@ use super::policy::ReadPolicy;
     feature = "simulation"
 ))]
 use super::policy::Tier;
-#[cfg(any(test, feature = "__internal"))]
+#[cfg(any(test, feature = "unstable-placement-policy"))]
 use super::policy::TierSizes;
 use super::storage::CacheFiles;
 use super::storage::DiskFile;
@@ -352,10 +352,15 @@ impl<T> CacheBuilder<T> {
         self
     }
 
-    /// Uses a CLOCK policy per tier unless set. A cache built for sharing can build this policy
-    /// later, on another thread, when it takes over from a departed owner.
-    #[cfg(any(test, feature = "__internal"))]
-    #[doc(hidden)]
+    /// The cache calls `build` with the tier sizes to construct a custom
+    /// [`PlacementPolicy`](crate::policy::PlacementPolicy) in place of the default CLOCK policy.
+    ///
+    /// In multiprocess mode, a client defers this call until it takes over as the owner.
+    /// The call can run on another thread.
+    ///
+    /// The `unstable-placement-policy` feature exposes this method without SemVer guarantees.
+    /// The method can change in minor releases.
+    #[cfg(any(test, feature = "unstable-placement-policy"))]
     pub fn with_placement_policy<P: PlacementPolicy + 'static>(
         mut self,
         build: impl FnOnce(TierSizes) -> P + Send + 'static,
@@ -1060,7 +1065,7 @@ mod queue_depth_tests {
     #[test]
     fn debug_shows_the_configured_depth() {
         TestSchedule::once(|| {
-            let builder = CacheBuilder::new("Cache", |resources| resources.cache);
+            let builder = CacheBuilder::new(|resources| resources.cache);
             assert!(format!("{builder:?}").contains("queue_depth: None,"));
             let builder = builder.with_disk_queue_depth(17);
             assert!(format!("{builder:?}").contains("queue_depth: Some(17),"));
@@ -1073,8 +1078,7 @@ mod queue_depth_tests {
         depth: Option<u32>,
         depth_first: bool,
     ) -> CacheBuilder<Cache> {
-        let mut builder =
-            CacheBuilder::new("Cache", |resources| resources.cache).with_direct_io(false);
+        let mut builder = CacheBuilder::new(|resources| resources.cache).with_direct_io(false);
         if let Some(depth) = depth.filter(|_| depth_first) {
             builder = builder.with_disk_queue_depth(depth);
         }
