@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import json
+import re
 import shutil
 import time
 from collections.abc import Iterator
@@ -128,34 +129,28 @@ def cmd_run(args: argparse.Namespace) -> int:
                             },
                         )
                     parsed = parse_divan_output(bench_name, stdout)
-                elif bench_name == "cache_paths" and "known_files_" in (binary_list_text(exe) or ""):
-                    # Isolate 64K-path scale benchmarks into a second process so dropping 65,536
-                    # small `KnownFile`/`ObjectMeta` allocations does not fragment mimalloc's
-                    # small-object free lists across >48 4 KiB L1-DTLB pages before `object_store_*`.
-                    hot_stdout, _ = run_cmd(
-                        [str(exe), *divan_args, "--skip", "known_files_"],
-                        bench_cpus=bench_cpus,
-                        timeout_s=120,
-                        log_path=log_path,
-                        extra_env=BENCH_EXTRA_ENV,
-                    )
-                    scale_stdout, _ = run_cmd(
-                        [str(exe), *divan_args, "known_files_"],
-                        bench_cpus=bench_cpus,
-                        timeout_s=120,
-                        log_path=out_dir / f"divan-{bench_name}-known_files.log",
-                        extra_env=BENCH_EXTRA_ENV,
-                    )
-                    parsed = parse_divan_output(bench_name, hot_stdout) + parse_divan_output(bench_name, scale_stdout)
                 else:
+                    # Each 64K-path benchmark needs a fresh process. Otherwise mimalloc reuses
+                    # the previous fixture's free lists for the next benchmark.
+                    scale_names = sorted(set(re.findall(r"\bknown_files_\w+", binary_list_text(exe) or "")))
+                    skip = ["--skip", "known_files_"] if scale_names else []
                     stdout, _ = run_cmd(
-                        [str(exe), *divan_args],
+                        [str(exe), *divan_args, *skip],
                         bench_cpus=bench_cpus,
                         timeout_s=120,
                         log_path=log_path,
                         extra_env=BENCH_EXTRA_ENV,
                     )
                     parsed = parse_divan_output(bench_name, stdout)
+                    for name in scale_names:
+                        stdout, _ = run_cmd(
+                            [str(exe), *divan_args, name],
+                            bench_cpus=bench_cpus,
+                            timeout_s=120,
+                            log_path=out_dir / f"divan-{bench_name}-{name}.log",
+                            extra_env=BENCH_EXTRA_ENV,
+                        )
+                        parsed.extend(parse_divan_output(bench_name, stdout))
                 if not parsed:
                     raise RuntimeError(f"failed to parse any divan results from {bench_name}")
                 records.extend(parsed)
